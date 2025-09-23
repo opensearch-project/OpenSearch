@@ -38,3 +38,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Block ptrace and process memory access syscalls in the system call filter ([#23491](https://github.com/opensearch-project/OpenSearch/pull/23491))
 
 ### Changed
+- Make field data cache size setting dynamic and add a default limit ([#19152](https://github.com/opensearch-project/OpenSearch/pull/19152))
