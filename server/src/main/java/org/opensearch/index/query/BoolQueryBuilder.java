@@ -37,6 +37,7 @@ import org.apache.lucene.search.BooleanClause.Occur;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.Query;
+import org.opensearch.common.lucene.search.NamedQuery;
 import org.opensearch.common.lucene.search.Queries;
 import org.opensearch.core.ParseField;
 import org.opensearch.core.common.ParsingException;
@@ -346,6 +347,10 @@ public class BoolQueryBuilder extends AbstractQueryBuilder<BoolQueryBuilder> {
     ) throws IOException {
         for (QueryBuilder query : clauses) {
             Query luceneQuery = query.toQuery(context);
+            /// 23046
+            if (luceneQuery != null && query.queryName() != null) {
+                luceneQuery = new NamedQuery(luceneQuery, query.queryName());
+            }
             booleanQueryBuilder.add(new BooleanClause(luceneQuery, occurs));
         }
     }
