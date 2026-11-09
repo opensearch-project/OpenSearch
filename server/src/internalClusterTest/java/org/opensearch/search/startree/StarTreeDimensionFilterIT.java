@@ -13,6 +13,7 @@ import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.index.MergePolicyProvider;
+import org.opensearch.index.engine.Segment;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.plugins.Plugin;
@@ -249,5 +250,38 @@ public class StarTreeDimensionFilterIT extends OpenSearchIntegTestCase {
             count(QueryBuilders.boolQuery().filter(QueryBuilders.termQuery("d1", "a")).mustNot(QueryBuilders.termQuery("n", 0)))
         );
         assertEquals("a must_not sends the request to the regular path", before + 1, starTreeQueries());
+    }
+
+    public void testKeywordRangeBelowEveryTermOfASegmentMatchesNothingThere() throws Exception {
+        createStarTreeIndex();
+        // Two segments: every term of the first sorts after "c", every term of the second before it
+        indexSegment(List.of("m", "n"), 20);
+        indexSegment(List.of("a", "b"), 15);
+        assertEquals(2, searchableSegments());
+
+        assertCount(QueryBuilders.rangeQuery("d1").lt("c"), 30);
+        assertCount(QueryBuilders.rangeQuery("d1").lte("c"), 30);
+        assertCount(QueryBuilders.rangeQuery("d1").lt("a"), 0);
+        assertCount(QueryBuilders.rangeQuery("d1").gte("b").lt("m"), 15);
+    }
+
+    /** Indexes {@code docsPerTerm} documents per term and refreshes, which writes one segment. */
+    private void indexSegment(List<String> terms, int docsPerTerm) {
+        BulkRequestBuilder bulk = client().prepareBulk(INDEX);
+        for (String term : terms) {
+            for (int i = 0; i < docsPerTerm; i++) {
+                bulk.add(client().prepareIndex(INDEX).setSource("u", 1, "d1", term, "m1", 1));
+            }
+        }
+        assertFalse(bulk.get().hasFailures());
+        refresh(INDEX);
+    }
+
+    private long searchableSegments() {
+        return client().admin().indices().prepareSegments(INDEX).get().getIndices().get(INDEX).getShards().get(0).getShards()[0]
+            .getSegments()
+            .stream()
+            .filter(Segment::isSearch)
+            .count();
     }
 }
