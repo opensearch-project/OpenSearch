@@ -104,9 +104,12 @@ public final class RangeMatchDimFilter implements DimensionFilter {
         if (high != null) {
             MatchType highMatchType = includeHigh ? MatchType.LTE : MatchType.LT;
             Optional<Long> highOrdinalFound = mapper.getMatchingOrdinal(dimensionName, high, starTreeValues, highMatchType);
-            if (highOrdinalFound.isPresent()) {
-                segmentHigh = highOrdinalFound.get();
+            if (highOrdinalFound.isEmpty()) {
+                // This is only valid for Non-numeric fields.
+                // Nothing <= high exists in this segment, so nothing matches.
+                return new RangeMatchDimFilter(this, Long.MAX_VALUE, Long.MAX_VALUE, true, mapper);
             }
+            segmentHigh = highOrdinalFound.get();
         }
         return new RangeMatchDimFilter(this, segmentLow, segmentHigh, false, mapper);
     }
