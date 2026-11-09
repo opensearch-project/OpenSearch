@@ -164,4 +164,26 @@ public class StarTreeDimensionFilterIT extends OpenSearchIntegTestCase {
         assertCount(QueryBuilders.termsQuery("u", "7", "18446744073709551615"), 4 + 6);
         assertCount(QueryBuilders.termsQuery("u", "5", "7", "9223372036854775809", "18446744073709551615"), 3 + 4 + 5 + 6);
     }
+
+    /** A clause that matches nothing next to another on the same dimension matches nothing, as on the regular path. */
+    public void testClauseThatMatchesNothingNextToAnotherMatchesTheRegularPath() throws Exception {
+        createStarTreeIndex();
+        BulkRequestBuilder bulk = client().prepareBulk(INDEX);
+        for (int i = 0; i < 60; i++) {
+            bulk.add(client().prepareIndex(INDEX).setSource("u", 1, "d1", BOOL_TERMS[i % 3], "n", i % 4, "m1", 1));
+        }
+        assertFalse(bulk.get().hasFailures());
+        refresh(INDEX);
+
+        assertEquals(
+            0,
+            count(
+                QueryBuilders.boolQuery()
+                    .filter(QueryBuilders.termQuery("n", 1))
+                    .filter(QueryBuilders.rangeQuery("n").gt(Integer.MAX_VALUE))
+            )
+        );
+    }
+
+    private static final String[] BOOL_TERMS = { "a", "b", "c" };
 }
