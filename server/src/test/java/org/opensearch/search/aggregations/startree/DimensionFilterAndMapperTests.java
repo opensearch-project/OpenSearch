@@ -8,9 +8,26 @@
 
 package org.opensearch.search.aggregations.startree;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.lucene.codecs.lucene104.Lucene104Codec;
+import org.apache.lucene.document.Document;
 import org.apache.lucene.document.InetAddressPoint;
+import org.apache.lucene.document.SortedNumericDocValuesField;
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.IndexableField;
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.TermsEnum;
+import org.apache.lucene.store.Directory;
+import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.FixedBitSet;
+import org.opensearch.common.lucene.Lucene;
+import org.opensearch.common.util.io.IOUtils;
+import org.opensearch.index.codec.composite.CompositeIndexFieldInfo;
+import org.opensearch.index.codec.composite.CompositeIndexReader;
+import org.opensearch.index.codec.composite.composite104.Composite104Codec;
+import org.opensearch.index.codec.composite912.datacube.startree.StarTreeDocValuesFormatTests;
 import org.opensearch.index.compositeindex.datacube.Metric;
 import org.opensearch.index.compositeindex.datacube.MetricStat;
 import org.opensearch.index.compositeindex.datacube.OrdinalDimension;
@@ -18,7 +35,9 @@ import org.opensearch.index.compositeindex.datacube.startree.StarTreeField;
 import org.opensearch.index.compositeindex.datacube.startree.StarTreeFieldConfiguration;
 import org.opensearch.index.compositeindex.datacube.startree.index.StarTreeValues;
 import org.opensearch.index.compositeindex.datacube.startree.node.StarTreeNode;
+import org.opensearch.index.compositeindex.datacube.startree.utils.iterator.SortedNumericStarTreeValuesIterator;
 import org.opensearch.index.compositeindex.datacube.startree.utils.iterator.SortedSetStarTreeValuesIterator;
+import org.opensearch.index.compositeindex.datacube.startree.utils.iterator.StarTreeValuesIterator;
 import org.opensearch.index.mapper.CompositeDataCubeFieldType;
 import org.opensearch.index.mapper.IpFieldMapper;
 import org.opensearch.index.mapper.KeywordFieldMapper;
@@ -32,8 +51,11 @@ import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.RangeQueryBuilder;
 import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.index.query.TermsQueryBuilder;
+import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.startree.StarTreeNodeCollector;
+import org.opensearch.search.startree.StarTreeQueryHelper;
+import org.opensearch.search.startree.StarTreeTraversalUtil;
 import org.opensearch.search.startree.filter.DimensionFilter;
 import org.opensearch.search.startree.filter.DimensionFilter.MatchType;
 import org.opensearch.search.startree.filter.ExactMatchDimFilter;
@@ -45,10 +67,14 @@ import org.opensearch.search.startree.filter.provider.DimensionFilterMapper;
 import org.opensearch.search.startree.filter.provider.StarTreeFilterProvider;
 import org.opensearch.test.OpenSearchTestCase;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -380,5 +406,128 @@ public class DimensionFilterAndMapperTests extends OpenSearchTestCase {
         BoolQueryBuilder mustWithSameDimShould = new BoolQueryBuilder().must(new TermQueryBuilder("status", 200))
             .must(new BoolQueryBuilder().should(new TermQueryBuilder("status", 404)).should(new TermQueryBuilder("status", 500)));
         assertNull(provider.getFilter(searchContext, mustWithSameDimShould, compositeDataCubeFieldType));
+    }
+
+    /**
+     * An unsigned_long terms filter matches its values on both sides of 2^63. A node's children are sorted unsigned, and the
+     * filter searches them for one value after another, each search starting after the previous match: in signed order, a
+     * value of 2^63 or more came first and hid the smaller values.
+     */
+    public void testUnsignedLongTermsOnBothSidesOfTwoToTheSixtyThree() throws IOException {
+        // 3 documents of 5, 4 of 7, 5 of 2^63 + 1 and 6 of 2^64 - 1
+        List<String> unsignedValues = List.of("5", "7", "9223372036854775809", "18446744073709551615");
+        List<IndexableField> values = new ArrayList<>();
+        for (int i = 0; i < unsignedValues.size(); i++) {
+            for (int doc = 0; doc < 3 + i; doc++) {
+                values.add(new SortedNumericDocValuesField("unsigned", Long.parseUnsignedLong(unsignedValues.get(i))));
+            }
+        }
+        for (boolean belowTheLeaves : new boolean[] { false, true }) {
+            try (StarTreeSegment segment = indexStarTreeSegment("unsigned", "unsigned_long", values, belowTheLeaves)) {
+                String layout = "below the leaves: " + belowTheLeaves;
+                assertEquals(
+                    layout,
+                    Map.of("5", 3L, "9223372036854775809", 5L),
+                    segment.docCounts(new TermsQueryBuilder("unsigned", "5", "9223372036854775809"))
+                );
+                assertEquals(
+                    layout,
+                    Map.of("7", 4L, "18446744073709551615", 6L),
+                    segment.docCounts(new TermsQueryBuilder("unsigned", "7", "18446744073709551615"))
+                );
+                assertEquals(
+                    layout,
+                    Map.of("5", 3L, "7", 4L, "9223372036854775809", 5L, "18446744073709551615", 6L),
+                    segment.docCounts(new TermsQueryBuilder("unsigned", "18446744073709551615", "9223372036854775809", "7", "5"))
+                );
+            }
+        }
+    }
+
+    /**
+     * Indexes a document per value into a single segment with a star-tree on the dimension and on {@code sndv}, which has a
+     * different value per document. Below the leaves, {@code sndv} is the first dimension and the nodes below the root are
+     * leaves, so a filter on the dimension is matched entry by entry; otherwise the dimension is the first and every node is
+     * split, so the filter is matched against the star-tree's nodes.
+     */
+    private static StarTreeSegment indexStarTreeSegment(String dimension, String type, List<IndexableField> values, boolean belowTheLeaves)
+        throws IOException {
+        LinkedHashMap<String, String> dimensions = new LinkedHashMap<>();
+        if (belowTheLeaves) {
+            dimensions.put("sndv", "integer");
+        }
+        dimensions.put(dimension, type);
+        dimensions.putIfAbsent("sndv", "integer");
+        // A node with more entries than max_leaf_docs is split. Below the leaves, the root has an entry per document, and the
+        // nodes below it one per document or per value, which some documents share
+        int maxLeafDocs = belowTheLeaves ? values.size() - 1 : 1;
+        MapperService mapperService = StarTreeDocValuesFormatTests.createMapperService(
+            StarTreeFilterTests.getExpandedMapping(maxLeafDocs, false, dimensions, StarTreeFilterTests.METRIC_TYPE_MAP)
+        );
+        Directory directory = newDirectory();
+        IndexWriterConfig config = newIndexWriterConfig(null);
+        config.setCodec(
+            new Composite104Codec(Lucene104Codec.Mode.BEST_SPEED, mapperService, LogManager.getLogger(DimensionFilterAndMapperTests.class))
+        );
+        config.setMergePolicy(newLogMergePolicy());
+        try (RandomIndexWriter writer = new RandomIndexWriter(random(), directory, config)) {
+            for (int i = 0; i < values.size(); i++) {
+                Document document = new Document();
+                document.add(new SortedNumericDocValuesField("sndv", i));
+                document.add(values.get(i));
+                writer.addDocument(document);
+            }
+            writer.forceMerge(1);
+        }
+        return new StarTreeSegment(dimension, mapperService, directory, DirectoryReader.open(directory));
+    }
+
+    /**
+     * A single segment with a star-tree, from {@link #indexStarTreeSegment}
+     */
+    private record StarTreeSegment(String dimension, MapperService mapperService, Directory directory, DirectoryReader reader)
+        implements
+            Closeable {
+
+        /** The documents a query matches through the star-tree, as their number per value of the dimension. */
+        Map<String, Long> docCounts(QueryBuilder query) throws IOException {
+            LeafReaderContext leaf = reader.leaves().getFirst();
+            CompositeIndexFieldInfo starTree = ((CompositeIndexReader) Lucene.segmentReader(leaf.reader()).getDocValuesReader())
+                .getCompositeIndexFields()
+                .getFirst();
+            StarTreeValues starTreeValues = StarTreeQueryHelper.getStarTreeValues(leaf, starTree);
+            SearchContext searchContext = mock(SearchContext.class);
+            when(searchContext.mapperService()).thenReturn(mapperService);
+            CompositeDataCubeFieldType starTreeType = (CompositeDataCubeFieldType) mapperService.getCompositeFieldTypes().iterator().next();
+            StarTreeFilter filter = starTreeFilter(searchContext, query, starTreeType);
+            assertNotNull(query.toString(), filter);
+            FixedBitSet entries = StarTreeTraversalUtil.getStarTreeResult(starTreeValues, filter, searchContext);
+
+            StarTreeValuesIterator values = starTreeValues.getDimensionValuesIterator(dimension);
+            SortedNumericStarTreeValuesIterator docCounts = StarTreeQueryHelper.getDocCountsIterator(starTreeValues, starTree);
+            DocValueFormat format = mapperService.fieldType(dimension).docValueFormat(null, null);
+            Map<String, Long> docCountsByValue = new HashMap<>();
+            for (int entry = 0; entry < entries.length(); entry++) {
+                if (entries.get(entry)) {
+                    assertTrue(values.advanceExact(entry));
+                    Object value = values instanceof SortedSetStarTreeValuesIterator ordinals
+                        ? format.format(ordinals.lookupOrd(ordinals.nextOrd()))
+                        : format.format(((SortedNumericStarTreeValuesIterator) values).nextValue());
+                    assertTrue(docCounts.advanceExact(entry));
+                    docCountsByValue.merge(String.valueOf(value), docCounts.nextValue(), Long::sum);
+                }
+            }
+            return docCountsByValue;
+        }
+
+        @Override
+        public void close() throws IOException {
+            IOUtils.close(reader, directory, mapperService);
+        }
+    }
+
+    private static StarTreeFilter starTreeFilter(SearchContext searchContext, QueryBuilder query, CompositeDataCubeFieldType starTree)
+        throws IOException {
+        return StarTreeFilterProvider.SingletonFactory.getProvider(query).getFilter(searchContext, query, starTree);
     }
 }

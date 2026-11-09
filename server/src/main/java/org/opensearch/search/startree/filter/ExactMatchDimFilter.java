@@ -61,7 +61,6 @@ public final class ExactMatchDimFilter implements DimensionFilter {
 
     @Override
     public DimensionFilter forSegment(StarTreeValues starTreeValues, SearchContext searchContext) {
-        TreeSet<Long> ordinals = new TreeSet<>();
         Dimension matchedDim = StarTreeQueryHelper.getMatchingDimensionOrThrow(
             dimensionName,
             starTreeValues.getStarTreeField().getDimensionsOrder()
@@ -70,6 +69,9 @@ public final class ExactMatchDimFilter implements DimensionFilter {
             searchContext.mapperService().fieldType(dimensionName),
             searchContext
         );
+        // Successive binary searches over a node's children need the ordinals in the children's order,
+        // which is unsigned for unsigned_long
+        TreeSet<Long> ordinals = new TreeSet<>(mapper.comparator());
 
         for (Object rawValue : rawValues) {
             Optional<Long> ordinal = mapper.getMatchingOrdinal(matchedDim.getField(), rawValue, starTreeValues, MatchType.EXACT);
