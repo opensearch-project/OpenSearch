@@ -96,6 +96,7 @@ import org.opensearch.cluster.routing.BatchedRerouteService;
 import org.opensearch.cluster.routing.RerouteService;
 import org.opensearch.cluster.routing.allocation.AwarenessReplicaBalance;
 import org.opensearch.cluster.routing.allocation.DiskThresholdMonitor;
+import org.opensearch.cluster.routing.allocation.ResourceUsageMonitor;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.cluster.service.LocalClusterService;
 import org.opensearch.common.Nullable;
@@ -1638,6 +1639,15 @@ public class Node implements Closeable {
                 new FileCacheSettings(settings, clusterService.getClusterSettings())::getRemoteDataRatio
             );
             clusterInfoService.addListener(diskThresholdMonitor::onNewInfo);
+            final ResourceUsageMonitor resourceUsageMonitor = new ResourceUsageMonitor(
+                settings,
+                clusterService.getClusterSettings(),
+                System::currentTimeMillis,
+                rerouteService,
+                clusterModule.getResourceUsageThrottleTracker(),
+                clusterService::state
+            );
+            clusterInfoService.addListener(resourceUsageMonitor::onNewInfo);
 
             final Discovery discovery;
             if (clusterless) {
