@@ -736,7 +736,9 @@ public class GeoDistanceSortBuilder extends SortBuilder<GeoDistanceSortBuilder> 
 
             @Override
             public FieldComparator<?> newComparator(String fieldname, int numHits, Pruning pruning, boolean reversed) {
-                return new DoubleComparator(numHits, null, null, reversed, filterPruning(pruning)) {
+                // Distances are computed from doc values at search time and have no point index, so Lucene's point-based
+                // skipping can't apply. Disable it, so that Lucene doesn't ask the reader for point values of a null field.
+                return new DoubleComparator(numHits, null, null, reversed, Pruning.NONE) {
                     @Override
                     public LeafFieldComparator getLeafComparator(LeafReaderContext context) throws IOException {
                         return new DoubleLeafComparator(context) {
