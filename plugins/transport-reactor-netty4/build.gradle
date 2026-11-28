@@ -216,6 +216,8 @@ thirdPartyAudit {
     'io.micrometer.core.instrument.Timer$Sample',
     'io.micrometer.core.instrument.composite.CompositeMeterRegistry',
     'io.micrometer.core.instrument.docs.MeterDocumentation',
+    'io.micrometer.core.instrument.observation.DefaultMeterObservationHandler',
+    'io.micrometer.core.instrument.observation.DefaultMeterObservationHandler$Builder',
     'io.micrometer.core.instrument.observation.MeterObservationHandler',
     'io.micrometer.observation.Observation',
     'io.micrometer.observation.Observation$Context',
