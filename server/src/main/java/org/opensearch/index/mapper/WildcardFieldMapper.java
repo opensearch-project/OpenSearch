@@ -1149,6 +1149,7 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
             return "RequiredTermsQuery(" + fieldName + ":\"" + requiredTerms + "\")";
         }
 
+        // TODO: Evaluate per-segment term selection in ScorerSupplier in a follow-up PR.
         @Override
         public Query rewrite(IndexSearcher indexSearcher) throws IOException {
             IndexReader indexReader = indexSearcher.getIndexReader();
