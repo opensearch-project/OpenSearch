@@ -1335,6 +1335,73 @@ public class BoolStarTreeFilterProviderTests extends OpenSearchTestCase {
         assertNull("Filter should be null for same dimension in MUST", filter);
     }
 
+    /**
+     * MUST clauses that each hold alternatives on one dimension multiply the filters held for it.
+     * Up to the limit the filter is built, and past it the star-tree is declined.
+     */
+    public void testAlternativesOnOneDimensionAreLimited() throws IOException {
+        // 3 clauses of 8 overlapping ranges make 8 * 8 * 8 = 512 filters, which is within the limit
+        BoolQueryBuilder boolQuery = mustOfOverlappingRangeAlternatives(3, 8);
+        StarTreeFilterProvider provider = StarTreeFilterProvider.SingletonFactory.getProvider(boolQuery);
+        StarTreeFilter filter = provider.getFilter(searchContext, boolQuery, compositeFieldType);
+        assertNotNull("Filter within the limit should be built", filter);
+        assertEquals(512, filter.getFiltersForDimension(STATUS).size());
+
+        // A 4th clause would make 4,096 filters, so the filter is declined
+        boolQuery = mustOfOverlappingRangeAlternatives(4, 8);
+        provider = StarTreeFilterProvider.SingletonFactory.getProvider(boolQuery);
+        assertNull("Filter over the limit should be declined", provider.getFilter(searchContext, boolQuery, compositeFieldType));
+
+        // Many clauses of many alternatives must be declined without building the product
+        boolQuery = mustOfOverlappingRangeAlternatives(10, 10);
+        provider = StarTreeFilterProvider.SingletonFactory.getProvider(boolQuery);
+        assertNull("Filter over the limit should be declined", provider.getFilter(searchContext, boolQuery, compositeFieldType));
+    }
+
+    public void testAlternativesOnOneDimensionAtTheLimit() throws IOException {
+        int limit = 1024; // the most filters one dimension may hold
+
+        // 32 * 32 filters is exactly the limit
+        BoolQueryBuilder boolQuery = mustOfOverlappingRangeAlternatives(2, 32);
+        StarTreeFilterProvider provider = StarTreeFilterProvider.SingletonFactory.getProvider(boolQuery);
+        StarTreeFilter filter = provider.getFilter(searchContext, boolQuery, compositeFieldType);
+        assertNotNull("Filter at the limit should be built", filter);
+        assertEquals(limit, filter.getFiltersForDimension(STATUS).size());
+
+        // A single group of alternatives is held as it is, so it is limited by its own size
+        boolQuery = mustOfOverlappingRangeAlternatives(1, limit);
+        provider = StarTreeFilterProvider.SingletonFactory.getProvider(boolQuery);
+        assertNotNull("Single group at the limit should be built", provider.getFilter(searchContext, boolQuery, compositeFieldType));
+
+        boolQuery = mustOfDisjointRangeAlternatives(limit + 1);
+        provider = StarTreeFilterProvider.SingletonFactory.getProvider(boolQuery);
+        assertNull("Single group over the limit should be declined", provider.getFilter(searchContext, boolQuery, compositeFieldType));
+    }
+
+    /**
+     * A MUST of {@code clauses} SHOULD groups, each of {@code alternatives} ranges on the status dimension.
+     * The ranges overlap, so every intersection is non-empty and the filter count is the product.
+     */
+    private BoolQueryBuilder mustOfOverlappingRangeAlternatives(int clauses, int alternatives) {
+        BoolQueryBuilder boolQuery = new BoolQueryBuilder();
+        for (int clause = 0; clause < clauses; clause++) {
+            BoolQueryBuilder alternativesQuery = new BoolQueryBuilder();
+            for (int i = 0; i < alternatives; i++) {
+                alternativesQuery.should(new RangeQueryBuilder(STATUS).gte(i).lte(100_000 + i));
+            }
+            boolQuery.must(alternativesQuery);
+        }
+        return boolQuery;
+    }
+
+    private BoolQueryBuilder mustOfDisjointRangeAlternatives(int alternatives) {
+        BoolQueryBuilder alternativesQuery = new BoolQueryBuilder();
+        for (int i = 0; i < alternatives; i++) {
+            alternativesQuery.should(new RangeQueryBuilder(STATUS).gte(i * 10).lte(i * 10 + 5));
+        }
+        return new BoolQueryBuilder().must(alternativesQuery);
+    }
+
     // Helper methods for assertions
     private void assertExactMatchValue(ExactMatchDimFilter filter, String expectedValue) {
         assertEquals(new BytesRef(expectedValue), filter.getRawValues().getFirst());

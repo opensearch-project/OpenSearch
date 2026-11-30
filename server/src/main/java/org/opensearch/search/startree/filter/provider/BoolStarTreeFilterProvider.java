@@ -32,6 +32,13 @@ import java.util.Set;
  */
 public class BoolStarTreeFilterProvider implements StarTreeFilterProvider {
 
+    /**
+     * The most filters one dimension may hold. Intersecting a SHOULD clause with the filters already held for a
+     * dimension multiplies their counts, so this bounds the memory a request can use. A request over the limit is not
+     * answered from the star-tree.
+     */
+    static final int MAX_FILTERS_PER_DIMENSION = 1024;
+
     private static final Set<Class<? extends QueryBuilder>> SUPPORTED_NON_BOOL_QUERIES = Set.of(
         TermQueryBuilder.class,
         TermsQueryBuilder.class,
@@ -111,6 +118,9 @@ public class BoolStarTreeFilterProvider implements StarTreeFilterProvider {
 
                 if (existingFilters == null) {
                     // No existing filters for this dimension
+                    if (newFilters.size() > MAX_FILTERS_PER_DIMENSION) {
+                        return null; // Too many filters for one dimension
+                    }
                     dimensionToFilters.put(dimension, new ArrayList<>(newFilters));
                 } else {
                     // We have existing filters for this dimension
@@ -127,6 +137,9 @@ public class BoolStarTreeFilterProvider implements StarTreeFilterProvider {
                     if (newFilters.size() > 1) {
                         // New filters are from SHOULD clause (multiple filters = OR condition)
                         // Need to intersect each SHOULD filter with existing filters
+                        if ((long) newFilters.size() * existingFilters.size() > MAX_FILTERS_PER_DIMENSION) {
+                            return null; // The intersection could hold too many filters for one dimension
+                        }
                         List<DimensionFilter> intersectedFilters = new ArrayList<>();
                         for (DimensionFilter shouldFilter : newFilters) {
                             for (DimensionFilter existingFilter : existingFilters) {
