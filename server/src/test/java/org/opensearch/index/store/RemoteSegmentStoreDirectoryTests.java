@@ -55,6 +55,7 @@ import java.io.IOException;
 import java.nio.file.NoSuchFileException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -73,6 +74,7 @@ import static org.opensearch.test.RemoteStoreTestUtils.createMetadataFileBytes;
 import static org.opensearch.test.RemoteStoreTestUtils.getDummyMetadata;
 import static org.hamcrest.CoreMatchers.is;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -1738,5 +1740,241 @@ public class RemoteSegmentStoreDirectoryTests extends BaseRemoteSegmentStoreDire
             captor.capture()
         );
         assertTrue("IndexSettings should have pluggable data format enabled", captor.getValue().isPluggableDataFormatEnabled());
+    }
+
+    /**
+     * Stubs a remote metadata prefix that holds {@code totalFiles} metadata files, newest first. A listing returns the
+     * newest remaining files up to its limit. {@code deleteFile} removes the file from the prefix. Each file gets the
+     * segments in {@code contentOverrides} if present, else distinct dummy segments.
+     *
+     * @return the live list of remaining metadata filenames, newest first
+     */
+    private List<String> stubPagedMetadataPrefix(int totalFiles, Map<Integer, Map<String, String>> contentOverrides) throws IOException {
+        final List<String> remaining = new ArrayList<>();
+        for (int i = 0; i < totalFiles; i++) {
+            final String filename = RemoteSegmentStoreDirectory.MetadataFilenameUtils.getMetadataFilename(
+                100L,
+                1000L - i,        // generation: descending, so lexicographic order is newest first
+                34L,
+                1L + i,
+                1,
+                "node-1",
+                2_000_000L - i    // creationTimestamp: older files have smaller timestamps
+            );
+            remaining.add(filename);
+            final Map<String, String> content = contentOverrides.getOrDefault(i, getDummyMetadata("_" + i, i + 1));
+            when(remoteMetadataDirectory.getBlobStream(filename)).thenAnswer(
+                I -> createMetadataFileBytes(content, indexShard.getLatestReplicationCheckpoint(), segmentInfos)
+            );
+        }
+        when(
+            remoteMetadataDirectory.listFilesByPrefixInLexicographicOrder(
+                eq(RemoteSegmentStoreDirectory.MetadataFilenameUtils.METADATA_PREFIX),
+                anyInt()
+            )
+        ).thenAnswer(I -> new ArrayList<>(remaining.subList(0, Math.min((int) I.getArgument(1), remaining.size()))));
+        Mockito.doAnswer(I -> remaining.remove((String) I.getArgument(0))).when(remoteMetadataDirectory).deleteFile(anyString());
+        return remaining;
+    }
+
+    private static Set<String> uploadedFilenames(Map<String, String> segmentMetadata) {
+        final Set<String> uploaded = new HashSet<>();
+        for (String value : segmentMetadata.values()) {
+            uploaded.add(RemoteSegmentStoreDirectory.UploadedSegmentMetadata.fromString(value).getUploadedFilename());
+        }
+        return uploaded;
+    }
+
+    /**
+     * Asserts that the paged cleanup deletes every metadata file of a prefix larger than one page, lists only bounded
+     * pages, and stops after the first page that is not truncated.
+     */
+    public void testDeleteStaleSegmentsInPages_deletesAllMetadataFilesAcrossPages() throws Exception {
+        remoteSegmentStoreDirectory.init();
+        final List<String> remaining = stubPagedMetadataPrefix(7, Map.of());
+        final List<String> allFiles = new ArrayList<>(remaining);
+        when(mdLockManager.fetchLockedMetadataFiles(any())).thenReturn(Collections.emptySet());
+
+        remoteSegmentStoreDirectory.deleteStaleSegmentsInPages(3);
+
+        assertTrue("every metadata file must be deleted, remaining: " + remaining, remaining.isEmpty());
+        for (String filename : allFiles) {
+            verify(remoteMetadataDirectory).deleteFile(filename);
+        }
+        // 7 files, page 3, one file kept per truncated page: [0,1,2] [2,3,4] [4,5,6] [6]
+        verify(remoteMetadataDirectory, times(4)).listFilesByPrefixInLexicographicOrder(
+            RemoteSegmentStoreDirectory.MetadataFilenameUtils.METADATA_PREFIX,
+            3
+        );
+        verify(remoteMetadataDirectory, Mockito.never()).listFilesByPrefixInLexicographicOrder(
+            RemoteSegmentStoreDirectory.MetadataFilenameUtils.METADATA_PREFIX,
+            Integer.MAX_VALUE
+        );
+    }
+
+    /**
+     * Asserts that a prefix smaller than one page is cleaned in a single listing, the same as the unbounded call.
+     */
+    public void testDeleteStaleSegmentsInPages_prefixSmallerThanPage_listsOnce() throws Exception {
+        remoteSegmentStoreDirectory.init();
+        final List<String> remaining = stubPagedMetadataPrefix(2, Map.of());
+        when(mdLockManager.fetchLockedMetadataFiles(any())).thenReturn(Collections.emptySet());
+
+        remoteSegmentStoreDirectory.deleteStaleSegmentsInPages(3);
+
+        assertTrue(remaining.isEmpty());
+        verify(remoteMetadataDirectory, times(1)).listFilesByPrefixInLexicographicOrder(
+            RemoteSegmentStoreDirectory.MetadataFilenameUtils.METADATA_PREFIX,
+            3
+        );
+    }
+
+    /**
+     * Asserts that locked metadata files survive the paged cleanup and that all other files are deleted.
+     */
+    public void testDeleteStaleSegmentsInPages_keepsLockedFilesAndDeletesTheRest() throws Exception {
+        remoteSegmentStoreDirectory.init();
+        final List<String> remaining = stubPagedMetadataPrefix(6, Map.of());
+        final String locked = remaining.get(1);
+        when(mdLockManager.fetchLockedMetadataFiles(any())).thenReturn(Set.of(locked));
+
+        remoteSegmentStoreDirectory.deleteStaleSegmentsInPages(3);
+
+        assertEquals(List.of(locked), remaining);
+        verify(remoteMetadataDirectory, Mockito.never()).deleteFile(locked);
+    }
+
+    /**
+     * Asserts that the paged cleanup stops when a page deletes nothing, here because every listed file is locked or
+     * is the file kept at the end of a truncated page. Guards against an endless loop.
+     */
+    public void testDeleteStaleSegmentsInPages_stopsWhenPageDeletesNothing() throws Exception {
+        remoteSegmentStoreDirectory.init();
+        final List<String> remaining = stubPagedMetadataPrefix(5, Map.of());
+        when(mdLockManager.fetchLockedMetadataFiles(any())).thenReturn(Set.of(remaining.get(0), remaining.get(1)));
+
+        remoteSegmentStoreDirectory.deleteStaleSegmentsInPages(3);
+
+        assertEquals(5, remaining.size());
+        verify(remoteMetadataDirectory, times(1)).listFilesByPrefixInLexicographicOrder(
+            RemoteSegmentStoreDirectory.MetadataFilenameUtils.METADATA_PREFIX,
+            3
+        );
+        verify(remoteMetadataDirectory, Mockito.never()).deleteFile(anyString());
+    }
+
+    /**
+     * Asserts that the paged cleanup stops when segment deletes fail, so a persistent remote-store error cannot loop.
+     */
+    public void testDeleteStaleSegmentsInPages_stopsWhenSegmentDeletesFail() throws Exception {
+        remoteSegmentStoreDirectory.init();
+        final List<String> remaining = stubPagedMetadataPrefix(5, Map.of());
+        when(mdLockManager.fetchLockedMetadataFiles(any())).thenReturn(Collections.emptySet());
+        doThrow(new IOException("delete failed")).when(remoteDataDirectory).deleteFiles(any());
+
+        remoteSegmentStoreDirectory.deleteStaleSegmentsInPages(3);
+
+        assertEquals(5, remaining.size());
+        verify(remoteMetadataDirectory, times(1)).listFilesByPrefixInLexicographicOrder(
+            RemoteSegmentStoreDirectory.MetadataFilenameUtils.METADATA_PREFIX,
+            3
+        );
+        verify(remoteMetadataDirectory, Mockito.never()).deleteFile(anyString());
+    }
+
+    /**
+     * Asserts that the paged cleanup stops when the lock files cannot be fetched, and deletes nothing.
+     */
+    public void testDeleteStaleSegmentsInPages_stopsWhenLockFetchFails() throws Exception {
+        remoteSegmentStoreDirectory.init();
+        final List<String> remaining = stubPagedMetadataPrefix(5, Map.of());
+        when(mdLockManager.fetchLockedMetadataFiles(any())).thenThrow(new IOException("lock listing failed"));
+
+        remoteSegmentStoreDirectory.deleteStaleSegmentsInPages(3);
+
+        assertEquals(5, remaining.size());
+        verify(remoteMetadataDirectory, times(1)).listFilesByPrefixInLexicographicOrder(
+            RemoteSegmentStoreDirectory.MetadataFilenameUtils.METADATA_PREFIX,
+            3
+        );
+        verify(remoteDataDirectory, Mockito.never()).deleteFiles(any());
+    }
+
+    /**
+     * Asserts that segments shared with a locked metadata file past the first page are never deleted. The listing of
+     * the first page cannot see the locked file, so the oldest file of that page must protect the shared segments.
+     */
+    @SuppressWarnings("unchecked")
+    public void testDeleteStaleSegmentsInPages_keepsSegmentsSharedWithLockedFilePastThePage() throws Exception {
+        remoteSegmentStoreDirectory.init();
+        final Map<String, String> shared = getDummyMetadata("_shared", 99);
+        final Map<String, String> file2 = new HashMap<>(getDummyMetadata("_2", 3));
+        file2.putAll(shared);
+        final Map<String, String> file3 = new HashMap<>(getDummyMetadata("_3", 4));
+        file3.putAll(shared);
+        final List<String> remaining = stubPagedMetadataPrefix(4, Map.of(2, file2, 3, file3));
+        final String lockedPastFirstPage = remaining.get(3);
+        when(mdLockManager.fetchLockedMetadataFiles(any())).thenReturn(Set.of(lockedPastFirstPage));
+
+        remoteSegmentStoreDirectory.deleteStaleSegmentsInPages(3);
+
+        assertEquals(List.of(lockedPastFirstPage), remaining);
+        final ArgumentCaptor<List<String>> deleted = ArgumentCaptor.forClass(List.class);
+        verify(remoteDataDirectory, Mockito.atLeastOnce()).deleteFiles(deleted.capture());
+        final Set<String> sharedUploaded = uploadedFilenames(shared);
+        for (List<String> batch : deleted.getAllValues()) {
+            for (String file : batch) {
+                assertFalse("shared segment " + file + " must not be deleted", sharedUploaded.contains(file));
+            }
+        }
+        // the unique segments of the deleted file 2 are deleted
+        final Set<String> deletedAll = new HashSet<>();
+        deleted.getAllValues().forEach(deletedAll::addAll);
+        assertTrue(deletedAll.containsAll(uploadedFilenames(getUniqueEntries(file2, shared))));
+    }
+
+    private static Map<String, String> getUniqueEntries(Map<String, String> all, Map<String, String> shared) {
+        final Map<String, String> unique = new HashMap<>(all);
+        unique.keySet().removeAll(shared.keySet());
+        return unique;
+    }
+
+    /**
+     * Asserts that {@code remoteDirectoryCleanup} without force clean uses the paged listing with
+     * {@link RemoteSegmentStoreDirectory#REMOTE_DIRECTORY_CLEANUP_LISTING_LIMIT}, never the unbounded listing, and then
+     * deletes the empty directory.
+     */
+    public void testRemoteDirectoryCleanup_usesPagedListing() throws Exception {
+        remoteSegmentStoreDirectory.init();
+        final List<String> remaining = stubPagedMetadataPrefix(3, Map.of());
+        when(mdLockManager.fetchLockedMetadataFiles(any())).thenReturn(Collections.emptySet());
+        final RemoteSegmentStoreDirectoryFactory factory = mock(RemoteSegmentStoreDirectoryFactory.class);
+        when(factory.newDirectory(any(), any(), any(), any(), nullable(String.class), eq(false), eq(false), any())).thenReturn(
+            remoteSegmentStoreDirectory
+        );
+        final ShardId shardId = new ShardId(Index.UNKNOWN_INDEX_NAME, "test-idx-uuid", 0);
+
+        RemoteSegmentStoreDirectory.remoteDirectoryCleanup(
+            factory,
+            "test-repository",
+            "test-idx-uuid",
+            shardId,
+            new RemoteStorePathStrategy(PathType.FIXED),
+            false,
+            null
+        );
+
+        assertTrue(remaining.isEmpty());
+        verify(remoteMetadataDirectory).listFilesByPrefixInLexicographicOrder(
+            RemoteSegmentStoreDirectory.MetadataFilenameUtils.METADATA_PREFIX,
+            RemoteSegmentStoreDirectory.REMOTE_DIRECTORY_CLEANUP_LISTING_LIMIT
+        );
+        verify(remoteMetadataDirectory, Mockito.never()).listFilesByPrefixInLexicographicOrder(
+            RemoteSegmentStoreDirectory.MetadataFilenameUtils.METADATA_PREFIX,
+            Integer.MAX_VALUE
+        );
+        verify(remoteMetadataDirectory).delete();
+        verify(remoteDataDirectory).delete();
+        verify(mdLockManager).delete();
     }
 }
