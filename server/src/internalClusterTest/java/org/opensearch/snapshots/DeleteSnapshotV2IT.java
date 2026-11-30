@@ -34,6 +34,7 @@ import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
@@ -356,6 +357,107 @@ public class DeleteSnapshotV2IT extends AbstractSnapshotIntegTestCase {
         // Delete is async. Give time for it
         // assertBusy(() -> assertEquals(translogPostSnapshot2.size() - translogPostSnapshot1.size(),
         // translogPostDeletionOfSnapshot1.size()), 60, TimeUnit.SECONDS);
+    }
+
+    /**
+     * Many snapshots referencing the same already-deleted index are deleted back to back. With coalescing on, only
+     * one segment and one translog cleanup per shard is queued at a time, so most of the per-deletion submissions are
+     * skipped. This test proves that skipping them does not skip any actual cleanup: once the last snapshot is gone
+     * the index's remote-store data is fully removed. (Exact submission counts are asserted in
+     * {@code BlobStoreRepositoryRemoteStoreCleanupTests}; the {@code remote_purge} completed counter cannot
+     * distinguish top-level submissions from the work each one fans out.)
+     */
+    public void testRemoteStoreCleanupIsCoalescedAcrossManySnapshotDeletions() throws Exception {
+        disableRepoConsistencyCheck("Remote store repository is being used in the test");
+        final int numShards = 2;
+        final int numSnapshots = 4;
+        final Path remoteStoreRepoPath = randomRepoPath();
+        Settings settings = remoteStoreClusterSettings(REMOTE_REPO_NAME, remoteStoreRepoPath);
+        settings = Settings.builder()
+            .put(settings)
+            .put(RemoteStoreSettings.CLUSTER_REMOTE_STORE_PINNED_TIMESTAMP_ENABLED.getKey(), true)
+            .put(RemoteStoreSettings.CLUSTER_REMOTE_STORE_PATH_TYPE_SETTING.getKey(), RemoteStoreEnums.PathType.FIXED.toString())
+            .put(RemoteStoreSettings.CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_COALESCE_ENABLED.getKey(), true)
+            .build();
+        String clusterManagerName = internalCluster().startClusterManagerOnlyNode(settings);
+        internalCluster().startDataAndWarmNodes(1, settings);
+        final Client clusterManagerClient = internalCluster().clusterManagerClient();
+        ensureStableCluster(2);
+
+        RemoteStorePinnedTimestampService remoteStorePinnedTimestampService = internalCluster().getInstance(
+            RemoteStorePinnedTimestampService.class,
+            clusterManagerName
+        );
+        remoteStorePinnedTimestampService.rescheduleAsyncUpdatePinnedTimestampTask(TimeValue.timeValueSeconds(1));
+
+        final String snapshotRepoName = "snapshot-repo-name";
+        createRepository(snapshotRepoName, "mock", snapshotRepoSettingsForShallowV2(randomRepoPath()));
+
+        final String indexName = "remote-index-coalesce";
+        Settings indexSettings = Settings.builder()
+            .put(getRemoteStoreBackedIndexSettings())
+            .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, numShards)
+            .build();
+        createIndex(indexName, indexSettings);
+        int docCount = 10;
+        indexRandomDocs(indexName, docCount);
+        String indexUUID = client().admin()
+            .indices()
+            .prepareGetSettings(indexName)
+            .get()
+            .getSetting(indexName, IndexMetadata.SETTING_INDEX_UUID);
+
+        logger.info("--> create {} shallow v2 snapshots of the same index", numSnapshots);
+        List<String> snapshotNames = new ArrayList<>();
+        for (int i = 0; i < numSnapshots; i++) {
+            String name = "snap-" + i;
+            CreateSnapshotResponse response = client().admin()
+                .cluster()
+                .prepareCreateSnapshot(snapshotRepoName, name)
+                .setWaitForCompletion(true)
+                .get();
+            assertThat(response.getSnapshotInfo().state(), equalTo(SnapshotState.SUCCESS));
+            snapshotNames.add(name);
+            // a little churn so successive snapshots are not identical (indexRandomDocs asserts the total count)
+            docCount += 3;
+            indexRandomDocs(indexName, docCount);
+        }
+
+        // delete the index; from now on every snapshot deletion references a deleted index and triggers cleanup
+        assertAcked(client().admin().indices().prepareDelete(indexName));
+        RemoteStoreSettings.setPinnedTimestampsLookbackInterval(TimeValue.ZERO);
+        keepPinnedTimestampSchedulerUpdated();
+
+        logger.info("--> delete every snapshot back to back; the last one triggers force clean");
+        for (String name : snapshotNames) {
+            AcknowledgedResponse deleteSnapshotResponse = clusterManagerClient.admin()
+                .cluster()
+                .prepareDeleteSnapshot(snapshotRepoName, name)
+                .get();
+            assertAcked(deleteSnapshotResponse);
+        }
+
+        // The blob store deletes blobs, not directories, so assert that no files remain under any shard of the index.
+        Path indexPath = Path.of(String.valueOf(remoteStoreRepoPath), indexUUID);
+        assertBusy(() -> {
+            for (int shard = 0; shard < numShards; shard++) {
+                Path shardPath = Path.of(String.valueOf(indexPath), String.valueOf(shard));
+                assertEquals("segment files left for shard " + shard, 0, fileCountOrZero(Path.of(String.valueOf(shardPath), "segments")));
+                assertEquals("translog files left for shard " + shard, 0, fileCountOrZero(Path.of(String.valueOf(shardPath), "translog")));
+            }
+        }, 120, TimeUnit.SECONDS);
+    }
+
+    /** File count under {@code path}, treating a path that is missing (or vanishes mid-walk, as cleanup runs concurrently) as empty. */
+    private static int fileCountOrZero(Path path) throws Exception {
+        if (Files.exists(path) == false) {
+            return 0;
+        }
+        try {
+            return RemoteStoreBaseIntegTestCase.getFileCount(path);
+        } catch (NoSuchFileException e) {
+            return 0;
+        }
     }
 
     public void testRemoteStoreCleanupMultiplePrimaryOnSnapshotDeletion() throws Exception {

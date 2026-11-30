@@ -373,22 +373,117 @@ public class BlobStoreRepositoryTests extends BlobStoreRepositoryHelperTests {
         String indexName = "test-idx";
         String testIndexUUID = "test-idx-uuid";
         ShardId shardId = new ShardId(new Index(indexName, testIndexUUID), 0);
+        RemoteStoreShardCleanupTask.Kind segment = RemoteStoreShardCleanupTask.Kind.SEGMENT;
+        try {
+            // just adding random shards in ongoing cleanups.
+            RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.add(getShardIdentifier(testIndexUUID, "1"));
+            RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.add(getShardIdentifier(testIndexUUID, "2"));
 
-        // just adding random shards in ongoing cleanups.
-        RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.add(getShardIdentifier(testIndexUUID, "1"));
-        RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.add(getShardIdentifier(testIndexUUID, "2"));
+            // Scenario 1: ongoing = false => executed
+            RemoteStoreShardCleanupTask remoteStoreShardCleanupTask = new RemoteStoreShardCleanupTask(
+                task1,
+                testIndexUUID,
+                shardId,
+                segment
+            );
+            remoteStoreShardCleanupTask.run();
+            assertTrue(executed1.get());
 
-        // Scenario 1: ongoing = false => executed
-        RemoteStoreShardCleanupTask remoteStoreShardCleanupTask = new RemoteStoreShardCleanupTask(task1, testIndexUUID, shardId);
-        remoteStoreShardCleanupTask.run();
-        assertTrue(executed1.get());
+            // Scenario 2: ongoing = true => currentTask skipped.
+            executed1.set(false);
+            RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.add(getShardIdentifier(testIndexUUID, "0"));
+            remoteStoreShardCleanupTask = new RemoteStoreShardCleanupTask(task1, testIndexUUID, shardId, segment);
+            remoteStoreShardCleanupTask.run();
+            assertFalse(executed1.get());
+        } finally {
+            RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.clear();
+            RemoteStoreShardCleanupTask.pendingRemoteDirectoryCleanups.clear();
+        }
+    }
 
-        // Scenario 2: ongoing = true => currentTask skipped.
-        executed1.set(false);
-        RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.add(getShardIdentifier(testIndexUUID, "0"));
-        remoteStoreShardCleanupTask = new RemoteStoreShardCleanupTask(task1, testIndexUUID, shardId);
-        remoteStoreShardCleanupTask.run();
-        assertFalse(executed1.get());
+    public void testRemoteStoreShardCleanupTaskCoalescesPendingTasks() {
+        String indexUUID = "coalesce-idx-uuid";
+        ShardId shard0 = new ShardId(new Index("coalesce-idx", indexUUID), 0);
+        ShardId shard1 = new ShardId(new Index("coalesce-idx", indexUUID), 1);
+        RemoteStoreShardCleanupTask.Kind segment = RemoteStoreShardCleanupTask.Kind.SEGMENT;
+        RemoteStoreShardCleanupTask.Kind translog = RemoteStoreShardCleanupTask.Kind.TRANSLOG;
+        try {
+            // First mark for a key succeeds; a second identical mark is refused while the task is queued or running.
+            assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard0, segment));
+            assertFalse(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard0, segment));
+
+            // Different kind or different shard are independent keys.
+            assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard0, translog));
+            assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard1, segment));
+            assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard1, translog));
+
+            // The slot is held while the task runs and released only when it finishes.
+            AtomicBoolean executed = new AtomicBoolean(false);
+            new RemoteStoreShardCleanupTask(() -> {
+                executed.set(true);
+                assertFalse(
+                    "slot must stay held while the task runs",
+                    RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard0, segment)
+                );
+            }, indexUUID, shard0, segment).run();
+            assertTrue(executed.get());
+            assertTrue("slot is free once the task has finished", RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard0, segment));
+
+            // clearPending lets a caller undo a mark it could not act on (e.g. the executor rejected the task).
+            RemoteStoreShardCleanupTask.clearPending(indexUUID, shard0, segment);
+            assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard0, segment));
+        } finally {
+            RemoteStoreShardCleanupTask.pendingRemoteDirectoryCleanups.clear();
+        }
+    }
+
+    public void testSkippedTaskKeepsSlotHeldUntilRunningSiblingFinishes() {
+        String indexUUID = "race-idx-uuid";
+        ShardId shard = new ShardId(new Index("race-idx", indexUUID), 0);
+        RemoteStoreShardCleanupTask.Kind segment = RemoteStoreShardCleanupTask.Kind.SEGMENT;
+        String key = getShardIdentifier(indexUUID, "0");
+        try {
+            // A sibling task is mid-flight and a second task for the same key is queued (slot held).
+            RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.add(key);
+            assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, segment));
+
+            // The queued task is dequeued, sees the sibling running, and is skipped ...
+            AtomicBoolean executed = new AtomicBoolean(false);
+            new RemoteStoreShardCleanupTask(() -> executed.set(true), indexUUID, shard, segment).run();
+            assertFalse(executed.get());
+            // ... but the slot stays held, so no further duplicate can be queued while the sibling runs.
+            assertFalse(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, segment));
+
+            // When the sibling finishes it releases the slot, even though it was not the one that reserved it.
+            RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.remove(key);
+            new RemoteStoreShardCleanupTask(() -> {}, indexUUID, shard, segment).run();
+            assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, segment));
+        } finally {
+            RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.remove(key);
+            RemoteStoreShardCleanupTask.pendingRemoteDirectoryCleanups.clear();
+        }
+    }
+
+    public void testRemoteStoreShardCleanupTaskKindsDoNotShareOngoingState() {
+        String indexUUID = "kinds-idx-uuid";
+        ShardId shard = new ShardId(new Index("kinds-idx", indexUUID), 0);
+        try {
+            // A running SEGMENT task must not block a TRANSLOG task for the same shard.
+            RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.add(getShardIdentifier(indexUUID, "0"));
+            AtomicBoolean translogExecuted = new AtomicBoolean(false);
+            new RemoteStoreShardCleanupTask(() -> translogExecuted.set(true), indexUUID, shard, RemoteStoreShardCleanupTask.Kind.TRANSLOG)
+                .run();
+            assertTrue(translogExecuted.get());
+
+            // ... while a second SEGMENT task is still skipped (existing behaviour).
+            AtomicBoolean segmentExecuted = new AtomicBoolean(false);
+            new RemoteStoreShardCleanupTask(() -> segmentExecuted.set(true), indexUUID, shard, RemoteStoreShardCleanupTask.Kind.SEGMENT)
+                .run();
+            assertFalse(segmentExecuted.get());
+        } finally {
+            RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.clear();
+            RemoteStoreShardCleanupTask.pendingRemoteDirectoryCleanups.clear();
+        }
     }
 
     public void testParseShardPath() {
