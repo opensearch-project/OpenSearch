@@ -73,13 +73,27 @@ public class IndexMetadataUpdater extends RoutingChangesObserver.AbstractRouting
     private final Logger logger = LogManager.getLogger(IndexMetadataUpdater.class);
     private final Map<ShardId, Updates> shardChanges = new HashMap<>();
     private boolean ongoingRemoteStoreMigration = false;
+    /**
+     * Allocation ids of shards that were failed without being marked stale in this allocation round. Such ids are
+     * deliberately kept in the in-sync set (the copy may still be valid) and must not be treated as ghost ids.
+     */
+    private final Set<String> retainedAllocationIds = new HashSet<>();
+
+    /**
+     * Records that the given shard was failed without being marked stale, so its allocation id must be retained in the
+     * in-sync set for this allocation round.
+     */
+    public void retainAllocationId(ShardRouting shardRouting) {
+        retainedAllocationIds.add(shardRouting.allocationId().getId());
+    }
 
     @Override
     public void shardInitialized(ShardRouting unassignedShard, ShardRouting initializedShard) {
         assert initializedShard.isRelocationTarget() == false : "shardInitialized is not called on relocation target: " + initializedShard;
+        // track initializing replicas as well: initializing a replica is an opportunity to clean up ghost in-sync ids
+        Updates updates = changes(initializedShard.shardId());
         if (initializedShard.primary()) {
             increasePrimaryTerm(initializedShard.shardId());
-            Updates updates = changes(initializedShard.shardId());
             assert updates.initializedPrimary == null : "Primary cannot be initialized more than once in same allocation round: "
                 + "(previous: "
                 + updates.initializedPrimary
@@ -296,6 +310,30 @@ public class IndexMetadataUpdater extends RoutingChangesObserver.AbstractRouting
             if (newShardRoutingTable.activeShards().isEmpty() && updates.firstFailedPrimary != null) {
                 // add back allocation id of failed primary
                 inSyncAllocationIds.add(updates.firstFailedPrimary.allocationId().getId());
+            }
+
+            // Remove in-sync ids that lost their routing entry (ghost ids) when it is safe to do so. Such ids are
+            // normally retained on purpose and cleaned up by the write path reporting unavailable copies as stale, but
+            // that report can be missed (for example when the primary is stuck relocating), leaving the id behind
+            // forever. A failed copy that still has an unassigned routing entry is not a ghost and is kept, so copies
+            // retained on purpose (resync failure with markAsStale=false, delayed node-left) are not forgotten. Only
+            // remove ghost ids when the shard still has a started primary, so no empty primary can be created.
+            if (newShardRoutingTable.primaryShard().started()
+                && newShardRoutingTable.shards()
+                    .stream()
+                    .noneMatch(s -> s.unassigned() && s.unassignedInfo() != null && s.unassignedInfo().isDelayed())) {
+                final Set<String> routedAllocationIds = newShardRoutingTable.shards()
+                    .stream()
+                    .filter(s -> s.allocationId() != null)
+                    .map(s -> s.allocationId().getId())
+                    .collect(Collectors.toSet());
+                final Set<String> ghostIds = new HashSet<>(Sets.difference(inSyncAllocationIds, routedAllocationIds));
+                ghostIds.remove(RecoverySource.ExistingStoreRecoverySource.FORCED_ALLOCATION_ID);
+                ghostIds.removeAll(retainedAllocationIds);
+                if (ghostIds.isEmpty() == false && ghostIds.size() < inSyncAllocationIds.size()) {
+                    inSyncAllocationIds.removeAll(ghostIds);
+                    logger.warn("{} removing in-sync allocation ids without routing entries: {}", shardId, ghostIds);
+                }
             }
 
             assert inSyncAllocationIds.isEmpty() == false || oldInSyncAllocationIds.isEmpty()
