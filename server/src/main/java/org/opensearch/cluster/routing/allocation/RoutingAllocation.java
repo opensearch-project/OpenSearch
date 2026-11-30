@@ -261,6 +261,14 @@ public class RoutingAllocation {
     }
 
     /**
+     * Retain the allocation id of the provided shard in the set of in-sync shard copies for this allocation round
+     * (used when a shard is failed without being marked stale).
+     */
+    public void retainAllocationId(ShardRouting shardRouting) {
+        indexMetadataUpdater.retainAllocationId(shardRouting);
+    }
+
+    /**
      * Returns observer to use for changes made to the routing nodes
      */
     public RoutingChangesObserver changes() {

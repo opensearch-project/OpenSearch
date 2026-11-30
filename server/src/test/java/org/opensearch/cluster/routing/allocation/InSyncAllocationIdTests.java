@@ -57,6 +57,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
+import static org.opensearch.cluster.routing.ShardRoutingState.INITIALIZING;
 import static org.opensearch.cluster.routing.ShardRoutingState.STARTED;
 import static org.opensearch.cluster.routing.ShardRoutingState.UNASSIGNED;
 import static org.hamcrest.Matchers.equalTo;
@@ -293,7 +294,8 @@ public class InSyncAllocationIdTests extends OpenSearchAllocationTestCase {
     }
 
     /**
-     * Only trim set of allocation ids when the set grows
+     * Only trim set of allocation ids when the set grows, unless the shard has a started primary and an in-sync id
+     * lost its routing entry (a ghost id), in which case the ghost id is removed.
      */
     public void testInSyncIdsNotTrimmedWhenNotGrowing() throws Exception {
         ClusterState clusterState = createOnePrimaryOneReplicaClusterState(allocation);
@@ -339,8 +341,32 @@ public class InSyncAllocationIdTests extends OpenSearchAllocationTestCase {
 
         logger.info("start primary shard");
         clusterState = startInitializingShardsAndReroute(allocation, clusterState);
-        // in-sync allocation ids should not be updated
-        assertEquals(inSyncSet, clusterState.metadata().index("test").inSyncAllocationIds(0));
+        // the replica id has no routing entry anymore and the primary is started, so it is removed as a ghost id
+        assertThat(clusterState.metadata().index("test").inSyncAllocationIds(0).size(), equalTo(1));
+        assertThat(
+            clusterState.metadata().index("test").inSyncAllocationIds(0),
+            hasItem(clusterState.routingTable().index("test").shard(0).primaryShard().allocationId().getId())
+        );
+    }
+
+    public void testGhostInSyncIdRemovedWhenReplicaInitialized() {
+        ClusterState clusterState = createOnePrimaryOneReplicaClusterState(allocation);
+
+        IndexShardRoutingTable shardRoutingTable = clusterState.routingTable().index("test").shard(0);
+        ShardRouting replicaShard = shardRoutingTable.replicaShards().get(0);
+
+        logger.info("fail replica without marking it stale");
+        clusterState = allocation.applyFailedShard(clusterState, replicaShard, false);
+
+        // make sure the replacement replica is allocated; initializing it cleans up the ghost id
+        clusterState = allocation.reroute(clusterState, "reroute");
+        assertThat(clusterState.routingTable().index("test").shard(0).replicaShards().get(0).state(), equalTo(INITIALIZING));
+        assertThat(clusterState.routingTable().index("test").shard(0).primaryShard().started(), equalTo(true));
+        assertThat(clusterState.metadata().index("test").inSyncAllocationIds(0).size(), equalTo(1));
+        assertThat(
+            clusterState.metadata().index("test").inSyncAllocationIds(0),
+            hasItem(clusterState.routingTable().index("test").shard(0).primaryShard().allocationId().getId())
+        );
     }
 
     /**

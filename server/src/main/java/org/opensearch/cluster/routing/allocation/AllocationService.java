@@ -306,6 +306,9 @@ public class AllocationService {
                 );
                 if (failedShardEntry.markAsStale()) {
                     allocation.removeAllocationId(failedShard);
+                } else {
+                    // the copy may still be valid, keep its id out of the ghost-id cleanup for this round
+                    allocation.retainAllocationId(failedShard);
                 }
                 logger.warn(new ParameterizedMessage("failing shard [{}]", failedShardEntry), failedShardEntry.getFailure());
                 routingNodes.failShard(logger, failedShard, unassignedInfo, indexMetadata, allocation.changes());
