@@ -34,6 +34,7 @@ import org.opensearch.core.common.breaker.CircuitBreakingException;
 import org.opensearch.core.common.breaker.NoopCircuitBreaker;
 import org.opensearch.core.indices.breaker.CircuitBreakerService;
 import org.opensearch.core.indices.breaker.NoneCircuitBreakerService;
+import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.index.fielddata.FieldData;
 import org.opensearch.index.mapper.KeywordFieldMapper;
 import org.opensearch.search.aggregations.Aggregator;
@@ -664,6 +665,54 @@ public class RoaringOrdinalsCollectorTests extends AggregatorTestCase {
                 }
             }
             assertEquals("breaker must be released", 0, breaker.get());
+        });
+    }
+
+    /**
+     * Hashing every bucket after collection checks for cancellation now and then, and a cancelled search releases what it held.
+     */
+    public void testCollectIntoChecksCancellation() throws IOException {
+        int values = 10_000;
+        List<String[]> docs = new ArrayList<>();
+        for (int i = 0; i < values; i++) {
+            docs.add(doc("unused", app(i)));
+        }
+        withIndex(List.of(docs), searcher -> {
+            LeafReader reader = searcher.getIndexReader().leaves().get(0).reader();
+            BigArrays bigArrays = new MockBigArrays(new MockPageCacheRecycler(Settings.EMPTY), new NoneCircuitBreakerService());
+            int buckets = 3 * BucketOrdinalSet.BUCKETS_BETWEEN_CANCELLATION_CHECKS;
+            AtomicInteger checks = new AtomicInteger();
+            Runnable cancelOnSecondCheck = () -> {
+                if (checks.incrementAndGet() == 2) {
+                    throw new TaskCancelledException("cancelled");
+                }
+            };
+            for (boolean asBits : new boolean[] { false, true }) {
+                checks.set(0);
+                AtomicLong breaker = new AtomicLong();
+                try (
+                    HyperLogLogPlusPlus counts = new HyperLogLogPlusPlus(HyperLogLogPlusPlus.DEFAULT_PRECISION, bigArrays, 1);
+                    BucketOrdinalSet set = asBits
+                        ? new BucketOrdinalBits(bigArrays, values, Long.MAX_VALUE, true, cancelOnSecondCheck)
+                        : new BucketOrdinalBitmaps(bigArrays, breaker::addAndGet, cancelOnSecondCheck)
+                ) {
+                    for (int bucket = 0; bucket < (asBits ? 2 : buckets); bucket++) {
+                        for (int v = 0; v < 2; v++) {
+                            int ord = (bucket * 7 + v * 13) % values;
+                            if (set instanceof BucketOrdinalBits bits) {
+                                bits.addCounted(bucket, bits.bucket(bucket), ord);
+                            } else {
+                                ((BucketOrdinalBitmaps) set).add(bucket, ord);
+                            }
+                        }
+                    }
+                    SortedSetDocValues ords = reader.getSortedSetDocValues("app");
+                    // bits check once per chunk of ordinals, bitmaps once per BUCKETS_BETWEEN_CANCELLATION_CHECKS buckets
+                    expectThrows(TaskCancelledException.class, () -> set.collectInto(counts, ords, null));
+                    assertThat(checks.get(), greaterThanOrEqualTo(2));
+                }
+                assertEquals("breaker must be released", 0, breaker.get());
+            }
         });
     }
 

@@ -34,6 +34,7 @@ final class BucketOrdinalBits implements BucketOrdinalSet {
     private final BigArrays bigArrays;
     private final int maxOrd;
     private final long memoryThreshold;
+    private final Runnable checkCancelled;
     private ObjectArray<BitArray> bits;
     /** Number of ordinals of each bucket, {@code null} when not counting them. */
     @Nullable
@@ -44,6 +45,14 @@ final class BucketOrdinalBits implements BucketOrdinalSet {
     private long memoryUsed;
 
     BucketOrdinalBits(BigArrays bigArrays, long maxOrd, long memoryThreshold, boolean countOrdinals) {
+        this(bigArrays, maxOrd, memoryThreshold, countOrdinals, () -> {});
+    }
+
+    /**
+     * @param checkCancelled throws if the search was cancelled, called now and then while hashing
+     */
+    BucketOrdinalBits(BigArrays bigArrays, long maxOrd, long memoryThreshold, boolean countOrdinals, Runnable checkCancelled) {
+        this.checkCancelled = checkCancelled;
         if (maxOrd > Integer.MAX_VALUE) {
             throw new IllegalArgumentException();
         }
@@ -161,6 +170,9 @@ final class BucketOrdinalBits implements BucketOrdinalSet {
     private void collectAllInto(AbstractHyperLogLogPlusPlus counts, SortedSetDocValues values) throws IOException {
         try (BitArray allVisitedOrds = new BitArray(maxOrd, bigArrays)) {
             for (long bucket = bits.size() - 1; bucket >= 0; --bucket) {
+                if (bucket % BUCKETS_BETWEEN_CANCELLATION_CHECKS == 0) {
+                    checkCancelled.run();
+                }
                 final BitArray bucketBits = bits.get(bucket);
                 if (bucketBits != null) {
                     allVisitedOrds.or(bucketBits);
@@ -169,13 +181,20 @@ final class BucketOrdinalBits implements BucketOrdinalSet {
 
             try (LongArray hashes = bigArrays.newLongArray(maxOrd, false)) {
                 final MurmurHash3.Hash128 hash = new MurmurHash3.Hash128();
+                long hashed = 0;
                 for (long ord = allVisitedOrds.nextSetBit(0); ord < Long.MAX_VALUE; ord = nextOrd(allVisitedOrds, ord)) {
+                    if (++hashed % VALUES_BETWEEN_CANCELLATION_CHECKS == 0) {
+                        checkCancelled.run();
+                    }
                     final BytesRef value = values.lookupOrd(ord);
                     MurmurHash3.hash128(value.bytes, value.offset, value.length, 0, hash);
                     hashes.set(ord, hash.h1);
                 }
 
                 for (long bucket = bits.size() - 1; bucket >= 0; --bucket) {
+                    if (bucket % BUCKETS_BETWEEN_CANCELLATION_CHECKS == 0) {
+                        checkCancelled.run();
+                    }
                     final BitArray bucketBits = bits.get(bucket);
                     if (bucketBits != null) {
                         for (long ord = bucketBits.nextSetBit(0); ord < Long.MAX_VALUE; ord = nextOrd(bucketBits, ord)) {
@@ -223,6 +242,8 @@ final class BucketOrdinalBits implements BucketOrdinalSet {
         final long[] hashes = new long[HASH_CHUNK];
         final MurmurHash3.Hash128 hash = new MurmurHash3.Hash128();
         while (true) {
+            // a chunk holds up to HASH_CHUNK values
+            checkCancelled.run();
             long min = Long.MAX_VALUE;
             for (int i = 0; i < n; i++) {
                 min = Math.min(min, next[i]);

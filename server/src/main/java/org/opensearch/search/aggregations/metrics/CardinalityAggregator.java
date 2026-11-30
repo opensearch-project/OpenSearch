@@ -306,7 +306,7 @@ public class CardinalityAggregator extends NumericMetricsAggregator.SingleValue 
         }
         if (executionMode == CardinalityAggregatorFactory.ExecutionMode.ORDINALS) {
             ordinalsCollectorsUsed++;
-            return new OrdinalsCollector(counts, ordinalValues, context.bigArrays());
+            return new OrdinalsCollector(counts, ordinalValues, context.bigArrays(), Long.MAX_VALUE, false, this::checkCancelled);
         }
         final CardinalityAggregationContext cardinalityContext = context.cardinalityAggregationContext();
         if (cardinalityContext.isHybridCollectorEnabled()) {
@@ -314,22 +314,30 @@ public class CardinalityAggregator extends NumericMetricsAggregator.SingleValue 
             // then plain hashing. Each stage hashes what it collected into counts before handing over.
             hybridCollectorsUsed++;
             final long memoryThreshold = cardinalityContext.getMemoryThreshold();
-            return new HybridCollector(new OrdinalsCollector(counts, ordinalValues, context.bigArrays(), memoryThreshold, true), () -> {
-                roaringOrdinalsCollectorsUsed++;
-                // Open the doc values before allocating the bitmaps so that a failure can't leak them
-                SortedSetDocValues values = source.ordinalsValues(ctx);
-                BucketOrdinalBitmaps bitmaps = new BucketOrdinalBitmaps(context.bigArrays(), this::addRequestCircuitBreakerBytes);
-                return new RoaringOrdinalsCollector(counts, values, bitmaps, memoryThreshold);
-            }, () -> {
-                hybridCollectorsSwitchedToDirect++;
-                return new DirectCollector(counts, MurmurHash3Values.hash(source.bytesValues(ctx)));
-            });
+            return new HybridCollector(
+                new OrdinalsCollector(counts, ordinalValues, context.bigArrays(), memoryThreshold, true, this::checkCancelled),
+                () -> {
+                    roaringOrdinalsCollectorsUsed++;
+                    // Open the doc values before allocating the bitmaps so that a failure can't leak them
+                    SortedSetDocValues values = source.ordinalsValues(ctx);
+                    BucketOrdinalBitmaps bitmaps = new BucketOrdinalBitmaps(
+                        context.bigArrays(),
+                        this::addRequestCircuitBreakerBytes,
+                        this::checkCancelled
+                    );
+                    return new RoaringOrdinalsCollector(counts, values, bitmaps, memoryThreshold);
+                },
+                () -> {
+                    hybridCollectorsSwitchedToDirect++;
+                    return new DirectCollector(counts, MurmurHash3Values.hash(source.bytesValues(ctx)));
+                }
+            );
         }
         final long ordinalsMemoryUsage = OrdinalsCollector.memoryOverhead(ordinalValues.getValueCount());
         final long countsMemoryUsage = HyperLogLogPlusPlus.memoryUsage(precision);
         if (ordinalsMemoryUsage < countsMemoryUsage / 4) {
             ordinalsCollectorsUsed++;
-            return new OrdinalsCollector(counts, ordinalValues, context.bigArrays());
+            return new OrdinalsCollector(counts, ordinalValues, context.bigArrays(), Long.MAX_VALUE, false, this::checkCancelled);
         }
         ordinalsCollectorsOverheadTooHigh++;
         stringHashingCollectorsUsed++;
@@ -373,6 +381,13 @@ public class CardinalityAggregator extends NumericMetricsAggregator.SingleValue 
 
     void chargeRequestBreaker(long bytes) {
         addRequestCircuitBreakerBytes(bytes);
+    }
+
+    /**
+     * Throws if the search was cancelled.
+     */
+    void checkSearchCancelled() {
+        checkCancelled();
     }
 
     private boolean canPrune(Aggregator parent, Aggregator[] subAggregators, ValuesSourceConfig valuesSourceConfig) {
@@ -771,13 +786,25 @@ public class CardinalityAggregator extends NumericMetricsAggregator.SingleValue 
             long memoryThreshold,
             boolean memoryMonitoringEnabled
         ) {
+            this(counts, values, bigArrays, memoryThreshold, memoryMonitoringEnabled, () -> {});
+        }
+
+        OrdinalsCollector(
+            AbstractHyperLogLogPlusPlus counts,
+            SortedSetDocValues values,
+            BigArrays bigArrays,
+            long memoryThreshold,
+            boolean memoryMonitoringEnabled,
+            Runnable checkCancelled
+        ) {
             this.counts = counts;
             this.values = values;
             this.visitedOrds = new BucketOrdinalBits(
                 bigArrays,
                 values.getValueCount(),
                 memoryMonitoringEnabled ? memoryThreshold : Long.MAX_VALUE,
-                false
+                false,
+                checkCancelled
             );
         }
 
@@ -884,6 +911,7 @@ public class CardinalityAggregator extends NumericMetricsAggregator.SingleValue 
 
         private final BigArrays bigArrays;
         private final LongConsumer breaker;
+        private final Runnable checkCancelled;
         /** {@code ordinal + 1} of a bucket's only ordinal, {@code 0} for a bucket without ordinals or with a bitmap. */
         private IntArray firstOrds;
         /** Bitmap of each bucket with at least two ordinals, grown to the highest such bucket. */
@@ -893,8 +921,16 @@ public class CardinalityAggregator extends NumericMetricsAggregator.SingleValue 
         private long breakerBytes;
 
         BucketOrdinalBitmaps(BigArrays bigArrays, LongConsumer breaker) {
+            this(bigArrays, breaker, () -> {});
+        }
+
+        /**
+         * @param checkCancelled throws if the search was cancelled, called now and then while hashing
+         */
+        BucketOrdinalBitmaps(BigArrays bigArrays, LongConsumer breaker, Runnable checkCancelled) {
             this.bigArrays = bigArrays;
             this.breaker = breaker;
+            this.checkCancelled = checkCancelled;
             boolean success = false;
             try {
                 firstOrds = bigArrays.newIntArray(1, true);
@@ -1050,6 +1086,9 @@ public class CardinalityAggregator extends NumericMetricsAggregator.SingleValue 
             final RoaringBitmap visited = new RoaringBitmap();
             long smallValues = 0;
             for (long i = 0; i < bucketCount; i++) {
+                if (i % BucketOrdinalSet.BUCKETS_BETWEEN_CANCELLATION_CHECKS == 0) {
+                    checkCancelled.run();
+                }
                 final long bucket = buckets == null ? i : buckets[(int) i];
                 final CountedBitmap bitmap = bucket < bitmaps.size() ? bitmaps.get(bucket) : null;
                 if (bitmap == null) {
@@ -1078,6 +1117,9 @@ public class CardinalityAggregator extends NumericMetricsAggregator.SingleValue 
                 final MurmurHash3.Hash128 hash = new MurmurHash3.Hash128();
                 final PeekableIntIterator ords = visited.getIntIterator();
                 for (long i = 0; ords.hasNext(); i++) {
+                    if (i % BucketOrdinalSet.VALUES_BETWEEN_CANCELLATION_CHECKS == 0) {
+                        checkCancelled.run();
+                    }
                     final int ord = ords.next();
                     final BytesRef value = values.lookupOrd(ord);
                     MurmurHash3.hash128(value.bytes, value.offset, value.length, 0, hash);
@@ -1085,6 +1127,9 @@ public class CardinalityAggregator extends NumericMetricsAggregator.SingleValue 
                 }
                 final BucketHasher hasher = new BucketHasher(counts, hashes, byOrdinal ? null : new VisitedRanks(visited));
                 for (long i = 0; i < bucketCount; i++) {
+                    if (i % BucketOrdinalSet.BUCKETS_BETWEEN_CANCELLATION_CHECKS == 0) {
+                        checkCancelled.run();
+                    }
                     final long bucket = buckets == null ? i : buckets[(int) i];
                     final RoaringBitmap bitmap = get(bucket);
                     hasher.bucket = bucket;

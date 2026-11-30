@@ -21,6 +21,14 @@ import java.io.IOException;
  */
 interface BucketOrdinalSet extends Releasable {
     /**
+     * Hashing all the ordinals of a shard can take long after collection, where the searcher no longer checks for
+     * cancellation, so it checks every this many buckets.
+     */
+    int BUCKETS_BETWEEN_CANCELLATION_CHECKS = 4096;
+    /** And every this many values hashed. */
+    int VALUES_BETWEEN_CANCELLATION_CHECKS = 1 << 16;
+
+    /**
      * Number of distinct ordinals of {@code bucket}.
      */
     long cardinality(long bucket);

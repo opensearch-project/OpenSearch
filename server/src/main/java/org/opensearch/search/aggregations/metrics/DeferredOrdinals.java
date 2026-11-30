@@ -105,7 +105,8 @@ final class DeferredOrdinals implements Releasable {
             aggregator.bigArrays(),
             source.globalOrdinalsValues(ctx).getValueCount(),
             memoryThreshold,
-            true
+            true,
+            aggregator::checkSearchCancelled
         );
         state = State.DEFERRING;
     }
@@ -149,7 +150,11 @@ final class DeferredOrdinals implements Releasable {
     }
 
     private void switchToBitmaps(BucketOrdinalBits bits) {
-        final BucketOrdinalBitmaps bitmaps = new BucketOrdinalBitmaps(aggregator.bigArrays(), aggregator::chargeRequestBreaker);
+        final BucketOrdinalBitmaps bitmaps = new BucketOrdinalBitmaps(
+            aggregator.bigArrays(),
+            aggregator::chargeRequestBreaker,
+            aggregator::checkSearchCancelled
+        );
         boolean success = false;
         try {
             bits.copyTo(bitmaps);
