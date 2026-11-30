@@ -166,4 +166,25 @@ public final class DateHistogramAggregatorFactory extends ValuesSourceAggregator
     public Rounding.DateTimeUnit getRounding() {
         return this.rounding.unit();
     }
+
+    /**
+     * @return the name of the mapped field this aggregation buckets on, or null when it has no mapped field
+     */
+    public String getMappedFieldName() {
+        return config.fieldType() == null ? null : config.fieldType().name();
+    }
+
+    /**
+     * @return true when the values come from a script
+     */
+    public boolean hasScript() {
+        return config.script() != null;
+    }
+
+    /**
+     * @return true when documents without a value get a default value from the "missing" parameter
+     */
+    public boolean hasMissing() {
+        return config.missing() != null;
+    }
 }

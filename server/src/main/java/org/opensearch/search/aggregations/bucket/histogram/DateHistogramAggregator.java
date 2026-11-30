@@ -319,7 +319,9 @@ class DateHistogramAggregator extends BucketsAggregator implements SizedBucketAg
             .stream()
             .filter(dim -> dim.getField().equals(fieldName))
             .findFirst() // Get the first matching time dimension
-            .orElseThrow(() -> new AssertionError(String.format(Locale.ROOT, "Date dimension '%s' not found", fieldName)));
+            .orElseThrow(
+                () -> new IllegalArgumentException(String.format(Locale.ROOT, "Date dimension '%s' not found in the star-tree", fieldName))
+            );
 
         DateTimeUnitAdapter dateTimeUnitRounding = new DateTimeUnitAdapter(this.rounding.unit());
         DateTimeUnitRounding rounding = starTreeDateDimension.findClosestValidInterval(dateTimeUnitRounding);
