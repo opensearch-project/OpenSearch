@@ -33,9 +33,10 @@ public final class ExactMatchDimFilter implements DimensionFilter {
 
     private final List<Object> rawValues;
 
-    // Segment specific, set only on the instances forSegment returns: the distinct ordinals in the set's order, which
-    // the successive binary searches over a node's children follow, and sorted, for lookups. The two orders differ only
-    // when the set orders values like the dimension's children do with a comparator other than the natural one.
+    // Segment specific, set only on the instances forSegment returns: the distinct ordinals in the dimension's order,
+    // which the successive binary searches over a node's children follow, and in natural order, for lookups. The two
+    // orders differ only for a dimension whose order is not the natural one (unsigned_long); otherwise both fields hold
+    // the same array.
     private final long[] convertedOrdinals;
     private final long[] sortedOrdinals;
 
@@ -80,9 +81,21 @@ public final class ExactMatchDimFilter implements DimensionFilter {
             ordinal.ifPresent(ordinals::add);
         }
         long[] inSetOrder = ordinals.stream().mapToLong(Long::longValue).toArray();
-        long[] sorted = inSetOrder.clone();
-        Arrays.sort(sorted);
+        long[] sorted = inSetOrder;
+        if (isAscending(inSetOrder) == false) {
+            sorted = inSetOrder.clone();
+            Arrays.sort(sorted);
+        }
         return new ExactMatchDimFilter(dimensionName, rawValues, inSetOrder, sorted, mapper);
+    }
+
+    private static boolean isAscending(long[] values) {
+        for (int i = 1; i < values.length; i++) {
+            if (values[i - 1] > values[i]) {
+                return false;
+            }
+        }
+        return true;
     }
 
     @Override
