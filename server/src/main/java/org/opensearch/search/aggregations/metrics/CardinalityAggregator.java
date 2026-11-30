@@ -151,7 +151,7 @@ public class CardinalityAggregator extends NumericMetricsAggregator.SingleValue 
      */
     public static final Setting<Boolean> CARDINALITY_AGGREGATION_COMPACT_SKETCHES_ENABLED = Setting.boolSetting(
         "search.aggregations.cardinality.compact_sketches.enabled",
-        true,
+        false,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic
     );
