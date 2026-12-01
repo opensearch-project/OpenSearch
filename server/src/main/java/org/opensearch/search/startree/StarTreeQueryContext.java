@@ -213,10 +213,8 @@ public class StarTreeQueryContext {
 
         // The star-tree only holds values of its own date dimension, as stored. Values from a script or a "missing" default
         // are not in it, and neither are values of any other field.
-        if (dateHistogramAggregatorFactory.hasScript() || dateHistogramAggregatorFactory.hasMissing()) {
-            return false;
-        }
-        if (starTreeDateDimension.getField().equals(dateHistogramAggregatorFactory.getField()) == false) {
+        if (dateHistogramAggregatorFactory.readsIndexedFieldValues() == false
+            || starTreeDateDimension.getField().equals(dateHistogramAggregatorFactory.getField()) == false) {
             return false;
         }
 

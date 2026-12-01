@@ -166,18 +166,4 @@ public final class DateHistogramAggregatorFactory extends ValuesSourceAggregator
     public Rounding.DateTimeUnit getRounding() {
         return this.rounding.unit();
     }
-
-    /**
-     * @return true when the values come from a script
-     */
-    public boolean hasScript() {
-        return config.script() != null;
-    }
-
-    /**
-     * @return true when documents without a value get a default value from the "missing" parameter
-     */
-    public boolean hasMissing() {
-        return config.missing() != null;
-    }
 }
