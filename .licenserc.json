@@ -53,7 +53,7 @@
     ".whitesource",
     ".lychee.excludes",
     ".idea",
-    "**/META-INF/",
+    "**/META-INF/**",
     "rest-api-spec/",
     "**/rest-api-spec/",
     "eclipse.settings",
