@@ -168,13 +168,6 @@ public final class DateHistogramAggregatorFactory extends ValuesSourceAggregator
     }
 
     /**
-     * @return the name of the mapped field this aggregation buckets on, or null when it has no mapped field
-     */
-    public String getMappedFieldName() {
-        return config.fieldType() == null ? null : config.fieldType().name();
-    }
-
-    /**
      * @return true when the values come from a script
      */
     public boolean hasScript() {

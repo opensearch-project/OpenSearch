@@ -216,7 +216,7 @@ public class StarTreeQueryContext {
         if (dateHistogramAggregatorFactory.hasScript() || dateHistogramAggregatorFactory.hasMissing()) {
             return false;
         }
-        if (starTreeDateDimension.getField().equals(dateHistogramAggregatorFactory.getMappedFieldName()) == false) {
+        if (starTreeDateDimension.getField().equals(dateHistogramAggregatorFactory.getField()) == false) {
             return false;
         }
 
