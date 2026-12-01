@@ -1749,7 +1749,7 @@ public class RemoteSegmentStoreDirectoryTests extends BaseRemoteSegmentStoreDire
      *
      * @return the live list of remaining metadata filenames, newest first
      */
-    private List<String> stubPagedMetadataPrefix(int totalFiles, Map<Integer, Map<String, String>> contentOverrides) throws IOException {
+    List<String> stubPagedMetadataPrefix(int totalFiles, Map<Integer, Map<String, String>> contentOverrides) throws IOException {
         final List<String> remaining = new ArrayList<>();
         for (int i = 0; i < totalFiles; i++) {
             final String filename = RemoteSegmentStoreDirectory.MetadataFilenameUtils.getMetadataFilename(
@@ -1777,6 +1777,14 @@ public class RemoteSegmentStoreDirectoryTests extends BaseRemoteSegmentStoreDire
         return remaining;
     }
 
+    /**
+     * The tests that call this expect no file to be kept by pinned timestamps. With pinned timestamps on, the last
+     * fetch pins the newest metadata file; {@code RemoteSegmentStoreDirectoryWithPinnedTimestampTests} covers that.
+     */
+    private static void assumePinnedTimestampsDisabled() {
+        assumeFalse("pinned timestamps keep the newest metadata file", RemoteStoreSettings.isPinnedTimestampsEnabled());
+    }
+
     private static Set<String> uploadedFilenames(Map<String, String> segmentMetadata) {
         final Set<String> uploaded = new HashSet<>();
         for (String value : segmentMetadata.values()) {
@@ -1790,6 +1798,7 @@ public class RemoteSegmentStoreDirectoryTests extends BaseRemoteSegmentStoreDire
      * pages, and stops after the first page that is not truncated.
      */
     public void testDeleteStaleSegmentsInPages_deletesAllMetadataFilesAcrossPages() throws Exception {
+        assumePinnedTimestampsDisabled();
         remoteSegmentStoreDirectory.init();
         final List<String> remaining = stubPagedMetadataPrefix(7, Map.of());
         final List<String> allFiles = new ArrayList<>(remaining);
@@ -1816,6 +1825,7 @@ public class RemoteSegmentStoreDirectoryTests extends BaseRemoteSegmentStoreDire
      * Asserts that a prefix smaller than one page is cleaned in a single listing, the same as the unbounded call.
      */
     public void testDeleteStaleSegmentsInPages_prefixSmallerThanPage_listsOnce() throws Exception {
+        assumePinnedTimestampsDisabled();
         remoteSegmentStoreDirectory.init();
         final List<String> remaining = stubPagedMetadataPrefix(2, Map.of());
         when(mdLockManager.fetchLockedMetadataFiles(any())).thenReturn(Collections.emptySet());
@@ -1833,6 +1843,7 @@ public class RemoteSegmentStoreDirectoryTests extends BaseRemoteSegmentStoreDire
      * Asserts that locked metadata files survive the paged cleanup and that all other files are deleted.
      */
     public void testDeleteStaleSegmentsInPages_keepsLockedFilesAndDeletesTheRest() throws Exception {
+        assumePinnedTimestampsDisabled();
         remoteSegmentStoreDirectory.init();
         final List<String> remaining = stubPagedMetadataPrefix(6, Map.of());
         final String locked = remaining.get(1);
@@ -1906,6 +1917,7 @@ public class RemoteSegmentStoreDirectoryTests extends BaseRemoteSegmentStoreDire
      */
     @SuppressWarnings("unchecked")
     public void testDeleteStaleSegmentsInPages_keepsSegmentsSharedWithLockedFilePastThePage() throws Exception {
+        assumePinnedTimestampsDisabled();
         remoteSegmentStoreDirectory.init();
         final Map<String, String> shared = getDummyMetadata("_shared", 99);
         final Map<String, String> file2 = new HashMap<>(getDummyMetadata("_2", 3));
@@ -1945,6 +1957,7 @@ public class RemoteSegmentStoreDirectoryTests extends BaseRemoteSegmentStoreDire
      * deletes the empty directory.
      */
     public void testRemoteDirectoryCleanup_usesPagedListing() throws Exception {
+        assumePinnedTimestampsDisabled();
         remoteSegmentStoreDirectory.init();
         final List<String> remaining = stubPagedMetadataPrefix(3, Map.of());
         when(mdLockManager.fetchLockedMetadataFiles(any())).thenReturn(Collections.emptySet());
