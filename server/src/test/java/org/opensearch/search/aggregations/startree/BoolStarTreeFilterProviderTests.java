@@ -38,12 +38,12 @@ import org.opensearch.index.query.RangeQueryBuilder;
 import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.index.query.TermsQueryBuilder;
 import org.opensearch.index.query.WildcardQueryBuilder;
+import org.opensearch.search.SearchService;
 import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.startree.filter.DimensionFilter;
 import org.opensearch.search.startree.filter.ExactMatchDimFilter;
 import org.opensearch.search.startree.filter.RangeMatchDimFilter;
 import org.opensearch.search.startree.filter.StarTreeFilter;
-import org.opensearch.search.startree.filter.provider.BoolStarTreeFilterProvider;
 import org.opensearch.search.startree.filter.provider.StarTreeFilterProvider;
 import org.opensearch.test.OpenSearchTestCase;
 import org.junit.Before;
@@ -73,6 +73,7 @@ public class BoolStarTreeFilterProviderTests extends OpenSearchTestCase {
     private final String LATENCY = "latency";
     private final String REGION = "region";
     private final String EVENT_DATE = "event_date";
+    private static final int DEFAULT_MAX_FILTERS = SearchService.STAR_TREE_MAX_FILTERS_PER_DIMENSION.getDefault(Settings.EMPTY);
 
     @Before
     public void setup() throws IOException {
@@ -136,6 +137,7 @@ public class BoolStarTreeFilterProviderTests extends OpenSearchTestCase {
         );
 
         when(searchContext.mapperService()).thenReturn(mapperService);
+        when(searchContext.starTreeMaxFiltersPerDimension()).thenReturn(DEFAULT_MAX_FILTERS);
         when(searchContext.getQueryShardContext()).thenReturn(queryShardContext);
         when(mapperService.getCompositeFieldTypes()).thenReturn(Set.of(compositeFieldType));
 
@@ -1341,7 +1343,7 @@ public class BoolStarTreeFilterProviderTests extends OpenSearchTestCase {
      * Up to the limit the filter is built, and past it the star-tree is declined.
      */
     public void testMustOfAlternativesOnOneDimensionIsLimited() throws IOException {
-        int limit = BoolStarTreeFilterProvider.MAX_FILTERS_PER_DIMENSION;
+        int limit = DEFAULT_MAX_FILTERS;
 
         assertFilterCount("3 groups of 8", 512, mustOfOverlappingRanges(8, 8, 8));
         assertFilterCount("2 groups of 32, exactly the limit", limit, mustOfOverlappingRanges(32, 32));
@@ -1374,7 +1376,7 @@ public class BoolStarTreeFilterProviderTests extends OpenSearchTestCase {
      * whether it is the whole query or a clause of a MUST.
      */
     public void testShouldOfAlternativesOnOneDimensionIsLimited() throws IOException {
-        int limit = BoolStarTreeFilterProvider.MAX_FILTERS_PER_DIMENSION;
+        int limit = DEFAULT_MAX_FILTERS;
 
         assertFilterCount("top-level SHOULD at the limit", limit, shouldOfRanges(limit));
         assertDeclined("top-level SHOULD over the limit", shouldOfRanges(limit + 1));
@@ -1385,6 +1387,20 @@ public class BoolStarTreeFilterProviderTests extends OpenSearchTestCase {
         BoolQueryBuilder sumOfShoulds = new BoolQueryBuilder().should(mustOfOverlappingRanges(32, 32))
             .should(mustOfOverlappingRanges(32, 32));
         assertDeclined("SHOULD of two groups at the limit", sumOfShoulds);
+    }
+
+    /**
+     * The limit is read from the search context, which takes it from the dynamic
+     * {@code search.star_tree_index.max_filters_per_dimension} setting.
+     */
+    public void testLimitFollowsTheSetting() throws IOException {
+        assertEquals(1024, DEFAULT_MAX_FILTERS);
+        when(searchContext.starTreeMaxFiltersPerDimension()).thenReturn(16);
+
+        assertFilterCount("4 x 4 at a limit of 16", 16, mustOfOverlappingRanges(4, 4));
+        assertDeclined("4 x 5 over a limit of 16", mustOfOverlappingRanges(4, 5));
+        assertFilterCount("SHOULD of 16 at a limit of 16", 16, shouldOfRanges(16));
+        assertDeclined("SHOULD of 17 over a limit of 16", shouldOfRanges(17));
     }
 
     private void assertFilterCount(String description, int expectedFilters, BoolQueryBuilder query) throws IOException {

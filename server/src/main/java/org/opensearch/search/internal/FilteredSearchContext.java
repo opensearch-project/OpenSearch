@@ -589,6 +589,11 @@ public abstract class FilteredSearchContext extends SearchContext {
     }
 
     @Override
+    public int starTreeMaxFiltersPerDimension() {
+        return in.starTreeMaxFiltersPerDimension();
+    }
+
+    @Override
     public String getPartitionStrategy() {
         return in.getPartitionStrategy();
     }

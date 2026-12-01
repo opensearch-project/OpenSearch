@@ -234,6 +234,7 @@ final class DefaultSearchContext extends SearchContext {
     private final int filterRewriteSegmentThreshold;
     private final int cardinalityAggregationPruningThreshold;
     private final long termsAggregationMaxPrecomputeCardinality;
+    private final int starTreeMaxFiltersPerDimension;
     private final CardinalityAggregationContext cardinalityAggregationContext;
     private final int bucketSelectionStrategyFactor;
     private final boolean keywordIndexOrDocValuesEnabled;
@@ -303,6 +304,7 @@ final class DefaultSearchContext extends SearchContext {
         this.filterRewriteSegmentThreshold = evaluateAggRewriteFilterSegThreshold();
         this.cardinalityAggregationPruningThreshold = evaluateCardinalityAggregationPruningThreshold();
         this.termsAggregationMaxPrecomputeCardinality = evaluateTermsAggregationMaxPrecomputeCardinality();
+        this.starTreeMaxFiltersPerDimension = evaluateStarTreeMaxFiltersPerDimension();
         this.cardinalityAggregationContext = evaluateCardinalityAggregationContext();
         this.bucketSelectionStrategyFactor = evaluateBucketSelectionStrategyFactor();
         this.concurrentSearchDeciderFactories = concurrentSearchDeciderFactories;
@@ -1291,6 +1293,11 @@ final class DefaultSearchContext extends SearchContext {
     }
 
     @Override
+    public int starTreeMaxFiltersPerDimension() {
+        return starTreeMaxFiltersPerDimension;
+    }
+
+    @Override
     public CardinalityAggregationContext cardinalityAggregationContext() {
         return cardinalityAggregationContext;
     }
@@ -1310,6 +1317,13 @@ final class DefaultSearchContext extends SearchContext {
             return clusterService.getClusterSettings().get(CARDINALITY_AGGREGATION_PRUNING_THRESHOLD);
         }
         return 0;
+    }
+
+    private int evaluateStarTreeMaxFiltersPerDimension() {
+        if (clusterService != null) {
+            return clusterService.getClusterSettings().get(SearchService.STAR_TREE_MAX_FILTERS_PER_DIMENSION);
+        }
+        return SearchService.STAR_TREE_MAX_FILTERS_PER_DIMENSION.getDefault(Settings.EMPTY);
     }
 
     private long evaluateTermsAggregationMaxPrecomputeCardinality() {

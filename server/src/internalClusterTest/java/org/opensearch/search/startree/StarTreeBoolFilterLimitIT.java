@@ -15,10 +15,12 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
+import org.opensearch.search.SearchService;
 import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.metrics.Sum;
-import org.opensearch.search.startree.filter.provider.BoolStarTreeFilterProvider;
 import org.opensearch.test.OpenSearchIntegTestCase;
+
+import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertAcked;
 
 /**
  * A bool query whose OR'd clauses would hold more star-tree filters than the limit for one dimension
@@ -85,7 +87,7 @@ public class StarTreeBoolFilterLimitIT extends OpenSearchIntegTestCase {
         client().admin().indices().forceMerge(new ForceMergeRequest(INDEX).maxNumSegments(1)).get();
         refresh(INDEX);
 
-        int limit = BoolStarTreeFilterProvider.MAX_FILTERS_PER_DIMENSION;
+        int limit = SearchService.STAR_TREE_MAX_FILTERS_PER_DIMENSION.getDefault(Settings.EMPTY);
         // Every group's ranges cover status >= 50, so the query matches status 50..99: sum 3,725
         double expected = 0;
         for (int status = 50; status < 100; status++) {
@@ -99,6 +101,16 @@ public class StarTreeBoolFilterLimitIT extends OpenSearchIntegTestCase {
         // 4 groups of 8: 4,096 filters, answered the regular way
         assertSum(expected, mustOfOverlappingRanges(8, 8, 8, 8));
         assertTrue(33 * 33 > limit && 32 * 32 <= limit);
+
+        // The limit is dynamic: at 4, 3 x 3 = 9 filters are over it and answered the regular way
+        String key = SearchService.STAR_TREE_MAX_FILTERS_PER_DIMENSION.getKey();
+        try {
+            assertAcked(client().admin().cluster().prepareUpdateSettings().setTransientSettings(Settings.builder().put(key, 4)));
+            assertSum(expected, mustOfOverlappingRanges(3, 3));
+            assertSum(expected, mustOfOverlappingRanges(2, 2));
+        } finally {
+            assertAcked(client().admin().cluster().prepareUpdateSettings().setTransientSettings(Settings.builder().putNull(key)));
+        }
     }
 
     private void assertSum(double expected, BoolQueryBuilder query) {

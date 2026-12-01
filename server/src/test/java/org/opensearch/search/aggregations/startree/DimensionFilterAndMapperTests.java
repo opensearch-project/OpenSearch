@@ -11,6 +11,7 @@ package org.opensearch.search.aggregations.startree;
 import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.index.TermsEnum;
 import org.apache.lucene.util.BytesRef;
+import org.opensearch.common.settings.Settings;
 import org.opensearch.index.compositeindex.datacube.Metric;
 import org.opensearch.index.compositeindex.datacube.MetricStat;
 import org.opensearch.index.compositeindex.datacube.OrdinalDimension;
@@ -32,6 +33,7 @@ import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.RangeQueryBuilder;
 import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.index.query.TermsQueryBuilder;
+import org.opensearch.search.SearchService;
 import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.startree.StarTreeNodeCollector;
 import org.opensearch.search.startree.filter.DimensionFilter;
@@ -254,6 +256,9 @@ public class DimensionFilterAndMapperTests extends OpenSearchTestCase {
         SearchContext searchContext = mock(SearchContext.class);
         when(searchContext.mapperService()).thenReturn(mapperService);
         when(mapperService.fieldType("keyword")).thenReturn(new KeywordFieldMapper.KeywordFieldType("keyword"));
+        when(searchContext.starTreeMaxFiltersPerDimension()).thenReturn(
+            SearchService.STAR_TREE_MAX_FILTERS_PER_DIMENSION.getDefault(Settings.EMPTY)
+        );
         return searchContext;
     }
 
@@ -293,6 +298,9 @@ public class DimensionFilterAndMapperTests extends OpenSearchTestCase {
         MapperService mapperService = mock(MapperService.class);
         SearchContext searchContext = mock(SearchContext.class);
         when(searchContext.mapperService()).thenReturn(mapperService);
+        when(searchContext.starTreeMaxFiltersPerDimension()).thenReturn(
+            SearchService.STAR_TREE_MAX_FILTERS_PER_DIMENSION.getDefault(Settings.EMPTY)
+        );
 
         // Null returned when mapper doesn't exist
         assertNull(DimensionFilterMapper.Factory.fromMappedFieldType(new WildcardFieldMapper.WildcardFieldType("field"), searchContext));
