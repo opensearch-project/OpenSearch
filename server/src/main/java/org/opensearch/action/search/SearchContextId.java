@@ -75,6 +75,11 @@ public class SearchContextId {
      */
     static final Version COMPACT_SHARDS_VERSION = Version.V_3_11_0;
 
+    /**
+     * A shard in the compact layout is four variable-length numbers of at least one byte each.
+     */
+    private static final int MIN_COMPACT_SHARD_BYTES = 4;
+
     private final Map<ShardId, SearchContextIdForNode> shards;
     private final Map<String, AliasFilter> aliasFilter;
 
@@ -161,10 +166,14 @@ public class SearchContextId {
     }
 
     private static Map<ShardId, SearchContextIdForNode> readCompactShards(StreamInput in) throws IOException {
+        // readList rejects sizes that are negative or larger than the number of remaining bytes
         final List<Index> indices = in.readList(Index::new);
         final List<NodeSession> nodes = in.readList(NodeSession::new);
         final int size = in.readVInt();
-        // the id is sent by the client, so do not size the map from it
+        // the id is sent by the client, so check the size before using it
+        if (size < 0 || size > in.available() / MIN_COMPACT_SHARD_BYTES) {
+            throw new IllegalArgumentException("invalid id: shard count [" + size + "]");
+        }
         final Map<ShardId, SearchContextIdForNode> shards = new HashMap<>();
         for (int i = 0; i < size; i++) {
             final Index index = lookup(indices, in.readVInt(), "index");

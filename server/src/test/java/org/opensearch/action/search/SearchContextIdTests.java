@@ -208,11 +208,37 @@ public class SearchContextIdTests extends OpenSearchTestCase {
     }
 
     public void testDecodeRejectsSizesBeyondTheId() throws IOException {
-        final String tooManyShards = compactId(1, Integer.MAX_VALUE, 0, 0);
-        expectThrows(IllegalArgumentException.class, () -> SearchContextId.decode(EMPTY_REGISTRY, tooManyShards));
+        // the id contains one shard
+        for (int shards : new int[] { 2, Integer.MAX_VALUE, -1, Integer.MIN_VALUE }) {
+            final String id = compactId(1, shards, 0, 0);
+            final IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> SearchContextId.decode(EMPTY_REGISTRY, id)
+            );
+            assertThat(e.getMessage(), equalTo("invalid id: shard count [" + shards + "]"));
+        }
 
         final String tooManyIndices = compactId(1_000_000, 1, 0, 0);
         expectThrows(IllegalArgumentException.class, () -> SearchContextId.decode(EMPTY_REGISTRY, tooManyIndices));
+    }
+
+    /**
+     * Only the shard count is wrong, so an id that skips the shards instead of rejecting the count would be accepted.
+     */
+    public void testDecodeRejectsNegativeShardCount() throws IOException {
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            out.writeVersion(Version.CURRENT);
+            out.writeVInt(0); // indices
+            out.writeVInt(0); // nodes
+            out.writeVInt(-1); // shards
+            out.writeVInt(0); // alias filters
+            final String id = Base64.getUrlEncoder().encodeToString(BytesReference.toBytes(out.bytes()));
+            final IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> SearchContextId.decode(EMPTY_REGISTRY, id)
+            );
+            assertThat(e.getMessage(), equalTo("invalid id: shard count [-1]"));
+        }
     }
 
     /**
