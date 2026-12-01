@@ -214,7 +214,8 @@ public class CreatePitSingleNodeTests extends OpenSearchSingleNodeTestCase {
     public void testInvalidPitId() {
         createIndex("idx");
         String encodedContext = SearchContextId.encode(Collections.emptyList(), Collections.emptyMap(), Version.CURRENT);
-        String id = encodedContext.substring(0, encodedContext.length() - 1);
+        // drop a whole base64 group, since the last character alone can be optional padding
+        String id = encodedContext.substring(0, encodedContext.length() - 4);
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
             () -> client().prepareSearch()
