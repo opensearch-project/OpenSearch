@@ -19,6 +19,7 @@ import org.opensearch.common.Rounding;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.core.common.Strings;
+import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.index.IndexService;
 import org.opensearch.index.compositeindex.CompositeIndexSettings;
 import org.opensearch.index.compositeindex.datacube.DateDimension;
@@ -43,6 +44,11 @@ import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.index.query.TermsQueryBuilder;
 import org.opensearch.index.shard.IndexShard;
 import org.opensearch.indices.IndicesService;
+import org.opensearch.plugins.Plugin;
+import org.opensearch.script.MockScriptEngine;
+import org.opensearch.script.MockScriptPlugin;
+import org.opensearch.script.Script;
+import org.opensearch.script.ScriptType;
 import org.opensearch.search.aggregations.AbstractAggregationBuilder;
 import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.AggregationBuilders;
@@ -77,8 +83,10 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
@@ -109,6 +117,23 @@ public class SearchServiceStarTreeTests extends OpenSearchSingleNodeTestCase {
     private static final String TIMESTAMP_FIELD = "@timestamp";
     private static final String STATUS = "status";
     private static final String SIZE = "size";
+    private static final String DATE_SCRIPT = "date_script";
+
+    /**
+     * Provides a script, so that a date_histogram on a script can be parsed.
+     */
+    public static class DateScriptPlugin extends MockScriptPlugin {
+        @Override
+        protected Map<String, Function<Map<String, Object>, Object>> pluginScripts() {
+            return Map.of(DATE_SCRIPT, params -> 0L);
+        }
+    }
+
+    @Override
+    protected Collection<Class<? extends Plugin>> getPlugins() {
+        return List.of(DateScriptPlugin.class);
+    }
+
     Settings starStreeEnabledIndexSettings = Settings.builder()
         .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
         .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 1)
@@ -584,7 +609,90 @@ public class SearchServiceStarTreeTests extends OpenSearchSingleNodeTestCase {
             -1
         );
 
+        // Case 11: Date histogram with a "missing" default - the star-tree has no such values, so it cannot be used
+        dateHistogramAggregationBuilder = dateHistogram("by_day").field(TIMESTAMP_FIELD)
+            .calendarInterval(DateHistogramInterval.DAY)
+            .missing("2024-01-01")
+            .subAggregation(maxAggNoSub);
+        sourceBuilder = new SearchSourceBuilder().size(0).aggregation(dateHistogramAggregationBuilder);
+        assertStarTreeContext(request, sourceBuilder, null, -1);
+
+        // Case 12: Date histogram on a script - the star-tree has no such values, so it cannot be used
+        dateHistogramAggregationBuilder = dateHistogram("by_day").script(
+            new Script(ScriptType.INLINE, MockScriptEngine.NAME, DATE_SCRIPT, Collections.emptyMap())
+        ).calendarInterval(DateHistogramInterval.DAY).subAggregation(maxAggNoSub);
+        sourceBuilder = new SearchSourceBuilder().size(0).aggregation(dateHistogramAggregationBuilder);
+        assertStarTreeContext(request, sourceBuilder, null, -1);
+
         setStarTreeIndexSetting(null);
+    }
+
+    /**
+     * A date histogram on a date field that is not the star-tree's date dimension must not use the star-tree.
+     */
+    public void testDateHistogramOnAnotherDateFieldDoesNotUseStarTree() throws IOException {
+        setStarTreeIndexSetting("true");
+
+        CreateIndexRequestBuilder builder = client().admin()
+            .indices()
+            .prepareCreate("test")
+            .setSettings(starStreeEnabledIndexSettings)
+            .setMapping(DateHistogramAggregatorTests.getExpandedMapping(1, false, List.of("other_date")));
+        createIndex("test", builder);
+        client().admin()
+            .indices()
+            .preparePutMapping("test")
+            .setSource(
+                "{\"properties\":{\"timestamp_alias\":{\"type\":\"alias\",\"path\":\"" + TIMESTAMP_FIELD + "\"}}}",
+                MediaTypeRegistry.JSON
+            )
+            .get();
+
+        IndexService indexService = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex("test"));
+        IndexShard indexShard = indexService.getShard(0);
+        ShardSearchRequest request = new ShardSearchRequest(
+            OriginalIndices.NONE,
+            new SearchRequest().allowPartialSearchResults(true),
+            indexShard.shardId(),
+            1,
+            new AliasFilter(null, Strings.EMPTY_ARRAY),
+            1.0f,
+            -1,
+            null,
+            null
+        );
+
+        MaxAggregationBuilder maxAgg = max("max").field(STATUS);
+
+        // A date field that is not the star-tree's date dimension
+        DateHistogramAggregationBuilder otherField = dateHistogram("by_day").field("other_date")
+            .calendarInterval(DateHistogramInterval.DAY)
+            .subAggregation(maxAgg);
+        assertStarTreeContext(request, new SearchSourceBuilder().size(0).aggregation(otherField), null, -1);
+
+        // The star-tree's own date dimension is still used
+        DateHistogramAggregationBuilder dimensionField = dateHistogram("by_day").field(TIMESTAMP_FIELD)
+            .calendarInterval(DateHistogramInterval.DAY)
+            .subAggregation(maxAgg);
+        assertStarTreeContextPresent(request, new SearchSourceBuilder().size(0).aggregation(dimensionField));
+
+        // So is a field alias of the date dimension, which resolves to the dimension's field
+        DateHistogramAggregationBuilder aliasField = dateHistogram("by_day").field("timestamp_alias")
+            .calendarInterval(DateHistogramInterval.DAY)
+            .subAggregation(maxAgg);
+        assertStarTreeContextPresent(request, new SearchSourceBuilder().size(0).aggregation(aliasField));
+
+        setStarTreeIndexSetting(null);
+    }
+
+    private void assertStarTreeContextPresent(ShardSearchRequest request, SearchSourceBuilder sourceBuilder) throws IOException {
+        request.source(sourceBuilder);
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        try (ReaderContext reader = searchService.createOrGetReaderContext(request, false)) {
+            SearchContext context = searchService.createContext(reader, request, null, true);
+            assertNotNull(context.getQueryShardContext().getStarTreeQueryContext());
+            searchService.doStop();
+        }
     }
 
     public void testCacheCreationInStarTreeQueryContext() throws IOException {
@@ -1308,7 +1416,7 @@ public class SearchServiceStarTreeTests extends OpenSearchSingleNodeTestCase {
     }
 
     private static List<Supplier<ValuesSourceAggregationBuilder<?>>> getAggregationSuppliers() {
-        String TIMESTAMP_FIELD = "timestamp";
+        String TIMESTAMP_FIELD = "@timestamp"; // mapped in the test index, unlike "timestamp"
         String KEYWORD_FIELD = "clientip";
         String SIZE = "size";
         String STATUS = "status";
@@ -1323,7 +1431,7 @@ public class SearchServiceStarTreeTests extends OpenSearchSingleNodeTestCase {
     }
 
     private static Dimension getDimensionByIndex(int index) {
-        String TIMESTAMP_FIELD = "timestamp";
+        String TIMESTAMP_FIELD = "@timestamp"; // mapped in the test index, unlike "timestamp"
         String KEYWORD_FIELD = "clientip";
         String SIZE = "size";
         String STATUS = "status";
