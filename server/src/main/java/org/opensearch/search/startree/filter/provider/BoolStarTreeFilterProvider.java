@@ -8,6 +8,8 @@
 
 package org.opensearch.search.startree.filter.provider;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.opensearch.index.mapper.CompositeDataCubeFieldType;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.QueryBuilder;
@@ -31,6 +33,8 @@ import java.util.Set;
  * Converts {@link BoolQueryBuilder} into {@link StarTreeFilter}
  */
 public class BoolStarTreeFilterProvider implements StarTreeFilterProvider {
+
+    private static final Logger logger = LogManager.getLogger(BoolStarTreeFilterProvider.class);
 
     private static final Set<Class<? extends QueryBuilder>> SUPPORTED_NON_BOOL_QUERIES = Set.of(
         TermQueryBuilder.class,
@@ -89,6 +93,8 @@ public class BoolStarTreeFilterProvider implements StarTreeFilterProvider {
         if (mustClauses.isEmpty()) {
             return null;
         }
+        // The most filters one dimension may hold, see SearchService#STAR_TREE_MAX_FILTERS_PER_DIMENSION
+        int maxFilters = context.starTreeMaxFiltersPerDimension();
         Map<String, List<DimensionFilter>> dimensionToFilters = new HashMap<>();
 
         for (QueryBuilder clause : mustClauses) {
@@ -111,6 +117,9 @@ public class BoolStarTreeFilterProvider implements StarTreeFilterProvider {
 
                 if (existingFilters == null) {
                     // No existing filters for this dimension
+                    if (newFilters.size() > maxFilters) {
+                        return declineForFilterCount(dimension, newFilters.size(), maxFilters);
+                    }
                     dimensionToFilters.put(dimension, new ArrayList<>(newFilters));
                 } else {
                     // We have existing filters for this dimension
@@ -127,12 +136,20 @@ public class BoolStarTreeFilterProvider implements StarTreeFilterProvider {
                     if (newFilters.size() > 1) {
                         // New filters are from SHOULD clause (multiple filters = OR condition)
                         // Need to intersect each SHOULD filter with existing filters
+                        // Both lists are within the limit, so this is at most maxFilters^2 intersections,
+                        // and only the non-empty ones are kept and counted
+                        if (newFilters.size() > maxFilters) {
+                            return declineForFilterCount(dimension, newFilters.size(), maxFilters);
+                        }
                         List<DimensionFilter> intersectedFilters = new ArrayList<>();
                         for (DimensionFilter shouldFilter : newFilters) {
                             for (DimensionFilter existingFilter : existingFilters) {
                                 DimensionFilter intersected = DimensionFilterMergerUtils.intersect(existingFilter, shouldFilter, mapper);
                                 if (intersected != null) {
                                     intersectedFilters.add(intersected);
+                                    if (intersectedFilters.size() > maxFilters) {
+                                        return declineForFilterCount(dimension, intersectedFilters.size(), maxFilters);
+                                    }
                                 }
                             }
                         }
@@ -168,6 +185,8 @@ public class BoolStarTreeFilterProvider implements StarTreeFilterProvider {
         if (shouldClauses.isEmpty()) {
             return null;
         }
+        // The most filters one dimension may hold, see SearchService#STAR_TREE_MAX_FILTERS_PER_DIMENSION
+        int maxFilters = context.starTreeMaxFiltersPerDimension();
         String commonDimension = null;
         // First, validate all SHOULD clauses are for same dimension
         Map<String, List<DimensionFilter>> dimensionToFilters = new HashMap<>();
@@ -197,8 +216,11 @@ public class BoolStarTreeFilterProvider implements StarTreeFilterProvider {
             }
 
             // Simply collect all filters - StarTreeTraversal will handle OR operation
-            dimensionToFilters.computeIfAbsent(commonDimension, k -> new ArrayList<>())
-                .addAll(clauseFilter.getFiltersForDimension(dimension));
+            List<DimensionFilter> filters = dimensionToFilters.computeIfAbsent(commonDimension, k -> new ArrayList<>());
+            filters.addAll(clauseFilter.getFiltersForDimension(dimension));
+            if (filters.size() > maxFilters) {
+                return declineForFilterCount(dimension, filters.size(), maxFilters);
+            }
         }
 
         DimensionFilterMapper mapper = DimensionFilterMapper.Factory.fromMappedFieldType(
@@ -206,6 +228,16 @@ public class BoolStarTreeFilterProvider implements StarTreeFilterProvider {
             context
         );
         return new StarTreeFilter(Map.of(commonDimension, mapper.getFinalDimensionFilters(dimensionToFilters.get(commonDimension))));
+    }
+
+    private static StarTreeFilter declineForFilterCount(String dimension, int filterCount, int maxFilters) {
+        logger.debug(
+            "Not using the star-tree: dimension [{}] would hold at least {} filters, more than the limit of {}",
+            dimension,
+            filterCount,
+            maxFilters
+        );
+        return null;
     }
 
     private List<QueryBuilder> getCombinedMustAndFilterClauses(BoolQueryBuilder boolQuery) {

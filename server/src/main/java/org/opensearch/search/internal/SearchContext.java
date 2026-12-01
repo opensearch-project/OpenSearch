@@ -565,6 +565,15 @@ public abstract class SearchContext implements Releasable {
         return 30_000L;
     }
 
+    /**
+     * @return the most star-tree filters a bool query may hold for one dimension,
+     * see {@link org.opensearch.search.SearchService#STAR_TREE_MAX_FILTERS_PER_DIMENSION}
+     */
+    @ExperimentalApi
+    public int starTreeMaxFiltersPerDimension() {
+        return SearchService.STAR_TREE_MAX_FILTERS_PER_DIMENSION.getDefault(Settings.EMPTY);
+    }
+
     public CardinalityAggregationContext cardinalityAggregationContext() {
         return new CardinalityAggregationContext(false, Runtime.getRuntime().maxMemory() / 100);
     }

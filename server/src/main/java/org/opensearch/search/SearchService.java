@@ -453,6 +453,20 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         Property.NodeScope
     );
 
+    /**
+     * The most star-tree filters a bool query may hold for one dimension. Intersecting OR'd clauses multiplies the
+     * filters held for a dimension, and SHOULD clauses add theirs up, so this bounds the memory the filters of a request
+     * can use. A request over the limit is not answered from the star-tree and runs the regular way. It bounds memory per
+     * dimension, not the total traversal work across dimensions. The default matches {@code indices.query.bool.max_clause_count}.
+     */
+    public static final Setting<Integer> STAR_TREE_MAX_FILTERS_PER_DIMENSION = Setting.intSetting(
+        "search.star_tree_index.max_filters_per_dimension",
+        1024,
+        1,
+        Property.Dynamic,
+        Property.NodeScope
+    );
+
     public static final Setting<Long> TERMS_AGGREGATION_MAX_PRECOMPUTE_CARDINALITY = Setting.longSetting(
         "search.aggregations.terms.max_precompute_cardinality",
         30_000L,

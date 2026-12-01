@@ -38,6 +38,7 @@ import org.opensearch.index.query.RangeQueryBuilder;
 import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.index.query.TermsQueryBuilder;
 import org.opensearch.index.query.WildcardQueryBuilder;
+import org.opensearch.search.SearchService;
 import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.startree.filter.DimensionFilter;
 import org.opensearch.search.startree.filter.ExactMatchDimFilter;
@@ -72,6 +73,7 @@ public class BoolStarTreeFilterProviderTests extends OpenSearchTestCase {
     private final String LATENCY = "latency";
     private final String REGION = "region";
     private final String EVENT_DATE = "event_date";
+    private static final int DEFAULT_MAX_FILTERS = SearchService.STAR_TREE_MAX_FILTERS_PER_DIMENSION.getDefault(Settings.EMPTY);
 
     @Before
     public void setup() throws IOException {
@@ -135,6 +137,7 @@ public class BoolStarTreeFilterProviderTests extends OpenSearchTestCase {
         );
 
         when(searchContext.mapperService()).thenReturn(mapperService);
+        when(searchContext.starTreeMaxFiltersPerDimension()).thenReturn(DEFAULT_MAX_FILTERS);
         when(searchContext.getQueryShardContext()).thenReturn(queryShardContext);
         when(mapperService.getCompositeFieldTypes()).thenReturn(Set.of(compositeFieldType));
 
@@ -1333,6 +1336,111 @@ public class BoolStarTreeFilterProviderTests extends OpenSearchTestCase {
 
         // this should return null as must not clause is not supported
         assertNull("Filter should be null for same dimension in MUST", filter);
+    }
+
+    /**
+     * MUST clauses that each hold alternatives on one dimension multiply the filters held for it.
+     * Up to the limit the filter is built, and past it the star-tree is declined.
+     */
+    public void testMustOfAlternativesOnOneDimensionIsLimited() throws IOException {
+        int limit = DEFAULT_MAX_FILTERS;
+
+        assertFilterCount("3 groups of 8", 512, mustOfOverlappingRanges(8, 8, 8));
+        assertFilterCount("2 groups of 32, exactly the limit", limit, mustOfOverlappingRanges(32, 32));
+        assertFilterCount("31 x 33, just under the limit", 1023, mustOfOverlappingRanges(31, 33));
+
+        assertDeclined("32 x 33, just over the limit", mustOfOverlappingRanges(32, 33));
+        assertDeclined("4 groups of 8", mustOfOverlappingRanges(8, 8, 8, 8));
+        assertDeclined("10 groups of 10", mustOfOverlappingRanges(10, 10, 10, 10, 10, 10, 10, 10, 10, 10));
+    }
+
+    /**
+     * The limit counts the intersections that are not empty, so alternatives that mostly exclude each other are
+     * still answered from the star-tree even when the product of the group sizes is over the limit.
+     */
+    public void testMustOfAlternativesCountsOnlyNonEmptyIntersections() throws IOException {
+        BoolQueryBuilder sameTerms = new BoolQueryBuilder();
+        for (int group = 0; group < 2; group++) {
+            BoolQueryBuilder alternatives = new BoolQueryBuilder();
+            for (int i = 0; i < 40; i++) {
+                alternatives.should(new TermQueryBuilder(STATUS, 200 + i));
+            }
+            sameTerms.must(alternatives);
+        }
+        // 40 x 40 = 1,600 pairs, but only the 40 equal pairs intersect
+        assertFilterCount("2 groups of the same 40 terms", 40, sameTerms);
+    }
+
+    /**
+     * A SHOULD group is not intersected with anything, so only its own size is checked against the limit,
+     * whether it is the whole query or a clause of a MUST.
+     */
+    public void testShouldOfAlternativesOnOneDimensionIsLimited() throws IOException {
+        int limit = DEFAULT_MAX_FILTERS;
+
+        assertFilterCount("top-level SHOULD at the limit", limit, shouldOfRanges(limit));
+        assertDeclined("top-level SHOULD over the limit", shouldOfRanges(limit + 1));
+        assertFilterCount("SHOULD in a MUST at the limit", limit, new BoolQueryBuilder().must(shouldOfRanges(limit)));
+        assertDeclined("SHOULD in a MUST over the limit", new BoolQueryBuilder().must(shouldOfRanges(limit + 1)));
+
+        // SHOULD clauses add their filters up: 2 clauses of 32 x 32 hold 2,048 filters
+        BoolQueryBuilder sumOfShoulds = new BoolQueryBuilder().should(mustOfOverlappingRanges(32, 32))
+            .should(mustOfOverlappingRanges(32, 32));
+        assertDeclined("SHOULD of two groups at the limit", sumOfShoulds);
+    }
+
+    /**
+     * The limit is read from the search context, which takes it from the dynamic
+     * {@code search.star_tree_index.max_filters_per_dimension} setting.
+     */
+    public void testLimitFollowsTheSetting() throws IOException {
+        assertEquals(1024, DEFAULT_MAX_FILTERS);
+        when(searchContext.starTreeMaxFiltersPerDimension()).thenReturn(16);
+
+        assertFilterCount("4 x 4 at a limit of 16", 16, mustOfOverlappingRanges(4, 4));
+        assertDeclined("4 x 5 over a limit of 16", mustOfOverlappingRanges(4, 5));
+        assertFilterCount("SHOULD of 16 at a limit of 16", 16, shouldOfRanges(16));
+        assertDeclined("SHOULD of 17 over a limit of 16", shouldOfRanges(17));
+    }
+
+    private void assertFilterCount(String description, int expectedFilters, BoolQueryBuilder query) throws IOException {
+        StarTreeFilter filter = StarTreeFilterProvider.SingletonFactory.getProvider(query)
+            .getFilter(searchContext, query, compositeFieldType);
+        assertNotNull(description + ": the filter should be built", filter);
+        assertEquals(description, expectedFilters, filter.getFiltersForDimension(STATUS).size());
+    }
+
+    private void assertDeclined(String description, BoolQueryBuilder query) throws IOException {
+        StarTreeFilter filter = StarTreeFilterProvider.SingletonFactory.getProvider(query)
+            .getFilter(searchContext, query, compositeFieldType);
+        assertNull(description + ": the star-tree should be declined", filter);
+    }
+
+    /**
+     * A MUST of SHOULD groups of ranges on the status dimension, one group per entry of {@code alternativesPerGroup}.
+     * The ranges all overlap, so every intersection is non-empty and the filter count is the product of the sizes.
+     */
+    private BoolQueryBuilder mustOfOverlappingRanges(int... alternativesPerGroup) {
+        BoolQueryBuilder must = new BoolQueryBuilder();
+        for (int alternatives : alternativesPerGroup) {
+            BoolQueryBuilder group = new BoolQueryBuilder();
+            for (int i = 0; i < alternatives; i++) {
+                group.should(new RangeQueryBuilder(STATUS).gte(i).lte(100_000 + i));
+            }
+            must.must(group);
+        }
+        return must;
+    }
+
+    /**
+     * A SHOULD of {@code alternatives} ranges on the status dimension that do not overlap.
+     */
+    private BoolQueryBuilder shouldOfRanges(int alternatives) {
+        BoolQueryBuilder should = new BoolQueryBuilder();
+        for (int i = 0; i < alternatives; i++) {
+            should.should(new RangeQueryBuilder(STATUS).gte(i * 10).lte(i * 10 + 5));
+        }
+        return should;
     }
 
     // Helper methods for assertions
