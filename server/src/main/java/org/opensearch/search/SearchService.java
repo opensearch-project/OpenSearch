@@ -1805,9 +1805,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         }
         // Set before the intra-segment search decision: each partition would pre-compute the whole segment
         if (context.getStarTreeIndexEnabled() && StarTreeQueryHelper.isStarTreeSupported(context)) {
-            StarTreeQueryContext starTreeQueryContext = new StarTreeQueryContext(context, source.query());
-            boolean consolidated = starTreeQueryContext.consolidateAllFilters(context);
-            if (consolidated) {
+            StarTreeQueryContext starTreeQueryContext = StarTreeQueryContext.create(context, source.query());
+            if (starTreeQueryContext != null) {
                 queryShardContext.setStarTreeQueryContext(starTreeQueryContext);
             }
         }

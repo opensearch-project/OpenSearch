@@ -1633,4 +1633,115 @@ public class SearchServiceStarTreeTests extends OpenSearchSingleNodeTestCase {
 
         setStarTreeIndexSetting(null);
     }
+
+    public void testMultiStarTreeCostBasedSelection() throws Exception {
+        setStarTreeIndexSetting("true");
+        try {
+            Settings indexSettings = Settings.builder()
+                .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+                .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                .put(StarTreeIndexSettings.IS_COMPOSITE_INDEX_SETTING.getKey(), true)
+                .put(IndexMetadata.INDEX_APPEND_ONLY_ENABLED_SETTING.getKey(), true)
+                .put(StarTreeIndexSettings.STAR_TREE_MAX_FIELDS_SETTING.getKey(), 2)
+                .build();
+
+            String mapping = """
+                {
+                  "composite": {
+                    "st_status_first": {
+                      "type": "star_tree",
+                      "config": {
+                        "ordered_dimensions": [
+                          { "name": "status" },
+                          { "name": "size" }
+                        ],
+                        "metrics": [
+                          { "name": "size", "stats": ["sum", "value_count"] }
+                        ]
+                      }
+                    },
+                    "st_size_first": {
+                      "type": "star_tree",
+                      "config": {
+                        "ordered_dimensions": [
+                          { "name": "size" },
+                          { "name": "status" }
+                        ],
+                        "metrics": [
+                          { "name": "size", "stats": ["sum", "value_count"] }
+                        ]
+                      }
+                    }
+                  },
+                  "properties": {
+                    "status": { "type": "integer" },
+                    "size": { "type": "long" }
+                  }
+                }
+                """;
+
+            CreateIndexRequestBuilder createBuilder = client().admin()
+                .indices()
+                .prepareCreate("multi_st_idx")
+                .setSettings(indexSettings)
+                .setMapping(mapping);
+            createIndex("multi_st_idx", createBuilder);
+            client().prepareIndex("multi_st_idx").setSource("status", 200, "size", 100L).get();
+            client().prepareIndex("multi_st_idx").setSource("status", 200, "size", 250L).get();
+            client().prepareIndex("multi_st_idx").setSource("status", 404, "size", 100L).get();
+            client().admin().indices().prepareRefresh("multi_st_idx").get();
+            client().admin().indices().prepareFlush("multi_st_idx").get();
+
+            IndicesService indicesService = getInstanceFromNode(IndicesService.class);
+            IndexService indexService = indicesService.indexServiceSafe(resolveIndex("multi_st_idx"));
+            IndexShard indexShard = indexService.getShard(0);
+            ShardSearchRequest request = new ShardSearchRequest(
+                OriginalIndices.NONE,
+                new SearchRequest("multi_st_idx").allowPartialSearchResults(true),
+                indexShard.shardId(),
+                1,
+                new AliasFilter(null, Strings.EMPTY_ARRAY),
+                1.0f,
+                -1,
+                null,
+                null
+            );
+
+            // Filtering on status should select st_status_first (depth 0 vs depth 1).
+            SearchSourceBuilder statusQuery = new SearchSourceBuilder().size(0)
+                .query(new TermQueryBuilder("status", 200))
+                .aggregation(sum("total_size").field("size"));
+            SearchService searchService = getInstanceFromNode(SearchService.class);
+            request.source(statusQuery);
+            try (ReaderContext readerContext = searchService.createOrGetReaderContext(request, false)) {
+                SearchContext context = searchService.createContext(readerContext, request, null, true);
+                StarTreeQueryContext stCtx = context.getQueryShardContext().getStarTreeQueryContext();
+                assertNotNull(stCtx);
+                assertEquals("st_status_first", stCtx.getStarTree().getField());
+            }
+
+            // Filtering on size should select st_size_first (depth 0 vs depth 1).
+            SearchSourceBuilder sizeQuery = new SearchSourceBuilder().size(0)
+                .query(new TermQueryBuilder("size", 100L))
+                .aggregation(sum("total_size").field("size"));
+            request.source(sizeQuery);
+            try (ReaderContext readerContext = searchService.createOrGetReaderContext(request, false)) {
+                SearchContext context = searchService.createContext(readerContext, request, null, true);
+                StarTreeQueryContext stCtx = context.getQueryShardContext().getStarTreeQueryContext();
+                assertNotNull(stCtx);
+                assertEquals("st_size_first", stCtx.getStarTree().getField());
+            }
+
+            // Verify end-to-end aggregation results are exact for both selected star-trees.
+            var statusResp = client().prepareSearch("multi_st_idx").setSource(statusQuery).get();
+            org.opensearch.search.aggregations.metrics.Sum statusSum = statusResp.getAggregations().get("total_size");
+            assertEquals(350.0, statusSum.getValue(), 0.001);
+
+            var sizeResp = client().prepareSearch("multi_st_idx").setSource(sizeQuery).get();
+            org.opensearch.search.aggregations.metrics.Sum sizeSum = sizeResp.getAggregations().get("total_size");
+            assertEquals(200.0, sizeSum.getValue(), 0.001);
+        } finally {
+            setStarTreeIndexSetting(null);
+        }
+    }
 }
