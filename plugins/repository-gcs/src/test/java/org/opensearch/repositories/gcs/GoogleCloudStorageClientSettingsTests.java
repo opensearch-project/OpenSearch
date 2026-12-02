@@ -89,13 +89,13 @@ public class GoogleCloudStorageClientSettingsTests extends OpenSearchTestCase {
             assertNotNull(actualClientSettings);
             final GoogleCloudStorageClientSettings expectedClientSettings = expectedClientsSettings.get(clientName);
             assertNotNull(expectedClientSettings);
-            assertGoogleCredential(expectedClientSettings.getCredential(), actualClientSettings.getCredential());
-            assertEquals(expectedClientSettings.getHost(), actualClientSettings.getHost());
-            assertEquals(expectedClientSettings.getProjectId(), actualClientSettings.getProjectId());
-            assertEquals(expectedClientSettings.getConnectTimeout(), actualClientSettings.getConnectTimeout());
-            assertEquals(expectedClientSettings.getReadTimeout(), actualClientSettings.getReadTimeout());
-            assertEquals(expectedClientSettings.getApplicationName(), actualClientSettings.getApplicationName());
-            assertEquals(ProxySettings.NO_PROXY_SETTINGS, actualClientSettings.getProxySettings());
+            assertGoogleCredential(expectedClientSettings.credential(), actualClientSettings.credential());
+            assertEquals(expectedClientSettings.endpoint(), actualClientSettings.endpoint());
+            assertEquals(expectedClientSettings.projectId(), actualClientSettings.projectId());
+            assertEquals(expectedClientSettings.connectTimeout(), actualClientSettings.connectTimeout());
+            assertEquals(expectedClientSettings.readTimeout(), actualClientSettings.readTimeout());
+            assertEquals(expectedClientSettings.applicationName(), actualClientSettings.applicationName());
+            assertEquals(ProxySettings.NO_PROXY_SETTINGS, actualClientSettings.proxySettings());
         }
 
         if (deprecationWarnings.isEmpty() == false) {
@@ -108,7 +108,7 @@ public class GoogleCloudStorageClientSettingsTests extends OpenSearchTestCase {
         final Tuple<Map<String, GoogleCloudStorageClientSettings>, Settings> randomClient = randomClients(1, deprecationWarnings);
         final GoogleCloudStorageClientSettings expectedClientSettings = randomClient.v1().values().iterator().next();
         final String clientName = randomClient.v1().keySet().iterator().next();
-        assertGoogleCredential(expectedClientSettings.getCredential(), loadCredential(randomClient.v2(), clientName));
+        assertGoogleCredential(expectedClientSettings.credential(), loadCredential(randomClient.v2(), clientName));
     }
 
     public void testProjectIdDefaultsToCredentials() throws Exception {
@@ -126,7 +126,7 @@ public class GoogleCloudStorageClientSettingsTests extends OpenSearchTestCase {
             new ProxySettings(Proxy.Type.DIRECT, null, 0, null, null),
             TruststoreSettings.NO_TRUSTSTORE_SETTINGS
         );
-        assertEquals(credential.getProjectId(), googleCloudStorageClientSettings.getProjectId());
+        assertEquals(credential.getProjectId(), googleCloudStorageClientSettings.resolvedProjectId());
     }
 
     public void testHttpProxySettings() throws Exception {
@@ -137,27 +137,27 @@ public class GoogleCloudStorageClientSettingsTests extends OpenSearchTestCase {
             new ProxySettings(Proxy.Type.HTTP, InetAddress.getByName("127.0.0.10"), port, null, null)
         );
 
-        assertEquals(Proxy.Type.HTTP, gcsWithHttpProxyWithoutUserPwd.getProxySettings().getType());
+        assertEquals(Proxy.Type.HTTP, gcsWithHttpProxyWithoutUserPwd.proxySettings().type());
         assertEquals(
             new InetSocketAddress(InetAddress.getByName("127.0.0.10"), port),
-            gcsWithHttpProxyWithoutUserPwd.getProxySettings().getAddress()
+            gcsWithHttpProxyWithoutUserPwd.proxySettings().socketAddress()
         );
-        assertNull(gcsWithHttpProxyWithoutUserPwd.getProxySettings().getUsername());
-        assertNull(gcsWithHttpProxyWithoutUserPwd.getProxySettings().getPassword());
-        assertFalse(gcsWithHttpProxyWithoutUserPwd.getProxySettings().isAuthenticated());
+        assertNull(gcsWithHttpProxyWithoutUserPwd.proxySettings().username());
+        assertNull(gcsWithHttpProxyWithoutUserPwd.proxySettings().password());
+        assertFalse(gcsWithHttpProxyWithoutUserPwd.proxySettings().authenticated());
 
         final GoogleCloudStorageClientSettings gcsWithHttpProxyWithUserPwd = proxyGoogleCloudStorageClientSettings(
             new ProxySettings(Proxy.Type.HTTP, InetAddress.getByName("127.0.0.10"), port, userName, password)
         );
 
-        assertEquals(Proxy.Type.HTTP, gcsWithHttpProxyWithoutUserPwd.getProxySettings().getType());
+        assertEquals(Proxy.Type.HTTP, gcsWithHttpProxyWithoutUserPwd.proxySettings().type());
         assertEquals(
             new InetSocketAddress(InetAddress.getByName("127.0.0.10"), port),
-            gcsWithHttpProxyWithUserPwd.getProxySettings().getAddress()
+            gcsWithHttpProxyWithUserPwd.proxySettings().socketAddress()
         );
-        assertTrue(gcsWithHttpProxyWithUserPwd.getProxySettings().isAuthenticated());
-        assertEquals(userName, gcsWithHttpProxyWithUserPwd.getProxySettings().getUsername());
-        assertEquals(password, gcsWithHttpProxyWithUserPwd.getProxySettings().getPassword());
+        assertTrue(gcsWithHttpProxyWithUserPwd.proxySettings().authenticated());
+        assertEquals(userName, gcsWithHttpProxyWithUserPwd.proxySettings().username());
+        assertEquals(password, gcsWithHttpProxyWithUserPwd.proxySettings().password());
     }
 
     public void testSocksProxySettings() throws Exception {
@@ -168,27 +168,27 @@ public class GoogleCloudStorageClientSettingsTests extends OpenSearchTestCase {
             new ProxySettings(Proxy.Type.SOCKS, InetAddress.getByName("127.0.0.10"), port, null, null)
         );
 
-        assertEquals(Proxy.Type.SOCKS, gcsWithHttpProxyWithoutUserPwd.getProxySettings().getType());
+        assertEquals(Proxy.Type.SOCKS, gcsWithHttpProxyWithoutUserPwd.proxySettings().type());
         assertEquals(
             new InetSocketAddress(InetAddress.getByName("127.0.0.10"), port),
-            gcsWithHttpProxyWithoutUserPwd.getProxySettings().getAddress()
+            gcsWithHttpProxyWithoutUserPwd.proxySettings().socketAddress()
         );
-        assertFalse(gcsWithHttpProxyWithoutUserPwd.getProxySettings().isAuthenticated());
-        assertNull(gcsWithHttpProxyWithoutUserPwd.getProxySettings().getUsername());
-        assertNull(gcsWithHttpProxyWithoutUserPwd.getProxySettings().getPassword());
+        assertFalse(gcsWithHttpProxyWithoutUserPwd.proxySettings().authenticated());
+        assertNull(gcsWithHttpProxyWithoutUserPwd.proxySettings().username());
+        assertNull(gcsWithHttpProxyWithoutUserPwd.proxySettings().password());
 
         final GoogleCloudStorageClientSettings gcsWithHttpProxyWithUserPwd = proxyGoogleCloudStorageClientSettings(
             new ProxySettings(Proxy.Type.SOCKS, InetAddress.getByName("127.0.0.10"), port, userName, password)
         );
 
-        assertEquals(Proxy.Type.SOCKS, gcsWithHttpProxyWithoutUserPwd.getProxySettings().getType());
+        assertEquals(Proxy.Type.SOCKS, gcsWithHttpProxyWithoutUserPwd.proxySettings().type());
         assertEquals(
             new InetSocketAddress(InetAddress.getByName("127.0.0.10"), port),
-            gcsWithHttpProxyWithUserPwd.getProxySettings().getAddress()
+            gcsWithHttpProxyWithUserPwd.proxySettings().socketAddress()
         );
-        assertTrue(gcsWithHttpProxyWithUserPwd.getProxySettings().isAuthenticated());
-        assertEquals(userName, gcsWithHttpProxyWithUserPwd.getProxySettings().getUsername());
-        assertEquals(password, gcsWithHttpProxyWithUserPwd.getProxySettings().getPassword());
+        assertTrue(gcsWithHttpProxyWithUserPwd.proxySettings().authenticated());
+        assertEquals(userName, gcsWithHttpProxyWithUserPwd.proxySettings().username());
+        assertEquals(password, gcsWithHttpProxyWithUserPwd.proxySettings().password());
     }
 
     public void testProxyWrongHost() {
@@ -236,8 +236,9 @@ public class GoogleCloudStorageClientSettingsTests extends OpenSearchTestCase {
 
     private GoogleCloudStorageClientSettings proxyGoogleCloudStorageClientSettings(final ProxySettings proxySettings) throws Exception {
         final String clientName = randomAlphaOfLength(5);
+        final var serviceAccountCredentials = randomCredential(clientName).v1();
         return new GoogleCloudStorageClientSettings(
-            randomCredential(clientName).v1(),
+            serviceAccountCredentials,
             ENDPOINT_SETTING.getDefault(Settings.EMPTY),
             PROJECT_ID_SETTING.getDefault(Settings.EMPTY),
             CONNECT_TIMEOUT_SETTING.getDefault(Settings.EMPTY),
@@ -351,32 +352,28 @@ public class GoogleCloudStorageClientSettingsTests extends OpenSearchTestCase {
     /** Generates a random GoogleCredential along with its corresponding Service Account file provided as a byte array **/
     private static Tuple<ServiceAccountCredentials, byte[]> randomCredential(final String clientName) throws Exception {
         final KeyPair keyPair = KeyPairGenerator.getInstance("RSA").generateKeyPair();
-        final ServiceAccountCredentials.Builder credentialBuilder = ServiceAccountCredentials.newBuilder();
-        credentialBuilder.setClientId("id_" + clientName);
-        credentialBuilder.setClientEmail(clientName);
-        credentialBuilder.setProjectId("project_id_" + clientName);
-        credentialBuilder.setPrivateKey(keyPair.getPrivate());
-        credentialBuilder.setPrivateKeyId("private_key_id_" + clientName);
-        credentialBuilder.setScopes(Collections.singleton(StorageScopes.DEVSTORAGE_FULL_CONTROL));
         final String encodedPrivateKey = Base64.getEncoder().encodeToString(keyPair.getPrivate().getEncoded());
-        final String serviceAccount = "{\"type\":\"service_account\","
-            + "\"project_id\":\"project_id_"
-            + clientName
-            + "\","
-            + "\"private_key_id\":\"private_key_id_"
-            + clientName
-            + "\","
-            + "\"private_key\":\"-----BEGIN PRIVATE KEY-----\\n"
-            + encodedPrivateKey
-            + "\\n-----END PRIVATE KEY-----\\n\","
-            + "\"client_email\":\""
-            + clientName
-            + "\","
-            + "\"client_id\":\"id_"
-            + clientName
-            + "\""
-            + "}";
-        return Tuple.tuple(credentialBuilder.build(), serviceAccount.getBytes(StandardCharsets.UTF_8));
+        final var serviceAccount = String.format(Locale.ROOT, """
+            {
+                "type": "service_account",
+                "project_id": "project_id_%s",
+                "private_key_id": "private_key_id_%s",
+                "private_key": "-----BEGIN PRIVATE KEY-----\\n%s\\n-----END PRIVATE KEY-----\\n",
+                "client_email": "%s",
+                "client_id": "id_%s"
+            }
+            """, clientName, clientName, encodedPrivateKey, clientName, clientName);
+        return Tuple.tuple(
+            ServiceAccountCredentials.newBuilder()
+                .setClientId("id_" + clientName)
+                .setClientEmail(clientName)
+                .setProjectId("project_id_" + clientName)
+                .setPrivateKey(keyPair.getPrivate())
+                .setPrivateKeyId("private_key_id_" + clientName)
+                .setScopes(Collections.singleton(StorageScopes.DEVSTORAGE_FULL_CONTROL))
+                .build(),
+            serviceAccount.getBytes(StandardCharsets.UTF_8)
+        );
     }
 
     private static TimeValue randomTimeout() {
