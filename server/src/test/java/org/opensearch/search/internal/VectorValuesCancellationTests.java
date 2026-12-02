@@ -40,7 +40,7 @@ public class VectorValuesCancellationTests extends OpenSearchTestCase {
     private static final String FLOAT_FIELD = "float_vec";
     private static final String BYTE_FIELD = "byte_vec";
     private static final String BINARY_FIELD = "binary_dv";
-    private static final int NUM_DOCS = 50;
+    private static final int NUM_DOCS = 2500;
     private static final int DIM = 4;
 
     private Directory dir;
@@ -147,11 +147,13 @@ public class VectorValuesCancellationTests extends OpenSearchTestCase {
     }
 
     public void testFloatVectorCopyStaysCancellable() throws IOException {
-        CountingCancellation cancellation = new CountingCancellation(true, 1);
+        // One check fires on the original's construction and one on the copy's construction; the copy's iteration must
+        // still be cancellable, so allow those two and expect the throw from iterating the copy (or from copy() itself).
+        CountingCancellation cancellation = new CountingCancellation(true, 2);
         FloatVectorValues values = wrap(cancellation).getFloatVectorValues(FLOAT_FIELD);
-        FloatVectorValues copy = values.copy();
-        KnnVectorValues.DocIndexIterator it = copy.iterator();
         expectThrows(TestCancelledException.class, () -> {
+            FloatVectorValues copy = values.copy();
+            KnnVectorValues.DocIndexIterator it = copy.iterator();
             for (int doc = it.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = it.nextDoc()) {
             }
         });
