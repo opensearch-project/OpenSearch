@@ -36,6 +36,7 @@ import org.opensearch.common.annotation.InternalApi;
 import org.opensearch.common.collect.Iterators;
 import org.opensearch.common.regex.Regex;
 
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -66,6 +67,13 @@ class FieldTypeLookup implements Iterable<MappedFieldType> {
     private final DynamicKeyFieldTypeLookup dynamicKeyLookup;
 
     private final DynamicPropertyFieldTypeResolver dynamicPropertyFieldTypes;
+
+    /**
+     * Every name {@link #simpleMatchToFullName} can return, sorted and without duplicates. Built once, in O(N log N), on
+     * the first prefix lookup; later prefix lookups cost O(log N + matches). This lookup is immutable and replaced on
+     * every mapping update, so the array cannot go stale.
+     */
+    private volatile String[] sortedMatchableNames;
 
     FieldTypeLookup() {
         this(Collections.emptyList(), Collections.emptyList());
@@ -138,6 +146,9 @@ class FieldTypeLookup implements Iterable<MappedFieldType> {
      * Returns a list of the full names of a simple match regex like pattern against full name and index name.
      */
     public Set<String> simpleMatchToFullName(String pattern) {
+        if (isPrefixPattern(pattern)) {
+            return prefixMatchToFullName(pattern.substring(0, pattern.length() - 1));
+        }
         Set<String> fields = new HashSet<>();
         for (MappedFieldType fieldType : this) {
             if (Regex.simpleMatch(pattern, fieldType.name())) {
@@ -150,6 +161,56 @@ class FieldTypeLookup implements Iterable<MappedFieldType> {
             }
         }
         return fields;
+    }
+
+    /**
+     * Returns whether the pattern is a literal prefix followed by a single trailing wildcard, such as {@code foo.*}.
+     */
+    private static boolean isPrefixPattern(String pattern) {
+        return pattern != null && pattern.endsWith("*") && pattern.indexOf('*') == pattern.length() - 1;
+    }
+
+    /**
+     * Returns the names starting with {@code prefix}, which form one contiguous range of the sorted names.
+     */
+    private Set<String> prefixMatchToFullName(String prefix) {
+        String[] names = sortedMatchableNames();
+        int from = insertionPoint(names, prefix);
+        String upperBound = prefixUpperBound(prefix);
+        int to = upperBound == null ? names.length : insertionPoint(names, upperBound);
+        return new HashSet<>(Arrays.asList(names).subList(from, to));
+    }
+
+    private String[] sortedMatchableNames() {
+        String[] names = sortedMatchableNames;
+        if (names == null) {
+            Set<String> allNames = new HashSet<>(aliasToConcreteName.keySet());
+            for (MappedFieldType fieldType : this) {
+                allNames.add(fieldType.name());
+            }
+            names = allNames.toArray(new String[0]);
+            Arrays.sort(names);
+            sortedMatchableNames = names;
+        }
+        return names;
+    }
+
+    private static int insertionPoint(String[] sortedNames, String key) {
+        int searchResult = Arrays.binarySearch(sortedNames, key);
+        return searchResult >= 0 ? searchResult : -searchResult - 1;
+    }
+
+    /**
+     * Returns the smallest string that sorts after every string starting with {@code prefix}, or null if none exists.
+     */
+    private static String prefixUpperBound(String prefix) {
+        for (int i = prefix.length() - 1; i >= 0; i--) {
+            char c = prefix.charAt(i);
+            if (c != Character.MAX_VALUE) {
+                return prefix.substring(0, i) + (char) (c + 1);
+            }
+        }
+        return null;
     }
 
     /**
