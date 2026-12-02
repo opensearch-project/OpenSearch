@@ -36,6 +36,7 @@ import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.Tokenizer;
 import org.apache.lucene.analysis.standard.StandardTokenizer;
 import org.opensearch.index.analysis.AnalysisTestsHelper;
+import org.opensearch.index.analysis.CharFilterFactory;
 import org.opensearch.index.analysis.TokenFilterFactory;
 import org.opensearch.lucene.analysis.miscellaneous.DisableGraphAttribute;
 import org.opensearch.test.OpenSearchTestCase;
@@ -44,6 +45,8 @@ import org.junit.Before;
 
 import java.io.IOException;
 import java.io.StringReader;
+
+import static org.hamcrest.Matchers.instanceOf;
 
 public class CJKFilterFactoryTests extends OpenSearchTokenStreamTestCase {
     private static final String RESOURCE = "/org/opensearch/analysis/common/cjk_analysis.json";
@@ -109,5 +112,14 @@ public class CJKFilterFactoryTests extends OpenSearchTokenStreamTestCase {
             // This config uses only bigrams so graph analysis is enabled
             assertFalse(tokenStream.hasAttribute(DisableGraphAttribute.class));
         }
+    }
+
+    public void testWidthCharFilter() throws IOException {
+        CharFilterFactory charFilter = analysis.charFilter.get("cjk_width");
+        assertThat(charFilter, instanceOf(CJKWidthCharFilterFactory.class));
+        // half-width katakana with voiced marks and full-width ASCII are folded before tokenization
+        Tokenizer tokenizer = new StandardTokenizer();
+        tokenizer.setReader(charFilter.create(new StringReader("ｶﾞｲﾄﾞﾌﾞｯｸ ＯｐｅｎＳｅａｒｃｈ２０２６")));
+        assertTokenStreamContents(tokenizer, new String[] { "ガイドブック", "OpenSearch2026" });
     }
 }

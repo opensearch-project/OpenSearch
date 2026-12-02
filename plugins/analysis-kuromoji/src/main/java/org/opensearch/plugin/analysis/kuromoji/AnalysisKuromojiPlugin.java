@@ -40,8 +40,10 @@ import org.opensearch.index.analysis.KuromojiAnalyzerProvider;
 import org.opensearch.index.analysis.KuromojiBaseFormFilterFactory;
 import org.opensearch.index.analysis.KuromojiCompletionAnalyzerProvider;
 import org.opensearch.index.analysis.KuromojiCompletionFilterFactory;
+import org.opensearch.index.analysis.KuromojiHiraganaUppercaseFilterFactory;
 import org.opensearch.index.analysis.KuromojiIterationMarkCharFilterFactory;
 import org.opensearch.index.analysis.KuromojiKatakanaStemmerFactory;
+import org.opensearch.index.analysis.KuromojiKatakanaUppercaseFilterFactory;
 import org.opensearch.index.analysis.KuromojiNumberFilterFactory;
 import org.opensearch.index.analysis.KuromojiPartOfSpeechFilterFactory;
 import org.opensearch.index.analysis.KuromojiReadingFormFilterFactory;
@@ -73,6 +75,8 @@ public class AnalysisKuromojiPlugin extends Plugin implements AnalysisPlugin {
         extra.put("ja_stop", JapaneseStopTokenFilterFactory::new);
         extra.put("kuromoji_number", KuromojiNumberFilterFactory::new);
         extra.put("kuromoji_completion", KuromojiCompletionFilterFactory::new);
+        extra.put("hiragana_uppercase", KuromojiHiraganaUppercaseFilterFactory::new);
+        extra.put("katakana_uppercase", KuromojiKatakanaUppercaseFilterFactory::new);
         return extra;
     }
 
