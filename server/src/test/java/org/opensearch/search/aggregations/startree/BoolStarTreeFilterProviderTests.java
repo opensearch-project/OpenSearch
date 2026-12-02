@@ -1343,4 +1343,15 @@ public class BoolStarTreeFilterProviderTests extends OpenSearchTestCase {
     private void assertExactMatchValue(ExactMatchDimFilter filter, Long expectedValue) {
         assertEquals(expectedValue, filter.getRawValues().getFirst());
     }
+
+    public void testClauseThatMatchesNothingNextToAnotherOnTheSameDimensionReturnsNull() throws IOException {
+        // A range beyond the field type's bounds matches nothing; intersecting it used to fail the request
+        for (BoolQueryBuilder boolQuery : List.of(
+            new BoolQueryBuilder().filter(new TermQueryBuilder(STATUS, 200)).filter(new RangeQueryBuilder(STATUS).gt(Integer.MAX_VALUE)),
+            new BoolQueryBuilder().filter(new RangeQueryBuilder(STATUS).gt(Integer.MAX_VALUE)).filter(new TermQueryBuilder(STATUS, 200))
+        )) {
+            StarTreeFilterProvider provider = StarTreeFilterProvider.SingletonFactory.getProvider(boolQuery);
+            assertNull(boolQuery.toString(), provider.getFilter(searchContext, boolQuery, compositeFieldType));
+        }
+    }
 }

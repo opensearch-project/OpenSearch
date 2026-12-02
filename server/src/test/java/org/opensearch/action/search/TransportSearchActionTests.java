@@ -106,6 +106,7 @@ import org.opensearch.search.collapse.CollapseBuilder;
 import org.opensearch.search.internal.AliasFilter;
 import org.opensearch.search.internal.InternalSearchResponse;
 import org.opensearch.search.internal.SearchContext;
+import org.opensearch.search.internal.ShardSearchContextId;
 import org.opensearch.search.pipeline.SearchPipelineService;
 import org.opensearch.search.sort.SortBuilders;
 import org.opensearch.tasks.CancellableTask;
@@ -170,9 +171,11 @@ import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.startsWith;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -1971,7 +1974,17 @@ public class TransportSearchActionTests extends OpenSearchTestCase {
             .numberOfShards(1)
             .numberOfReplicas(1);
         ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
-            .metadata(Metadata.builder().put(indexA1).put(indexA2))
+            .metadata(
+                Metadata.builder()
+                    .put(indexA1)
+                    .put(indexA2)
+                    .put(
+                        IndexMetadata.builder("idx")
+                            .settings(settings(Version.CURRENT).put(IndexMetadata.SETTING_INDEX_UUID, "replacement"))
+                            .numberOfShards(1)
+                            .numberOfReplicas(0)
+                    )
+            )
             .build();
 
         ClusterService clusterService = mock(ClusterService.class);
@@ -2038,12 +2051,48 @@ public class TransportSearchActionTests extends OpenSearchTestCase {
             }
 
             {
-                // The generated pitId will contain the indices "idx" and "idy"
+                // The PIT records the original UUID of "idx" (whose name now belongs to an unrelated,
+                // newer index with a different UUID) and "idy" (absent from current metadata entirely).
+                // Resolving by name against current metadata would either silently swap in the wrong
+                // index for "idx" or throw for "idy"; resolving by the PIT's own recorded identity avoids
+                // both.
                 String pitId = PitTestsUtil.getPitId();
                 SearchSourceBuilder searchSourceBuilder = new SearchSourceBuilder();
                 searchSourceBuilder.pointInTimeBuilder(new PointInTimeBuilder(pitId));
-                ResolvedIndices resolvedIndices = action.resolveIndices(new SearchRequest().source(searchSourceBuilder));
+                ResolvedIndices resolvedIndices = action.resolveIndices(
+                    new SearchRequest().indicesOptions(IndicesOptions.strictExpandOpen()).source(searchSourceBuilder)
+                );
                 assertEquals(ResolvedIndices.of("idx", "idy"), resolvedIndices);
+                ResolvedIndices.Local.Concrete concrete = (ResolvedIndices.Local.Concrete) resolvedIndices.local();
+                assertEquals(Set.of(new Index("idx", "uuid1"), new Index("idy", "uuid2")), concrete.concreteIndices());
+            }
+
+            {
+                // A PIT mixing a local shard with a remote one: the local side still resolves by the
+                // PIT's own recorded identity, and the remote side is still grouped by cluster alias.
+                SearchAsyncActionTests.TestSearchPhaseResult local = new SearchAsyncActionTests.TestSearchPhaseResult(
+                    new ShardSearchContextId("local", 1),
+                    null
+                );
+                local.setSearchShardTarget(new SearchShardTarget("node_1", new ShardId("idx", "uuid1", 0), null, null));
+                SearchAsyncActionTests.TestSearchPhaseResult remote = new SearchAsyncActionTests.TestSearchPhaseResult(
+                    new ShardSearchContextId("remote", 2),
+                    null
+                );
+                remote.setSearchShardTarget(new SearchShardTarget("node_2", new ShardId("idx", "remote_uuid", 0), "remote1", null));
+                String pitId = SearchContextId.encode(List.of(local, remote), Map.of(), Version.CURRENT);
+                ResolvedIndices resolvedIndices = action.resolveIndices(
+                    new SearchRequest().source(new SearchSourceBuilder().pointInTimeBuilder(new PointInTimeBuilder(pitId)))
+                );
+                ResolvedIndices.Local.Concrete concrete = (ResolvedIndices.Local.Concrete) resolvedIndices.local();
+                assertEquals(Set.of(new Index("idx", "uuid1")), concrete.concreteIndices());
+                assertEquals(
+                    ResolvedIndices.of("idx")
+                        .withRemoteIndices(
+                            Map.of("remote1", new OriginalIndices(new String[] { "idx" }, IndicesOptions.LENIENT_EXPAND_OPEN))
+                        ),
+                    resolvedIndices
+                );
             }
 
             {
@@ -2104,7 +2153,7 @@ public class TransportSearchActionTests extends OpenSearchTestCase {
             NoopTracer.INSTANCE,
             mock(TaskResourceTrackingService.class),
             mock(IndicesService.class),
-            new SearchExecutionGate(new WorkloadGroupSearchAdmission(workloadGroupService, clusterService, mock(TaskManager.class))),
+            new SearchExecutionGate(new WorkloadGroupSearchAdmission(workloadGroupService, mock(TaskManager.class))),
             SearchCancelAfterTimeIntervalResolver.NOOP
         );
 
@@ -2118,5 +2167,84 @@ public class TransportSearchActionTests extends OpenSearchTestCase {
         assertThat(failure.get(), instanceOf(OpenSearchRejectedExecutionException.class));
         assertFalse("onRequestStart must not run for a rejected request", requestStarted.get());
         verify(workloadGroupService).rejectIfNeeded(eq("test-workload-group"));
+    }
+
+    public void testParentTaskIsFoundOnItsOwnNode() {
+        TaskManager taskManager = mock(TaskManager.class);
+        Task parentTask = new Task(7L, "transport", "some/parent/action", "", TaskId.EMPTY_TASK_ID, Collections.emptyMap());
+        when(taskManager.getTask(7L)).thenReturn(parentTask);
+        TransportSearchAction action = actionForParentTaskLookup(taskManager);
+        SearchRequest searchRequest = new SearchRequest();
+        searchRequest.setParentTask(new TaskId(LOCAL_NODE_ID, 7L));
+
+        assertSame(parentTask, action.extractParentTask(searchRequest));
+    }
+
+    // Task ids are only unique per node. A parent on another node must not be matched to the local task
+    // that happens to have the same number, so the local task manager is not even asked.
+    public void testParentTaskOnAnotherNodeIsNotMatchedToALocalTaskWithTheSameId() {
+        TaskManager taskManager = mock(TaskManager.class);
+        Task unrelatedLocalTask = new Task(7L, "transport", "some/other/action", "", TaskId.EMPTY_TASK_ID, Collections.emptyMap());
+        when(taskManager.getTask(7L)).thenReturn(unrelatedLocalTask);
+        TransportSearchAction action = actionForParentTaskLookup(taskManager);
+        SearchRequest searchRequest = new SearchRequest();
+        searchRequest.setParentTask(new TaskId("another-node-id", 7L));
+
+        assertNull(action.extractParentTask(searchRequest));
+        verify(taskManager, never()).getTask(anyLong());
+    }
+
+    public void testSearchWithoutAParentTaskHasNone() {
+        TaskManager taskManager = mock(TaskManager.class);
+        TransportSearchAction action = actionForParentTaskLookup(taskManager);
+
+        assertNull(action.extractParentTask(new SearchRequest()));
+        verify(taskManager, never()).getTask(anyLong());
+    }
+
+    public void testParentTaskThatIsNoLongerRegisteredIsNotFound() {
+        TaskManager taskManager = mock(TaskManager.class);
+        when(taskManager.getTask(7L)).thenReturn(null);
+        TransportSearchAction action = actionForParentTaskLookup(taskManager);
+        SearchRequest searchRequest = new SearchRequest();
+        searchRequest.setParentTask(new TaskId(LOCAL_NODE_ID, 7L));
+
+        assertNull(action.extractParentTask(searchRequest));
+    }
+
+    /** A {@link TransportSearchAction} on a node with id {@link #LOCAL_NODE_ID} whose tasks {@code taskManager} tracks. */
+    private TransportSearchAction actionForParentTaskLookup(TaskManager taskManager) {
+        // The real node check, against the mocked local node and task lookup.
+        when(taskManager.localNode()).thenReturn(new DiscoveryNode(LOCAL_NODE_ID, buildNewFakeTransportAddress(), Version.CURRENT));
+        when(taskManager.getLocalTask(any())).thenCallRealMethod();
+        ClusterService clusterService = mock(ClusterService.class);
+        when(clusterService.getClusterSettings()).thenReturn(
+            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+        );
+        when(clusterService.localNode()).thenReturn(new DiscoveryNode(LOCAL_NODE_ID, buildNewFakeTransportAddress(), Version.CURRENT));
+        TransportService transportService = mock(TransportService.class);
+        when(transportService.getTaskManager()).thenReturn(taskManager);
+        NamedWriteableRegistry namedWriteableRegistry = new NamedWriteableRegistry(Collections.emptyList());
+        return new TransportSearchAction(
+            mock(NodeClient.class),
+            threadPool,
+            mock(CircuitBreakerService.class),
+            transportService,
+            mock(SearchService.class),
+            mock(SearchTransportService.class),
+            new SearchPhaseController(namedWriteableRegistry, (searchSourceBuilder) -> null),
+            clusterService,
+            mock(ActionFilters.class),
+            new IndexNameExpressionResolver(new ThreadContext(Settings.EMPTY)),
+            namedWriteableRegistry,
+            mock(SearchPipelineService.class),
+            mock(MetricsRegistry.class),
+            new SearchRequestOperationsCompositeListenerFactory(),
+            NoopTracer.INSTANCE,
+            mock(TaskResourceTrackingService.class),
+            mock(IndicesService.class),
+            SearchExecutionGate.NOOP,
+            SearchCancelAfterTimeIntervalResolver.NOOP
+        );
     }
 }
