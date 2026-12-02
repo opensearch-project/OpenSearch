@@ -8,6 +8,7 @@
 
 package org.opensearch.geo.search.aggregations.bucket.geogrid.util;
 
+import org.opensearch.common.geo.GeoBoundingBox;
 import org.opensearch.common.geo.GeoShapeDocValue;
 import org.opensearch.geometry.Rectangle;
 import org.opensearch.geometry.utils.Geohash;
@@ -30,8 +31,16 @@ public class GeoShapeHashUtil {
      * @return {@link List} containing encoded {@link Long} values
      */
     public static List<Long> encodeShape(final GeoShapeDocValue geoShapeDocValue, final int precision) {
+        return encodeShape(geoShapeDocValue, precision, null);
+    }
+
+    public static List<Long> encodeShape(final GeoShapeDocValue geoShapeDocValue, final int precision, final Rectangle bounds) {
+        final GeoShapeDocValue.BoundingRectangle shapeBounds = geoShapeDocValue.getBoundingRectangle();
+        final Rectangle boundingRectangle = bounds == null ? shapeBounds.toRectangle() : shapeBounds.intersect(bounds);
+        if (boundingRectangle.isEmpty()) {
+            return List.of();
+        }
         final List<Long> encodedValues = new ArrayList<>();
-        final GeoShapeDocValue.BoundingRectangle boundingRectangle = geoShapeDocValue.getBoundingRectangle();
         long topLeftGeoHash = Geohash.longEncode(boundingRectangle.getMinX(), boundingRectangle.getMaxY(), precision);
         long topRightGeoHash = Geohash.longEncode(boundingRectangle.getMaxX(), boundingRectangle.getMaxY(), precision);
         long bottomRightGeoHash = Geohash.longEncode(boundingRectangle.getMaxX(), boundingRectangle.getMinY(), precision);
@@ -40,9 +49,11 @@ public class GeoShapeHashUtil {
         long rightMax = topRightGeoHash;
         long tempCurrent = currentValue;
         while (true) {
-            // check if this currentValue intersect with shape.
-            final Rectangle geohashRectangle = Geohash.toBoundingBox(Geohash.stringEncode(tempCurrent));
-            if (geoShapeDocValue.isIntersectingRectangle(geohashRectangle)) {
+            // Check if the cell overlaps the bounds, if supplied, and intersects the shape.
+            final String hash = Geohash.stringEncode(tempCurrent);
+            final Rectangle geohashRectangle = bounds == null ? Geohash.toBoundingBox(hash) : nonWrappingCellBounds(hash);
+            if ((bounds == null || GeoBoundingBox.cellOverlapsBounds(geohashRectangle, bounds))
+                && geoShapeDocValue.isIntersectingRectangle(geohashRectangle)) {
                 encodedValues.add(tempCurrent);
             }
 
@@ -63,5 +74,10 @@ public class GeoShapeHashUtil {
             }
         }
         return encodedValues;
+    }
+
+    private static Rectangle nonWrappingCellBounds(String hash) {
+        Rectangle bounds = Geohash.toBoundingBox(hash);
+        return bounds.getMaxX() < bounds.getMinX() ? new Rectangle(bounds.getMinX(), 180, bounds.getMaxY(), bounds.getMinY()) : bounds;
     }
 }

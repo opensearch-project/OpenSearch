@@ -115,6 +115,14 @@ public class GeoBoundingBox implements ToXContentObject, Writeable {
         return bottomRight.lon();
     }
 
+    /** Checks overlap between non-wrapping rectangles, excluding cells that only touch the bounds. */
+    public static boolean cellOverlapsBounds(Rectangle cell, Rectangle bounds) {
+        return cell.getMinX() < bounds.getMaxX()
+            && cell.getMaxX() > bounds.getMinX()
+            && cell.getMinY() < bounds.getMaxY()
+            && cell.getMaxY() > bounds.getMinY();
+    }
+
     @Override
     public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
         builder.startObject(BOUNDS_FIELD.getPreferredName());

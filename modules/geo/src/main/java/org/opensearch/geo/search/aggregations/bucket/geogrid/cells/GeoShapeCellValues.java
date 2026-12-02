@@ -15,7 +15,10 @@ import org.opensearch.index.fielddata.AbstractSortingNumericDocValues;
 import org.opensearch.index.fielddata.GeoShapeValue;
 
 import java.io.IOException;
+import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Class representing the long-encoded grid-cells belonging to the geoshape-doc-values. Class must encode the values
@@ -53,6 +56,14 @@ abstract class GeoShapeCellValues extends AbstractSortingNumericDocValues {
      */
     abstract void relateShape(final GeoShapeDocValue geoShapeDocValue);
 
+    final void setCells(Collection<Long> cells) {
+        resize(cells.size());
+        int index = 0;
+        for (long cell : cells) {
+            values[index++] = cell;
+        }
+    }
+
     /**
      * Provides the {@link GeoShapeCellValues} for the input bounding box.
      * @opensearch.internal
@@ -79,12 +90,15 @@ abstract class GeoShapeCellValues extends AbstractSortingNumericDocValues {
         @Override
         void relateShape(final GeoShapeDocValue geoShapeDocValue) {
             if (geoShapeDocValue.isIntersectingRectangle(geoBoundingBox)) {
-                // now we know the shape is in the bounding rectangle, we need add them in longValues
-                // generate all grid that this shape intersects
-                final List<Long> encodedValues = encoder.encode(geoShapeDocValue, precision);
-                resize(encodedValues.size());
-                for (int i = 0; i < encodedValues.size(); i++) {
-                    values[i] = encodedValues.get(i);
+                // Generate cells that intersect the shape and overlap the bounds.
+                final double west = geoBoundingBox.getMinX();
+                final double east = geoBoundingBox.getMaxX();
+                if (west <= east) {
+                    setCells(encoder.encode(geoShapeDocValue, precision, geoBoundingBox));
+                } else {
+                    final Set<Long> cells = new HashSet<>(encodeWithin(geoShapeDocValue, west, 180));
+                    cells.addAll(encodeWithin(geoShapeDocValue, -180, east));
+                    setCells(cells);
                 }
             } else {
                 // As the shape is not intersecting with GeoBounding box, we need to reset the GeoShapeCellValues
@@ -93,6 +107,13 @@ abstract class GeoShapeCellValues extends AbstractSortingNumericDocValues {
             }
         }
 
+        private List<Long> encodeWithin(final GeoShapeDocValue geoShapeDocValue, final double west, final double east) {
+            return encoder.encode(
+                geoShapeDocValue,
+                precision,
+                new Rectangle(west, east, geoBoundingBox.getMaxY(), geoBoundingBox.getMinY())
+            );
+        }
     }
 
     /**
@@ -117,11 +138,7 @@ abstract class GeoShapeCellValues extends AbstractSortingNumericDocValues {
          */
         @Override
         void relateShape(final GeoShapeDocValue geoShapeDocValue) {
-            final List<Long> encodedValues = encoder.encode(geoShapeDocValue, precision);
-            resize(encodedValues.size());
-            for (int i = 0; i < encodedValues.size(); i++) {
-                values[i] = encodedValues.get(i);
-            }
+            setCells(encoder.encode(geoShapeDocValue, precision, null));
         }
     }
 }
