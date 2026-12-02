@@ -85,6 +85,18 @@ public interface ActionPlugin {
     }
 
     /**
+     * Additional transport action namespaces accepted on this node for naming validation.
+     * Each prefix must use ASCII letters, digits, underscores, or hyphens, followed by a colon
+     * (for example, {@code report_instance:}). Built-in namespaces cannot be declared.
+     * A declaration does not register handlers, confer namespace ownership, or grant permissions.
+     *
+     * @return the custom prefixes declared by this plugin
+     */
+    default Set<String> getTransportActionPrefixes() {
+        return Set.of();
+    }
+
+    /**
      * Client actions added by this plugin. This defaults to all of the {@linkplain ActionType} in
      * {@linkplain ActionPlugin#getActions()}.
      */

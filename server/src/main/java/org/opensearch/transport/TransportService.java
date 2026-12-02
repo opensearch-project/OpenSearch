@@ -93,6 +93,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 /**
  * The main OpenSearch transport service
@@ -1188,17 +1189,8 @@ public class TransportService extends AbstractLifecycleComponent
         )
     );
 
+    private static final Pattern CUSTOM_ACTION_PREFIX = Pattern.compile("[a-zA-Z0-9_-]+:");
     private volatile Set<String> additionalActionPrefixes = Set.of();
-
-    /**
-     * Whether a colon-delimited namespace can be registered without overriding a built-in namespace.
-     */
-    public static boolean isCustomActionPrefix(String prefix) {
-        return prefix != null
-            && prefix.length() > 1
-            && prefix.indexOf(':') == prefix.length() - 1
-            && VALID_ACTION_PREFIXES.stream().noneMatch(builtIn -> builtIn.startsWith(prefix));
-    }
 
     /**
      * Registers additional valid action name prefixes before plugin handlers are constructed.
@@ -1207,7 +1199,9 @@ public class TransportService extends AbstractLifecycleComponent
     public synchronized void registerAdditionalActionPrefixes(Collection<String> prefixes) {
         Set<String> combined = new HashSet<>(additionalActionPrefixes);
         for (String prefix : prefixes) {
-            if (isCustomActionPrefix(prefix) == false) {
+            if (prefix == null
+                || CUSTOM_ACTION_PREFIX.matcher(prefix).matches() == false
+                || VALID_ACTION_PREFIXES.stream().anyMatch(builtIn -> builtIn.startsWith(prefix))) {
                 throw new IllegalArgumentException("Action prefix [" + prefix + "] must be a non-built-in namespace followed by ':'");
             }
             combined.add(prefix);
@@ -1218,8 +1212,10 @@ public class TransportService extends AbstractLifecycleComponent
     protected void validateActionName(String actionName) {
         // TODO we should makes this a hard validation and throw an exception but we need a good way to add backwards layer
         // for it. Maybe start with a deprecation layer
-        if (isValidActionName(actionName, additionalActionPrefixes) == false) {
-            String extra = additionalActionPrefixes.isEmpty() ? "" : ", " + additionalActionPrefixes;
+        Set<String> prefixes = additionalActionPrefixes;
+        if (isValidActionName(actionName) == false
+            && prefixes.stream().noneMatch(prefix -> actionName.length() > prefix.length() && actionName.startsWith(prefix))) {
+            String extra = prefixes.isEmpty() ? "" : ", " + prefixes;
             logger.warn("invalid action name [" + actionName + "] must start with one of: " + VALID_ACTION_PREFIXES + extra);
         }
     }
@@ -1230,21 +1226,8 @@ public class TransportService extends AbstractLifecycleComponent
      * @see #VALID_ACTION_PREFIXES
      */
     public static boolean isValidActionName(String actionName) {
-        return isValidActionName(actionName, Set.of());
-    }
-
-    /**
-     * Returns <code>true</code> iff the action name starts with a valid prefix from {@link #VALID_ACTION_PREFIXES}
-     * or the supplied set of additional prefixes.
-     */
-    private static boolean isValidActionName(String actionName, Set<String> additionalPrefixes) {
         for (String prefix : VALID_ACTION_PREFIXES) {
             if (actionName.startsWith(prefix)) {
-                return true;
-            }
-        }
-        for (String prefix : additionalPrefixes) {
-            if (actionName.length() > prefix.length() && actionName.startsWith(prefix)) {
                 return true;
             }
         }

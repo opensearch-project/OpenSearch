@@ -534,7 +534,6 @@ import org.opensearch.storage.action.tiering.status.transport.TransportGetTierin
 import org.opensearch.storage.action.tiering.status.transport.TransportListTieringStatusAction;
 import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
-import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.node.NodeClient;
 import org.opensearch.usage.UsageService;
 import org.opensearch.wlm.WorkloadGroupTask;
@@ -663,15 +662,12 @@ public class ActionModule extends AbstractModule {
     }
 
     /**
-     * Returns custom namespaces from registered actions, including the trailing {@code :}.
+     * Returns custom namespaces explicitly declared by plugins at bootstrap.
      * These prefixes describe naming conventions, not authorization or resource ownership.
      */
     public Set<String> getPluginActionPrefixes() {
-        return actions.keySet()
-            .stream()
-            .filter(name -> name.indexOf(':') > 0 && name.indexOf(':') < name.length() - 1)
-            .map(name -> name.substring(0, name.indexOf(':') + 1))
-            .filter(TransportService::isCustomActionPrefix)
+        return actionPlugins.stream()
+            .flatMap(plugin -> plugin.getTransportActionPrefixes().stream())
             .collect(Collectors.toUnmodifiableSet());
     }
 

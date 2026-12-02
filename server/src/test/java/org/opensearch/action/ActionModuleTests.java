@@ -277,27 +277,17 @@ public class ActionModuleTests extends OpenSearchTestCase {
         }
     }
 
-    public void testGetPluginActionPrefixesIsEmptyWithNoPlugins() throws IOException {
-        SettingsModule settings = new SettingsModule(Settings.EMPTY);
-        ActionModule actionModule = new ActionModule(
-            settings.getSettings(),
-            new IndexNameExpressionResolver(new ThreadContext(Settings.EMPTY)),
-            settings.getIndexScopedSettings(),
-            settings.getClusterSettings(),
-            settings.getSettingsFilter(),
-            null,
-            emptyList(),
-            null,
-            null,
-            new UsageService(),
-            null,
-            new IdentityService(Settings.EMPTY, mock(ThreadPool.class), new ArrayList<>()),
-            new ExtensionsManager(Set.of(), new IdentityService(Settings.EMPTY, mock(ThreadPool.class), List.of()))
-        );
-        assertThat(actionModule.getPluginActionPrefixes(), empty());
+    public void testGetPluginActionPrefixesIncludesExplicitDeclarationsWithoutActions() throws IOException {
+        ActionPlugin plugin = new ActionPlugin() {
+            @Override
+            public Set<String> getTransportActionPrefixes() {
+                return Set.of("report_definition:", "report_instance:");
+            }
+        };
+        assertThat(getPluginActionPrefixes(plugin), containsInAnyOrder("report_definition:", "report_instance:"));
     }
 
-    public void testGetPluginActionPrefixesExtractsNovelPrefix() throws IOException {
+    public void testGetPluginActionPrefixesDoesNotInferFromActionNames() throws IOException {
         class FakeRequest extends ActionRequest {
             @Override
             public ActionRequestValidationException validate() {
@@ -312,63 +302,16 @@ public class ActionModuleTests extends OpenSearchTestCase {
             @Override
             protected void doExecute(Task task, FakeRequest request, ActionListener<ActionResponse> listener) {}
         }
-        ActionPlugin pluginWithNovelPrefix = new ActionPlugin() {
+        ActionPlugin plugin = new ActionPlugin() {
             @Override
             public List<ActionHandler<? extends ActionRequest, ? extends ActionResponse>> getActions() {
-                return singletonList(new ActionHandler<>(new ActionType<ActionResponse>("report_definition:data/read/get", null) {
-                }, FakeTransportAction.class));
+                return singletonList(new ActionHandler<>(new ActionType<>("report_instance:get", null), FakeTransportAction.class));
             }
         };
-        SettingsModule settings = new SettingsModule(Settings.EMPTY);
-        ThreadPool threadPool = new TestThreadPool(getTestName());
-        try {
-            ActionModule actionModule = new ActionModule(
-                settings.getSettings(),
-                new IndexNameExpressionResolver(threadPool.getThreadContext()),
-                settings.getIndexScopedSettings(),
-                settings.getClusterSettings(),
-                settings.getSettingsFilter(),
-                threadPool,
-                singletonList(pluginWithNovelPrefix),
-                null,
-                null,
-                new UsageService(),
-                null,
-                new IdentityService(Settings.EMPTY, mock(ThreadPool.class), new ArrayList<>()),
-                new ExtensionsManager(Set.of(), new IdentityService(Settings.EMPTY, mock(ThreadPool.class), List.of()))
-            );
-            assertThat(actionModule.getPluginActionPrefixes(), containsInAnyOrder("report_definition:"));
-        } finally {
-            threadPool.shutdown();
-        }
+        assertThat(getPluginActionPrefixes(plugin), empty());
     }
 
-    public void testGetPluginActionPrefixesExcludesBuiltInNamespacesAndEmptyActionNames() throws IOException {
-        class FakeRequest extends ActionRequest {
-            @Override
-            public ActionRequestValidationException validate() {
-                return null;
-            }
-        }
-        class FakeTransportAction extends TransportAction<FakeRequest, ActionResponse> {
-            protected FakeTransportAction(String actionName, ActionFilters actionFilters, TaskManager taskManager) {
-                super(actionName, actionFilters, taskManager);
-            }
-
-            @Override
-            protected void doExecute(Task task, FakeRequest request, ActionListener<ActionResponse> listener) {}
-        }
-        ActionPlugin pluginWithKnownPrefix = new ActionPlugin() {
-            @Override
-            public List<ActionHandler<? extends ActionRequest, ? extends ActionResponse>> getActions() {
-                return List.of(
-                    new ActionHandler<>(new ActionType<>("indices:data/read/custom", null), FakeTransportAction.class),
-                    new ActionHandler<>(new ActionType<>("cluster:custom", null), FakeTransportAction.class),
-                    new ActionHandler<>(new ActionType<>("indices:custom", null), FakeTransportAction.class),
-                    new ActionHandler<>(new ActionType<>("report_instance:", null), FakeTransportAction.class)
-                );
-            }
-        };
+    private Set<String> getPluginActionPrefixes(ActionPlugin plugin) throws IOException {
         SettingsModule settings = new SettingsModule(Settings.EMPTY);
         ThreadPool threadPool = new TestThreadPool(getTestName());
         try {
@@ -379,7 +322,7 @@ public class ActionModuleTests extends OpenSearchTestCase {
                 settings.getClusterSettings(),
                 settings.getSettingsFilter(),
                 threadPool,
-                singletonList(pluginWithKnownPrefix),
+                singletonList(plugin),
                 null,
                 null,
                 new UsageService(),
@@ -387,7 +330,7 @@ public class ActionModuleTests extends OpenSearchTestCase {
                 new IdentityService(Settings.EMPTY, mock(ThreadPool.class), new ArrayList<>()),
                 new ExtensionsManager(Set.of(), new IdentityService(Settings.EMPTY, mock(ThreadPool.class), List.of()))
             );
-            assertThat(actionModule.getPluginActionPrefixes(), empty());
+            return actionModule.getPluginActionPrefixes();
         } finally {
             threadPool.shutdown();
         }

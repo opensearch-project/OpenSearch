@@ -38,6 +38,7 @@ public class TransportActionPrefixTests extends OpenSearchTestCase {
             service.registerAdditionalActionPrefixes(Set.of("report_definition:"));
             expectThrows(IllegalArgumentException.class, () -> service.registerAdditionalActionPrefixes(Set.of("")));
             expectThrows(IllegalArgumentException.class, () -> service.registerAdditionalActionPrefixes(Set.of("report")));
+            expectThrows(IllegalArgumentException.class, () -> service.registerAdditionalActionPrefixes(Set.of("invalid namespace:")));
             expectThrows(IllegalArgumentException.class, () -> service.registerAdditionalActionPrefixes(Set.of("cluster:")));
             try (MockLogAppender appender = MockLogAppender.createForLoggers(LogManager.getLogger(TransportService.class))) {
                 appender.addExpectation(
