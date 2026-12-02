@@ -26,6 +26,7 @@ import org.opensearch.index.engine.Engine;
 import org.opensearch.index.engine.IngestionEngine;
 import org.opensearch.index.engine.VersionConflictEngineException;
 import org.opensearch.index.mapper.IdFieldMapper;
+import org.opensearch.index.mapper.MapperParsingException;
 import org.opensearch.index.mapper.ParseContext;
 import org.opensearch.index.mapper.ParsedDocument;
 import org.opensearch.index.mapper.SourceToParse;
@@ -34,6 +35,7 @@ import org.opensearch.index.mapper.VersionFieldMapper;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.BlockingQueue;
@@ -43,20 +45,22 @@ import static org.opensearch.action.index.IndexRequest.UNSET_AUTO_GENERATED_TIME
 import static org.opensearch.index.seqno.SequenceNumbers.UNASSIGNED_SEQ_NO;
 
 /**
- *  A class to process messages from the ingestion stream. It extracts the payload from the message and creates an
- *  engine operation.
+ * A class to process messages from the ingestion stream. It extracts the payload from the message and creates an
+ * engine operation.
  */
 public class MessageProcessorRunnable implements Runnable, Closeable {
+    public static final String ID = "_id";
+    public static final String OP_TYPE = "_op_type";
+    public static final String SOURCE = "_source";
+    public static final String ROUTING = "_routing";
+
     private static final Logger logger = LogManager.getLogger(MessageProcessorRunnable.class);
-    private static final String ID = "_id";
-    private static final String OP_TYPE = "_op_type";
-    private static final String SOURCE = "_source";
-    private static final int WAIT_BEFORE_RETRY_DURATION_MS = 5000;
+    private static final int MIN_RETRY_COUNT = 2;
+    private static final int WAIT_BEFORE_RETRY_DURATION_MS = 2000;
 
     private final BlockingQueue<ShardUpdateMessage<? extends IngestionShardPointer, ? extends Message>> blockingQueue;
     private final MessageProcessor messageProcessor;
-    private final CounterMetric processedCounter = new CounterMetric();
-    private final CounterMetric skippedCounter = new CounterMetric();
+    private final MessageProcessorMetrics messageProcessorMetrics = MessageProcessorMetrics.create();
 
     // currentShardPointer tracks the most recent pointer that is being processed
     @Nullable
@@ -64,76 +68,103 @@ public class MessageProcessorRunnable implements Runnable, Closeable {
     private volatile boolean closed = false;
     private volatile IngestionErrorStrategy errorStrategy;
 
+    private final String indexName;
+    private final int shardId;
+
     /**
      * Constructor.
      *
-     * @param blockingQueue the blocking queue to poll messages from
-     * @param engine the ingestion engine
+     * @param blockingQueue    the blocking queue to poll messages from
+     * @param engine           the ingestion engine
+     * @param errorStrategy    the error strategy/policy to use
+     * @param pipelineExecutor the pipeline executor for ingest pipeline execution
      */
     public MessageProcessorRunnable(
         BlockingQueue<ShardUpdateMessage<? extends IngestionShardPointer, ? extends Message>> blockingQueue,
         IngestionEngine engine,
-        IngestionErrorStrategy errorStrategy
+        IngestionErrorStrategy errorStrategy,
+        IngestPipelineExecutor pipelineExecutor
     ) {
-        this(blockingQueue, new MessageProcessor(engine), errorStrategy);
+        this(
+            blockingQueue,
+            new MessageProcessor(engine, pipelineExecutor),
+            errorStrategy,
+            engine.config().getShardId().getIndexName(),
+            engine.config().getShardId().getId()
+        );
     }
 
     /**
      * Constructor visible for testing.
-     * @param blockingQueue the blocking queue to poll messages from
+     *
+     * @param blockingQueue    the blocking queue to poll messages from
      * @param messageProcessor the message processor
+     * @param errorStrategy    the error strategy/policy to use
+     * @param indexName        the index name
+     * @param shardId          the shard ID
      */
     MessageProcessorRunnable(
         BlockingQueue<ShardUpdateMessage<? extends IngestionShardPointer, ? extends Message>> blockingQueue,
         MessageProcessor messageProcessor,
-        IngestionErrorStrategy errorStrategy
+        IngestionErrorStrategy errorStrategy,
+        String indexName,
+        int shardId
     ) {
         this.blockingQueue = Objects.requireNonNull(blockingQueue);
         this.messageProcessor = messageProcessor;
         this.errorStrategy = errorStrategy;
+        this.indexName = indexName;
+        this.shardId = shardId;
     }
 
     static class MessageProcessor {
         private final IngestionEngine engine;
         private final String index;
+        private final IngestPipelineExecutor pipelineExecutor;
 
-        MessageProcessor(IngestionEngine engine) {
-            this(engine, engine.config().getIndexSettings().getIndex().getName());
+        MessageProcessor(IngestionEngine engine, IngestPipelineExecutor pipelineExecutor) {
+            this.engine = engine;
+            this.index = engine.config().getIndexSettings().getIndex().getName();
+            this.pipelineExecutor = pipelineExecutor;
         }
 
         /**
-         *  visible for testing
-         * @param engine the ingestion engine
-         * @param index the index name
+         * Visible for testing.
+         *
+         * @param engine           the ingestion engine
+         * @param index            the index name
+         * @param pipelineExecutor the pipeline executor for ingest pipeline execution
          */
-        MessageProcessor(IngestionEngine engine, String index) {
+        MessageProcessor(IngestionEngine engine, String index, IngestPipelineExecutor pipelineExecutor) {
             this.engine = engine;
             this.index = index;
+            this.pipelineExecutor = pipelineExecutor;
         }
 
         /**
          * Visible for testing. Process the message and create an engine operation.
-         *
+         * <p>
          * Process the message and create an engine operation. It also records the offset in the document as (1) a point
          * field used for range search, (2) a stored field for retrieval.
          *
-         * @param shardUpdateMessage contains the message to process
-         * @param skippedCounter the counter for skipped messages
+         * @param shardUpdateMessage      contains the message to process
+         * @param messageProcessorMetrics message processor metrics
          */
-        protected void process(ShardUpdateMessage shardUpdateMessage, CounterMetric skippedCounter) {
+        protected void process(ShardUpdateMessage shardUpdateMessage, MessageProcessorMetrics messageProcessorMetrics) {
             try {
-                Engine.Operation operation = getOperation(shardUpdateMessage, skippedCounter);
-                switch (operation.operationType()) {
+                MessageOperation operation = getOperation(shardUpdateMessage, messageProcessorMetrics);
+                switch (operation.engineOperation.operationType()) {
                     case INDEX:
-                        engine.indexInternal((Engine.Index) operation);
+                        boolean isCreateMode = operation.opType == DocWriteRequest.OpType.CREATE;
+                        engine.indexInternal((Engine.Index) operation.engineOperation, isCreateMode);
                         break;
                     case DELETE:
-                        engine.deleteInternal((Engine.Delete) operation);
+                        engine.deleteInternal((Engine.Delete) operation.engineOperation);
                         break;
                     case NO_OP:
                         break;
                     default:
-                        throw new IllegalArgumentException("Invalid operation: " + operation);
+                        throw new IllegalArgumentException("Invalid operation: " + operation.engineOperation);
                 }
             } catch (IOException e) {
                 logger.error(
@@ -148,27 +179,43 @@ public class MessageProcessorRunnable implements Runnable, Closeable {
 
         /**
          * Visible for testing. Get the engine operation from the message.
-         * @param shardUpdateMessage an update message containing payload and pointer for the update
-         * @param skippedCounter the counter for skipped messages
-         * @return the engine operation
+         *
+         * @param shardUpdateMessage      an update message containing payload and pointer for the update
+         * @param messageProcessorMetrics message processor metrics
+         * @return the message operation
          */
-        protected Engine.Operation getOperation(ShardUpdateMessage shardUpdateMessage, CounterMetric skippedCounter) throws IOException {
+        protected MessageOperation getOperation(ShardUpdateMessage shardUpdateMessage, MessageProcessorMetrics messageProcessorMetrics)
+            throws IOException {
+            @SuppressWarnings("unchecked")
             Map<String, Object> payloadMap = shardUpdateMessage.parsedPayloadMap();
             IngestionShardPointer pointer = shardUpdateMessage.pointer();
 
             if (payloadMap.containsKey(OP_TYPE) && !(payloadMap.get(OP_TYPE) instanceof String)) {
-                skippedCounter.inc();
-                logger.error("_op_type field is of type {} but not string, skipping the message", payloadMap.get(OP_TYPE).getClass());
-                return null;
+                messageProcessorMetrics.invalidMessageCounter.inc();
+                String errorMessage = String.format(
+                    Locale.getDefault(),
+                    "_op_type field is of type %s but not string. Invalid message.",
+                    payloadMap.get(OP_TYPE).getClass()
+                );
+                logger.error(errorMessage);
+                throw new IllegalArgumentException(errorMessage);
             }
 
             if (payloadMap.containsKey(ID) == false) {
-                // TODO: add metric
-                logger.error("ID field is missing, skipping the message");
-                return null;
+                messageProcessorMetrics.invalidMessageCounter.inc();
+                String errorMessage = "ID field is missing. Invalid message.";
+                logger.error(errorMessage);
+                throw new IllegalArgumentException(errorMessage);
             }
 
             String id = (String) payloadMap.get(ID);
+            if (payloadMap.containsKey(ROUTING) && !(payloadMap.get(ROUTING) instanceof String)) {
+                messageProcessorMetrics.invalidMessageCounter.inc();
+                String errorMessage = "_routing field is not a string. Invalid message.";
+                logger.error(errorMessage);
+                throw new IllegalArgumentException(errorMessage);
+            }
+            String routing = (String) payloadMap.get(ROUTING);
             String opTypeString = (String) payloadMap.getOrDefault(OP_TYPE, "index");
             DocWriteRequest.OpType opType = DocWriteRequest.OpType.fromString(opTypeString);
 
@@ -184,20 +231,45 @@ public class MessageProcessorRunnable implements Runnable, Closeable {
             Engine.Operation operation;
             switch (opType) {
                 case INDEX:
+                case CREATE:
                     if (!payloadMap.containsKey(SOURCE)) {
-                        skippedCounter.inc();
-                        logger.error("missing _source field, skipping the message");
-                        return null;
+                        messageProcessorMetrics.invalidMessageCounter.inc();
+                        String errorMessage = "Missing _source field. Invalid message";
+                        logger.error(errorMessage);
+                        throw new IllegalArgumentException(errorMessage);
                     }
                     if (!(payloadMap.get(SOURCE) instanceof Map)) {
-                        skippedCounter.inc();
-                        logger.error("_source field does not contain a map, skipping the message");
-                        return null;
+                        messageProcessorMetrics.invalidMessageCounter.inc();
+                        String errorMessage = "_source field does not contain a map. Invalid message";
+                        logger.error(errorMessage);
+                        throw new IllegalArgumentException(errorMessage);
                     }
-                    BytesReference source = convertToBytes(payloadMap.get(SOURCE));
 
-                    SourceToParse sourceToParse = new SourceToParse(index, id, source, MediaTypeRegistry.xContentType(source), null);
-                    // TODO: handle parsing err
+                    Map<String, Object> sourceMap = (Map<String, Object>) payloadMap.get(SOURCE);
+
+                    // Execute ingest pipelines
+                    try {
+                        Map<String, Object> transformedSource = pipelineExecutor.executePipelines(id, sourceMap);
+                        if (transformedSource == null) {
+                            // Document dropped by pipeline
+                            operation = new Engine.NoOp(
+                                0,
+                                1,
+                                Engine.Operation.Origin.PRIMARY,
+                                System.nanoTime(),
+                                "Document dropped by ingest pipeline"
+                            );
+                            return new MessageOperation(operation, opType);
+                        }
+                        sourceMap = transformedSource;
+                    } catch (IllegalStateException e) {
+                        throw e; // guardrail violations (e.g., _id mutation) — don't wrap, allow skip-retry
+                    } catch (Exception e) {
+                        throw new RuntimeException("Ingest pipeline execution failed", e);
+                    }
+
+                    BytesReference source = convertToBytes(sourceMap);
+                    SourceToParse sourceToParse = new SourceToParse(index, id, source, MediaTypeRegistry.xContentType(source), routing);
                     ParsedDocument doc = engine.getDocumentMapperForType().getDocumentMapper().parse(sourceToParse);
                     ParseContext.Document document = doc.rootDoc();
                     // set the offset as the offset field
@@ -223,12 +295,13 @@ public class MessageProcessorRunnable implements Runnable, Closeable {
                 case DELETE:
                     if (shardUpdateMessage.autoGeneratedIdTimestamp() != UNSET_AUTO_GENERATED_TIMESTAMP) {
                         logger.info("Delete operation without ID received, and will be dropped.");
+                        messageProcessorMetrics.invalidMessageCounter.inc();
                         operation = new Engine.NoOp(
                             0,
                             1,
                             Engine.Operation.Origin.PRIMARY,
                             System.nanoTime(),
-                            "Delete operation is missing ID"
+                            "Delete operation is missing ID. Skipping message."
                         );
                     } else {
                         operation = new Engine.Delete(
@@ -241,16 +314,18 @@ public class MessageProcessorRunnable implements Runnable, Closeable {
                             Engine.Operation.Origin.PRIMARY,
                             System.nanoTime(),
                             UNASSIGNED_SEQ_NO,
-                            0
+                            0,
+                            routing
                         );
                     }
                     break;
                 default:
+                    messageProcessorMetrics.invalidMessageCounter.inc();
                     logger.error("Unsupported operation type {}", opType);
-                    return null;
+                    throw new IllegalArgumentException("Unsupported operation");
             }
 
-            return operation;
+            return new MessageOperation(operation, opType);
         }
     }
 
@@ -270,6 +345,7 @@ public class MessageProcessorRunnable implements Runnable, Closeable {
     @Override
     public void run() {
         ShardUpdateMessage<? extends IngestionShardPointer, ? extends Message> shardUpdateMessage = null;
+        int retryCount = 0;
 
         while (Thread.currentThread().isInterrupted() == false && closed == false) {
             try {
@@ -277,27 +353,36 @@ public class MessageProcessorRunnable implements Runnable, Closeable {
                     shardUpdateMessage = blockingQueue.poll(1000, TimeUnit.MILLISECONDS);
                 }
             } catch (InterruptedException e) {
-                // TODO: add metric
+                messageProcessorMetrics.processorThreadInterruptCounter.inc();
                 logger.debug("MessageProcessorRunnable poll interruptedException", e);
                 Thread.currentThread().interrupt(); // Restore interrupt status
             }
             if (shardUpdateMessage != null) {
                 try {
-                    processedCounter.inc();
+                    messageProcessorMetrics.processedCounter.inc();
                     currentShardPointer = shardUpdateMessage.pointer();
-                    messageProcessor.process(shardUpdateMessage, skippedCounter);
+                    messageProcessor.process(shardUpdateMessage, messageProcessorMetrics);
                     shardUpdateMessage = null;
+                    retryCount = 0;
                 } catch (VersionConflictEngineException e) {
                     // Messages with version conflicts will be dropped. This should not have any impact to data
                     // correctness as pull-based ingestion does not support partial updates.
-                    // TODO: add metric
+                    messageProcessorMetrics.versionConflictCounter.inc();
                     logger.debug("Dropping message due to version conflict. ShardPointer: " + shardUpdateMessage.pointer().asString(), e);
                     shardUpdateMessage = null;
                 } catch (Exception e) {
+                    logger.error("[Message Processor] Error processing message. Index={}, Shard={}, error={}", indexName, shardId, e);
+                    messageProcessorMetrics.failedMessageCounter.inc();
                     errorStrategy.handleError(e, IngestionErrorStrategy.ErrorStage.PROCESSING);
-                    if (errorStrategy.shouldIgnoreError(e, IngestionErrorStrategy.ErrorStage.PROCESSING)) {
+                    boolean retriesExhausted = hasExhaustedRetries(e, retryCount);
+                    if (retriesExhausted && errorStrategy.shouldIgnoreError(e, IngestionErrorStrategy.ErrorStage.PROCESSING)) {
+                        logDroppedMessage(shardUpdateMessage);
                         shardUpdateMessage = null;
+                        retryCount = 0;
+                        messageProcessorMetrics.failedMessageDroppedCounter.inc();
                     } else {
+                        // failed messages are retried indefinitely until it succeeds or is dropped.
+                        retryCount++;
                         waitBeforeRetry();
                     }
                 }
@@ -314,12 +399,20 @@ public class MessageProcessorRunnable implements Runnable, Closeable {
         }
     }
 
-    public CounterMetric getProcessedCounter() {
-        return processedCounter;
+    private boolean hasExhaustedRetries(Exception e, int retryCount) {
+        if (retryCount >= MIN_RETRY_COUNT) {
+            return true;
+        }
+
+        return isNonRetryable(e);
     }
 
-    public CounterMetric getSkippedCounter() {
-        return skippedCounter;
+    private static boolean isNonRetryable(Exception e) {
+        return e instanceof IllegalArgumentException || e instanceof MapperParsingException || e instanceof IllegalStateException;
+    }
+
+    public MessageProcessorMetrics getMessageProcessorMetrics() {
+        return messageProcessorMetrics;
     }
 
     public IngestionErrorStrategy getErrorStrategy() {
@@ -341,5 +434,58 @@ public class MessageProcessorRunnable implements Runnable, Closeable {
     @Override
     public void close() {
         closed = true;
+    }
+
+    private void logDroppedMessage(ShardUpdateMessage shardUpdateMessage) {
+        String id = shardUpdateMessage.autoGeneratedIdTimestamp() == UNSET_AUTO_GENERATED_TIMESTAMP
+            ? (String) shardUpdateMessage.parsedPayloadMap().get(ID)
+            : "null";
+        logger.warn(
+            "Exhausted retries, dropping message: Index={}, Shard={}, _id:{}, pointer:{}",
+            indexName,
+            shardId,
+            id,
+            shardUpdateMessage.pointer().asString()
+        );
+    }
+
+    /**
+     * Tracks MessageProcessor metrics.
+     */
+    public record MessageProcessorMetrics(CounterMetric processedCounter, CounterMetric invalidMessageCounter,
+        CounterMetric versionConflictCounter, CounterMetric failedMessageCounter, CounterMetric failedMessageDroppedCounter,
+        CounterMetric processorThreadInterruptCounter) {
+        public static MessageProcessorMetrics create() {
+            return new MessageProcessorMetrics(
+                new CounterMetric(),
+                new CounterMetric(),
+                new CounterMetric(),
+                new CounterMetric(),
+                new CounterMetric(),
+                new CounterMetric()
+            );
+        }
+
+        public MessageProcessorMetrics combine(MessageProcessorMetrics other) {
+            MessageProcessorMetrics combinedMetrics = create();
+            combinedMetrics.processedCounter.inc(this.processedCounter.count() + other.processedCounter.count());
+            combinedMetrics.invalidMessageCounter.inc(this.invalidMessageCounter.count() + other.invalidMessageCounter.count());
+            combinedMetrics.versionConflictCounter.inc(this.versionConflictCounter.count() + other.versionConflictCounter.count());
+            combinedMetrics.failedMessageCounter.inc(this.failedMessageCounter.count() + other.failedMessageCounter.count());
+            combinedMetrics.failedMessageDroppedCounter.inc(
+                this.failedMessageDroppedCounter.count() + other.failedMessageDroppedCounter.count()
+            );
+            combinedMetrics.processorThreadInterruptCounter.inc(
+                this.processorThreadInterruptCounter.count() + other.processorThreadInterruptCounter.count()
+            );
+
+            return combinedMetrics;
+        }
+    }
+
+    /**
+     * This record is a wrapper for holding the engine operation and corresponding operation type.
+     */
+    protected record MessageOperation(Engine.Operation engineOperation, DocWriteRequest.OpType opType) {
     }
 }

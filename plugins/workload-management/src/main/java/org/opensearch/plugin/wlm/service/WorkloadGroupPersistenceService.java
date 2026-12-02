@@ -27,12 +27,17 @@ import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.rest.RestStatus;
+import org.opensearch.plugin.wlm.WorkloadManagementPlugin;
 import org.opensearch.plugin.wlm.action.CreateWorkloadGroupResponse;
 import org.opensearch.plugin.wlm.action.DeleteWorkloadGroupRequest;
 import org.opensearch.plugin.wlm.action.UpdateWorkloadGroupRequest;
 import org.opensearch.plugin.wlm.action.UpdateWorkloadGroupResponse;
+import org.opensearch.plugin.wlm.rule.WorkloadGroupFeatureType;
+import org.opensearch.rule.autotagging.AutoTaggingRegistry;
+import org.opensearch.rule.autotagging.FeatureType;
 import org.opensearch.wlm.MutableWorkloadGroupFragment;
 import org.opensearch.wlm.ResourceType;
+import org.opensearch.wlm.WorkloadGroupThrottleSettings;
 
 import java.util.Collection;
 import java.util.EnumMap;
@@ -41,20 +46,20 @@ import java.util.Optional;
 import java.util.stream.Collectors;
 
 import static org.opensearch.cluster.metadata.WorkloadGroup.updateExistingWorkloadGroup;
+import static org.opensearch.cluster.service.ClusterManagerTask.CREATE_QUERY_GROUP;
+import static org.opensearch.cluster.service.ClusterManagerTask.DELETE_QUERY_GROUP;
+import static org.opensearch.cluster.service.ClusterManagerTask.UPDATE_QUERY_GROUP;
 
 /**
  * This class defines the functions for WorkloadGroup persistence
  */
 public class WorkloadGroupPersistenceService {
     static final String SOURCE = "query-group-persistence-service";
-    private static final String CREATE_QUERY_GROUP_THROTTLING_KEY = "create-query-group";
-    private static final String DELETE_QUERY_GROUP_THROTTLING_KEY = "delete-query-group";
-    private static final String UPDATE_QUERY_GROUP_THROTTLING_KEY = "update-query-group";
     private static final Logger logger = LogManager.getLogger(WorkloadGroupPersistenceService.class);
     /**
      *  max WorkloadGroup count setting name
      */
-    public static final String QUERY_GROUP_COUNT_SETTING_NAME = "node.workload_group.max_count";
+    public static final String WORKLOAD_GROUP_COUNT_SETTING_NAME = "node.workload_group.max_count";
     /**
      * default max workloadGroup count on any node at any given point in time
      */
@@ -67,7 +72,7 @@ public class WorkloadGroupPersistenceService {
      *  max WorkloadGroup count setting
      */
     public static final Setting<Integer> MAX_QUERY_GROUP_COUNT = Setting.intSetting(
-        QUERY_GROUP_COUNT_SETTING_NAME,
+        WORKLOAD_GROUP_COUNT_SETTING_NAME,
         DEFAULT_MAX_QUERY_GROUP_COUNT_VALUE,
         0,
         WorkloadGroupPersistenceService::validateMaxWorkloadGroupCount,
@@ -94,9 +99,9 @@ public class WorkloadGroupPersistenceService {
         final ClusterSettings clusterSettings
     ) {
         this.clusterService = clusterService;
-        this.createWorkloadGroupThrottlingKey = clusterService.registerClusterManagerTask(CREATE_QUERY_GROUP_THROTTLING_KEY, true);
-        this.deleteWorkloadGroupThrottlingKey = clusterService.registerClusterManagerTask(DELETE_QUERY_GROUP_THROTTLING_KEY, true);
-        this.updateWorkloadGroupThrottlingKey = clusterService.registerClusterManagerTask(UPDATE_QUERY_GROUP_THROTTLING_KEY, true);
+        this.createWorkloadGroupThrottlingKey = clusterService.registerClusterManagerTask(CREATE_QUERY_GROUP, true);
+        this.deleteWorkloadGroupThrottlingKey = clusterService.registerClusterManagerTask(DELETE_QUERY_GROUP, true);
+        this.updateWorkloadGroupThrottlingKey = clusterService.registerClusterManagerTask(UPDATE_QUERY_GROUP, true);
         setMaxWorkloadGroupCount(MAX_QUERY_GROUP_COUNT.get(settings));
         clusterSettings.addSettingsUpdateConsumer(MAX_QUERY_GROUP_COUNT, this::setMaxWorkloadGroupCount);
     }
@@ -116,7 +121,7 @@ public class WorkloadGroupPersistenceService {
      */
     private static void validateMaxWorkloadGroupCount(int maxWorkloadGroupCount) {
         if (maxWorkloadGroupCount > DEFAULT_MAX_QUERY_GROUP_COUNT_VALUE || maxWorkloadGroupCount < MIN_QUERY_GROUP_COUNT_VALUE) {
-            throw new IllegalArgumentException(QUERY_GROUP_COUNT_SETTING_NAME + " should be in range [1-100].");
+            throw new IllegalArgumentException(WORKLOAD_GROUP_COUNT_SETTING_NAME + " should be in range [1-100].");
         }
     }
 
@@ -162,7 +167,7 @@ public class WorkloadGroupPersistenceService {
 
         // check if maxWorkloadGroupCount will breach
         if (existingWorkloadGroups.size() == maxWorkloadGroupCount) {
-            logger.warn("{} value exceeded its assigned limit of {}.", QUERY_GROUP_COUNT_SETTING_NAME, maxWorkloadGroupCount);
+            logger.warn("{} value exceeded its assigned limit of {}.", WORKLOAD_GROUP_COUNT_SETTING_NAME, maxWorkloadGroupCount);
             throw new IllegalStateException("Can't create more than " + maxWorkloadGroupCount + " WorkloadGroups in the system.");
         }
 
@@ -236,14 +241,18 @@ public class WorkloadGroupPersistenceService {
      */
     ClusterState deleteWorkloadGroupInClusterState(final String name, final ClusterState currentClusterState) {
         final Metadata metadata = currentClusterState.metadata();
-        final WorkloadGroup workloadGroupToRemove = metadata.workloadGroups()
+        final WorkloadGroup workloadGroupToRemove = getWorkloadGroup(name, metadata);
+
+        return ClusterState.builder(currentClusterState).metadata(Metadata.builder(metadata).remove(workloadGroupToRemove).build()).build();
+    }
+
+    private static WorkloadGroup getWorkloadGroup(String name, Metadata metadata) {
+        return metadata.workloadGroups()
             .values()
             .stream()
             .filter(workloadGroup -> workloadGroup.getName().equals(name))
             .findAny()
             .orElseThrow(() -> new ResourceNotFoundException("No WorkloadGroup exists with the provided name: " + name));
-
-        return ClusterState.builder(currentClusterState).metadata(Metadata.builder(metadata).remove(workloadGroupToRemove).build()).build();
     }
 
     /**
@@ -361,5 +370,67 @@ public class WorkloadGroupPersistenceService {
      */
     public ClusterService getClusterService() {
         return clusterService;
+    }
+
+    /**
+     * Validates the effective throttling configuration for an update. Throttling updates are partial, so a fragment that
+     * only changes {@code node_limit} must inherit the existing {@code by} value before enforceability is checked.
+     *
+     * @param request the update request
+     * @param clusterState state containing the currently stored workload group
+     * @throws IllegalArgumentException if the effective config cannot be enforced
+     */
+    public static void validateUpdateThrottlingIsEnforceable(UpdateWorkloadGroupRequest request, ClusterState clusterState) {
+        validateThrottlingIsEnforceable(getEffectiveThrottling(request, clusterState));
+    }
+
+    static Settings getEffectiveThrottling(UpdateWorkloadGroupRequest request, ClusterState clusterState) {
+        Settings incomingThrottling = request.getmMutableWorkloadGroupFragment().getThrottling();
+        if (incomingThrottling == null || incomingThrottling.isEmpty()) {
+            return incomingThrottling;
+        }
+        return clusterState.metadata()
+            .workloadGroups()
+            .values()
+            .stream()
+            .filter(group -> group.getName().equals(request.getName()))
+            .findFirst()
+            .map(
+                group -> updateExistingWorkloadGroup(group, request.getmMutableWorkloadGroupFragment()).getMutableWorkloadGroupFragment()
+                    .getThrottling()
+            )
+            .orElse(incomingThrottling);
+    }
+
+    /**
+     * Rejects principal-scoped throttling when no principal attribute is registered: no bucket can be resolved, so the
+     * limit would always fail open. Called from the transport actions, not a cluster-state applier, because throwing
+     * while applying cluster state wedges the cluster-manager.
+     *
+     * @param throttling the incoming throttling fragment, may be {@code null} or empty (both fine: nothing to honour)
+     * @throws IllegalArgumentException if the config cannot be enforced
+     */
+    public static void validateThrottlingIsEnforceable(Settings throttling) {
+        if (throttling == null || throttling.isEmpty()) {
+            return;
+        }
+        String by = WorkloadGroupThrottleSettings.getEffectiveBy(throttling);
+        if (WorkloadGroupThrottleSettings.GROUP_SCOPE.equals(by)) {
+            return;
+        }
+        try {
+            FeatureType featureType = AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME);
+            if (featureType.getAllowedAttributesRegistry().containsKey(WorkloadManagementPlugin.PRINCIPAL_ATTRIBUTE_NAME) == false) {
+                throw new IllegalArgumentException(
+                    "throttling.by ["
+                        + by
+                        + "] needs a principal attribute provider (the security plugin) to be installed, otherwise the "
+                        + "limit can never be enforced. Omit [by] to use whole-group throttling instead."
+                );
+            }
+        } catch (ResourceNotFoundException e) {
+            // Feature type not registered yet. Skip: throttling fails open anyway, so a false rejection is worse.
+            logger.debug("WLM feature type not registered; skipping principal-attribute check for throttling config", e);
+        }
     }
 }

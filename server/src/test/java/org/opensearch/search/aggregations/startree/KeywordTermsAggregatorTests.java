@@ -13,15 +13,17 @@ import com.carrotsearch.randomizedtesting.RandomizedTest;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.codecs.Codec;
-import org.apache.lucene.codecs.lucene101.Lucene101Codec;
+import org.apache.lucene.codecs.lucene104.Lucene104Codec;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.document.SortedSetDocValuesField;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
@@ -31,10 +33,9 @@ import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.NumericUtils;
 import org.opensearch.common.lucene.Lucene;
-import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.index.codec.composite.CompositeIndexFieldInfo;
 import org.opensearch.index.codec.composite.CompositeIndexReader;
-import org.opensearch.index.codec.composite.composite101.Composite101Codec;
+import org.opensearch.index.codec.composite.composite104.Composite104Codec;
 import org.opensearch.index.codec.composite912.datacube.startree.StarTreeDocValuesFormatTests;
 import org.opensearch.index.compositeindex.datacube.Dimension;
 import org.opensearch.index.compositeindex.datacube.NumericDimension;
@@ -45,13 +46,11 @@ import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.mapper.NumberFieldMapper;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.TermQueryBuilder;
-import org.opensearch.search.aggregations.Aggregator;
+import org.opensearch.search.aggregations.Aggregator.SubAggCollectionMode;
 import org.opensearch.search.aggregations.AggregatorTestCase;
 import org.opensearch.search.aggregations.bucket.terms.InternalTerms;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.search.aggregations.support.ValuesSourceAggregationBuilder;
-import org.junit.After;
-import org.junit.Before;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -59,17 +58,17 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Random;
 
-import static org.opensearch.common.util.FeatureFlags.STAR_TREE_INDEX;
 import static org.opensearch.search.aggregations.AggregationBuilders.avg;
 import static org.opensearch.search.aggregations.AggregationBuilders.count;
 import static org.opensearch.search.aggregations.AggregationBuilders.max;
 import static org.opensearch.search.aggregations.AggregationBuilders.min;
 import static org.opensearch.search.aggregations.AggregationBuilders.sum;
 import static org.opensearch.search.aggregations.AggregationBuilders.terms;
+import static org.opensearch.search.aggregations.Aggregator.SubAggCollectionMode.BREADTH_FIRST;
+import static org.opensearch.search.aggregations.Aggregator.SubAggCollectionMode.DEPTH_FIRST;
 import static org.opensearch.test.InternalAggregationTestCase.DEFAULT_MAX_BUCKETS;
 
 public class KeywordTermsAggregatorTests extends AggregatorTestCase {
-    private static FeatureFlags.TestUtils.FlagWriteLock fflock = null;
     final static String STATUS = "status";
     final static String SIZE = "size";
     final static String CLIENTIP = "clientip";
@@ -80,16 +79,6 @@ public class KeywordTermsAggregatorTests extends AggregatorTestCase {
     private static final MappedFieldType SIZE_FIELD_NAME = new NumberFieldMapper.NumberFieldType(SIZE, NumberFieldMapper.NumberType.FLOAT);
     private static final MappedFieldType CLIENTIP_FIELD_NAME = new KeywordFieldMapper.KeywordFieldType(CLIENTIP);
 
-    @Before
-    public void setup() {
-        fflock = new FeatureFlags.TestUtils.FlagWriteLock(STAR_TREE_INDEX);
-    }
-
-    @After
-    public void teardown() throws IOException {
-        fflock.close();
-    }
-
     protected Codec getCodec() {
         final Logger testLogger = LogManager.getLogger(KeywordTermsAggregatorTests.class);
         MapperService mapperService;
@@ -98,7 +87,7 @@ public class KeywordTermsAggregatorTests extends AggregatorTestCase {
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
-        return new Composite101Codec(Lucene101Codec.Mode.BEST_SPEED, mapperService, testLogger);
+        return new Composite104Codec(Lucene104Codec.Mode.BEST_SPEED, mapperService, testLogger);
     }
 
     public void testStarTreeKeywordTerms() throws IOException {
@@ -155,9 +144,14 @@ public class KeywordTermsAggregatorTests extends AggregatorTestCase {
 
         Query query = new MatchAllDocsQuery();
         QueryBuilder queryBuilder = null;
-        TermsAggregationBuilder termsAggregationBuilder = terms("terms_agg").field(CLIENTIP)
-            .collectMode(Aggregator.SubAggCollectionMode.BREADTH_FIRST);
+        TermsAggregationBuilder termsAggregationBuilder = terms("terms_agg").field(CLIENTIP);
         testCase(indexSearcher, query, queryBuilder, termsAggregationBuilder, starTree, supportedDimensions);
+
+        for (long queryValue = 0; queryValue < 10; queryValue++) {
+            query = SortedNumericDocValuesField.newSlowExactQuery(STATUS, queryValue);
+            queryBuilder = new TermQueryBuilder(STATUS, queryValue);
+            testCase(indexSearcher, query, queryBuilder, termsAggregationBuilder, starTree, supportedDimensions);
+        }
 
         ValuesSourceAggregationBuilder[] aggBuilders = {
             sum("_sum").field(SIZE),
@@ -169,10 +163,7 @@ public class KeywordTermsAggregatorTests extends AggregatorTestCase {
         for (ValuesSourceAggregationBuilder aggregationBuilder : aggBuilders) {
             query = new MatchAllDocsQuery();
             queryBuilder = null;
-
-            termsAggregationBuilder = terms("terms_agg").field(CLIENTIP)
-                .subAggregation(aggregationBuilder)
-                .collectMode(Aggregator.SubAggCollectionMode.BREADTH_FIRST);
+            termsAggregationBuilder = terms("terms_agg").field(CLIENTIP).subAggregation(aggregationBuilder);
             testCase(indexSearcher, query, queryBuilder, termsAggregationBuilder, starTree, supportedDimensions);
 
             // Numeric-terms query with keyword terms aggregation
@@ -196,6 +187,47 @@ public class KeywordTermsAggregatorTests extends AggregatorTestCase {
         directory.close();
     }
 
+    public void testStarTreeKeywordTermsWithMissingFieldSegment() throws IOException {
+        IndexWriterConfig config = newIndexWriterConfig(null);
+        config.setCodec(getCodec());
+        config.setMergePolicy(NoMergePolicy.INSTANCE);
+        config.setMaxBufferedDocs(100);
+        try (Directory directory = newDirectory(); IndexWriter writer = new IndexWriter(directory, config)) {
+            // Keep one populated segment and one whose documents all lack the keyword field.
+            for (boolean withKeyword : List.of(true, false)) {
+                for (int i = 0; i < 4; i++) {
+                    Document doc = new Document();
+                    doc.add(new SortedNumericDocValuesField(STATUS, 1));
+                    doc.add(new SortedNumericDocValuesField(SIZE, NumericUtils.doubleToSortableLong(1.5)));
+                    if (withKeyword) {
+                        doc.add(new SortedSetDocValuesField(CLIENTIP, new BytesRef("a")));
+                        doc.add(new StringField(CLIENTIP, "a", Field.Store.NO));
+                    }
+                    writer.addDocument(doc);
+                }
+                writer.commit();
+            }
+            try (DirectoryReader reader = DirectoryReader.open(directory)) {
+                assertEquals(2, reader.leaves().size());
+                assertNull(reader.leaves().get(1).reader().terms(CLIENTIP));
+                SegmentReader segment = Lucene.segmentReader(reader.leaves().get(0).reader());
+                CompositeIndexFieldInfo starTree = ((CompositeIndexReader) segment.getDocValuesReader()).getCompositeIndexFields().get(0);
+                LinkedHashMap<Dimension, MappedFieldType> supportedDimensions = new LinkedHashMap<>();
+                supportedDimensions.put(new NumericDimension(STATUS), STATUS_FIELD_TYPE);
+                supportedDimensions.put(new NumericDimension(SIZE), SIZE_FIELD_NAME);
+                supportedDimensions.put(new OrdinalDimension(CLIENTIP), CLIENTIP_FIELD_NAME);
+                testCase(
+                    newSearcher(wrapInMockESDirectoryReader(reader), false, false),
+                    new MatchAllDocsQuery(),
+                    null,
+                    terms("terms_agg").field(CLIENTIP),
+                    starTree,
+                    supportedDimensions
+                );
+            }
+        }
+    }
+
     private void testCase(
         IndexSearcher indexSearcher,
         Query query,
@@ -204,43 +236,47 @@ public class KeywordTermsAggregatorTests extends AggregatorTestCase {
         CompositeIndexFieldInfo starTree,
         LinkedHashMap<Dimension, MappedFieldType> supportedDimensions
     ) throws IOException {
-        InternalTerms starTreeAggregation = searchAndReduceStarTree(
-            createIndexSettings(),
-            indexSearcher,
-            query,
-            queryBuilder,
-            termsAggregationBuilder,
-            starTree,
-            supportedDimensions,
-            null,
-            DEFAULT_MAX_BUCKETS,
-            false,
-            null,
-            true,
-            STATUS_FIELD_TYPE,
-            SIZE_FIELD_NAME,
-            CLIENTIP_FIELD_NAME
-        );
+        for (SubAggCollectionMode collectionMode : List.of(DEPTH_FIRST, BREADTH_FIRST)) {
+            termsAggregationBuilder.collectMode(collectionMode);
 
-        InternalTerms defaultAggregation = searchAndReduceStarTree(
-            createIndexSettings(),
-            indexSearcher,
-            query,
-            queryBuilder,
-            termsAggregationBuilder,
-            null,
-            null,
-            null,
-            DEFAULT_MAX_BUCKETS,
-            false,
-            null,
-            false,
-            STATUS_FIELD_TYPE,
-            SIZE_FIELD_NAME,
-            CLIENTIP_FIELD_NAME
-        );
+            InternalTerms starTreeAggregation = searchAndReduceStarTree(
+                createIndexSettings(),
+                indexSearcher,
+                query,
+                queryBuilder,
+                termsAggregationBuilder,
+                starTree,
+                supportedDimensions,
+                null,
+                DEFAULT_MAX_BUCKETS,
+                false,
+                null,
+                true,
+                STATUS_FIELD_TYPE,
+                SIZE_FIELD_NAME,
+                CLIENTIP_FIELD_NAME
+            );
 
-        assertEquals(defaultAggregation.getBuckets().size(), starTreeAggregation.getBuckets().size());
-        assertEquals(defaultAggregation.getBuckets(), starTreeAggregation.getBuckets());
+            InternalTerms defaultAggregation = searchAndReduceStarTree(
+                createIndexSettings(),
+                indexSearcher,
+                query,
+                queryBuilder,
+                termsAggregationBuilder,
+                null,
+                null,
+                null,
+                DEFAULT_MAX_BUCKETS,
+                false,
+                null,
+                false,
+                STATUS_FIELD_TYPE,
+                SIZE_FIELD_NAME,
+                CLIENTIP_FIELD_NAME
+            );
+
+            assertEquals(defaultAggregation.getBuckets().size(), starTreeAggregation.getBuckets().size());
+            assertEquals(defaultAggregation.getBuckets(), starTreeAggregation.getBuckets());
+        }
     }
 }

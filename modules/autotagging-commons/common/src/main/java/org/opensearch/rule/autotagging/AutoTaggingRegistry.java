@@ -25,7 +25,7 @@ public class AutoTaggingRegistry {
      * featureTypesRegistryMap should be concurrently readable but not concurrently writable.
      * The registration of FeatureType should only be done during boot-up.
      */
-    public static final Map<String, FeatureType> featureTypesRegistryMap = new HashMap<>();
+    private static final Map<String, FeatureType> featureTypesRegistryMap = new HashMap<>();
     /**
      * Max chars a feature type can assume
      */
@@ -49,6 +49,16 @@ public class AutoTaggingRegistry {
         featureTypesRegistryMap.put(name, featureType);
     }
 
+    /**
+     * Replaces any registered feature type with the same name, without the duplicate check of registerFeatureType.
+     * Only for tests that rebuild clusters in the same JVM, through AutoTaggingRegistryTestUtils.
+     * @param featureType
+     */
+    static void replaceFeatureType(FeatureType featureType) {
+        validateFeatureType(featureType);
+        featureTypesRegistryMap.put(featureType.getName(), featureType);
+    }
+
     private static void validateFeatureType(FeatureType featureType) {
         if (featureType == null) {
             throw new IllegalStateException("Feature type can't be null. Unable to register.");
@@ -58,6 +68,14 @@ public class AutoTaggingRegistry {
             throw new IllegalStateException(
                 "Feature type name " + name + " should not be null, empty or have more than  " + MAX_FEATURE_TYPE_NAME_LENGTH + "characters"
             );
+        }
+        if (featureType.getOrderedAttributes() == null) {
+            throw new IllegalStateException(
+                "Function getOrderedAttributes() should not return null for feature type: " + featureType.getName()
+            );
+        }
+        if (featureType.getFeatureValueValidator() == null) {
+            throw new IllegalStateException("FeatureValueValidator is not defined for feature type " + name);
         }
     }
 

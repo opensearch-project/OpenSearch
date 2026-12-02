@@ -39,6 +39,7 @@ import org.opensearch.action.ActionRequestValidationException;
 import org.opensearch.action.IndicesRequest;
 import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.common.Nullable;
+import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.common.io.stream.BytesStreamOutput;
 import org.opensearch.common.unit.TimeValue;
@@ -51,6 +52,9 @@ import org.opensearch.search.Scroll;
 import org.opensearch.search.builder.PointInTimeBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.internal.SearchContext;
+import org.opensearch.search.sort.FieldSortBuilder;
+import org.opensearch.search.sort.ShardDocSortBuilder;
+import org.opensearch.search.sort.SortBuilder;
 import org.opensearch.transport.client.Client;
 import org.opensearch.transport.client.Requests;
 
@@ -349,16 +353,63 @@ public class SearchRequest extends ActionRequest implements IndicesRequest.Repla
                 validationException = addValidationError("using [point in time] is not allowed in a scroll context", validationException);
             }
         }
+
+        // _shard_doc validation
+        if (source != null && source.sorts() != null && !source.sorts().isEmpty()) {
+            int shardDocCount = 0;
+            for (SortBuilder<?> sb : source.sorts()) {
+                if (isShardDocSort(sb)) shardDocCount++;
+            }
+            final boolean hasPit = pointInTimeBuilder() != null;
+
+            if (shardDocCount > 0 && scroll) {
+                validationException = addValidationError(
+                    "_shard_doc cannot be used with scroll. Use PIT + search_after instead.",
+                    validationException
+                );
+            }
+            if (shardDocCount > 0 && !hasPit) {
+                validationException = addValidationError(
+                    "_shard_doc is only supported with point-in-time (PIT). Add a PIT or remove _shard_doc.",
+                    validationException
+                );
+            }
+            if (shardDocCount > 1) {
+                validationException = addValidationError(
+                    "duplicate _shard_doc sort detected. Specify it at most once.",
+                    validationException
+                );
+            }
+        }
         return validationException;
+    }
+
+    private static boolean isShardDocSort(SortBuilder<?> sb) {
+        if (sb instanceof ShardDocSortBuilder) return true;
+        if (sb instanceof FieldSortBuilder) {
+            return ShardDocSortBuilder.NAME.equals(((FieldSortBuilder) sb).getFieldName());
+        }
+        return false;
     }
 
     /**
      * Returns the alias of the cluster that this search request is being executed on. A non-null value indicates that this search request
      * is being executed as part of a locally reduced cross-cluster search request. The cluster alias is used to prefix index names
      * returned as part of search hits with the alias of the cluster they came from.
+     * <p>
+     * A request carries this mark only when it originates in {@link #subSearchRequest(SearchRequest, String[], String, long, boolean)}, on
+     * the coordinating node of a cross-cluster search that minimizes round-trips; the copy constructor and wire deserialization preserve
+     * it, and nothing else sets it. A request submitted by a user therefore always returns null here, and so does the coordinating node's
+     * own request before it is split. A null return therefore means only that this request is not a forwarded sub-request, not that the
+     * search is not a cross-cluster one, so a caller that must also recognise the forwarding side has to look at the request's indices as
+     * well. The sub-request for the local half of a multi-cluster search carries an empty alias rather than a null one, so a caller asking
+     * only whether this request is a cross-cluster sub-request must test for null and not for an empty string.
+     *
+     * @return the alias this sub-request was created with, or null when this request is not a cross-cluster sub-request
      */
     @Nullable
-    String getLocalClusterAlias() {
+    @ExperimentalApi
+    public String getLocalClusterAlias() {
         return localClusterAlias;
     }
 
@@ -611,6 +662,15 @@ public class SearchRequest extends ActionRequest implements IndicesRequest.Repla
     }
 
     /**
+     * Returns the raw value of maxConcurrentShardRequests without applying the default.
+     * A value of {@code 0} means the user has not explicitly set this parameter.
+     */
+    @ExperimentalApi
+    public int getMaxConcurrentShardRequestsRaw() {
+        return maxConcurrentShardRequests;
+    }
+
+    /**
      * Sets the number of shard requests that should be executed concurrently on a single node. This value should be used as a
      * protection mechanism to reduce the number of shard requests fired per high level search request. Searches that hit the entire
      * cluster can be throttled with this number to reduce the cluster load. The default is {@code 5}
@@ -715,7 +775,7 @@ public class SearchRequest extends ActionRequest implements IndicesRequest.Repla
 
     @Override
     public SearchTask createTask(long id, String type, String action, TaskId parentTaskId, Map<String, String> headers) {
-        return new SearchTask(id, type, action, this::buildDescription, parentTaskId, headers, cancelAfterTimeInterval);
+        return new SearchTask(id, type, action, this::buildDescription, parentTaskId, headers, cancelAfterTimeInterval, true);
     }
 
     public final String buildDescription() {

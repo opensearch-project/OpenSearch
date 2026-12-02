@@ -32,13 +32,19 @@
 
 package org.opensearch.action.search;
 
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.status.StatusConsoleListener;
+import org.apache.logging.log4j.status.StatusData;
+import org.apache.logging.log4j.status.StatusListener;
+import org.apache.logging.log4j.status.StatusLogger;
 import org.apache.lucene.search.TotalHits;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.logging.Loggers;
 import org.opensearch.common.logging.MockAppender;
+import org.opensearch.common.logging.OpenSearchLogMessage;
 import org.opensearch.common.logging.SlowLogLevel;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
@@ -50,13 +56,15 @@ import org.opensearch.test.OpenSearchTestCase;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Phaser;
+import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasToString;
@@ -89,30 +97,28 @@ public class SearchRequestSlowLogTests extends OpenSearchTestCase {
 
     public void testMultipleSlowLoggersUseSingleLog4jLogger() {
         LoggerContext context = (LoggerContext) LogManager.getContext(false);
+        String loggerName = SearchRequestSlowLog.CLUSTER_SEARCH_REQUEST_SLOWLOG_PREFIX + ".SearchRequestSlowLog";
 
-        SearchPhaseContext searchPhaseContext1 = new MockSearchPhaseContext(1);
         ClusterService clusterService1 = ClusterServiceUtils.createClusterService(
             Settings.EMPTY,
             new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS),
             null
         );
-        SearchRequestSlowLog searchRequestSlowLog1 = new SearchRequestSlowLog(clusterService1);
-        int numberOfLoggersBefore = context.getLoggers().size();
+        new SearchRequestSlowLog(clusterService1);
+        Logger logger1 = context.getLogger(loggerName);
 
-        SearchPhaseContext searchPhaseContext2 = new MockSearchPhaseContext(1);
         ClusterService clusterService2 = ClusterServiceUtils.createClusterService(
             Settings.EMPTY,
             new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS),
             null
         );
-        SearchRequestOperationsCompositeListenerFactory searchRequestListeners = new SearchRequestOperationsCompositeListenerFactory();
-        SearchRequestSlowLog searchRequestSlowLog2 = new SearchRequestSlowLog(clusterService2);
+        new SearchRequestSlowLog(clusterService2);
+        Logger logger2 = context.getLogger(loggerName);
 
-        int numberOfLoggersAfter = context.getLoggers().size();
-        assertThat(numberOfLoggersAfter, equalTo(numberOfLoggersBefore));
+        assertSame(logger1, logger2);
     }
 
-    public void testOnRequestEnd() throws InterruptedException {
+    public void testOnRequestEnd() {
         final Logger logger = mock(Logger.class);
         final SearchRequestContext searchRequestContext = mock(SearchRequestContext.class);
         final SearchPhaseContext searchPhaseContext = mock(SearchPhaseContext.class);
@@ -204,7 +210,25 @@ public class SearchRequestSlowLogTests extends OpenSearchTestCase {
         verify(logger, never()).trace(any(SearchRequestSlowLog.SearchRequestSlowLogMessage.class));
     }
 
-    public void testSearchRequestSlowLogHasJsonFields_EmptySearchRequestContext() throws IOException {
+    public void testSourceWithPlaceholdersIsNotParsedAsLogPattern() {
+        SearchSourceBuilder source = SearchSourceBuilder.searchSource().query(QueryBuilders.termQuery("field", "a{}b{}c"));
+        SearchRequest searchRequest = new SearchRequest().source(source);
+        SearchPhaseContext searchPhaseContext = new MockSearchPhaseContext(1, searchRequest);
+        SearchRequestContext searchRequestContext = new SearchRequestContext(
+            new SearchRequestOperationsListener.CompositeListener(List.of(), LogManager.getLogger()),
+            searchRequest,
+            () -> null
+        );
+        SearchRequestSlowLog.SearchRequestSlowLogMessage p = new SearchRequestSlowLog.SearchRequestSlowLogMessage(
+            searchPhaseContext,
+            10,
+            searchRequestContext
+        );
+
+        assertThat(formatWithoutStatusWarnings(p), containsString("a{}b{}c"));
+    }
+
+    public void testSearchRequestSlowLogHasJsonFields_EmptySearchRequestContext() {
         SearchSourceBuilder source = SearchSourceBuilder.searchSource().query(QueryBuilders.matchAllQuery());
         SearchRequest searchRequest = new SearchRequest().source(source);
         SearchPhaseContext searchPhaseContext = new MockSearchPhaseContext(1, searchRequest);
@@ -225,11 +249,12 @@ public class SearchRequestSlowLogTests extends OpenSearchTestCase {
         assertThat(p.getValueFor("total_hits"), equalTo("-1"));
         assertThat(p.getValueFor("search_type"), equalTo("QUERY_THEN_FETCH"));
         assertThat(p.getValueFor("shards"), equalTo(""));
+        assertThat(p.getValueFor("indices"), equalTo("[]"));
         assertThat(p.getValueFor("source"), equalTo("{\\\"query\\\":{\\\"match_all\\\":{\\\"boost\\\":1.0}}}"));
         assertThat(p.getValueFor("id"), equalTo(null));
     }
 
-    public void testSearchRequestSlowLogHasJsonFields_NotEmptySearchRequestContext() throws IOException {
+    public void testSearchRequestSlowLogHasJsonFields_NotEmptySearchRequestContext() {
         SearchSourceBuilder source = SearchSourceBuilder.searchSource().query(QueryBuilders.matchAllQuery());
         SearchRequest searchRequest = new SearchRequest().source(source);
         SearchPhaseContext searchPhaseContext = new MockSearchPhaseContext(1, searchRequest);
@@ -255,11 +280,12 @@ public class SearchRequestSlowLogTests extends OpenSearchTestCase {
         assertThat(p.getValueFor("total_hits"), equalTo("3 hits"));
         assertThat(p.getValueFor("search_type"), equalTo("QUERY_THEN_FETCH"));
         assertThat(p.getValueFor("shards"), equalTo("{total:10, successful:8, skipped:1, failed:1}"));
+        assertThat(p.getValueFor("indices"), equalTo("[]"));
         assertThat(p.getValueFor("source"), equalTo("{\\\"query\\\":{\\\"match_all\\\":{\\\"boost\\\":1.0}}}"));
         assertThat(p.getValueFor("id"), equalTo(null));
     }
 
-    public void testSearchRequestSlowLogHasJsonFields_PartialContext() throws IOException {
+    public void testSearchRequestSlowLogHasJsonFields_PartialContext() {
         SearchSourceBuilder source = SearchSourceBuilder.searchSource().query(QueryBuilders.matchAllQuery());
         SearchRequest searchRequest = new SearchRequest().source(source);
         SearchPhaseContext searchPhaseContext = new MockSearchPhaseContext(1, searchRequest);
@@ -285,13 +311,14 @@ public class SearchRequestSlowLogTests extends OpenSearchTestCase {
         assertThat(p.getValueFor("total_hits"), equalTo("3 hits"));
         assertThat(p.getValueFor("search_type"), equalTo("QUERY_THEN_FETCH"));
         assertThat(p.getValueFor("shards"), equalTo("{total:5, successful:3, skipped:1, failed:1}"));
+        assertThat(p.getValueFor("indices"), equalTo("[]"));
         assertThat(p.getValueFor("source"), equalTo("{\\\"query\\\":{\\\"match_all\\\":{\\\"boost\\\":1.0}}}"));
         assertThat(p.getValueFor("id"), equalTo(null));
     }
 
-    public void testSearchRequestSlowLogSearchContextPrinterToLog() throws IOException {
+    public void testSearchRequestSlowLogSearchContextPrinterToLog() {
         SearchSourceBuilder source = SearchSourceBuilder.searchSource().query(QueryBuilders.matchAllQuery());
-        SearchRequest searchRequest = new SearchRequest().source(source);
+        SearchRequest searchRequest = new SearchRequest(new String[] { "index1", "index2" }, source);
         SearchPhaseContext searchPhaseContext = new MockSearchPhaseContext(1, searchRequest);
         SearchRequestContext searchRequestContext = new SearchRequestContext(
             new SearchRequestOperationsListener.CompositeListener(List.of(), LogManager.getLogger()),
@@ -315,6 +342,7 @@ public class SearchRequestSlowLogTests extends OpenSearchTestCase {
         assertThat(p.getFormattedMessage(), containsString("total_hits[3 hits]"));
         assertThat(p.getFormattedMessage(), containsString("search_type[QUERY_THEN_FETCH]"));
         assertThat(p.getFormattedMessage(), containsString("shards[{total:10, successful:8, skipped:1, failed:1}]"));
+        assertThat(p.getFormattedMessage(), containsString("indices[index1, index2]"));
         assertThat(p.getFormattedMessage(), containsString("source[{\"query\":{\"match_all\":{\"boost\":1.0}}}]"));
         // Makes sure that output doesn't contain any new lines
         assertThat(p.getFormattedMessage(), not(containsString("\n")));
@@ -425,6 +453,24 @@ public class SearchRequestSlowLogTests extends OpenSearchTestCase {
                 "failed to parse setting [cluster.search.request.slowlog.threshold.warn] with value [NOT A TIME VALUE] as a time value";
             assertThat(ex, hasToString(containsString(expected)));
             assertThat(ex, instanceOf(IllegalArgumentException.class));
+        }
+    }
+
+    private static String formatWithoutStatusWarnings(OpenSearchLogMessage message) {
+        List<StatusData> statusData = new CopyOnWriteArrayList<>();
+        StatusListener listener = new StatusConsoleListener(Level.WARN) {
+            @Override
+            public void log(StatusData data) {
+                statusData.add(data);
+            }
+        };
+        StatusLogger.getLogger().registerListener(listener);
+        try {
+            String formatted = message.getFormattedMessage();
+            assertThat(statusData.stream().map(StatusData::getFormattedStatus).collect(Collectors.toList()), empty());
+            return formatted;
+        } finally {
+            StatusLogger.getLogger().removeListener(listener);
         }
     }
 }

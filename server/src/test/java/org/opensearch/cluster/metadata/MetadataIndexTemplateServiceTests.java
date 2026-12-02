@@ -39,6 +39,8 @@ import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.applicationtemplates.ClusterStateSystemTemplateLoader;
 import org.opensearch.cluster.applicationtemplates.SystemTemplateMetadata;
 import org.opensearch.cluster.metadata.MetadataIndexTemplateService.PutRequest;
+import org.opensearch.cluster.node.DiscoveryNode;
+import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.cluster.routing.allocation.AwarenessReplicaBalance;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.compress.CompressedXContent;
@@ -47,6 +49,7 @@ import org.opensearch.common.settings.IndexScopedSettings;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.settings.SettingsException;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.common.xcontent.LoggingDeprecationHandler;
 import org.opensearch.common.xcontent.XContentFactory;
@@ -70,7 +73,9 @@ import org.opensearch.indices.InvalidIndexTemplateException;
 import org.opensearch.indices.SystemIndices;
 import org.opensearch.indices.replication.common.ReplicationType;
 import org.opensearch.repositories.RepositoriesService;
+import org.opensearch.search.internal.AliasFilter;
 import org.opensearch.test.OpenSearchSingleNodeTestCase;
+import org.opensearch.test.VersionUtils;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.io.IOException;
@@ -625,6 +630,72 @@ public class MetadataIndexTemplateServiceTests extends OpenSearchSingleNodeTestC
         assertNull(updatedState.metadata().templatesV2().get("foo"));
     }
 
+    public void testRemoveIndexTemplateV2ForDataStream() throws Exception {
+        final MetadataIndexTemplateService service = getMetadataIndexTemplateService();
+        ClusterState state = ClusterState.EMPTY_STATE;
+
+        // Create two templates with different priorities that match the same data stream
+        ComposableIndexTemplate lowPriorityTemplate = new ComposableIndexTemplate(
+            List.of("logs-*"),
+            null,
+            null,
+            10L,
+            1L,
+            null,
+            new ComposableIndexTemplate.DataStreamTemplate()
+        );
+
+        ComposableIndexTemplate highPriorityTemplate = new ComposableIndexTemplate(
+            List.of("logs-*"),
+            null,
+            null,
+            20L,
+            1L,
+            null,
+            new ComposableIndexTemplate.DataStreamTemplate()
+        );
+
+        state = service.addIndexTemplateV2(state, true, "low-priority-template", lowPriorityTemplate);
+        state = service.addIndexTemplateV2(state, true, "high-priority-template", highPriorityTemplate);
+
+        // Add a data stream
+        state = ClusterState.builder(state)
+            .metadata(
+                Metadata.builder(state.metadata())
+                    .put(
+                        new DataStream(
+                            "logs-mysql",
+                            new DataStream.TimestampField("@timestamp"),
+                            Collections.singletonList(new Index(".ds-logs-mysql-000001", "uuid"))
+                        )
+                    )
+                    .put(
+                        IndexMetadata.builder(".ds-logs-mysql-000001")
+                            .settings(
+                                Settings.builder()
+                                    .put(IndexMetadata.SETTING_INDEX_UUID, "uuid")
+                                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+                                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                                    .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
+                                    .build()
+                            )
+                    )
+                    .build()
+            )
+            .build();
+
+        // Test that only the high priority template reports the data stream as using it
+        Set<String> lowPriorityDataStreams = MetadataIndexTemplateService.dataStreamsUsingTemplate(state, "low-priority-template");
+        Set<String> highPriorityDataStreams = MetadataIndexTemplateService.dataStreamsUsingTemplate(state, "high-priority-template");
+
+        assertThat(lowPriorityDataStreams, empty());
+        assertThat(highPriorityDataStreams, contains("logs-mysql"));
+
+        // Test remove the low priority template
+        ClusterState updatedState = MetadataIndexTemplateService.innerRemoveIndexTemplateV2(state, "low-priority-template");
+        assertNull(updatedState.metadata().templatesV2().get("low-priority-template"));
+    }
+
     /**
      * Test that if we have a pre-existing v1 template and put a v2 template that would match the same indices, we generate a warning
      */
@@ -731,42 +802,45 @@ public class MetadataIndexTemplateServiceTests extends OpenSearchSingleNodeTestC
     }
 
     public void testPutGlobalV2TemplateWhichProvidesContextWithContextDisabled() throws Exception {
-        MetadataIndexTemplateService metadataIndexTemplateService = getMetadataIndexTemplateService();
-        ComposableIndexTemplate globalIndexTemplate = new ComposableIndexTemplate(
-            List.of("*"),
-            null,
-            List.of(),
-            null,
-            null,
-            null,
-            null,
-            new Context("any")
-        );
-        InvalidIndexTemplateException ex = expectThrows(
-            InvalidIndexTemplateException.class,
-            () -> metadataIndexTemplateService.putIndexTemplateV2(
-                "testing",
-                true,
-                "template-referencing-context-as-ct",
-                TimeValue.timeValueSeconds(30L),
-                globalIndexTemplate,
-                new ActionListener<AcknowledgedResponse>() {
-                    @Override
-                    public void onResponse(AcknowledgedResponse response) {
-                        fail("the listener should not be invoked as validation should fail");
-                    }
+        // Explicitly disable the FF
+        FeatureFlags.TestUtils.with(APPLICATION_BASED_CONFIGURATION_TEMPLATES, false, () -> {
+            MetadataIndexTemplateService metadataIndexTemplateService = getMetadataIndexTemplateService();
+            ComposableIndexTemplate globalIndexTemplate = new ComposableIndexTemplate(
+                List.of("*"),
+                null,
+                List.of(),
+                null,
+                null,
+                null,
+                null,
+                new Context("any")
+            );
+            InvalidIndexTemplateException ex = expectThrows(
+                InvalidIndexTemplateException.class,
+                () -> metadataIndexTemplateService.putIndexTemplateV2(
+                    "testing",
+                    true,
+                    "template-referencing-context-as-ct",
+                    TimeValue.timeValueSeconds(30L),
+                    globalIndexTemplate,
+                    new ActionListener<AcknowledgedResponse>() {
+                        @Override
+                        public void onResponse(AcknowledgedResponse response) {
+                            fail("the listener should not be invoked as validation should fail");
+                        }
 
-                    @Override
-                    public void onFailure(Exception e) {
-                        fail("the listener should not be invoked as validation should fail");
+                        @Override
+                        public void onFailure(Exception e) {
+                            fail("the listener should not be invoked as validation should fail");
+                        }
                     }
-                }
-            )
-        );
-        assertTrue(
-            "Invalid exception message." + ex.getMessage(),
-            ex.getMessage().contains("specifies a context which cannot be used without enabling")
-        );
+                )
+            );
+            assertTrue(
+                "Invalid exception message." + ex.getMessage(),
+                ex.getMessage().contains("specifies a context which cannot be used without enabling")
+            );
+        });
     }
 
     @LockFeatureFlag(APPLICATION_BASED_CONFIGURATION_TEMPLATES)
@@ -1248,6 +1322,55 @@ public class MetadataIndexTemplateServiceTests extends OpenSearchSingleNodeTestC
                 )
             );
         }
+    }
+
+    public void testPatternsActuallyOverlap() {
+        // Patterns that share a genuine conflict: baz matches baz*
+        assertTrue(MetadataIndexTemplateService.patternsActuallyOverlap(Arrays.asList("egg*", "baz"), Arrays.asList("abc", "baz*")));
+
+        // Patterns with multi-wildcards where literal segments after the first wildcard distinguish them
+        assertFalse(
+            MetadataIndexTemplateService.patternsActuallyOverlap(
+                Arrays.asList("app-test-*-some-*"),
+                Arrays.asList("app-test-*-some_other-*")
+            )
+        );
+
+        // Patterns with a common prefix and different literal suffixes after a wildcard
+        assertFalse(MetadataIndexTemplateService.patternsActuallyOverlap(Arrays.asList("foo-*-bar"), Arrays.asList("foo-*-baz")));
+
+        // Patterns where one is a superset of the other (logs-* matches any logs-prod-* index name)
+        assertTrue(MetadataIndexTemplateService.patternsActuallyOverlap(Arrays.asList("logs-*"), Arrays.asList("logs-prod-*")));
+
+        // Completely disjoint literal prefixes do not overlap
+        assertFalse(MetadataIndexTemplateService.patternsActuallyOverlap(Arrays.asList("foo-*"), Arrays.asList("bar-*")));
+
+        // Identical patterns overlap with themselves
+        assertTrue(MetadataIndexTemplateService.patternsActuallyOverlap(Arrays.asList("app-*"), Arrays.asList("app-*")));
+    }
+
+    public void testDistinguishableMultiWildcardTemplatesAccepted() throws Exception {
+        MetadataIndexTemplateService service = getMetadataIndexTemplateService();
+        ClusterState state = ClusterState.EMPTY_STATE;
+
+        ComposableIndexTemplate t1 = new ComposableIndexTemplate(Arrays.asList("app-test-*-some-*"), null, null, 0L, null, null, null);
+        state = service.addIndexTemplateV2(state, false, "app-test-some", t1);
+
+        // This must not throw: the second pattern is distinguishable from the first because
+        // the literal segment after the first wildcard differs (_other vs nothing).
+        ComposableIndexTemplate t2 = new ComposableIndexTemplate(
+            Arrays.asList("app-test-*-some_other-*"),
+            null,
+            null,
+            0L,
+            null,
+            null,
+            null
+        );
+        state = service.addIndexTemplateV2(state, false, "app-test-some-other", t2);
+
+        assertNotNull(state.metadata().templatesV2().get("app-test-some"));
+        assertNotNull(state.metadata().templatesV2().get("app-test-some-other"));
     }
 
     public void testFindV2Templates() throws Exception {
@@ -2458,7 +2581,7 @@ public class MetadataIndexTemplateServiceTests extends OpenSearchSingleNodeTestC
         List<Throwable> throwables = putTemplate(xContentRegistry(), request, clusterSettings);
         assertThat(throwables.get(0), instanceOf(IllegalArgumentException.class));
         assertEquals(
-            "Setting [index.routing.allocation.total_primary_shards_per_node] can only be used with remote store enabled clusters",
+            "Setting [index.routing.allocation.total_primary_shards_per_node] or [index.routing.allocation.total_remote_capable_primary_shards_per_node] can only be used with remote store enabled clusters",
             throwables.get(0).getMessage()
         );
     }
@@ -2756,5 +2879,98 @@ public class MetadataIndexTemplateServiceTests extends OpenSearchSingleNodeTestC
     @Override
     protected Settings featureFlagSettings() {
         return Settings.builder().put(super.featureFlagSettings()).put(APPLICATION_BASED_CONFIGURATION_TEMPLATES, false).build();
+    }
+
+    private static DiscoveryNodes nodesWithOneThatPredatesTheScoringMode() {
+        return DiscoveryNodes.builder()
+            .add(new DiscoveryNode("new", buildNewFakeTransportAddress(), Version.CURRENT))
+            .add(
+                new DiscoveryNode("old", buildNewFakeTransportAddress(), VersionUtils.getPreviousVersion(AliasFilter.SCORING_MODE_VERSION))
+            )
+            .build();
+    }
+
+    private static Template templateWithAScoringMode() {
+        AliasMetadata alias = AliasMetadata.builder("scoped").filter("{\"match_all\":{}}").scoringMode("no_stats").build();
+        return new Template(Settings.EMPTY, null, Collections.singletonMap("scoped", alias));
+    }
+
+    public void testLegacyTemplateRejectsTheScoringModeWhileANodePredatesIt() {
+        ClusterState mixed = ClusterState.builder(ClusterState.EMPTY_STATE).nodes(nodesWithOneThatPredatesTheScoringMode()).build();
+        PutRequest request = new PutRequest("test", "scoped").patterns(singletonList("scoped-*"))
+            .aliases(Collections.singleton(new Alias("scoped").filter("{\"match_all\":{}}").scoringMode("no_stats")));
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> MetadataIndexTemplateService.innerPutTemplate(mixed, request, IndexTemplateMetadata.builder("scoped"))
+        );
+        assertThat(e.getMessage(), containsString("[scoring_mode] on alias [scoped]"));
+
+        PutRequest plain = new PutRequest("test", "plain").patterns(singletonList("plain-*"))
+            .aliases(Collections.singleton(new Alias("plain").filter("{\"match_all\":{}}")));
+        ClusterState withPlain = MetadataIndexTemplateService.innerPutTemplate(mixed, plain, IndexTemplateMetadata.builder("plain"));
+        assertNotNull(withPlain.metadata().templates().get("plain"));
+
+        ClusterState current = MetadataIndexTemplateService.innerPutTemplate(
+            ClusterState.EMPTY_STATE,
+            request,
+            IndexTemplateMetadata.builder("scoped")
+        );
+        assertEquals("no_stats", current.metadata().templates().get("scoped").aliases().get("scoped").scoringMode());
+    }
+
+    public void testComponentTemplateRejectsTheScoringModeWhileANodePredatesIt() throws Exception {
+        ClusterState mixed = ClusterState.builder(ClusterState.EMPTY_STATE).nodes(nodesWithOneThatPredatesTheScoringMode()).build();
+        ComponentTemplate componentTemplate = new ComponentTemplate(templateWithAScoringMode(), 1L, new HashMap<>());
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> getMetadataIndexTemplateService().addComponentTemplate(mixed, false, "scoped", componentTemplate)
+        );
+        assertThat(e.getMessage(), containsString("[scoring_mode] on alias [scoped]"));
+
+        ComponentTemplate plain = new ComponentTemplate(templateWithoutAScoringMode(), 1L, new HashMap<>());
+        assertNotNull(
+            getMetadataIndexTemplateService().addComponentTemplate(mixed, false, "plain", plain)
+                .metadata()
+                .componentTemplates()
+                .get("plain")
+        );
+
+        ClusterState current = getMetadataIndexTemplateService().addComponentTemplate(
+            ClusterState.EMPTY_STATE,
+            false,
+            "scoped",
+            componentTemplate
+        );
+        assertEquals("no_stats", current.metadata().componentTemplates().get("scoped").template().aliases().get("scoped").scoringMode());
+    }
+
+    public void testComposableTemplateRejectsTheScoringModeWhileANodePredatesIt() throws Exception {
+        ClusterState mixed = ClusterState.builder(ClusterState.EMPTY_STATE).nodes(nodesWithOneThatPredatesTheScoringMode()).build();
+        ComposableIndexTemplate template = composable(templateWithAScoringMode());
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> getMetadataIndexTemplateService().addIndexTemplateV2(mixed, false, "scoped", template)
+        );
+        assertThat(e.getMessage(), containsString("[scoring_mode] on alias [scoped]"));
+
+        ClusterState plain = getMetadataIndexTemplateService().addIndexTemplateV2(
+            mixed,
+            false,
+            "plain",
+            composable(templateWithoutAScoringMode())
+        );
+        assertNotNull(plain.metadata().templatesV2().get("plain"));
+
+        ClusterState current = getMetadataIndexTemplateService().addIndexTemplateV2(ClusterState.EMPTY_STATE, false, "scoped", template);
+        assertEquals("no_stats", current.metadata().templatesV2().get("scoped").template().aliases().get("scoped").scoringMode());
+    }
+
+    private static Template templateWithoutAScoringMode() {
+        AliasMetadata alias = AliasMetadata.builder("plain").filter("{\"match_all\":{}}").build();
+        return new Template(Settings.EMPTY, null, Collections.singletonMap("plain", alias));
+    }
+
+    private static ComposableIndexTemplate composable(Template template) {
+        return new ComposableIndexTemplate(singletonList("scoped-*"), template, null, null, null, null, null);
     }
 }

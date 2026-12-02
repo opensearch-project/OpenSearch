@@ -9,6 +9,8 @@
 package org.opensearch.javaagent;
 
 import org.opensearch.javaagent.bootstrap.AgentPolicy;
+import org.opensearch.javaagent.bootstrap.internal.StackCallerClassChainExtractor;
+import org.opensearch.javaagent.bootstrap.internal.StackCallerProtectionDomainChainExtractor;
 
 import java.io.FilePermission;
 import java.lang.reflect.Method;
@@ -21,6 +23,7 @@ import java.nio.file.spi.FileSystemProvider;
 import java.security.Policy;
 import java.security.ProtectionDomain;
 import java.util.Collection;
+import java.util.Set;
 
 import net.bytebuddy.asm.Advice;
 
@@ -73,8 +76,23 @@ public class FileInterceptor {
         final boolean isDelete = isMutating == false ? name.startsWith("delete") : false;
 
         // This is Windows implementation of UNIX Domain Sockets (close)
-        if (isDelete == true
-            && walker.getCallerClass().getName().equalsIgnoreCase("sun.nio.ch.PipeImpl$Initializer$LoopbackConnector") == true) {
+        boolean isUnixSocketCaller = false;
+        if (isDelete == true) {
+            final Collection<Class<?>> chain = walker.walk(StackCallerClassChainExtractor.INSTANCE);
+
+            if (walker.getCallerClass().getName().equalsIgnoreCase("sun.nio.ch.PipeImpl$Initializer$LoopbackConnector") == true) {
+                isUnixSocketCaller = true;
+            } else {
+                for (final Class<?> caller : chain) {
+                    if (caller.getName().equalsIgnoreCase("sun.nio.ch.PipeImpl$Initializer$LoopbackConnector")) {
+                        isUnixSocketCaller = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (isDelete == true && isUnixSocketCaller == true) {
             final NetPermission permission = new NetPermission("accessUnixDomainSocket");
             for (ProtectionDomain domain : callers) {
                 if (!policy.implies(domain, permission)) {
@@ -85,14 +103,33 @@ public class FileInterceptor {
             String targetFilePath = null;
             if (isMutating == false && isDelete == false) {
                 if (name.equals("newByteChannel") == true || name.equals("open") == true) {
-                    if (args.length > 1 && args[1] instanceof OpenOption[] opts) {
-                        for (final OpenOption opt : opts) {
-                            if (opt != StandardOpenOption.READ) {
-                                isMutating = true;
-                                break;
+                    if (args.length > 1 && args instanceof Object) {
+                        if (args instanceof OpenOption[] opts) {
+                            for (final OpenOption opt : opts) {
+                                if (opt != StandardOpenOption.READ) {
+                                    isMutating = true;
+                                    break;
+                                }
                             }
+                        } else if (args[1] instanceof Set<?> opts) {
+                            @SuppressWarnings("unchecked")
+                            final Set<OpenOption> options = (Set<OpenOption>) args[1];
+                            for (final OpenOption opt : options) {
+                                if (opt != StandardOpenOption.READ) {
+                                    isMutating = true;
+                                    break;
+                                }
+                            }
+                        } else if (args[1] instanceof Object[] opts) {
+                            for (final Object opt : opts) {
+                                if (opt != StandardOpenOption.READ) {
+                                    isMutating = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            throw new SecurityException("Unsupported argument type: " + args[1].getClass().getName());
                         }
-
                     }
                 } else if (name.equals("copy") == true) {
                     if (args.length > 1 && args[1] instanceof String pathStr) {
@@ -106,7 +143,7 @@ public class FileInterceptor {
             // Check each permission separately
             for (final ProtectionDomain domain : callers) {
                 // Handle FileChannel.open() separately to check read/write permissions properly
-                if (method.getName().equals("open")) {
+                if (method.getName().equals("open") || method.getName().equals("newByteChannel")) {
                     if (isMutating == true && !policy.implies(domain, new FilePermission(filePath, "read,write"))) {
                         throw new SecurityException("Denied OPEN (read/write) access to file: " + filePath + ", domain: " + domain);
                     } else if (!policy.implies(domain, new FilePermission(filePath, "read"))) {

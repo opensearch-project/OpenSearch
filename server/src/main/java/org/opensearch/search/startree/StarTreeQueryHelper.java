@@ -22,13 +22,18 @@ import org.opensearch.index.compositeindex.datacube.startree.utils.StarTreeUtils
 import org.opensearch.index.compositeindex.datacube.startree.utils.iterator.SortedNumericStarTreeValuesIterator;
 import org.opensearch.index.mapper.DocCountFieldMapper;
 import org.opensearch.index.query.QueryShardContext;
+import org.opensearch.search.aggregations.Aggregator;
 import org.opensearch.search.aggregations.StarTreeBucketCollector;
+import org.opensearch.search.aggregations.StarTreePreComputeCollector;
 import org.opensearch.search.aggregations.support.ValuesSource;
+import org.opensearch.search.internal.AliasFilter;
 import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.startree.filter.DimensionFilter;
 import org.opensearch.search.startree.filter.StarTreeFilter;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -43,13 +48,32 @@ import java.util.function.Consumer;
  */
 public class StarTreeQueryHelper {
 
-    private static StarTreeValues starTreeValues;
-
     /**
      * Checks if the search context can be supported by star-tree
      */
     public static boolean isStarTreeSupported(SearchContext context) {
-        return context.aggregations() != null && context.mapperService().isCompositeIndexPresent() && context.parsedPostFilter() == null;
+        return context.aggregations() != null
+            && context.mapperService().isCompositeIndexPresent()
+            && context.parsedPostFilter() == null
+            && hasAliasFilter(context) == false;
+    }
+
+    // Star-tree values cover the user's query only, so a filtered alias takes the normal path, as a post_filter does.
+    // Read the request: the parsed alias filter is not built yet when this check runs.
+    private static boolean hasAliasFilter(SearchContext context) {
+        AliasFilter aliasFilter = context.request() == null ? null : context.request().getAliasFilter();
+        return aliasFilter != null && aliasFilter.getQueryBuilder() != null;
+    }
+
+    /**
+     * Star-tree pre-computation covers whole segments: on a partition of a segment it would add the whole segment once
+     * per partition. The search service never partitions a request the star-tree resolves; this keeps that invariant
+     * checked with assertions disabled, failing the request rather than returning multiplied results.
+     */
+    private static void requireWholeSegments(SearchContext context) {
+        if (context.shouldUseIntraSegmentSearch()) {
+            throw new IllegalStateException("star-tree pre-computation covers whole segments, not partitions");
+        }
     }
 
     public static CompositeIndexFieldInfo getSupportedStarTree(QueryShardContext context) {
@@ -59,10 +83,9 @@ public class StarTreeQueryHelper {
 
     public static StarTreeValues getStarTreeValues(LeafReaderContext context, CompositeIndexFieldInfo starTree) throws IOException {
         SegmentReader reader = Lucene.segmentReader(context.reader());
-        if (!(reader.getDocValuesReader() instanceof CompositeIndexReader)) {
+        if (!(reader.getDocValuesReader() instanceof CompositeIndexReader starTreeDocValuesReader)) {
             return null;
         }
-        CompositeIndexReader starTreeDocValuesReader = (CompositeIndexReader) reader.getDocValuesReader();
         return (StarTreeValues) starTreeDocValuesReader.getCompositeIndexValues(starTree);
     }
 
@@ -90,7 +113,7 @@ public class StarTreeQueryHelper {
         // Obtain a FixedBitSet of matched star tree document IDs
         FixedBitSet filteredValues = getStarTreeFilteredValues(context, ctx, starTreeValues);
 
-        int numBits = filteredValues.length();  // Get the number of the filtered values (matching docs)
+        int numBits = filteredValues.length();  // An upper bound on the matching entry ids, not their count
         if (numBits > 0) {
             // Iterate over the filtered values
             for (int bit = filteredValues.nextSetBit(0); bit != DocIdSetIterator.NO_MORE_DOCS; bit = (bit + 1 < numBits)
@@ -120,6 +143,7 @@ public class StarTreeQueryHelper {
      */
     public static FixedBitSet getStarTreeFilteredValues(SearchContext context, LeafReaderContext ctx, StarTreeValues starTreeValues)
         throws IOException {
+        requireWholeSegments(context);
         FixedBitSet result = context.getQueryShardContext().getStarTreeQueryContext().maybeGetCachedNodeIdsForSegment(ctx.ord);
         if (result == null) {
             result = StarTreeTraversalUtil.getStarTreeResult(
@@ -224,6 +248,45 @@ public class StarTreeQueryHelper {
             dimensionFilterMap.put(dimensionToMerge, dimensionFiltersToMerge);
         }
         return new StarTreeFilter(dimensionFilterMap);
+    }
+
+    public static FixedBitSet getStarTreeResult(
+        StarTreeValues starTreeValues,
+        SearchContext context,
+        List<DimensionFilter> dimensionFiltersToMerge
+    ) throws IOException {
+        requireWholeSegments(context);
+        StarTreeFilter starTreeFilter = context.getQueryShardContext().getStarTreeQueryContext().getBaseQueryStarTreeFilter();
+        for (DimensionFilter dimensionFilter : dimensionFiltersToMerge) {
+            starTreeFilter = StarTreeQueryHelper.mergeDimensionFilterIfNotExists(
+                starTreeFilter,
+                dimensionFilter.getMatchingDimension(),
+                List.of(dimensionFilter)
+            );
+        }
+
+        return StarTreeTraversalUtil.getStarTreeResult(starTreeValues, starTreeFilter, context);
+    }
+
+    // TODO: Refactor to have a single method for collecting dimension filters
+    public static List<DimensionFilter> collectDimensionFilters(DimensionFilter initialDimensionFilter, Aggregator[] subAggregators) {
+        return collectDimensionFilters(List.of(initialDimensionFilter), subAggregators);
+    }
+
+    public static List<DimensionFilter> collectDimensionFilters(
+        List<DimensionFilter> initialDimensionFilters,
+        Aggregator[] subAggregators
+    ) {
+        List<DimensionFilter> dimensionFiltersToMerge = new ArrayList<>(initialDimensionFilters);
+
+        for (Aggregator subAgg : subAggregators) {
+            if (subAgg instanceof StarTreePreComputeCollector collector) {
+                List<DimensionFilter> childFilters = collector.getDimensionFilters();
+                dimensionFiltersToMerge.addAll(childFilters != null ? childFilters : Collections.emptyList());
+            }
+        }
+
+        return dimensionFiltersToMerge;
     }
 
 }
