@@ -31,6 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Add query_string nesting depth limit to prevent StackOverflow ([#22477](https://github.com/opensearch-project/OpenSearch/pull/22477))
 - Run the Eclipse formatter when spotlessJavaCheck runs via precommit/check/build ([#23242](https://github.com/opensearch-project/OpenSearch/pull/23242))
 - Fix null field name passed to leaf readers when sorting by geo distance ([#18843](https://github.com/opensearch-project/OpenSearch/pull/18843))
+- Disable pruning in the custom geo distance sort comparator ([#23802](https://github.com/opensearch-project/OpenSearch/pull/23802))
 
 ### Security
 - Block ptrace and process memory access syscalls in the system call filter ([#23491](https://github.com/opensearch-project/OpenSearch/pull/23491))
