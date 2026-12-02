@@ -1213,11 +1213,14 @@ public class TransportService extends AbstractLifecycleComponent
         // TODO we should makes this a hard validation and throw an exception but we need a good way to add backwards layer
         // for it. Maybe start with a deprecation layer
         Set<String> prefixes = additionalActionPrefixes;
-        if (isValidActionName(actionName) == false
-            && prefixes.stream().noneMatch(prefix -> actionName.length() > prefix.length() && actionName.startsWith(prefix))) {
+        if (isValidActionName(actionName) == false && matchesCustomActionPrefix(actionName, prefixes) == false) {
             String extra = prefixes.isEmpty() ? "" : ", " + prefixes;
             logger.warn("invalid action name [" + actionName + "] must start with one of: " + VALID_ACTION_PREFIXES + extra);
         }
+    }
+
+    private static boolean matchesCustomActionPrefix(String actionName, Set<String> prefixes) {
+        return prefixes.stream().anyMatch(prefix -> actionName.length() > prefix.length() && actionName.startsWith(prefix));
     }
 
     /**
