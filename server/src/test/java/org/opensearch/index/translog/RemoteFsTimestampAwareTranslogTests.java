@@ -47,6 +47,7 @@ import org.junit.Before;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -56,10 +57,13 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.LongStream;
+import java.util.stream.Stream;
 
 import org.mockito.Mockito;
 
@@ -69,6 +73,8 @@ import static org.opensearch.index.translog.transfer.TranslogTransferMetadata.ME
 import static org.opensearch.indices.RemoteStoreSettings.CLUSTER_REMOTE_STORE_PINNED_TIMESTAMP_ENABLED;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -929,6 +935,71 @@ public class RemoteFsTimestampAwareTranslogTests extends RemoteFsTranslogTests {
         assertEquals(metadataFiles, metadataFilesToBeDeleted);
     }
 
+    /**
+     * {@link RemoteFsTimestampAwareTranslog#cleanupOfDeletedIndex} must report completion exactly once, and only after
+     * the listing and every deletion it schedules have finished. It must also report it for an empty and for a failed
+     * listing. Snapshot deletion keeps a per-shard cleanup slot reserved until then.
+     */
+    public void testCleanupOfDeletedIndexCompletesOnlyAfterAllDeletesFinish() throws IOException {
+        long currentTimeInMillis = System.currentTimeMillis();
+        String md1Timestamp = RemoteStoreUtils.invertLong(currentTimeInMillis - 200000);
+        String md2Timestamp = RemoteStoreUtils.invertLong(currentTimeInMillis - 300000);
+        String md3Timestamp = RemoteStoreUtils.invertLong(currentTimeInMillis - 600000);
+        when(blobContainer.listBlobs()).thenReturn(Map.of());
+        updatePinnedTimstampTask.run();
+
+        // Same files as testGetMetadataFilesToBeDeletedExclusionBasedOnGenerationDeleteIndex (two deletable, one kept),
+        // with min primary term 4 so that stale primary terms 1 and 2 are deleted too.
+        List<BlobMetadata> listing = Stream.of(
+            "metadata__9223372036438563903__9223372036854775795__" + md2Timestamp + "__node1__9223372036854775803__4__1",
+            "metadata__9223372036438563903__9223372036854775800__" + md1Timestamp + "__node1__9223372036854775106__4__1",
+            "metadata__9223372036438563903__9223372036854775790__" + md3Timestamp + "__node1__9223372036854775701__4__1"
+        ).map(name -> (BlobMetadata) new PlainBlobMetadata(name, 1)).collect(Collectors.toList());
+
+        TranslogTransferManager manager = mock(TranslogTransferManager.class);
+        when(manager.listPrimaryTermsInRemote()).thenReturn(Set.of(1L, 2L));
+        AtomicReference<ActionListener<List<BlobMetadata>>> listListener = new AtomicReference<>();
+        doAnswer(invocation -> {
+            listListener.set(invocation.getArgument(0));
+            return null;
+        }).when(manager).listTranslogMetadataFilesAsync(any());
+        AtomicReference<Runnable> onMetadataDeleted = new AtomicReference<>();
+        doAnswer(invocation -> {
+            onMetadataDeleted.set(invocation.getArgument(1));
+            return null;
+        }).when(manager).deleteMetadataFilesAsync(any(), any());
+        AtomicReference<Runnable> onPrimaryTermsDeleted = new AtomicReference<>();
+        doAnswer(invocation -> {
+            onPrimaryTermsDeleted.set(invocation.getArgument(1));
+            return null;
+        }).when(manager).deletePrimaryTermsAsync(anyLong(), any());
+
+        AtomicInteger completions = new AtomicInteger();
+        RemoteFsTimestampAwareTranslog.cleanupOfDeletedIndex(manager, false, completions::incrementAndGet);
+        assertEquals("the listing has not even run yet", 0, completions.get());
+
+        listListener.get().onResponse(listing);
+        verify(manager).deleteMetadataFilesAsync(any(), any());
+        verify(manager).deletePrimaryTermsAsync(eq(4L), any());
+        assertEquals("both deletions are still in flight", 0, completions.get());
+        onMetadataDeleted.get().run();
+        assertEquals("primary term deletion is still in flight", 0, completions.get());
+        onPrimaryTermsDeleted.get().run();
+        assertEquals(1, completions.get());
+
+        // Empty listing: nothing to delete, still complete.
+        completions.set(0);
+        RemoteFsTimestampAwareTranslog.cleanupOfDeletedIndex(manager, false, completions::incrementAndGet);
+        listListener.get().onResponse(Collections.emptyList());
+        assertEquals(1, completions.get());
+
+        // Failed listing: still complete.
+        completions.set(0);
+        RemoteFsTimestampAwareTranslog.cleanupOfDeletedIndex(manager, false, completions::incrementAndGet);
+        listListener.get().onFailure(new IOException("listing failed"));
+        assertEquals(1, completions.get());
+    }
+
     public void testIsGenerationPinned() {
         TreeSet<Tuple<Long, Long>> pinnedGenerations = new TreeSet<>(new TreeSet<>((o1, o2) -> {
             if (Objects.equals(o1.v1(), o2.v1()) == false) {
@@ -1186,9 +1257,10 @@ public class RemoteFsTimestampAwareTranslogTests extends RemoteFsTranslogTests {
             translogTransferManager,
             new HashMap<>(),
             minPrimaryTermInRemote,
-            staticLogger
+            staticLogger,
+            () -> {}
         );
-        verify(translogTransferManager).deletePrimaryTermsAsync(2L);
+        verify(translogTransferManager).deletePrimaryTermsAsync(eq(2L), any());
         assertEquals(2, minPrimaryTermInRemote.get());
 
         RemoteFsTimestampAwareTranslog.deleteStaleRemotePrimaryTerms(
@@ -1196,10 +1268,11 @@ public class RemoteFsTimestampAwareTranslogTests extends RemoteFsTranslogTests {
             translogTransferManager,
             new HashMap<>(),
             minPrimaryTermInRemote,
-            staticLogger
+            staticLogger,
+            () -> {}
         );
         // This means there are no new invocations of deletePrimaryTermAsync
-        verify(translogTransferManager, times(1)).deletePrimaryTermsAsync(anyLong());
+        verify(translogTransferManager, times(1)).deletePrimaryTermsAsync(anyLong(), any());
     }
 
     public void testDeleteStaleRemotePrimaryTermsOldFormat() throws IOException {
@@ -1236,9 +1309,10 @@ public class RemoteFsTimestampAwareTranslogTests extends RemoteFsTranslogTests {
             translogTransferManager,
             new HashMap<>(),
             minPrimaryTermInRemote,
-            staticLogger
+            staticLogger,
+            () -> {}
         );
-        verify(translogTransferManager).deletePrimaryTermsAsync(2L);
+        verify(translogTransferManager).deletePrimaryTermsAsync(eq(2L), any());
         assertEquals(2, minPrimaryTermInRemote.get());
 
         RemoteFsTimestampAwareTranslog.deleteStaleRemotePrimaryTerms(
@@ -1246,10 +1320,11 @@ public class RemoteFsTimestampAwareTranslogTests extends RemoteFsTranslogTests {
             translogTransferManager,
             new HashMap<>(),
             minPrimaryTermInRemote,
-            staticLogger
+            staticLogger,
+            () -> {}
         );
         // This means there are no new invocations of deletePrimaryTermAsync
-        verify(translogTransferManager, times(1)).deletePrimaryTermsAsync(anyLong());
+        verify(translogTransferManager, times(1)).deletePrimaryTermsAsync(anyLong(), any());
     }
 
     public void testDeleteStaleRemotePrimaryTermsOldFormatException() throws IOException {
@@ -1287,9 +1362,10 @@ public class RemoteFsTimestampAwareTranslogTests extends RemoteFsTranslogTests {
             translogTransferManager,
             new HashMap<>(),
             minPrimaryTermInRemote,
-            staticLogger
+            staticLogger,
+            () -> {}
         );
-        verify(translogTransferManager, times(0)).deletePrimaryTermsAsync(anyLong());
+        verify(translogTransferManager, times(0)).deletePrimaryTermsAsync(anyLong(), any());
     }
 
     public void testDeleteStaleRemotePrimaryTermsNoPrimaryTermInRemote() throws IOException {
@@ -1312,9 +1388,10 @@ public class RemoteFsTimestampAwareTranslogTests extends RemoteFsTranslogTests {
             translogTransferManager,
             new HashMap<>(),
             minPrimaryTermInRemote,
-            staticLogger
+            staticLogger,
+            () -> {}
         );
-        verify(translogTransferManager, times(0)).deletePrimaryTermsAsync(anyLong());
+        verify(translogTransferManager, times(0)).deletePrimaryTermsAsync(anyLong(), any());
         assertEquals(Long.MAX_VALUE, minPrimaryTermInRemote.get());
     }
 
@@ -1338,9 +1415,10 @@ public class RemoteFsTimestampAwareTranslogTests extends RemoteFsTranslogTests {
             translogTransferManager,
             new HashMap<>(),
             minPrimaryTermInRemote,
-            staticLogger
+            staticLogger,
+            () -> {}
         );
-        verify(translogTransferManager, times(0)).deletePrimaryTermsAsync(anyLong());
+        verify(translogTransferManager, times(0)).deletePrimaryTermsAsync(anyLong(), any());
         assertEquals(2, minPrimaryTermInRemote.get());
     }
 

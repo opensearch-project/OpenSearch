@@ -12,6 +12,8 @@ import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
 
 import org.opensearch.action.admin.cluster.snapshots.create.CreateSnapshotResponse;
+import org.opensearch.action.bulk.BulkRequestBuilder;
+import org.opensearch.action.bulk.BulkResponse;
 import org.opensearch.action.support.clustermanager.AcknowledgedResponse;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.settings.Settings;
@@ -30,15 +32,20 @@ import org.opensearch.test.OpenSearchIntegTestCase;
 import org.opensearch.transport.client.Client;
 import org.junit.After;
 
+import java.io.IOException;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static org.opensearch.cluster.routing.UnassignedInfo.INDEX_DELAYED_NODE_LEFT_TIMEOUT_SETTING;
@@ -399,8 +406,7 @@ public class DeleteSnapshotV2IT extends AbstractSnapshotIntegTestCase {
             .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, numShards)
             .build();
         createIndex(indexName, indexSettings);
-        int docCount = 10;
-        indexRandomDocs(indexName, docCount);
+        int nextDocId = indexDocsAndRefresh(indexName, 0, 10);
         String indexUUID = client().admin()
             .indices()
             .prepareGetSettings(indexName)
@@ -418,9 +424,8 @@ public class DeleteSnapshotV2IT extends AbstractSnapshotIntegTestCase {
                 .get();
             assertThat(response.getSnapshotInfo().state(), equalTo(SnapshotState.SUCCESS));
             snapshotNames.add(name);
-            // a little churn so successive snapshots are not identical (indexRandomDocs asserts the total count)
-            docCount += 3;
-            indexRandomDocs(indexName, docCount);
+            // a little churn so successive snapshots are not identical
+            nextDocId = indexDocsAndRefresh(indexName, nextDocId, 3);
         }
 
         // delete the index; from now on every snapshot deletion references a deleted index and triggers cleanup
@@ -448,16 +453,214 @@ public class DeleteSnapshotV2IT extends AbstractSnapshotIntegTestCase {
         }, 120, TimeUnit.SECONDS);
     }
 
-    /** File count under {@code path}, treating a path that is missing (or vanishes mid-walk, as cleanup runs concurrently) as empty. */
-    private static int fileCountOrZero(Path path) throws Exception {
+    /**
+     * Indexes {@code count} documents with ids {@code fromId ..} in one bulk request, then flushes and refreshes so the
+     * new segments and translog reach the remote store. Returns the next unused id. Much cheaper than
+     * {@code indexRandomDocs}, which indexes extra random documents one request at a time.
+     */
+    private int indexDocsAndRefresh(String index, int fromId, int count) {
+        BulkRequestBuilder bulk = client().prepareBulk();
+        for (int i = fromId; i < fromId + count; i++) {
+            bulk.add(client().prepareIndex(index).setId(Integer.toString(i)).setSource("field1", "bar " + i));
+        }
+        BulkResponse response = bulk.get();
+        assertFalse(response.buildFailureMessage(), response.hasFailures());
+        flushAndRefresh(index);
+        return fromId + count;
+    }
+
+    /**
+     * Number of regular files under {@code path}. Cleanup runs concurrently with the assertions, so a file (or the
+     * whole path) may vanish mid-walk; such files are simply not counted rather than failing the walk, and a missing
+     * path counts as empty.
+     */
+    private static int fileCountOrZero(Path path) throws IOException {
         if (Files.exists(path) == false) {
             return 0;
         }
+        AtomicInteger files = new AtomicInteger();
         try {
-            return RemoteStoreBaseIntegTestCase.getFileCount(path);
+            Files.walkFileTree(path, new SimpleFileVisitor<>() {
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                    files.incrementAndGet();
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult visitFileFailed(Path file, IOException exc) {
+                    return FileVisitResult.CONTINUE;
+                }
+            });
         } catch (NoSuchFileException e) {
             return 0;
         }
+        return files.get();
+    }
+
+    /**
+     * The last two snapshots referencing a deleted index are deleted in a single request. Force clean must be
+     * submitted once per shard (not once per deleted snapshot) and must still remove the index's remote-store data
+     * completely.
+     */
+    public void testRemoteStoreCleanupWhenLastSnapshotsAreDeletedInOneRequest() throws Exception {
+        disableRepoConsistencyCheck("Remote store repository is being used in the test");
+        final int numShards = 2;
+        final Path remoteStoreRepoPath = randomRepoPath();
+        Settings settings = remoteStoreClusterSettings(REMOTE_REPO_NAME, remoteStoreRepoPath);
+        settings = Settings.builder()
+            .put(settings)
+            .put(RemoteStoreSettings.CLUSTER_REMOTE_STORE_PINNED_TIMESTAMP_ENABLED.getKey(), true)
+            .put(RemoteStoreSettings.CLUSTER_REMOTE_STORE_PATH_TYPE_SETTING.getKey(), RemoteStoreEnums.PathType.FIXED.toString())
+            .build();
+        String clusterManagerName = internalCluster().startClusterManagerOnlyNode(settings);
+        internalCluster().startDataAndWarmNodes(1, settings);
+        final Client clusterManagerClient = internalCluster().clusterManagerClient();
+        ensureStableCluster(2);
+
+        RemoteStorePinnedTimestampService remoteStorePinnedTimestampService = internalCluster().getInstance(
+            RemoteStorePinnedTimestampService.class,
+            clusterManagerName
+        );
+        remoteStorePinnedTimestampService.rescheduleAsyncUpdatePinnedTimestampTask(TimeValue.timeValueSeconds(1));
+
+        final String snapshotRepoName = "snapshot-repo-name";
+        createRepository(snapshotRepoName, "mock", snapshotRepoSettingsForShallowV2(randomRepoPath()));
+
+        final String indexName = "remote-index-two-last";
+        Settings indexSettings = Settings.builder()
+            .put(getRemoteStoreBackedIndexSettings())
+            .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, numShards)
+            .build();
+        createIndex(indexName, indexSettings);
+        int nextDocId = indexDocsAndRefresh(indexName, 0, 10);
+        String indexUUID = client().admin()
+            .indices()
+            .prepareGetSettings(indexName)
+            .get()
+            .getSetting(indexName, IndexMetadata.SETTING_INDEX_UUID);
+
+        for (String name : new String[] { "snap-a", "snap-b" }) {
+            CreateSnapshotResponse response = client().admin()
+                .cluster()
+                .prepareCreateSnapshot(snapshotRepoName, name)
+                .setWaitForCompletion(true)
+                .get();
+            assertThat(response.getSnapshotInfo().state(), equalTo(SnapshotState.SUCCESS));
+            nextDocId = indexDocsAndRefresh(indexName, nextDocId, 3);
+        }
+
+        assertAcked(client().admin().indices().prepareDelete(indexName));
+        RemoteStoreSettings.setPinnedTimestampsLookbackInterval(TimeValue.ZERO);
+        keepPinnedTimestampSchedulerUpdated();
+
+        logger.info("--> delete both snapshots in one request; the index leaves its last snapshot and is force cleaned");
+        assertAcked(clusterManagerClient.admin().cluster().prepareDeleteSnapshot(snapshotRepoName, "snap-a", "snap-b").get());
+
+        Path indexPath = Path.of(String.valueOf(remoteStoreRepoPath), indexUUID);
+        assertBusy(() -> {
+            for (int shard = 0; shard < numShards; shard++) {
+                Path shardPath = Path.of(String.valueOf(indexPath), String.valueOf(shard));
+                assertEquals("segment files left for shard " + shard, 0, fileCountOrZero(Path.of(String.valueOf(shardPath), "segments")));
+                assertEquals("translog files left for shard " + shard, 0, fileCountOrZero(Path.of(String.valueOf(shardPath), "translog")));
+            }
+        }, 120, TimeUnit.SECONDS);
+    }
+
+    public void testRemoteStoreCleanupWhenOnlySomeSnapshotsAreDeletedWithCoalescing() throws Exception {
+        runRemoteStoreCleanupWhenOnlySomeSnapshotsAreDeleted(true);
+    }
+
+    public void testRemoteStoreCleanupWhenOnlySomeSnapshotsAreDeletedWithoutCoalescing() throws Exception {
+        runRemoteStoreCleanupWhenOnlySomeSnapshotsAreDeleted(false);
+    }
+
+    /**
+     * Three snapshots of a deleted index; the first two are deleted one at a time while the third is kept. Each
+     * deletion must reclaim the remote segment data only that snapshot referenced, while the data the retained
+     * snapshot still needs stays. Behaviour must be the same with coalescing on and off; the final deletion then
+     * removes everything.
+     */
+    private void runRemoteStoreCleanupWhenOnlySomeSnapshotsAreDeleted(boolean coalesce) throws Exception {
+        disableRepoConsistencyCheck("Remote store repository is being used in the test");
+        final Path remoteStoreRepoPath = randomRepoPath();
+        Settings settings = remoteStoreClusterSettings(REMOTE_REPO_NAME, remoteStoreRepoPath);
+        settings = Settings.builder()
+            .put(settings)
+            .put(RemoteStoreSettings.CLUSTER_REMOTE_STORE_PINNED_TIMESTAMP_ENABLED.getKey(), true)
+            .put(RemoteStoreSettings.CLUSTER_REMOTE_STORE_PATH_TYPE_SETTING.getKey(), RemoteStoreEnums.PathType.FIXED.toString())
+            .put(RemoteStoreSettings.CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_COALESCE_ENABLED.getKey(), coalesce)
+            .build();
+        String clusterManagerName = internalCluster().startClusterManagerOnlyNode(settings);
+        internalCluster().startDataAndWarmNodes(1, settings);
+        final Client clusterManagerClient = internalCluster().clusterManagerClient();
+        ensureStableCluster(2);
+
+        RemoteStorePinnedTimestampService remoteStorePinnedTimestampService = internalCluster().getInstance(
+            RemoteStorePinnedTimestampService.class,
+            clusterManagerName
+        );
+        remoteStorePinnedTimestampService.rescheduleAsyncUpdatePinnedTimestampTask(TimeValue.timeValueSeconds(1));
+
+        final String snapshotRepoName = "snapshot-repo-name";
+        createRepository(snapshotRepoName, "mock", snapshotRepoSettingsForShallowV2(randomRepoPath()));
+
+        final String indexName = "remote-index-partial";
+        createIndex(indexName, getRemoteStoreBackedIndexSettings());
+        int nextDocId = indexDocsAndRefresh(indexName, 0, 5);
+        String indexUUID = client().admin()
+            .indices()
+            .prepareGetSettings(indexName)
+            .get()
+            .getSetting(indexName, IndexMetadata.SETTING_INDEX_UUID);
+        Path segmentsPath = Path.of(String.valueOf(remoteStoreRepoPath), indexUUID, "0", "segments", "data");
+
+        // Each snapshot pins a distinct set of segment files: force merge and index between snapshots so that the
+        // earlier snapshot's segments become unreferenced once it is deleted.
+        List<String> snapshotNames = List.of("snap-1", "snap-2", "snap-3");
+        for (int i = 0; i < snapshotNames.size(); i++) {
+            if (i > 0) {
+                forceMerge(1);
+                refresh(indexName);
+                nextDocId = indexDocsAndRefresh(indexName, nextDocId, 5);
+            }
+            CreateSnapshotResponse response = client().admin()
+                .cluster()
+                .prepareCreateSnapshot(snapshotRepoName, snapshotNames.get(i))
+                .setWaitForCompletion(true)
+                .get();
+            assertThat(response.getSnapshotInfo().state(), equalTo(SnapshotState.SUCCESS));
+        }
+        final int segmentsWithAllSnapshots = fileCountOrZero(segmentsPath);
+        assertTrue(segmentsWithAllSnapshots > 0);
+
+        assertAcked(client().admin().indices().prepareDelete(indexName));
+        RemoteStoreSettings.setPinnedTimestampsLookbackInterval(TimeValue.ZERO);
+        keepPinnedTimestampSchedulerUpdated();
+
+        logger.info("--> delete snap-1, keep snap-2 and snap-3 (coalesce={})", coalesce);
+        assertAcked(clusterManagerClient.admin().cluster().prepareDeleteSnapshot(snapshotRepoName, "snap-1").get());
+        assertBusy(() -> assertTrue(fileCountOrZero(segmentsPath) < segmentsWithAllSnapshots), 60, TimeUnit.SECONDS);
+        final int segmentsAfterFirstDeletion = fileCountOrZero(segmentsPath);
+        assertTrue("data referenced by the retained snapshots must remain", segmentsAfterFirstDeletion > 0);
+
+        logger.info("--> delete snap-2, keep snap-3 (coalesce={})", coalesce);
+        assertAcked(clusterManagerClient.admin().cluster().prepareDeleteSnapshot(snapshotRepoName, "snap-2").get());
+        assertBusy(() -> assertTrue(fileCountOrZero(segmentsPath) < segmentsAfterFirstDeletion), 60, TimeUnit.SECONDS);
+        assertTrue("data referenced by the retained snapshot must remain", fileCountOrZero(segmentsPath) > 0);
+
+        // Only the retained snapshot is left in the repository.
+        List<SnapshotInfo> remaining = clusterManagerClient.admin().cluster().prepareGetSnapshots(snapshotRepoName).get().getSnapshots();
+        assertEquals(1, remaining.size());
+        assertEquals("snap-3", remaining.get(0).snapshotId().getName());
+
+        logger.info("--> delete snap-3; the index leaves its last snapshot and is force cleaned");
+        assertAcked(clusterManagerClient.admin().cluster().prepareDeleteSnapshot(snapshotRepoName, "snap-3").get());
+        Path shardPath = Path.of(String.valueOf(remoteStoreRepoPath), indexUUID, "0");
+        assertBusy(() -> {
+            assertEquals(0, fileCountOrZero(Path.of(String.valueOf(shardPath), "segments")));
+            assertEquals(0, fileCountOrZero(Path.of(String.valueOf(shardPath), "translog")));
+        }, 120, TimeUnit.SECONDS);
     }
 
     public void testRemoteStoreCleanupMultiplePrimaryOnSnapshotDeletion() throws Exception {

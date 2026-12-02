@@ -14,6 +14,8 @@ import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.blobstore.BlobMetadata;
 import org.opensearch.common.collect.Tuple;
 import org.opensearch.common.logging.Loggers;
+import org.opensearch.common.util.concurrent.CountDown;
+import org.opensearch.common.util.concurrent.RunOnce;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.index.remote.RemoteStoreUtils;
 import org.opensearch.index.remote.RemoteTranslogTransferTracker;
@@ -471,7 +473,8 @@ public class RemoteFsTimestampAwareTranslog extends RemoteFsTranslog {
             translogTransferManager,
             oldFormatMetadataFilePrimaryTermMap,
             minPrimaryTermInRemote,
-            logger
+            logger,
+            () -> {}
         );
     }
 
@@ -480,19 +483,24 @@ public class RemoteFsTimestampAwareTranslog extends RemoteFsTranslog {
      * implicitly that minimum primary term in latest translog metadata in remote store is the current primary term.
      * <br>
      * This will also delete all stale translog metadata files from remote except the latest basis the metadata file comparator.
+     *
+     * @param onCompletion run once any primary term deletion this method schedules has finished (or immediately if it
+     *                     schedules none). Not run if this method itself throws.
      */
     protected static void deleteStaleRemotePrimaryTerms(
         List<String> metadataFilesNotToBeDeleted,
         TranslogTransferManager translogTransferManager,
         Map<String, Tuple<Long, Long>> oldFormatMetadataFilePrimaryTermMap,
         AtomicLong minPrimaryTermInRemoteAtomicLong,
-        Logger logger
+        Logger logger,
+        Runnable onCompletion
     ) {
         // The deletion of older translog files in remote store is on best-effort basis, there is a possibility that there
         // are older files that are no longer needed and should be cleaned up. In here, we delete all files that are part
         // of older primary term.
         if (metadataFilesNotToBeDeleted.isEmpty()) {
             logger.trace("No metadata is uploaded yet, returning from deleteStaleRemotePrimaryTerms");
+            onCompletion.run();
             return;
         }
         Optional<Long> minPrimaryTermFromMetadataFiles = metadataFilesNotToBeDeleted.stream().map(file -> {
@@ -506,7 +514,7 @@ public class RemoteFsTimestampAwareTranslog extends RemoteFsTranslog {
         // First we delete all stale primary terms folders from remote store
         Long minPrimaryTermInRemote = getMinPrimaryTermInRemote(minPrimaryTermInRemoteAtomicLong, translogTransferManager, logger);
         if (minPrimaryTermFromMetadataFiles.get() > minPrimaryTermInRemote) {
-            translogTransferManager.deletePrimaryTermsAsync(minPrimaryTermFromMetadataFiles.get());
+            translogTransferManager.deletePrimaryTermsAsync(minPrimaryTermFromMetadataFiles.get(), onCompletion);
             minPrimaryTermInRemoteAtomicLong.set(minPrimaryTermFromMetadataFiles.get());
         } else {
             logger.debug(
@@ -514,6 +522,7 @@ public class RemoteFsTimestampAwareTranslog extends RemoteFsTranslog {
                 minPrimaryTermFromMetadataFiles.get(),
                 minPrimaryTermInRemote
             );
+            onCompletion.run();
         }
     }
 
@@ -573,9 +582,23 @@ public class RemoteFsTimestampAwareTranslog extends RemoteFsTranslog {
     }
 
     public static void cleanupOfDeletedIndex(TranslogTransferManager translogTransferManager, boolean forceClean) throws IOException {
+        cleanupOfDeletedIndex(translogTransferManager, forceClean, () -> {});
+    }
+
+    /**
+     * Cleans up the remote translog of a shard whose index has been deleted. All remote operations run asynchronously
+     * on the {@code remote_purge} pool and this method returns as soon as they are scheduled.
+     *
+     * @param forceClean   {@code true} deletes everything; {@code false} deletes only what no snapshot references.
+     * @param onCompletion run exactly once after the listing and every deletion it leads to have finished, including
+     *                     when the listing is empty or fails. Not run if this method itself throws.
+     */
+    public static void cleanupOfDeletedIndex(TranslogTransferManager translogTransferManager, boolean forceClean, Runnable onCompletion)
+        throws IOException {
         if (forceClean) {
-            translogTransferManager.delete();
+            translogTransferManager.delete(onCompletion);
         } else {
+            final Runnable completion = new RunOnce(onCompletion);
             ActionListener<List<BlobMetadata>> listMetadataFilesListener = new ActionListener<>() {
                 @Override
                 public void onResponse(List<BlobMetadata> blobMetadata) {
@@ -584,6 +607,7 @@ public class RemoteFsTimestampAwareTranslog extends RemoteFsTranslog {
                     try {
                         if (metadataFiles.isEmpty()) {
                             staticLogger.debug("No stale translog metadata files found");
+                            completion.run();
                             return;
                         }
                         List<String> metadataFilesToBeDeleted = getMetadataFilesToBeDeleted(
@@ -595,6 +619,7 @@ public class RemoteFsTimestampAwareTranslog extends RemoteFsTranslog {
                         );
                         if (metadataFilesToBeDeleted.isEmpty()) {
                             staticLogger.debug("No metadata files to delete");
+                            completion.run();
                             return;
                         }
                         staticLogger.debug(
@@ -614,8 +639,16 @@ public class RemoteFsTimestampAwareTranslog extends RemoteFsTranslog {
                                 + metadataFilesNotToBeDeleted
                         );
 
+                        // Both deletions below are asynchronous; the cleanup is complete only once both have finished.
+                        CountDown remaining = new CountDown(2);
+                        Runnable onDeletionDone = () -> {
+                            if (remaining.countDown()) {
+                                completion.run();
+                            }
+                        };
+
                         // Delete stale metadata files
-                        translogTransferManager.deleteMetadataFilesAsync(metadataFilesToBeDeleted, () -> {});
+                        translogTransferManager.deleteMetadataFilesAsync(metadataFilesToBeDeleted, onDeletionDone);
 
                         // Delete stale primary terms
                         deleteStaleRemotePrimaryTerms(
@@ -623,16 +656,22 @@ public class RemoteFsTimestampAwareTranslog extends RemoteFsTranslog {
                             translogTransferManager,
                             new HashMap<>(),
                             new AtomicLong(Long.MAX_VALUE),
-                            staticLogger
+                            staticLogger,
+                            onDeletionDone
                         );
                     } catch (Exception e) {
                         staticLogger.error("Exception while cleaning up metadata and primary terms", e);
+                        // If the metadata deletion was already scheduled this completes early, while that deletion may
+                        // still be in flight. That only happens after an unexpected exception and is harmless: deletes
+                        // are idempotent, so a cleanup that overlaps with it does no damage.
+                        completion.run();
                     }
                 }
 
                 @Override
                 public void onFailure(Exception e) {
                     staticLogger.error("Exception while cleaning up metadata and primary terms", e);
+                    completion.run();
                 }
             };
             translogTransferManager.listTranslogMetadataFilesAsync(listMetadataFilesListener);

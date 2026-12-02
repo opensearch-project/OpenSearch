@@ -15,6 +15,7 @@ import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodeRole;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.UUIDs;
+import org.opensearch.common.blobstore.BlobStore;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
@@ -23,7 +24,9 @@ import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.env.Environment;
 import org.opensearch.env.TestEnvironment;
+import org.opensearch.index.remote.RemoteStorePathStrategy;
 import org.opensearch.index.store.RemoteSegmentStoreDirectoryFactory;
+import org.opensearch.index.translog.transfer.TranslogTransferManager;
 import org.opensearch.indices.RemoteStoreSettings;
 import org.opensearch.indices.recovery.RecoverySettings;
 import org.opensearch.indices.replication.common.ReplicationType;
@@ -51,10 +54,10 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -71,7 +74,10 @@ public class BlobStoreRepositoryRemoteStoreCleanupTests extends OpenSearchTestCa
     private ClusterService clusterService;
     private List<Runnable> submittedToRemotePurge;
     private RecordingExecutorService recordingExecutor;
+    private Environment environment;
     private BlobStoreRepository repository;
+    /** Number of times the repository built a translog transfer manager for a cleanup task. */
+    private final AtomicInteger translogManagerConstructions = new AtomicInteger();
 
     @Before
     public void setup() {
@@ -101,7 +107,7 @@ public class BlobStoreRepositoryRemoteStoreCleanupTests extends OpenSearchTestCa
             Version.CURRENT
         );
         clusterService = ClusterServiceUtils.createClusterService(threadPool, localNode, clusterSettings);
-        Environment environment = TestEnvironment.newEnvironment(nodeSettings);
+        environment = TestEnvironment.newEnvironment(nodeSettings);
         Path location = environment.repoFiles()[0];
         RepositoryMetadata metadata = new RepositoryMetadata(
             "test-repo",
@@ -118,6 +124,22 @@ public class BlobStoreRepositoryRemoteStoreCleanupTests extends OpenSearchTestCa
             @Override
             protected void assertSnapshotOrGenericThread() {
                 // test threads
+            }
+
+            @Override
+            protected TranslogTransferManager buildCleanupTranslogTransferManager(
+                BlobStoreRepository remoteTranslogRepository,
+                ShardId shardId,
+                RemoteStorePathStrategy remoteStorePathStrategy,
+                boolean indexMetadataEnabled
+            ) {
+                translogManagerConstructions.incrementAndGet();
+                return super.buildCleanupTranslogTransferManager(
+                    remoteTranslogRepository,
+                    shardId,
+                    remoteStorePathStrategy,
+                    indexMetadataEnabled
+                );
             }
         };
         repository.start();
@@ -152,18 +174,200 @@ public class BlobStoreRepositoryRemoteStoreCleanupTests extends OpenSearchTestCa
         repository.cleanRemoteStoreDirectoryIfNeeded(Collections.singletonList(snap2), indexId.getId(), repoData, factory, false);
         assertEquals("duplicates are coalesced while the first tasks are still queued", SHARDS * 2, cleanupTasksQueued());
 
-        // Once the queued tasks have run to completion their slots are released, so a third deletion queues one more
-        // set (and only one). Whatever S3 work a task fans out internally is not a top-level cleanup task.
-        List<Runnable> firstWave = new ArrayList<>(submittedToRemotePurge);
+        // Once the queued tasks have run to completion (including the listing and deletes a translog task fans out
+        // to the pool) their slots are released, so a third deletion queues one more set, and only one.
+        runQueuedTasksToCompletion();
+        repository.cleanRemoteStoreDirectoryIfNeeded(Collections.singletonList(snap2), indexId.getId(), repoData, factory, false);
+        assertEquals(SHARDS * 2, cleanupTasksQueued());
+        repository.cleanRemoteStoreDirectoryIfNeeded(Collections.singletonList(snap2), indexId.getId(), repoData, factory, false);
+        assertEquals(SHARDS * 2, cleanupTasksQueued());
+    }
+
+    /**
+     * A translog cleanup task only schedules its metadata listing (and, from the listing's callback, its deletes) on
+     * the {@code remote_purge} pool and then returns. The shard must stay reserved until that work has finished;
+     * releasing when {@code run()} returns would let a second cleanup be queued, and later run concurrently, before the
+     * first had even listed. Segment cleanup is synchronous and releases when {@code run()} returns.
+     */
+    public void testTranslogSlotIsHeldUntilListingAndDeletesComplete() throws Exception {
+        IndexId indexId = new IndexId("deleted-idx", UUIDs.randomBase64UUID());
+        String indexUUID = UUIDs.randomBase64UUID();
+        SnapshotId snap1 = new SnapshotId("snap-1", UUIDs.randomBase64UUID());
+        RepositoryData repoData = repoDataWithRemoteStoreIndex(indexId, indexUUID, snap1);
+        RemoteSegmentStoreDirectoryFactory factory = segmentDirectoryFactory();
+
+        repository.cleanRemoteStoreDirectoryIfNeeded(Collections.singletonList(snap1), indexId.getId(), repoData, factory, false);
+        List<Runnable> topLevel = new ArrayList<>(submittedToRemotePurge);
         submittedToRemotePurge.clear();
-        for (Runnable r : firstWave) {
+        assertEquals(SHARDS * 2, topLevel.size());
+
+        // Run only the top-level tasks. Each translog task hands its listing to the pool and returns.
+        for (Runnable r : topLevel) {
             r.run();
         }
+        assertTrue("the translog listings were scheduled", submittedToRemotePurge.size() >= SHARDS);
+        assertTrue(submittedToRemotePurge.stream().noneMatch(r -> r instanceof RemoteStoreShardCleanupTask));
+        for (int i = 0; i < SHARDS; i++) {
+            ShardId shard = new ShardId(new Index(indexId.getName(), indexUUID), i);
+            assertFalse(
+                "translog slot still held while the listing is queued",
+                RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, RemoteStoreShardCleanupTask.Kind.TRANSLOG)
+            );
+            assertTrue(
+                "segment cleanup is synchronous, its slot is free",
+                RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, RemoteStoreShardCleanupTask.Kind.SEGMENT)
+            );
+            RemoteStoreShardCleanupTask.clearPending(indexUUID, shard, RemoteStoreShardCleanupTask.Kind.SEGMENT);
+        }
+        // A second deletion in this window queues nothing for translog (segment tasks are queued again).
+        repository.cleanRemoteStoreDirectoryIfNeeded(Collections.singletonList(snap1), indexId.getId(), repoData, factory, false);
+        assertEquals(0, wrappedTasksQueued(RemoteStoreShardCleanupTask.Kind.TRANSLOG));
+        assertEquals(SHARDS, wrappedTasksQueued(RemoteStoreShardCleanupTask.Kind.SEGMENT));
+
+        // Let the listings (and whatever they schedule) finish: now the translog slots are free.
+        runQueuedTasksToCompletion();
+        for (int i = 0; i < SHARDS; i++) {
+            ShardId shard = new ShardId(new Index(indexId.getName(), indexUUID), i);
+            assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, RemoteStoreShardCleanupTask.Kind.TRANSLOG));
+        }
+    }
+
+    /**
+     * The translog slot is released from the listing's callback. If the blob store throws an unchecked exception on
+     * the pool thread (closed repository, SDK failure), the transfer service must still fail the listener; otherwise
+     * the slot and the ongoing mark would stay held for the life of the node and the shard would never be cleaned
+     * again.
+     */
+    public void testTranslogSlotIsReleasedWhenBlobStoreThrowsOnPoolThread() throws Exception {
+        IndexId indexId = new IndexId("deleted-idx", UUIDs.randomBase64UUID());
+        String indexUUID = UUIDs.randomBase64UUID();
+        SnapshotId snap1 = new SnapshotId("snap-1", UUIDs.randomBase64UUID());
+        RepositoryData repoData = repoDataWithRemoteStoreIndex(indexId, indexUUID, snap1);
+
+        BlobStore throwingBlobStore = mock(BlobStore.class);
+        when(throwingBlobStore.blobContainer(any())).thenThrow(new IllegalStateException("blob store is closed"));
+        BlobStoreRepository throwingTranslogRepository = new FsRepository(
+            repository.getMetadata(),
+            environment,
+            NamedXContentRegistry.EMPTY,
+            clusterService,
+            new RecoverySettings(environment.settings(), clusterService.getClusterSettings())
+        ) {
+            @Override
+            public BlobStore blobStore(boolean serverSideEncryptionEnabled) {
+                return throwingBlobStore;
+            }
+        };
+        RepositoriesService repositoriesService = mock(RepositoriesService.class);
+        when(repositoriesService.repository(anyString())).thenReturn(throwingTranslogRepository);
+        RemoteSegmentStoreDirectoryFactory factory = new RemoteSegmentStoreDirectoryFactory(() -> repositoriesService, threadPool, "");
+
+        repository.cleanRemoteStoreDirectoryIfNeeded(Collections.singletonList(snap1), indexId.getId(), repoData, factory, false);
+        List<Runnable> translogTasks = submittedToRemotePurge.stream()
+            .filter(r -> r instanceof RemoteStoreShardCleanupTask)
+            .filter(r -> ((RemoteStoreShardCleanupTask) r).getShardIdentifier().endsWith("/translog"))
+            .collect(Collectors.toList());
+        assertEquals(SHARDS, translogTasks.size());
         submittedToRemotePurge.clear();
+
+        // Top-level tasks schedule the listing and return with the slot held ...
+        for (Runnable r : translogTasks) {
+            r.run();
+        }
+        ShardId shard0 = new ShardId(new Index(indexId.getName(), indexUUID), 0);
+        assertFalse(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard0, RemoteStoreShardCleanupTask.Kind.TRANSLOG));
+
+        // ... the listing blows up with a RuntimeException on the pool thread, and the slot must still be released.
+        runQueuedTasksToCompletion();
+        for (int i = 0; i < SHARDS; i++) {
+            ShardId shard = new ShardId(new Index(indexId.getName(), indexUUID), i);
+            assertTrue(
+                "slot released although the blob store threw",
+                RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, RemoteStoreShardCleanupTask.Kind.TRANSLOG)
+            );
+        }
+        assertTrue(RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.isEmpty());
+    }
+
+    /**
+     * Coalescing is turned on while tasks queued without it are still waiting. The older tasks own no slot and must
+     * not release the slot of the newer, coalesced task when they finish; the newer task releases it itself.
+     */
+    public void testEnablingCoalescingWhileUncoalescedTasksAreQueued() throws Exception {
+        IndexId indexId = new IndexId("deleted-idx", UUIDs.randomBase64UUID());
+        String indexUUID = UUIDs.randomBase64UUID();
+        SnapshotId snap1 = new SnapshotId("snap-1", UUIDs.randomBase64UUID());
+        SnapshotId snap2 = new SnapshotId("snap-2", UUIDs.randomBase64UUID());
+        RepositoryData repoData = repoDataWithRemoteStoreIndex(indexId, indexUUID, snap1, snap2);
+        RemoteSegmentStoreDirectoryFactory factory = segmentDirectoryFactory();
+
+        setCoalesceEnabled(false);
+        repository.cleanRemoteStoreDirectoryIfNeeded(Collections.singletonList(snap1), indexId.getId(), repoData, factory, false);
+        List<Runnable> uncoalesced = new ArrayList<>(submittedToRemotePurge);
+        submittedToRemotePurge.clear();
+        assertEquals(SHARDS * 2, uncoalesced.size());
+
+        setCoalesceEnabled(true);
+        repository.cleanRemoteStoreDirectoryIfNeeded(Collections.singletonList(snap2), indexId.getId(), repoData, factory, false);
+        List<Runnable> coalesced = new ArrayList<>(submittedToRemotePurge);
+        submittedToRemotePurge.clear();
+        assertEquals("the uncoalesced tasks hold no slot, so a full set is queued", SHARDS * 2, coalesced.size());
+        repository.cleanRemoteStoreDirectoryIfNeeded(Collections.singletonList(snap2), indexId.getId(), repoData, factory, false);
+        assertEquals("from now on duplicates are coalesced", 0, cleanupTasksQueued());
+
+        // The older tasks finish first. They must leave the newer tasks' slots alone.
+        for (Runnable r : uncoalesced) {
+            r.run();
+        }
+        runQueuedTasksToCompletion();
+        repository.cleanRemoteStoreDirectoryIfNeeded(Collections.singletonList(snap2), indexId.getId(), repoData, factory, false);
+        assertEquals("slots are still held by the coalesced tasks", 0, cleanupTasksQueued());
+
+        // The newer tasks finish and release their own slots.
+        for (Runnable r : coalesced) {
+            r.run();
+        }
+        runQueuedTasksToCompletion();
         repository.cleanRemoteStoreDirectoryIfNeeded(Collections.singletonList(snap2), indexId.getId(), repoData, factory, false);
         assertEquals(SHARDS * 2, cleanupTasksQueued());
-        repository.cleanRemoteStoreDirectoryIfNeeded(Collections.singletonList(snap2), indexId.getId(), repoData, factory, false);
+    }
+
+    /**
+     * When the last snapshots referencing an index are deleted in one request, force clean is still submitted once
+     * per shard, not once per deleted snapshot.
+     */
+    public void testForceCleanIsSubmittedOncePerShardWhenSeveralDeletedSnapshotsReferenceTheIndex() throws Exception {
+        IndexId indexId = new IndexId("deleted-idx", UUIDs.randomBase64UUID());
+        String indexUUID = UUIDs.randomBase64UUID();
+        SnapshotId snap1 = new SnapshotId("snap-1", UUIDs.randomBase64UUID());
+        SnapshotId snap2 = new SnapshotId("snap-2", UUIDs.randomBase64UUID());
+        RepositoryData repoData = repoDataWithRemoteStoreIndex(indexId, indexUUID, snap1, snap2);
+        RemoteSegmentStoreDirectoryFactory factory = segmentDirectoryFactory();
+
+        repository.cleanRemoteStoreDirectoryIfNeeded(List.of(snap1, snap2), indexId.getId(), repoData, factory, true);
         assertEquals(SHARDS * 2, cleanupTasksQueued());
+        assertTrue(submittedToRemotePurge.stream().noneMatch(r -> r instanceof RemoteStoreShardCleanupTask));
+    }
+
+    private void setCoalesceEnabled(boolean enabled) {
+        clusterService.getClusterSettings()
+            .applySettings(
+                Settings.builder().put(RemoteStoreSettings.CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_COALESCE_ENABLED.getKey(), enabled).build()
+            );
+    }
+
+    /**
+     * Runs everything handed to the recording {@code remote_purge} executor, including the work those tasks hand to
+     * it in turn, until nothing new is submitted. Leaves the recorded list empty.
+     */
+    private void runQueuedTasksToCompletion() {
+        while (submittedToRemotePurge.isEmpty() == false) {
+            List<Runnable> wave = new ArrayList<>(submittedToRemotePurge);
+            submittedToRemotePurge.clear();
+            for (Runnable r : wave) {
+                r.run();
+            }
+        }
     }
 
     /**
@@ -227,10 +431,7 @@ public class BlobStoreRepositoryRemoteStoreCleanupTests extends OpenSearchTestCa
      * With the setting disabled the behaviour is the pre-existing one: every deletion queues every task again.
      */
     public void testCoalescingCanBeDisabled() throws Exception {
-        clusterService.getClusterSettings()
-            .applySettings(
-                Settings.builder().put(RemoteStoreSettings.CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_COALESCE_ENABLED.getKey(), false).build()
-            );
+        setCoalesceEnabled(false);
         IndexId indexId = new IndexId("deleted-idx", UUIDs.randomBase64UUID());
         String indexUUID = UUIDs.randomBase64UUID();
         SnapshotId snap1 = new SnapshotId("snap-1", UUIDs.randomBase64UUID());
@@ -254,32 +455,25 @@ public class BlobStoreRepositoryRemoteStoreCleanupTests extends OpenSearchTestCa
         SnapshotId snap1 = new SnapshotId("snap-1", UUIDs.randomBase64UUID());
         RepositoryData repoData = repoDataWithRemoteStoreIndex(indexId, indexUUID, snap1);
 
-        AtomicInteger constructions = new AtomicInteger();
-        Consumer<ShardId> previous = BlobStoreRepository.translogCleanupAllocationObserver;
-        BlobStoreRepository.translogCleanupAllocationObserver = shardId -> constructions.incrementAndGet();
-        try {
-            repository.cleanRemoteStoreDirectoryIfNeeded(
-                Collections.singletonList(snap1),
-                indexId.getId(),
-                repoData,
-                segmentDirectoryFactory(),
-                false
-            );
-            assertEquals(SHARDS * 2, cleanupTasksQueued());
-            assertEquals("nothing is built while tasks only sit in the queue", 0, constructions.get());
+        repository.cleanRemoteStoreDirectoryIfNeeded(
+            Collections.singletonList(snap1),
+            indexId.getId(),
+            repoData,
+            segmentDirectoryFactory(),
+            false
+        );
+        assertEquals(SHARDS * 2, cleanupTasksQueued());
+        assertEquals("nothing is built while tasks only sit in the queue", 0, translogManagerConstructions.get());
 
-            List<RemoteStoreShardCleanupTask> translogTasks = submittedToRemotePurge.stream()
-                .filter(r -> r instanceof RemoteStoreShardCleanupTask)
-                .map(r -> (RemoteStoreShardCleanupTask) r)
-                .filter(task -> task.getShardIdentifier().endsWith("/translog"))
-                .collect(Collectors.toList());
-            assertEquals(SHARDS, translogTasks.size());
+        List<RemoteStoreShardCleanupTask> translogTasks = submittedToRemotePurge.stream()
+            .filter(r -> r instanceof RemoteStoreShardCleanupTask)
+            .map(r -> (RemoteStoreShardCleanupTask) r)
+            .filter(task -> task.getShardIdentifier().endsWith("/translog"))
+            .collect(Collectors.toList());
+        assertEquals(SHARDS, translogTasks.size());
 
-            translogTasks.get(0).run();
-            assertEquals("the manager is built exactly once, when the task runs", 1, constructions.get());
-        } finally {
-            BlobStoreRepository.translogCleanupAllocationObserver = previous;
-        }
+        translogTasks.get(0).run();
+        assertEquals("the manager is built exactly once, when the task runs", 1, translogManagerConstructions.get());
     }
 
     /**
@@ -305,6 +499,15 @@ public class BlobStoreRepositoryRemoteStoreCleanupTests extends OpenSearchTestCa
     /** Number of top-level cleanup tasks currently recorded (one per shard per kind). */
     private int cleanupTasksQueued() {
         return submittedToRemotePurge.size();
+    }
+
+    /** Number of recorded {@link RemoteStoreShardCleanupTask}s of the given kind. */
+    private long wrappedTasksQueued(RemoteStoreShardCleanupTask.Kind kind) {
+        return submittedToRemotePurge.stream()
+            .filter(r -> r instanceof RemoteStoreShardCleanupTask)
+            .map(r -> (RemoteStoreShardCleanupTask) r)
+            .filter(t -> t.getShardIdentifier().endsWith("/translog") == (kind == RemoteStoreShardCleanupTask.Kind.TRANSLOG))
+            .count();
     }
 
     private RepositoryData repoDataWithRemoteStoreIndex(IndexId indexId, String indexUUID, SnapshotId... snapshots) throws Exception {

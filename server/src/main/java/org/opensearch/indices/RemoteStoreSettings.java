@@ -265,6 +265,10 @@ public class RemoteStoreSettings {
      * still references, which on high-churn clusters lets the queue grow without bound and exhaust the
      * cluster-manager heap. Coalescing is safe because the task recomputes which blobs are unreferenced at run time.
      * Cleanup for an index that is no longer referenced by any snapshot (force clean) is never coalesced.
+     * <p>
+     * This setting only controls whether duplicate submissions are skipped. Building the translog transfer manager
+     * when the task runs rather than when it is queued, holding a shard's cleanup marks until its asynchronous
+     * deletes have finished, and submitting force clean once per index per deletion request are not affected by it.
      */
     public static final Setting<Boolean> CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_COALESCE_ENABLED = Setting.boolSetting(
         "cluster.remote_store.snapshot_cleanup.coalesce.enabled",

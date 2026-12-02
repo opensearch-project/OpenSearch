@@ -96,6 +96,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -384,7 +385,8 @@ public class BlobStoreRepositoryTests extends BlobStoreRepositoryHelperTests {
                 task1,
                 testIndexUUID,
                 shardId,
-                segment
+                segment,
+                false
             );
             remoteStoreShardCleanupTask.run();
             assertTrue(executed1.get());
@@ -392,7 +394,7 @@ public class BlobStoreRepositoryTests extends BlobStoreRepositoryHelperTests {
             // Scenario 2: ongoing = true => currentTask skipped.
             executed1.set(false);
             RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.add(getShardIdentifier(testIndexUUID, "0"));
-            remoteStoreShardCleanupTask = new RemoteStoreShardCleanupTask(task1, testIndexUUID, shardId, segment);
+            remoteStoreShardCleanupTask = new RemoteStoreShardCleanupTask(task1, testIndexUUID, shardId, segment, false);
             remoteStoreShardCleanupTask.run();
             assertFalse(executed1.get());
         } finally {
@@ -417,7 +419,7 @@ public class BlobStoreRepositoryTests extends BlobStoreRepositoryHelperTests {
             assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard1, segment));
             assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard1, translog));
 
-            // The slot is held while the task runs and released only when it finishes.
+            // The slot is held while the owning task runs and released only when it finishes.
             AtomicBoolean executed = new AtomicBoolean(false);
             new RemoteStoreShardCleanupTask(() -> {
                 executed.set(true);
@@ -425,7 +427,7 @@ public class BlobStoreRepositoryTests extends BlobStoreRepositoryHelperTests {
                     "slot must stay held while the task runs",
                     RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard0, segment)
                 );
-            }, indexUUID, shard0, segment).run();
+            }, indexUUID, shard0, segment, true).run();
             assertTrue(executed.get());
             assertTrue("slot is free once the task has finished", RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard0, segment));
 
@@ -437,29 +439,109 @@ public class BlobStoreRepositoryTests extends BlobStoreRepositoryHelperTests {
         }
     }
 
-    public void testSkippedTaskKeepsSlotHeldUntilRunningSiblingFinishes() {
+    /**
+     * Only the task that reserved a slot may release it. A task queued while coalescing was off (or through the
+     * three-argument constructor) owns no slot; if it finishes after an owner was queued behind it, the owner's slot
+     * must survive, otherwise a duplicate of the owner could be queued.
+     */
+    public void testNonOwnerTaskDoesNotReleaseAnotherTasksSlot() {
+        String indexUUID = "owner-idx-uuid";
+        ShardId shard = new ShardId(new Index("owner-idx", indexUUID), 0);
+        RemoteStoreShardCleanupTask.Kind segment = RemoteStoreShardCleanupTask.Kind.SEGMENT;
+        try {
+            // A is queued with coalescing disabled: no reservation. Coalescing is then enabled and B reserves.
+            RemoteStoreShardCleanupTask a = new RemoteStoreShardCleanupTask(() -> {}, indexUUID, shard, segment, false);
+            assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, segment));
+            RemoteStoreShardCleanupTask b = new RemoteStoreShardCleanupTask(() -> {}, indexUUID, shard, segment, true);
+
+            // A runs to completion first: B's slot is untouched, so no duplicate of B can be queued.
+            a.run();
+            assertFalse("non-owner must not release the slot", RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, segment));
+
+            // B completes and releases its own slot.
+            b.run();
+            assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, segment));
+        } finally {
+            RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.clear();
+            RemoteStoreShardCleanupTask.pendingRemoteDirectoryCleanups.clear();
+        }
+    }
+
+    /**
+     * An owner that is dequeued while a non-owner sibling is running is skipped. The sibling will never release the
+     * owner's slot, so the owner must release it itself or the shard could never be cleaned again.
+     */
+    public void testSkippedOwnerReleasesItsOwnSlot() {
         String indexUUID = "race-idx-uuid";
         ShardId shard = new ShardId(new Index("race-idx", indexUUID), 0);
         RemoteStoreShardCleanupTask.Kind segment = RemoteStoreShardCleanupTask.Kind.SEGMENT;
         String key = getShardIdentifier(indexUUID, "0");
         try {
-            // A sibling task is mid-flight and a second task for the same key is queued (slot held).
+            // A non-owner sibling is mid-flight and an owner is queued behind it.
             RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.add(key);
             assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, segment));
 
-            // The queued task is dequeued, sees the sibling running, and is skipped ...
             AtomicBoolean executed = new AtomicBoolean(false);
-            new RemoteStoreShardCleanupTask(() -> executed.set(true), indexUUID, shard, segment).run();
-            assertFalse(executed.get());
-            // ... but the slot stays held, so no further duplicate can be queued while the sibling runs.
-            assertFalse(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, segment));
-
-            // When the sibling finishes it releases the slot, even though it was not the one that reserved it.
-            RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.remove(key);
-            new RemoteStoreShardCleanupTask(() -> {}, indexUUID, shard, segment).run();
-            assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, segment));
+            new RemoteStoreShardCleanupTask(() -> executed.set(true), indexUUID, shard, segment, true).run();
+            assertFalse("skipped because a sibling is running", executed.get());
+            assertTrue("the skipped owner released its slot", RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, segment));
+            assertTrue("the running sibling is unaffected", RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.contains(key));
         } finally {
-            RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.remove(key);
+            RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.clear();
+            RemoteStoreShardCleanupTask.pendingRemoteDirectoryCleanups.clear();
+        }
+    }
+
+    /**
+     * A task that fans work out to other threads completes when it invokes the callback it was given, not when
+     * {@code run()} returns. Until then both the ongoing mark and the pending slot stay held.
+     */
+    public void testAsyncTaskHoldsMarksUntilCompletionCallback() {
+        String indexUUID = "async-idx-uuid";
+        ShardId shard = new ShardId(new Index("async-idx", indexUUID), 0);
+        RemoteStoreShardCleanupTask.Kind translog = RemoteStoreShardCleanupTask.Kind.TRANSLOG;
+        String key = getShardIdentifier(indexUUID, "0") + "/translog";
+        try {
+            assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, translog));
+            AtomicReference<Runnable> completion = new AtomicReference<>();
+            new RemoteStoreShardCleanupTask(completion::set, indexUUID, shard, translog, true).run();
+
+            assertNotNull("the task received a completion callback", completion.get());
+            assertTrue("still ongoing after run() returned", RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.contains(key));
+            assertFalse("slot still held after run() returned", RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, translog));
+
+            completion.get().run();
+            assertFalse(RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.contains(key));
+            assertTrue("slot released on completion", RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, translog));
+
+            // A second invocation of the callback is harmless.
+            completion.get().run();
+            assertTrue(RemoteStoreShardCleanupTask.pendingRemoteDirectoryCleanups.contains(key));
+        } finally {
+            RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.clear();
+            RemoteStoreShardCleanupTask.pendingRemoteDirectoryCleanups.clear();
+        }
+    }
+
+    /**
+     * If the task throws before it could take the completion callback, nobody else will invoke it, so the wrapper
+     * completes the task itself.
+     */
+    public void testAsyncTaskThatThrowsIsCompletedByWrapper() {
+        String indexUUID = "throw-idx-uuid";
+        ShardId shard = new ShardId(new Index("throw-idx", indexUUID), 0);
+        RemoteStoreShardCleanupTask.Kind translog = RemoteStoreShardCleanupTask.Kind.TRANSLOG;
+        String key = getShardIdentifier(indexUUID, "0") + "/translog";
+        try {
+            assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, translog));
+            RemoteStoreShardCleanupTask task = new RemoteStoreShardCleanupTask((Consumer<Runnable>) onCompletion -> {
+                throw new IllegalStateException("boom");
+            }, indexUUID, shard, translog, true);
+            expectThrows(IllegalStateException.class, task::run);
+            assertFalse(RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.contains(key));
+            assertTrue("slot released although the task threw", RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, translog));
+        } finally {
+            RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.clear();
             RemoteStoreShardCleanupTask.pendingRemoteDirectoryCleanups.clear();
         }
     }
@@ -471,14 +553,24 @@ public class BlobStoreRepositoryTests extends BlobStoreRepositoryHelperTests {
             // A running SEGMENT task must not block a TRANSLOG task for the same shard.
             RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.add(getShardIdentifier(indexUUID, "0"));
             AtomicBoolean translogExecuted = new AtomicBoolean(false);
-            new RemoteStoreShardCleanupTask(() -> translogExecuted.set(true), indexUUID, shard, RemoteStoreShardCleanupTask.Kind.TRANSLOG)
-                .run();
+            new RemoteStoreShardCleanupTask(
+                () -> translogExecuted.set(true),
+                indexUUID,
+                shard,
+                RemoteStoreShardCleanupTask.Kind.TRANSLOG,
+                false
+            ).run();
             assertTrue(translogExecuted.get());
 
             // ... while a second SEGMENT task is still skipped (existing behaviour).
             AtomicBoolean segmentExecuted = new AtomicBoolean(false);
-            new RemoteStoreShardCleanupTask(() -> segmentExecuted.set(true), indexUUID, shard, RemoteStoreShardCleanupTask.Kind.SEGMENT)
-                .run();
+            new RemoteStoreShardCleanupTask(
+                () -> segmentExecuted.set(true),
+                indexUUID,
+                shard,
+                RemoteStoreShardCleanupTask.Kind.SEGMENT,
+                false
+            ).run();
             assertFalse(segmentExecuted.get());
         } finally {
             RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.clear();

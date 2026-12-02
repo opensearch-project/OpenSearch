@@ -24,6 +24,8 @@ import org.opensearch.common.io.VersionedCodecStreamWrapper;
 import org.opensearch.common.io.stream.BytesStreamOutput;
 import org.opensearch.common.logging.Loggers;
 import org.opensearch.common.lucene.store.ByteArrayIndexInput;
+import org.opensearch.common.util.concurrent.CountDown;
+import org.opensearch.common.util.concurrent.RunOnce;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.index.shard.ShardId;
@@ -739,7 +741,21 @@ public class TranslogTransferManager {
      * @param minPrimaryTermToKeep all primary terms below this primary term are deleted.
      */
     public void deletePrimaryTermsAsync(long minPrimaryTermToKeep) {
+        deletePrimaryTermsAsync(minPrimaryTermToKeep, () -> {});
+    }
+
+    /**
+     * Same as {@link #deletePrimaryTermsAsync(long)}, additionally running {@code onCompletion} once the listing and
+     * every resulting primary term deletion have finished, regardless of success or failure. {@code onCompletion} is
+     * not run if this method itself throws.
+     *
+     * @param minPrimaryTermToKeep all primary terms below this primary term are deleted.
+     * @param onCompletion runnable to run once all deletions have completed.
+     */
+    public void deletePrimaryTermsAsync(long minPrimaryTermToKeep, Runnable onCompletion) {
         logger.info("Deleting primary terms from remote store lesser than {}", minPrimaryTermToKeep);
+        // Guard against a double completion if a per-term deletion fails to schedule after others already have.
+        final Runnable completion = new RunOnce(onCompletion);
         transferService.listFoldersAsync(ThreadPool.Names.REMOTE_PURGE, remoteDataTransferPath, new ActionListener<>() {
             @Override
             public void onResponse(Set<String> folders) {
@@ -755,12 +771,22 @@ public class TranslogTransferManager {
                 Set<Long> primaryTermsToDelete = primaryTermsInRemote.stream()
                     .filter(term -> term < minPrimaryTermToKeep)
                     .collect(Collectors.toSet());
-                primaryTermsToDelete.forEach(term -> deletePrimaryTermAsync(term));
+                if (primaryTermsToDelete.isEmpty()) {
+                    completion.run();
+                    return;
+                }
+                CountDown remaining = new CountDown(primaryTermsToDelete.size());
+                primaryTermsToDelete.forEach(term -> deletePrimaryTermAsync(term, () -> {
+                    if (remaining.countDown()) {
+                        completion.run();
+                    }
+                }));
             }
 
             @Override
             public void onFailure(Exception e) {
                 logger.error("Exception occurred while getting primary terms from remote store", e);
+                completion.run();
             }
         });
     }
@@ -778,7 +804,7 @@ public class TranslogTransferManager {
      *
      * @param primaryTerm primary term.
      */
-    private void deletePrimaryTermAsync(long primaryTerm) {
+    private void deletePrimaryTermAsync(long primaryTerm, Runnable onCompletion) {
         transferService.deleteAsync(
             ThreadPool.Names.REMOTE_PURGE,
             remoteDataTransferPath.add(String.valueOf(primaryTerm)),
@@ -786,11 +812,13 @@ public class TranslogTransferManager {
                 @Override
                 public void onResponse(Void unused) {
                     logger.info("Deleted primary term {}", primaryTerm);
+                    onCompletion.run();
                 }
 
                 @Override
                 public void onFailure(Exception e) {
                     logger.error(new ParameterizedMessage("Exception occurred while deleting primary term {}", primaryTerm), e);
+                    onCompletion.run();
                 }
             }
         );
@@ -800,23 +828,41 @@ public class TranslogTransferManager {
      * Deletes all the translog content related to the underlying shard.
      */
     public void delete() {
-        // Delete the translog data content from the remote store.
-        delete(remoteDataTransferPath);
-        // Delete the translog metadata content from the remote store.
-        delete(remoteMetadataTransferPath);
+        delete(() -> {});
     }
 
-    private void delete(BlobPath path) {
+    /**
+     * Deletes all the translog content related to the underlying shard, running {@code onCompletion} once both the
+     * data and the metadata deletion have finished, regardless of success or failure.
+     *
+     * @param onCompletion runnable to run once both deletions have completed.
+     */
+    public void delete(Runnable onCompletion) {
+        CountDown remaining = new CountDown(2);
+        Runnable onPathDeleted = () -> {
+            if (remaining.countDown()) {
+                onCompletion.run();
+            }
+        };
+        // Delete the translog data content from the remote store.
+        delete(remoteDataTransferPath, onPathDeleted);
+        // Delete the translog metadata content from the remote store.
+        delete(remoteMetadataTransferPath, onPathDeleted);
+    }
+
+    private void delete(BlobPath path, Runnable onCompletion) {
         // cleans up all the translog contents in async fashion for the given path
         transferService.deleteAsync(ThreadPool.Names.REMOTE_PURGE, path, new ActionListener<>() {
             @Override
             public void onResponse(Void unused) {
                 logger.info("Deleted all remote translog data at path={}", path);
+                onCompletion.run();
             }
 
             @Override
             public void onFailure(Exception e) {
                 logger.error(new ParameterizedMessage("Exception occurred while cleaning translog at path={}", path), e);
+                onCompletion.run();
             }
         });
     }
