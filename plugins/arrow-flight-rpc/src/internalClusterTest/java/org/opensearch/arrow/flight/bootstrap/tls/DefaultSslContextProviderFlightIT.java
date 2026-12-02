@@ -21,6 +21,8 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.plugins.SecureTransportSettingsProvider;
 import org.opensearch.test.OpenSearchTestCase;
 
+import javax.net.ssl.KeyManager;
+import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.TrustManager;
@@ -28,6 +30,7 @@ import javax.net.ssl.X509ExtendedTrustManager;
 
 import java.lang.reflect.Field;
 import java.net.Socket;
+import java.security.KeyStore;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.List;
@@ -86,11 +89,11 @@ public class DefaultSslContextProviderFlightIT extends OpenSearchTestCase {
         X509Bundle cert2 = selfSigned("cert2.example.com");
 
         SSLContext serverCtx = SSLContext.getInstance("TLS");
-        serverCtx.init(cert1.toKeyManagerFactory().getKeyManagers(), null, null);
+        serverCtx.init(keyManagers(cert1), null, null);
 
         runReloadTest(9600, () -> serverCtx, () -> {
             try {
-                serverCtx.init(cert2.toKeyManagerFactory().getKeyManagers(), null, null);
+                serverCtx.init(keyManagers(cert2), null, null);
             } catch (Exception e) {
                 throw new RuntimeException(e);
             }
@@ -103,9 +106,9 @@ public class DefaultSslContextProviderFlightIT extends OpenSearchTestCase {
         X509Bundle cert2 = selfSigned("cert2.example.com");
 
         SSLContext ctx1 = SSLContext.getInstance("TLS");
-        ctx1.init(cert1.toKeyManagerFactory().getKeyManagers(), null, null);
+        ctx1.init(keyManagers(cert1), null, null);
         SSLContext ctx2 = SSLContext.getInstance("TLS");
-        ctx2.init(cert2.toKeyManagerFactory().getKeyManagers(), null, null);
+        ctx2.init(keyManagers(cert2), null, null);
 
         SSLContext[] current = { ctx1 };
         runReloadTest(9700, () -> current[0], () -> current[0] = ctx2, "cert1.example.com", "cert2.example.com");
@@ -181,6 +184,19 @@ public class DefaultSslContextProviderFlightIT extends OpenSearchTestCase {
     }
 
     // ---- helpers ----
+
+    /**
+     * {@link X509Bundle#toKeyManagerFactory()} always stores the key in a PKCS12 key store, which FIPS mode cannot write: protecting
+     * the key needs PBE parameters from SunJCE. In FIPS mode the key goes into a BCFKS key store instead.
+     */
+    private static KeyManager[] keyManagers(X509Bundle bundle) throws Exception {
+        final String keyStoreType = inFipsJvm() ? "BCFKS" : "PKCS12";
+        final char[] noPassword = new char[0];
+        final KeyStore keyStore = bundle.toKeyStore(keyStoreType, noPassword);
+        final KeyManagerFactory factory = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        factory.init(keyStore, noPassword);
+        return factory.getKeyManagers();
+    }
 
     private static X509Bundle selfSigned(String cn) throws Exception {
         return new CertificateBuilder().subject("CN=" + cn).setIsCertificateAuthority(true).buildSelfSigned();
