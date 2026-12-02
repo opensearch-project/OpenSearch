@@ -10,15 +10,17 @@ package org.opensearch.search.indexaware;
 
 import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.plugins.SearchPlugin;
 import org.opensearch.search.builder.SearchSourceBuilder;
 
 /**
  * Extension point that lets a plugin change a search request on the coordinating node, knowing the
  * concrete indices the request targets and their mappings.
  * <p>
- * Each processor runs once per search request, after the request's search pipeline request processors
- * and before the coordinator query rewrite. Whatever a processor produces is therefore rewritten and sent
- * to the shards like a request the caller had written that way.
+ * Processors are registered through {@link SearchPlugin#getIndexAwareSearchRequestProcessors()}. Each one
+ * runs once per search request, after the request's search pipeline request processors and before the
+ * coordinator query rewrite. Whatever a processor produces is therefore rewritten and sent to the shards
+ * like a request the caller had written that way.
  * <p>
  * An index-aware processor differs from a search pipeline request processor in two ways:
  * <ul>
