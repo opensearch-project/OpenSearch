@@ -343,7 +343,7 @@ public class ActionModuleTests extends OpenSearchTestCase {
         }
     }
 
-    public void testGetPluginActionPrefixesExcludesKnownPrefixes() throws IOException {
+    public void testGetPluginActionPrefixesExcludesBuiltInNamespacesAndEmptyActionNames() throws IOException {
         class FakeRequest extends ActionRequest {
             @Override
             public ActionRequestValidationException validate() {
@@ -361,8 +361,12 @@ public class ActionModuleTests extends OpenSearchTestCase {
         ActionPlugin pluginWithKnownPrefix = new ActionPlugin() {
             @Override
             public List<ActionHandler<? extends ActionRequest, ? extends ActionResponse>> getActions() {
-                return singletonList(new ActionHandler<>(new ActionType<ActionResponse>("indices:data/read/custom", null) {
-                }, FakeTransportAction.class));
+                return List.of(
+                    new ActionHandler<>(new ActionType<>("indices:data/read/custom", null), FakeTransportAction.class),
+                    new ActionHandler<>(new ActionType<>("cluster:custom", null), FakeTransportAction.class),
+                    new ActionHandler<>(new ActionType<>("indices:custom", null), FakeTransportAction.class),
+                    new ActionHandler<>(new ActionType<>("report_instance:", null), FakeTransportAction.class)
+                );
             }
         };
         SettingsModule settings = new SettingsModule(Settings.EMPTY);

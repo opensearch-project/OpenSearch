@@ -1191,14 +1191,24 @@ public class TransportService extends AbstractLifecycleComponent
     private volatile Set<String> additionalActionPrefixes = Set.of();
 
     /**
+     * Whether a colon-delimited namespace can be registered without overriding a built-in namespace.
+     */
+    public static boolean isCustomActionPrefix(String prefix) {
+        return prefix != null
+            && prefix.length() > 1
+            && prefix.indexOf(':') == prefix.length() - 1
+            && VALID_ACTION_PREFIXES.stream().noneMatch(builtIn -> builtIn.startsWith(prefix));
+    }
+
+    /**
      * Registers additional valid action name prefixes before plugin handlers are constructed.
      * Each namespace must include its trailing {@code :}. This affects naming validation only, not authorization.
      */
     public synchronized void registerAdditionalActionPrefixes(Collection<String> prefixes) {
         Set<String> combined = new HashSet<>(additionalActionPrefixes);
         for (String prefix : prefixes) {
-            if (prefix == null || prefix.length() < 2 || prefix.indexOf(':') != prefix.length() - 1) {
-                throw new IllegalArgumentException("Action prefix must be a nonempty namespace followed by ':'");
+            if (isCustomActionPrefix(prefix) == false) {
+                throw new IllegalArgumentException("Action prefix [" + prefix + "] must be a non-built-in namespace followed by ':'");
             }
             combined.add(prefix);
         }
@@ -1227,14 +1237,14 @@ public class TransportService extends AbstractLifecycleComponent
      * Returns <code>true</code> iff the action name starts with a valid prefix from {@link #VALID_ACTION_PREFIXES}
      * or the supplied set of additional prefixes.
      */
-    public static boolean isValidActionName(String actionName, Set<String> additionalPrefixes) {
+    private static boolean isValidActionName(String actionName, Set<String> additionalPrefixes) {
         for (String prefix : VALID_ACTION_PREFIXES) {
             if (actionName.startsWith(prefix)) {
                 return true;
             }
         }
         for (String prefix : additionalPrefixes) {
-            if (actionName.startsWith(prefix)) {
+            if (actionName.length() > prefix.length() && actionName.startsWith(prefix)) {
                 return true;
             }
         }

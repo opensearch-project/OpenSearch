@@ -38,6 +38,7 @@ public class TransportActionPrefixTests extends OpenSearchTestCase {
             service.registerAdditionalActionPrefixes(Set.of("report_definition:"));
             expectThrows(IllegalArgumentException.class, () -> service.registerAdditionalActionPrefixes(Set.of("")));
             expectThrows(IllegalArgumentException.class, () -> service.registerAdditionalActionPrefixes(Set.of("report")));
+            expectThrows(IllegalArgumentException.class, () -> service.registerAdditionalActionPrefixes(Set.of("cluster:")));
             try (MockLogAppender appender = MockLogAppender.createForLoggers(LogManager.getLogger(TransportService.class))) {
                 appender.addExpectation(
                     new MockLogAppender.UnseenEventExpectation(
@@ -62,6 +63,14 @@ public class TransportActionPrefixTests extends OpenSearchTestCase {
                 );
                 appender.addExpectation(
                     new MockLogAppender.SeenEventExpectation(
+                        "empty custom action suffix",
+                        TransportService.class.getName(),
+                        Level.WARN,
+                        "*invalid action name [report_instance:]*"
+                    )
+                );
+                appender.addExpectation(
+                    new MockLogAppender.SeenEventExpectation(
                         "other service",
                         TransportService.class.getName(),
                         Level.WARN,
@@ -69,6 +78,7 @@ public class TransportActionPrefixTests extends OpenSearchTestCase {
                     )
                 );
                 service.validateActionName("report_instance_extra:get");
+                service.validateActionName("report_instance:");
                 other.validateActionName("report_instance:get");
                 appender.assertAllExpectationsMatched();
             }

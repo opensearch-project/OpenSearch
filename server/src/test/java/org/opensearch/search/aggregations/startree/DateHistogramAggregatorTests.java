@@ -258,6 +258,17 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
     }
 
     public static XContentBuilder getExpandedMapping(int maxLeafDocs, boolean skipStarNodeCreationForStatusDimension) throws IOException {
+        return getExpandedMapping(maxLeafDocs, skipStarNodeCreationForStatusDimension, List.of());
+    }
+
+    /**
+     * The expanded mapping, with {@code extraDateFields} mapped as date fields that are not star-tree dimensions.
+     */
+    public static XContentBuilder getExpandedMapping(
+        int maxLeafDocs,
+        boolean skipStarNodeCreationForStatusDimension,
+        List<String> extraDateFields
+    ) throws IOException {
         return topMapping(b -> {
             b.startObject("composite");
             b.startObject("startree1"); // Use the same name as the provided mapping
@@ -308,6 +319,11 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
             b.endObject();
             b.endObject();
             b.startObject("properties");
+            for (String extraDateField : extraDateFields) {
+                b.startObject(extraDateField);
+                b.field("type", "date");
+                b.endObject();
+            }
             b.startObject("@timestamp");
             b.field("type", "date");
             b.field("format", "strict_date_optional_time||epoch_millis");

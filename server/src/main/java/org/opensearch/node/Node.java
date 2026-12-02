@@ -1483,7 +1483,8 @@ public class Node implements Closeable {
                 taskHeaders,
                 tracer
             );
-            transportService.registerAdditionalActionPrefixes(actionModule.getPluginActionPrefixes());
+            final Set<String> pluginActionPrefixes = actionModule.getPluginActionPrefixes();
+            transportService.registerAdditionalActionPrefixes(pluginActionPrefixes);
             final Optional<StreamTransportService> streamTransportService = streamTransport != null
                 ? Optional.of(
                     new StreamTransportService(
@@ -1499,7 +1500,7 @@ public class Node implements Closeable {
                     )
                 )
                 : Optional.empty();
-            streamTransportService.ifPresent(service -> service.registerAdditionalActionPrefixes(actionModule.getPluginActionPrefixes()));
+            streamTransportService.ifPresent(service -> service.registerAdditionalActionPrefixes(pluginActionPrefixes));
 
             // Cluster-level (shared_limit) WLM throttle tier. Built here because it needs the transport service for
             // the owner round-trip; late-bound into the WorkloadGroupService (constructed earlier) so the two-tier
@@ -1515,7 +1516,7 @@ public class Node implements Closeable {
             // Admits searches against WLM resource limits and throttles, and scroll pages against throttles; the search actions
             // depend only on the core interface.
             final SearchExecutionGate searchExecutionGate = new SearchExecutionGate(
-                new WorkloadGroupSearchAdmission(workloadGroupService, clusterService, transportService.getTaskManager())
+                new WorkloadGroupSearchAdmission(workloadGroupService, transportService.getTaskManager())
             );
 
             TopNSearchTasksLogger taskConsumer = new TopNSearchTasksLogger(settings, settingsModule.getClusterSettings());

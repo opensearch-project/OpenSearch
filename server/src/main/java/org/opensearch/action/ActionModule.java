@@ -669,9 +669,9 @@ public class ActionModule extends AbstractModule {
     public Set<String> getPluginActionPrefixes() {
         return actions.keySet()
             .stream()
-            .filter(name -> TransportService.isValidActionName(name) == false)
-            .filter(name -> name.indexOf(':') > 0)
+            .filter(name -> name.indexOf(':') > 0 && name.indexOf(':') < name.length() - 1)
             .map(name -> name.substring(0, name.indexOf(':') + 1))
+            .filter(TransportService::isCustomActionPrefix)
             .collect(Collectors.toUnmodifiableSet());
     }
 

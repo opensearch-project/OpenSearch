@@ -633,12 +633,16 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         return new TaskId(clusterService.localNode().getId(), task.getId());
     }
 
-    private Task extractParentTask(final SearchRequest searchRequest) {
-        TaskId taskId = searchRequest.getParentTask();
-        if (taskId != null && taskId != TaskId.EMPTY_TASK_ID) {
-            return taskManager.getTask(taskId.getId());
-        }
-        return null;
+    /**
+     * The task that issued {@code searchRequest}, if it runs on this node: see
+     * {@link org.opensearch.tasks.TaskManager#getLocalTask(TaskId)}.
+     *
+     * @return the parent task, or {@code null} if the request has none, its parent runs on another node,
+     *         or the parent is no longer registered
+     */
+    // Package-private for testing.
+    Task extractParentTask(final SearchRequest searchRequest) {
+        return taskManager.getLocalTask(searchRequest.getParentTask());
     }
 
     private ActionListener<SearchSourceBuilder> buildRewriteListener(
