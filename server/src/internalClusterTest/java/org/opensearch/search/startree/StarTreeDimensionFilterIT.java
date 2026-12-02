@@ -186,4 +186,41 @@ public class StarTreeDimensionFilterIT extends OpenSearchIntegTestCase {
     }
 
     private static final String[] BOOL_TERMS = { "a", "b", "c" };
+
+    /** A numeric range beyond the field type's bounds matches nothing, on a dimension matched entry by entry below the leaves. */
+    public void testNumericRangeBeyondTheFieldTypeMatchesNothing() throws Exception {
+        createStarTreeIndex();
+        BulkRequestBuilder bulk = client().prepareBulk(INDEX);
+        for (int i = 0; i < 20; i++) {
+            // One combination of the dimensions: the first-level node is a leaf, so "n" is matched entry by entry
+            bulk.add(client().prepareIndex(INDEX).setSource("u", 1, "d1", "a", "n", 5, "m1", 1));
+        }
+        assertFalse(bulk.get().hasFailures());
+        refresh(INDEX);
+
+        assertCount(QueryBuilders.rangeQuery("n").gt(Integer.MAX_VALUE), 0);
+        assertCount(QueryBuilders.rangeQuery("n").lt(Integer.MIN_VALUE), 0);
+        assertCount(QueryBuilders.rangeQuery("n").gte(5), 20);
+    }
+
+    /**
+     * A clause that matches nothing, OR'd with another clause on the same dimension, leaves that clause's documents, in
+     * either order, when the dimension is matched entry by entry below the leaves.
+     */
+    public void testMatchNothingClauseOrWithAnotherClauseOfTheDimension() throws Exception {
+        createStarTreeIndex();
+        BulkRequestBuilder bulk = client().prepareBulk(INDEX);
+        for (int i = 0; i < 20; i++) {
+            // The documents of testNumericRangeBeyondTheFieldTypeMatchesNothing: "n" is matched entry by entry
+            bulk.add(client().prepareIndex(INDEX).setSource("u", 1, "d1", "a", "n", 5, "m1", 1));
+        }
+        assertFalse(bulk.get().hasFailures());
+        refresh(INDEX);
+
+        QueryBuilder nothing = QueryBuilders.rangeQuery("n").gt(Integer.MAX_VALUE);
+        QueryBuilder five = QueryBuilders.termQuery("n", 5);
+        assertCount(QueryBuilders.boolQuery().should(nothing).should(five), 20);
+        assertCount(QueryBuilders.boolQuery().filter(QueryBuilders.boolQuery().should(nothing).should(five)), 20);
+        assertCount(QueryBuilders.boolQuery().should(five).should(nothing), 20);
+    }
 }
