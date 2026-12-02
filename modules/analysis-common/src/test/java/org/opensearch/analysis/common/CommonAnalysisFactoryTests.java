@@ -176,6 +176,7 @@ public class CommonAnalysisFactoryTests extends AnalysisFactoryTestCase {
     @Override
     protected Map<String, Class<?>> getCharFilters() {
         Map<String, Class<?>> filters = new TreeMap<>(super.getCharFilters());
+        filters.put("cjkwidth", CJKWidthCharFilterFactory.class);
         filters.put("htmlstrip", HtmlStripCharFilterFactory.class);
         filters.put("mapping", MappingCharFilterFactory.class);
         filters.put("patternreplace", PatternReplaceCharFilterFactory.class);
