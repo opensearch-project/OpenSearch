@@ -75,22 +75,22 @@ public class RestResponseFailureIT extends HttpSmokeTestCase {
     public void testInFlightRequestsBreakerIsReleasedWhenResponseBodyCannotBeSerialized() throws Exception {
         expectThrows(ResponseException.class, () -> getRestClient().performRequest(responseFailureRequest()));
 
-        assertBusy(() -> assertThat(inFlightRequestsUsedBytes(), equalTo(0L)));
+        assertBusy(this::assertNoInFlightRequestBytes);
     }
 
     /**
-     * Reads the in-flight-requests breaker directly from every node's {@link CircuitBreakerService}. The breaker is
+     * Reads the in-flight-requests breaker directly from each node's {@link CircuitBreakerService}. The breaker is
      * shared with the transport layer, so reading it through a nodes stats request would count that request's own
      * messages, including a node's stats response that may still be in flight on the coordinating node. The result
-     * would then depend on timing. Read directly, an idle cluster reports zero, so any leaked or doubly released
-     * bytes from the HTTP request under test show up as a non-zero total.
+     * would then depend on timing. Read directly, an idle node reports zero, so any leaked or doubly released bytes
+     * from the HTTP request under test show up on the node that served it.
      */
-    private long inFlightRequestsUsedBytes() {
-        long used = 0L;
-        for (final CircuitBreakerService breakerService : internalCluster().getInstances(CircuitBreakerService.class)) {
-            used += breakerService.getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS).getUsed();
+    private void assertNoInFlightRequestBytes() {
+        for (final String nodeName : internalCluster().getNodeNames()) {
+            final CircuitBreaker breaker = internalCluster().getInstance(CircuitBreakerService.class, nodeName)
+                .getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS);
+            assertThat("in-flight request bytes on node [" + nodeName + "]", breaker.getUsed(), equalTo(0L));
         }
-        return used;
     }
 
     /**
