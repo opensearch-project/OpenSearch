@@ -42,6 +42,7 @@ import org.opensearch.action.support.TransportAction;
 import org.opensearch.action.support.TransportActions;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.node.DiscoveryNodes;
+import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.IndexScopedSettings;
 import org.opensearch.common.settings.Settings;
@@ -92,6 +93,7 @@ public interface ActionPlugin {
      *
      * @return the custom prefixes declared by this plugin
      */
+    @ExperimentalApi
     default Set<String> getTransportActionPrefixes() {
         return Set.of();
     }
