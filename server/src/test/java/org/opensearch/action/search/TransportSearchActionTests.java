@@ -111,6 +111,7 @@ import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.collapse.CollapseBuilder;
 import org.opensearch.search.indexaware.IndexAwareContext;
 import org.opensearch.search.indexaware.IndexAwareSearchRequestProcessor;
+import org.opensearch.search.indexaware.IndexMappingSourceCache;
 import org.opensearch.search.indexaware.SubSearchMarker;
 import org.opensearch.search.internal.AliasFilter;
 import org.opensearch.search.internal.InternalSearchResponse;
@@ -3089,6 +3090,7 @@ public class TransportSearchActionTests extends OpenSearchTestCase {
         NamedWriteableRegistry namedWriteableRegistry = new NamedWriteableRegistry(Collections.emptyList());
 
         SearchService searchService = mock(SearchService.class);
+        when(searchService.getIndexMappingSourceCache()).thenReturn(new IndexMappingSourceCache());
         IndicesService indicesService = mock(IndicesService.class);
 
         // A started transport service, only for the RemoteClusterService that splits a request's indices

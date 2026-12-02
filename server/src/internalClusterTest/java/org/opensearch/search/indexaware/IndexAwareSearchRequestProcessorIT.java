@@ -35,6 +35,7 @@ import org.opensearch.plugins.SearchPlugin;
 import org.opensearch.repositories.RepositoriesService;
 import org.opensearch.script.ScriptService;
 import org.opensearch.search.SearchHit;
+import org.opensearch.search.SearchService;
 import org.opensearch.search.builder.PointInTimeBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.collapse.CollapseBuilder;
@@ -258,6 +259,22 @@ public class IndexAwareSearchRequestProcessorIT extends OpenSearchIntegTestCase 
         assertHitCount(client().search(searchRequest).actionGet(), REWRITTEN);
     }
 
+    public void testDeletingAnIndexEvictsItsCachedMapping() throws Exception {
+        String index = "evicted_index";
+        createIndexWithTitleField(client(), index, true);
+        int before = cachedMappings();
+        // The test processor reads the index's mapping through the context, which parses and caches
+        // it on the node that coordinates the search. This also checks that core gives the context the
+        // node's cache, not a cache of its own.
+        assertHitCount(searchForShoes(index), REWRITTEN);
+        assertEquals(before + 1, cachedMappings());
+
+        client().admin().indices().prepareDelete(index).get();
+        // A cluster state listener on the coordinating node removes the entry, which may happen
+        // after the delete call returns.
+        assertBusy(() -> assertEquals(before, cachedMappings()));
+    }
+
     // --- helpers ---
 
     private static QueryBuilder shoesQuery() {
@@ -272,6 +289,15 @@ public class IndexAwareSearchRequestProcessorIT extends OpenSearchIntegTestCase 
         CreatePitRequest createPitRequest = new CreatePitRequest(TimeValue.timeValueMinutes(1), true);
         createPitRequest.setIndices(new String[] { index });
         return client().execute(CreatePitAction.INSTANCE, createPitRequest).get();
+    }
+
+    /** Parsed mappings cached on any node: whichever one coordinated a search holds the entry. */
+    private static int cachedMappings() {
+        int total = 0;
+        for (SearchService searchService : internalCluster().getInstances(SearchService.class)) {
+            total += searchService.getIndexMappingSourceCache().size();
+        }
+        return total;
     }
 
     // --- test plugins ---

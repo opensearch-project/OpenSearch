@@ -820,6 +820,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         }
 
         final IndexAwareContext context = IndexAwareContext.builder(targetIndices)
+            .fieldMappingsLookup(searchService.getIndexMappingSourceCache()::getFieldMappings)
             .searchTaskId(task == null ? TaskId.EMPTY_TASK_ID : localTaskId(task))
             // The search applies the cluster default later, when it executes. Processors need the
             // effective value now.
