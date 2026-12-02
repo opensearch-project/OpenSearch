@@ -44,6 +44,7 @@ import org.opensearch.action.admin.cluster.shards.ClusterSearchShardsResponse;
 import org.opensearch.action.search.pruning.FieldDomainEvaluationContext;
 import org.opensearch.action.search.pruning.SearchIndexPruningResult;
 import org.opensearch.action.support.ActionFilters;
+import org.opensearch.action.support.ContextPreservingActionListener;
 import org.opensearch.action.support.HandledTransportAction;
 import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.action.support.TimeoutTaskCancellationUtility;
@@ -67,6 +68,7 @@ import org.opensearch.common.settings.Setting.Property;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.concurrent.AtomicArray;
 import org.opensearch.common.util.concurrent.CountDown;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.common.breaker.CircuitBreaker;
@@ -75,6 +77,7 @@ import org.opensearch.core.common.io.stream.Writeable;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.indices.breaker.CircuitBreakerService;
+import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.core.tasks.TaskId;
 import org.opensearch.index.fielddomain.ClusterStateFieldDomainProvider;
 import org.opensearch.index.query.Rewriteable;
@@ -85,6 +88,10 @@ import org.opensearch.search.SearchShardTarget;
 import org.opensearch.search.aggregations.InternalAggregation;
 import org.opensearch.search.aggregations.InternalAggregations;
 import org.opensearch.search.builder.SearchSourceBuilder;
+import org.opensearch.search.indexaware.IndexAwareContext;
+import org.opensearch.search.indexaware.IndexAwareSearchRequestProcessor;
+import org.opensearch.search.indexaware.IndexAwareSearchRequestScope;
+import org.opensearch.search.indexaware.SubSearchMarker;
 import org.opensearch.search.internal.AliasFilter;
 import org.opensearch.search.internal.InternalSearchResponse;
 import org.opensearch.search.internal.SearchContext;
@@ -120,6 +127,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -132,6 +140,7 @@ import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 
@@ -437,6 +446,9 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         SinglePhaseSearchAction phaseSearchAction,
         ActionListener<SearchResponse> listener
     ) {
+        // A single-phase action, such as creating a point in time, runs no query, so the request holds
+        // nothing of the caller's for an index-aware search request processor to act on.
+        searchRequest.skipIndexAwareProcessors();
         executeRequest(task, searchRequest, new SearchAsyncActionProvider() {
             @Override
             public AbstractSearchAsyncAction<? extends SearchPhaseResult> asyncSearchAction(
@@ -580,8 +592,9 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
 
             PipelinedRequest searchRequest;
             ActionListener<SearchResponse> listener;
+            final Task parentTask;
             try {
-                final Task parentTask = extractParentTask(originalSearchRequest);
+                parentTask = extractParentTask(originalSearchRequest);
                 searchRequest = searchPipelineService.resolvePipeline(originalSearchRequest, parentTask, indexNameExpressionResolver);
                 listener = searchRequest.transformResponseListener(updatedListener);
             } catch (Exception e) {
@@ -591,28 +604,35 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
 
             ActionListener<SearchRequest> requestTransformListener = ActionListener.wrap(sr -> {
 
-                ActionListener<SearchSourceBuilder> rewriteListener = buildRewriteListener(
-                    sr,
-                    task,
-                    timeProvider,
-                    searchAsyncActionProvider,
-                    listener,
-                    searchRequestContext
-                );
-                if (sr.source() == null) {
-                    rewriteListener.onResponse(sr.source());
-                } else {
-                    Rewriteable.rewriteAndFetch(
-                        sr.source(),
-                        // Parent rewrite searches on this task only when it is counted, so a nested search isn't charged twice.
-                        searchService.getRewriteContext(
-                            timeProvider::getAbsoluteStartMillis,
-                            searchRequest,
-                            isThrottleCounted(task) ? localTaskId(task) : TaskId.EMPTY_TASK_ID
-                        ),
-                        rewriteListener
+                final Runnable continueWithRewrite = () -> {
+                    // The processors have had their turn with this request. Searches the coordinating node
+                    // later derives from it, such as the search per group when collapsing with inner hits,
+                    // are copies of it and inherit this, so that they are not processed again.
+                    sr.skipIndexAwareProcessors();
+                    ActionListener<SearchSourceBuilder> rewriteListener = buildRewriteListener(
+                        sr,
+                        task,
+                        timeProvider,
+                        searchAsyncActionProvider,
+                        listener,
+                        searchRequestContext
                     );
-                }
+                    if (sr.source() == null) {
+                        rewriteListener.onResponse(sr.source());
+                    } else {
+                        Rewriteable.rewriteAndFetch(
+                            sr.source(),
+                            // Parent rewrite searches on this task only when it is counted, so a nested search isn't charged twice.
+                            searchService.getRewriteContext(
+                                timeProvider::getAbsoluteStartMillis,
+                                searchRequest,
+                                isThrottleCounted(task) ? localTaskId(task) : TaskId.EMPTY_TASK_ID
+                            ),
+                            rewriteListener
+                        );
+                    }
+                };
+                maybeApplyIndexAwareSearchRequestProcessors(sr, task, parentTask, timeProvider, listener, continueWithRewrite);
             }, listener::onFailure);
             try {
                 searchRequest.transformRequest(requestTransformListener);
@@ -643,6 +663,258 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
     // Package-private for testing.
     Task extractParentTask(final SearchRequest searchRequest) {
         return taskManager.getLocalTask(searchRequest.getParentTask());
+    }
+
+    /**
+     * Runs the registered {@link IndexAwareSearchRequestProcessor}s on {@code searchRequest}'s source,
+     * then calls {@code onComplete}.
+     * <p>
+     * This is the last step before the coordinator query rewrite. The request's search pipeline has
+     * already run, so processors see the source it left, and the rewrite sees the source they leave.
+     * <p>
+     * A request no processor runs for (see {@link #prepareIndexAwareDispatch}) is left untouched, and
+     * {@code onComplete} is called on the calling thread. Otherwise the processors run one after another,
+     * each reporting its result through a listener, so no thread waits for a processor.
+     * <p>
+     * Exactly one of {@code onComplete} and {@code listener.onFailure} is called, once, in the thread
+     * context this method was called in.
+     *
+     * @param searchRequest the request whose source the processors act on
+     * @param task          the search's own task, or {@code null}; processors parent their own requests
+     *                      to it, and its cancellation stops the chain
+     * @param parentTask    the task that issued the search, or {@code null}; processors are told its
+     *                      action
+     * @param timeProvider  the search's time provider, so that a date-math index name resolves here as it
+     *                      does when the search executes
+     * @param listener      the request's response listener; only its {@code onFailure} is used
+     * @param onComplete    continues the search once the processors have run or been skipped
+     */
+    // Package-private for testing.
+    void maybeApplyIndexAwareSearchRequestProcessors(
+        SearchRequest searchRequest,
+        @Nullable Task task,
+        @Nullable Task parentTask,
+        SearchTimeProvider timeProvider,
+        ActionListener<SearchResponse> listener,
+        Runnable onComplete
+    ) {
+        final List<IndexAwareSearchRequestProcessor> registered = searchService.getIndexAwareSearchRequestProcessors();
+        if (registered.isEmpty()) {
+            // No plugin registered a processor, or the setting is off: the search continues exactly as it
+            // would without this extension point, at the cost of the one volatile read above.
+            onComplete.run();
+            return;
+        }
+        final IndexAwareDispatch dispatch;
+        try {
+            dispatch = prepareIndexAwareDispatch(registered, searchRequest, task, parentTask, timeProvider);
+        } catch (Exception e) {
+            // For example an index that does not exist: the same failure the search itself would report.
+            listener.onFailure(e);
+            return;
+        }
+        if (dispatch == null) {
+            // No processor runs for this request. Not wrapped in a try: nothing was changed, so a failure
+            // of the continuation reaches the caller as it would without this extension point.
+            onComplete.run();
+            return;
+        }
+        // A processor completes its listener on whichever thread, and in whichever thread context, the
+        // thing it waited for completed in: the callback of a sub-search runs in that sub-search's context.
+        // The rest of this search has to run in this request's context, so capture it here.
+        final Supplier<ThreadContext.StoredContext> restoreRequestContext = threadPool.getThreadContext().newRestorableContext(false);
+        runIndexAwareSearchRequestProcessors(
+            dispatch.source,
+            dispatch.context,
+            dispatch.processors.iterator(),
+            searchRequest,
+            task,
+            restoreRequestContext,
+            listener,
+            onComplete
+        );
+    }
+
+    /**
+     * What it takes to run the processors for one request: the copy of the request's source they work on,
+     * the context they are given, and the processors that apply.
+     */
+    private record IndexAwareDispatch(SearchSourceBuilder source, IndexAwareContext context, List<
+        IndexAwareSearchRequestProcessor> processors) {
+    }
+
+    /**
+     * Decides which of the {@code registered} processors run for {@code searchRequest}, and builds what
+     * they need. The checks are ordered from cheapest to most expensive, so that a request no processor
+     * runs for costs as little as possible:
+     * <ol>
+     *   <li>the request has no source, is a sub-search a processor issued (see {@link SubSearchMarker}), or
+     *       is one the coordinating node excluded itself: a search derived from a request that was already
+     *       processed, or a single-phase action such as creating a point in time;</li>
+     *   <li>the request was forwarded to this node by the coordinating node of another cluster;</li>
+     *   <li>no processor's {@link IndexAwareSearchRequestProcessor#mayApplyTo} accepts the source;</li>
+     *   <li>only then are the target indices resolved: the request targets a remote index, or resolves
+     *       to none at all (a wildcard, alias or date-math expression matching no concrete index).</li>
+     * </ol>
+     * The source is copied last, once it is certain that a processor runs.
+     *
+     * @param registered the registered processors; not empty
+     * @return what to run, or {@code null} if no processor runs for this request
+     */
+    private IndexAwareDispatch prepareIndexAwareDispatch(
+        List<IndexAwareSearchRequestProcessor> registered,
+        SearchRequest searchRequest,
+        @Nullable Task task,
+        @Nullable Task parentTask,
+        SearchTimeProvider timeProvider
+    ) {
+        final SearchSourceBuilder source = searchRequest.source();
+        if (source == null || searchRequest.indexAwareProcessorsSkipped() || SubSearchMarker.isMarked(threadPool.getThreadContext())) {
+            return null;
+        }
+        // A cluster alias means the coordinating node of another cluster sent this request here as its
+        // part of a cross-cluster search. The other cluster skipped its processors for that search (it
+        // has remote indices), so this side skips them too, rather than processing only its own part.
+        if (searchRequest.getLocalClusterAlias() != null) {
+            return null;
+        }
+
+        final List<IndexAwareSearchRequestProcessor> processors = new ArrayList<>(registered.size());
+        for (IndexAwareSearchRequestProcessor processor : registered) {
+            if (processor.mayApplyTo(source)) {
+                processors.add(processor);
+            }
+        }
+        if (processors.isEmpty()) {
+            return null;
+        }
+
+        // One cluster state for everything below: the indices, their metadata and the node versions.
+        final ClusterState clusterState = clusterService.state();
+        final OriginalIndicesAndSearchContextId requestedIndices = extractRequestedIndices(searchRequest, clusterState);
+        if (IndexAwareSearchRequestScope.hasRemoteIndices(requestedIndices.remoteClusterIndices)) {
+            return null;
+        }
+        // The same local-index resolution resolveIndices() performs and executeSearch() itself uses, so
+        // a point-in-time search sees the indices it was created against rather than whatever those
+        // names currently resolve to (see resolveLocalIndices's own javadoc).
+        final ResolvedIndices.Local.Concrete resolvedLocalIndices = resolveLocalIndices(
+            requestedIndices.localOriginalIndices,
+            clusterState,
+            timeProvider,
+            requestedIndices.searchContextId
+        );
+        final Map<String, IndexMetadata> targetIndices = new HashMap<>();
+        for (Index index : resolvedLocalIndices.concreteIndices()) {
+            final IndexMetadata metadata = clusterState.metadata().index(index);
+            if (metadata != null) {
+                targetIndices.put(index.getName(), metadata);
+            }
+        }
+        if (targetIndices.isEmpty()) {
+            // A wildcard, alias or date-math expression that matches no concrete index: the search itself
+            // returns zero hits without error (given the request's indices options allow it), and a
+            // processor is never guaranteed at least one target index to inspect -- most reasonably treat
+            // this the same as "no local index to process" rather than being handed an empty map.
+            return null;
+        }
+
+        final IndexAwareContext context = IndexAwareContext.builder(targetIndices)
+            .searchTaskId(task == null ? TaskId.EMPTY_TASK_ID : localTaskId(task))
+            // The search applies the cluster default later, when it executes. Processors need the
+            // effective value now.
+            .allowPartialSearchResults(
+                searchRequest.allowPartialSearchResults() != null
+                    ? searchRequest.allowPartialSearchResults()
+                    : searchService.defaultAllowPartialSearchResults()
+            )
+            // The same value system-generated search processor factories receive as parent_action.
+            .parentAction(parentTask == null ? null : parentTask.getAction())
+            .build();
+        // Processors work on a copy of the source safe for an additive setter (see
+        // SearchSourceBuilder#copyForRewrite's own javadoc): plain shallowCopy() assigns its mutable
+        // lists by reference, so a processor calling source.sort(...) or .indexBoost(...) would otherwise
+        // change the caller's own request. The copy still refers to the caller's query/aggregation
+        // builder instances: code that attached state to one of those before the search started finds
+        // the same instance afterwards.
+        return new IndexAwareDispatch(SearchSourceBuilder.copyForRewrite(source), context, processors);
+    }
+
+    /**
+     * Runs the {@code remaining} processors on {@code source} one at a time, each completing a listener
+     * before the next one starts, then sets the result on {@code searchRequest} and calls
+     * {@code onComplete}.
+     * <p>
+     * A processor's listener is deliberately not built with {@code ActionListener.wrap}. That would send
+     * an exception thrown by the response handler to the failure handler, and the response handler here
+     * is everything that follows the processor: the remaining processors and {@code onComplete}, which is
+     * the coordinator rewrite. A failure of the rewrite would then be reported as a failure of the
+     * processor. Instead, a failure of {@code onComplete} is caught where {@code onComplete} is called.
+     */
+    private void runIndexAwareSearchRequestProcessors(
+        SearchSourceBuilder source,
+        IndexAwareContext context,
+        Iterator<IndexAwareSearchRequestProcessor> remaining,
+        SearchRequest searchRequest,
+        @Nullable Task task,
+        Supplier<ThreadContext.StoredContext> restoreRequestContext,
+        ActionListener<SearchResponse> listener,
+        Runnable onComplete
+    ) {
+        if (task instanceof CancellableTask cancellableTask && cancellableTask.isCancelled()) {
+            listener.onFailure(new TaskCancelledException("search was cancelled while running index-aware search request processors"));
+            return;
+        }
+        if (remaining.hasNext() == false) {
+            try {
+                searchRequest.source(source);
+                onComplete.run();
+            } catch (Exception e) {
+                // A processor may have completed its listener on a thread with no caller left to throw
+                // to. Without this, the request would never get a response.
+                listener.onFailure(e);
+            }
+            return;
+        }
+        final IndexAwareSearchRequestProcessor processor = remaining.next();
+        // notifyOnce: the first completion counts, later ones are ignored.
+        // ContextPreservingActionListener: continue in the request's thread context, not the caller's.
+        final ActionListener<SearchSourceBuilder> next = ActionListener.notifyOnce(
+            new ContextPreservingActionListener<>(restoreRequestContext, new ActionListener<>() {
+                @Override
+                public void onResponse(SearchSourceBuilder newSource) {
+                    if (newSource == null) {
+                        onFailure(
+                            new IllegalStateException(
+                                "IndexAwareSearchRequestProcessor [" + processor.getName() + "] returned a null search source"
+                            )
+                        );
+                        return;
+                    }
+                    runIndexAwareSearchRequestProcessors(
+                        newSource,
+                        context,
+                        remaining,
+                        searchRequest,
+                        task,
+                        restoreRequestContext,
+                        listener,
+                        onComplete
+                    );
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    listener.onFailure(e);
+                }
+            })
+        );
+        try {
+            processor.process(source, context, next);
+        } catch (Exception e) {
+            // If the processor had already completed its listener, this does nothing (notifyOnce).
+            next.onFailure(e);
+        }
     }
 
     private ActionListener<SearchSourceBuilder> buildRewriteListener(

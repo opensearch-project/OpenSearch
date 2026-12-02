@@ -60,6 +60,8 @@ import org.opensearch.search.builder.SearchSourceBuilder;
  *   <li>A search the coordinating node issues as part of a search that has already been processed, such
  *       as the search per group of a collapse with inner hits.</li>
  *   <li>A request without a source, and the creation of a point in time, which runs no query.</li>
+ *   <li>A search whose indices resolve to no concrete local index: a wildcard, alias or date-math
+ *       expression matching none. {@link IndexAwareContext#getTargetIndices()} is never empty.</li>
  * </ul>
  * <p>
  * <b>Indices that map a field differently.</b> One source is sent to every index the request targets, but
@@ -72,7 +74,12 @@ import org.opensearch.search.builder.SearchSourceBuilder;
  * <b>Failures.</b> A processor that throws, or fails its listener, fails the search with that exception,
  * and neither the remaining processors nor the search run. A processor can change what a query means, so
  * running the search without it would answer a different question than the one the index is configured
- * to answer.
+ * to answer. A processor that would rather degrade than fail -- continue with the request as it was,
+ * instead of failing the search, when something it depends on (for example a model lookup) fails -- can
+ * call {@code listener.onResponse(source)} with {@code source} exactly as given, unmodified, from that
+ * failure's callback. That only works if {@code source} is still unmodified at that point: do any
+ * work the degrade decision depends on first, into local state, and change {@code source} itself only
+ * once immediately before responding, not speculatively beforehand.
  * <p>
  * <b>Security.</b> Processors run after the node's action filters, which is where a security plugin
  * authorizes a request. A request that was rejected never reaches a processor, and the context holds only
@@ -106,14 +113,17 @@ public interface IndexAwareSearchRequestProcessor {
      * Changes the search request's source, or leaves it as it is, and passes the result to
      * {@code listener}.
      * <p>
-     * <b>The source.</b> {@code source} is a shallow copy of the request's source, made for the processors
-     * of this request. Setting one of its parts, as in {@code source.query(newQuery)} or
-     * {@code source.size(n)}, does not affect the {@code SearchRequest} the caller passed in, so a caller
-     * that reuses or retries its request sends its original source again. The builders the copy refers to
-     * (the query and its clauses, aggregations, sorts and so on) are the caller's own instances, not
-     * copies. Do not modify one of them in place; build a replacement and set it. A builder a processor
-     * leaves alone stays the same instance, which matters to code that keeps a reference to a builder of
-     * the request.
+     * <b>The source.</b> {@code source} is a copy of the request's source made for the processors of
+     * this request ({@link SearchSourceBuilder#copyForRewrite}), not the caller's own instance. Setting
+     * one of its parts, as in {@code source.query(newQuery)} or {@code source.size(n)}, or appending to
+     * one, as in {@code source.sort(...)} or {@code source.indexBoost(...)}, does not affect the
+     * {@code SearchRequest} the caller passed in, so a caller that reuses or retries its request sends
+     * its original source again. The individual builders the copy refers to (the query and its clauses,
+     * aggregations, each sort, and so on) are still the caller's own instances, not copies. Do not modify
+     * one of them in place; build a replacement and set it (or, for a list-valued part, append to it with
+     * the appropriate method, which appends to the copy's own list, not the caller's). A builder a
+     * processor leaves alone stays the same instance, which matters to code that keeps a reference to a
+     * builder of the request.
      * <p>
      * <b>The listener.</b> A processor with nothing to wait for calls {@code listener.onResponse} before
      * returning. One that has to wait calls it from the callback of whatever it waited for. The listener
