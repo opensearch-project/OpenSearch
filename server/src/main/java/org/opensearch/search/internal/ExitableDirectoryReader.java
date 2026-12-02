@@ -33,14 +33,21 @@
 package org.opensearch.search.internal;
 
 import org.apache.lucene.codecs.StoredFieldsReader;
+import org.apache.lucene.index.BinaryDocValues;
+import org.apache.lucene.index.ByteVectorValues;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.FilterDirectoryReader;
+import org.apache.lucene.index.FilterBinaryDocValues;
 import org.apache.lucene.index.FilterLeafReader;
+import org.apache.lucene.index.FloatVectorValues;
 import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.index.KnnVectorValues;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.PointValues;
 import org.apache.lucene.index.Terms;
 import org.apache.lucene.index.TermsEnum;
+import org.apache.lucene.index.VectorEncoding;
+import org.apache.lucene.search.VectorScorer;
 import org.apache.lucene.search.suggest.document.CompletionTerms;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
@@ -127,6 +134,35 @@ class ExitableDirectoryReader extends FilterDirectoryReader {
             return (queryCancellation.isEnabled() && terms instanceof CompletionTerms == false)
                 ? new ExitableTerms(terms, queryCancellation)
                 : terms;
+        }
+
+        @Override
+        public FloatVectorValues getFloatVectorValues(String field) throws IOException {
+            final FloatVectorValues floatVectorValues = in.getFloatVectorValues(field);
+            if (floatVectorValues == null) {
+                return null;
+            }
+            return queryCancellation.isEnabled()
+                ? new ExitableFloatVectorValues(floatVectorValues, queryCancellation)
+                : floatVectorValues;
+        }
+
+        @Override
+        public ByteVectorValues getByteVectorValues(String field) throws IOException {
+            final ByteVectorValues byteVectorValues = in.getByteVectorValues(field);
+            if (byteVectorValues == null) {
+                return null;
+            }
+            return queryCancellation.isEnabled() ? new ExitableByteVectorValues(byteVectorValues, queryCancellation) : byteVectorValues;
+        }
+
+        @Override
+        public BinaryDocValues getBinaryDocValues(String field) throws IOException {
+            final BinaryDocValues binaryDocValues = in.getBinaryDocValues(field);
+            if (binaryDocValues == null) {
+                return null;
+            }
+            return queryCancellation.isEnabled() ? new ExitableBinaryDocValues(binaryDocValues, queryCancellation) : binaryDocValues;
         }
 
         @Override
@@ -382,6 +418,224 @@ class ExitableDirectoryReader extends FilterDirectoryReader {
         public void grow(int count) {
             queryCancellation.checkCancelled();
             in.grow(count);
+        }
+    }
+
+    /**
+     * Calls the {@link QueryCancellation} check once every {@link #DOCS_BETWEEN_CANCELLATION_CHECK} doc IDs. Used by the
+     * exitable vector and binary doc value iterators so a {@code script_score} that only reads vectors still stops
+     * promptly on a timeout or task cancellation. 1,000 is the interval Lucene's own {@code ExitableDirectoryReader}
+     * uses for doc values and vectors.
+     */
+    static final class CancellationCheckpoint {
+
+        static final int DOCS_BETWEEN_CANCELLATION_CHECK = 1000;
+
+        private final QueryCancellation queryCancellation;
+        private int docsSinceCheck;
+
+        CancellationCheckpoint(QueryCancellation queryCancellation) {
+            this.queryCancellation = queryCancellation;
+        }
+
+        void check() {
+            if (++docsSinceCheck >= DOCS_BETWEEN_CANCELLATION_CHECK) {
+                docsSinceCheck = 0;
+                queryCancellation.checkCancelled();
+            }
+        }
+    }
+
+    /**
+     * Wraps a {@link KnnVectorValues.DocIndexIterator} so advancing through docs is checked for cancellation. Used by
+     * both the float and byte vector value wrappers.
+     */
+    private static final class ExitableDocIndexIterator extends KnnVectorValues.DocIndexIterator {
+
+        private final KnnVectorValues.DocIndexIterator in;
+        private final CancellationCheckpoint checkpoint;
+
+        private ExitableDocIndexIterator(KnnVectorValues.DocIndexIterator in, CancellationCheckpoint checkpoint) {
+            this.in = in;
+            this.checkpoint = checkpoint;
+        }
+
+        @Override
+        public int index() {
+            return in.index();
+        }
+
+        @Override
+        public int docID() {
+            return in.docID();
+        }
+
+        @Override
+        public int nextDoc() throws IOException {
+            checkpoint.check();
+            return in.nextDoc();
+        }
+
+        @Override
+        public int advance(int target) throws IOException {
+            checkpoint.check();
+            return in.advance(target);
+        }
+
+        @Override
+        public long cost() {
+            return in.cost();
+        }
+    }
+
+    /**
+     * Wrapper for {@link FloatVectorValues} that checks for query cancellation or timeout while a script iterates the
+     * vectors. All value reads delegate unchanged, so scores are identical.
+     */
+    static class ExitableFloatVectorValues extends FloatVectorValues {
+
+        private final FloatVectorValues in;
+        private final QueryCancellation queryCancellation;
+        private final CancellationCheckpoint checkpoint;
+
+        private ExitableFloatVectorValues(FloatVectorValues in, QueryCancellation queryCancellation) {
+            this.in = in;
+            this.queryCancellation = queryCancellation;
+            this.checkpoint = new CancellationCheckpoint(queryCancellation);
+            this.queryCancellation.checkCancelled();
+        }
+
+        @Override
+        public float[] vectorValue(int ord) throws IOException {
+            return in.vectorValue(ord);
+        }
+
+        @Override
+        public int dimension() {
+            return in.dimension();
+        }
+
+        @Override
+        public int size() {
+            return in.size();
+        }
+
+        @Override
+        public int ordToDoc(int ord) {
+            return in.ordToDoc(ord);
+        }
+
+        @Override
+        public VectorEncoding getEncoding() {
+            return in.getEncoding();
+        }
+
+        @Override
+        public VectorScorer scorer(float[] query) throws IOException {
+            return in.scorer(query);
+        }
+
+        @Override
+        public DocIndexIterator iterator() {
+            return new ExitableDocIndexIterator(in.iterator(), checkpoint);
+        }
+
+        @Override
+        public FloatVectorValues copy() throws IOException {
+            // Keep copies cancellable: Lucene and k-NN both copy vector values before iterating.
+            return new ExitableFloatVectorValues(in.copy(), queryCancellation);
+        }
+    }
+
+    /**
+     * Wrapper for {@link ByteVectorValues} that checks for query cancellation or timeout while a script iterates the
+     * vectors. All value reads delegate unchanged, so scores are identical.
+     */
+    static class ExitableByteVectorValues extends ByteVectorValues {
+
+        private final ByteVectorValues in;
+        private final QueryCancellation queryCancellation;
+        private final CancellationCheckpoint checkpoint;
+
+        private ExitableByteVectorValues(ByteVectorValues in, QueryCancellation queryCancellation) {
+            this.in = in;
+            this.queryCancellation = queryCancellation;
+            this.checkpoint = new CancellationCheckpoint(queryCancellation);
+            this.queryCancellation.checkCancelled();
+        }
+
+        @Override
+        public byte[] vectorValue(int ord) throws IOException {
+            return in.vectorValue(ord);
+        }
+
+        @Override
+        public int dimension() {
+            return in.dimension();
+        }
+
+        @Override
+        public int size() {
+            return in.size();
+        }
+
+        @Override
+        public int ordToDoc(int ord) {
+            return in.ordToDoc(ord);
+        }
+
+        @Override
+        public VectorEncoding getEncoding() {
+            return in.getEncoding();
+        }
+
+        @Override
+        public VectorScorer scorer(byte[] query) throws IOException {
+            return in.scorer(query);
+        }
+
+        @Override
+        public DocIndexIterator iterator() {
+            return new ExitableDocIndexIterator(in.iterator(), checkpoint);
+        }
+
+        @Override
+        public ByteVectorValues copy() throws IOException {
+            return new ExitableByteVectorValues(in.copy(), queryCancellation);
+        }
+    }
+
+    /**
+     * Wrapper for {@link BinaryDocValues} that checks for query cancellation or timeout while a script reads binary doc
+     * values (older k-NN field formats store vectors here). Extends {@link FilterBinaryDocValues} so value reads
+     * delegate unchanged, matching Lucene's own {@code ExitableDirectoryReader}.
+     */
+    static class ExitableBinaryDocValues extends FilterBinaryDocValues {
+
+        private final CancellationCheckpoint checkpoint;
+
+        private ExitableBinaryDocValues(BinaryDocValues in, QueryCancellation queryCancellation) {
+            super(in);
+            this.checkpoint = new CancellationCheckpoint(queryCancellation);
+            queryCancellation.checkCancelled();
+        }
+
+        @Override
+        public int nextDoc() throws IOException {
+            checkpoint.check();
+            return super.nextDoc();
+        }
+
+        @Override
+        public int advance(int target) throws IOException {
+            checkpoint.check();
+            return super.advance(target);
+        }
+
+        @Override
+        public boolean advanceExact(int target) throws IOException {
+            checkpoint.check();
+            return super.advanceExact(target);
         }
     }
 }
