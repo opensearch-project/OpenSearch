@@ -617,6 +617,30 @@ public class SettingsUpdaterTests extends OpenSearchTestCase {
         assertThat(exception.getMessage(), equalTo("persistent setting [plugins.test.wrong_field_name], not recognized"));
     }
 
+    public void testNewArchivedSettingInUpdateIsStillRejected() {
+        final SettingsUpdater settingsUpdater = new SettingsUpdater(
+            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+        );
+        final Settings existingPersistentSettings = Settings.builder()
+            .put(ARCHIVED_SETTINGS_PREFIX + "plugins.test.removed_setting", "old-value")
+            .build();
+        final ClusterState clusterState = ClusterState.builder(new ClusterName("cluster"))
+            .metadata(Metadata.builder().persistentSettings(existingPersistentSettings))
+            .build();
+        final String newArchivedSetting = ARCHIVED_SETTINGS_PREFIX + "plugins.test.other_setting";
+
+        final SettingsException exception = expectThrows(
+            SettingsException.class,
+            () -> settingsUpdater.updateSettings(
+                clusterState,
+                Settings.EMPTY,
+                Settings.builder().put(newArchivedSetting, "new-value").build(),
+                logger
+            )
+        );
+        assertThat(exception.getMessage(), equalTo("persistent setting [" + newArchivedSetting + "], not recognized"));
+    }
+
     public void testArchivedSettingCanStillBeRemoved() {
         final Setting<String> dynamicSetting = Setting.simpleString("dynamic.setting", Property.Dynamic, Property.NodeScope);
         final Set<Setting<?>> knownSettings = Stream.concat(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS.stream(), Stream.of(dynamicSetting))
