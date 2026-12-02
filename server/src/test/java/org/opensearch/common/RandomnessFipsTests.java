@@ -17,12 +17,18 @@ public class RandomnessFipsTests extends RandomnessTests {
 
     private static final String BCFIPS = "BCFIPS";
 
+    /**
+     * The BCFIPS instance a test removed, and its 1-based position in the provider list, so that {@link #restoreFipsProvider()}
+     * puts back the same instance where it was instead of a new one at a fixed position.
+     */
+    private Provider removedFipsProvider;
+    private int removedFipsProviderPosition;
+
     @After
-    void restoreFipsProvider() throws Exception {
-        if (Security.getProvider(BCFIPS) == null) {
-            Class<?> clazz = Class.forName("org.bouncycastle.jcajce.provider.BouncyCastleFipsProvider");
-            Provider bcFips = (Provider) clazz.getConstructor().newInstance();
-            Security.insertProviderAt(bcFips, 1);
+    public void restoreFipsProvider() {
+        if (removedFipsProvider != null) {
+            Security.insertProviderAt(removedFipsProvider, removedFipsProviderPosition);
+            removedFipsProvider = null;
         }
     }
 
@@ -33,10 +39,23 @@ public class RandomnessFipsTests extends RandomnessTests {
     public void testCreateSecureFailsWithoutTheFipsProvider() {
         // Without BCFIPS no approved generator is left: the FIPS java.security names only BCFIPS in securerandom.strongAlgorithms,
         // so createSecure() fails instead of falling back to a non-approved SUN generator.
-        Security.removeProvider(BCFIPS);
+        removeFipsProvider();
 
         final SecurityException e = expectThrows(SecurityException.class, Randomness::createSecure);
 
         assertTrue(e.getMessage().startsWith("Failed to instantiate SecureRandom"));
+    }
+
+    private void removeFipsProvider() {
+        final Provider[] providers = Security.getProviders();
+        for (int index = 0; index < providers.length; index++) {
+            if (BCFIPS.equals(providers[index].getName())) {
+                removedFipsProvider = providers[index];
+                removedFipsProviderPosition = index + 1;
+                Security.removeProvider(BCFIPS);
+                return;
+            }
+        }
+        fail("The " + BCFIPS + " provider is not installed.");
     }
 }
