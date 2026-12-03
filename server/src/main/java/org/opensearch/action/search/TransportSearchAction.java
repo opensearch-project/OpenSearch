@@ -634,25 +634,15 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
     }
 
     /**
-     * The task that issued {@code searchRequest}, if it runs on this node.
-     * <p>
-     * {@code taskManager} only knows the tasks of this node, by a numeric id that is unique per node, not
-     * across the cluster. A parent task on another node is therefore not looked up at all: its number
-     * could belong to an unrelated task here.
+     * The task that issued {@code searchRequest}, if it runs on this node: see
+     * {@link org.opensearch.tasks.TaskManager#getLocalTask(TaskId)}.
      *
      * @return the parent task, or {@code null} if the request has none, its parent runs on another node,
      *         or the parent is no longer registered
      */
     // Package-private for testing.
     Task extractParentTask(final SearchRequest searchRequest) {
-        final TaskId taskId = searchRequest.getParentTask();
-        if (taskId == null || taskId.isSet() == false) {
-            return null;
-        }
-        if (taskId.getNodeId().equals(clusterService.localNode().getId()) == false) {
-            return null;
-        }
-        return taskManager.getTask(taskId.getId());
+        return taskManager.getLocalTask(searchRequest.getParentTask());
     }
 
     private ActionListener<SearchSourceBuilder> buildRewriteListener(
@@ -1158,7 +1148,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         ResolvedIndices.Local.Concrete localConcreteIndices = resolveLocalIndices(
             requestedIndices.localOriginalIndices,
             clusterState,
-            new SearchTimeProvider(searchRequest.getOrCreateAbsoluteStartMillis(), System.nanoTime(), System::nanoTime)
+            new SearchTimeProvider(searchRequest.getOrCreateAbsoluteStartMillis(), System.nanoTime(), System::nanoTime),
+            requestedIndices.searchContextId
         );
 
         return ResolvedIndices.of(localConcreteIndices).withRemoteIndices(requestedIndices.remoteClusterIndices);
@@ -1182,14 +1173,43 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         return new OriginalIndicesAndSearchContextId(localIndices, remoteClusterIndices, searchContext);
     }
 
+    /**
+     * Resolves {@code localIndices} to the concrete indices a search of them actually targets.
+     * <p>
+     * A point-in-time search is different: {@code searchContext} carries the exact {@link Index}
+     * identity (name and UUID) each of its shards belongs to, recorded when the PIT was created. Using
+     * those identities directly, instead of re-resolving {@code localIndices}' names as ordinary index
+     * expressions against {@code clusterState}, matters in two cases current metadata cannot answer
+     * correctly: the original index no longer exists (resolving its name would throw, even though the
+     * PIT's own shard copies may still be open and searchable), and the name was reused by an unrelated
+     * index created after the PIT (resolving its name would silently return that unrelated index's
+     * identity instead of the one the PIT was actually created against).
+     *
+     * @param searchContext the request's point-in-time context, or {@code null} for an ordinary search
+     */
     private ResolvedIndices.Local.Concrete resolveLocalIndices(
         OriginalIndices localIndices,
         ClusterState clusterState,
-        SearchTimeProvider timeProvider
+        SearchTimeProvider timeProvider,
+        @Nullable SearchContextId searchContext
     ) {
         if (localIndices == null) {
             // don't search on any local index (happens when only remote indices were specified)
             return ResolvedIndices.Local.Concrete.empty();
+        }
+        if (searchContext != null) {
+            // The PIT's own shards each know their index's name and UUID; read that identity straight
+            // from them instead of re-resolving names against current metadata (see this method's own
+            // javadoc). A cluster alias other than the local one belongs to a remote shard, already
+            // split out into remoteClusterIndices by extractRequestedIndices.
+            Index[] pitLocalIndices = searchContext.shards()
+                .entrySet()
+                .stream()
+                .filter(entry -> Strings.isEmpty(entry.getValue().getClusterAlias()))
+                .map(entry -> entry.getKey().getIndex())
+                .distinct()
+                .toArray(Index[]::new);
+            return ResolvedIndices.Local.Concrete.of(pitLocalIndices);
         }
         return indexNameExpressionResolver.concreteResolvedIndices(clusterState, localIndices, timeProvider.getAbsoluteStartMillis());
     }
@@ -1217,12 +1237,13 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         final Map<String, AliasFilter> aliasFilter;
         final Map<String, Set<String>> indexRoutings;
 
+        final ResolvedIndices.Local.Concrete indices = resolveLocalIndices(localIndices, clusterState, timeProvider, searchContext);
         final String[] concreteLocalIndices;
         if (searchContext != null) {
             assert searchRequest.pointInTimeBuilder() != null;
             aliasFilter = searchContext.aliasFilter();
             indexRoutings = Collections.emptyMap();
-            concreteLocalIndices = localIndices == null ? new String[0] : localIndices.indices();
+            concreteLocalIndices = indices.namesAsArray();
             localShardIterators = getLocalLocalShardsIteratorFromPointInTime(
                 clusterState,
                 localIndices,
@@ -1231,7 +1252,6 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 searchRequest.pointInTimeBuilder().getKeepAlive()
             );
         } else {
-            ResolvedIndices.Local.Concrete indices = resolveLocalIndices(localIndices, clusterState, timeProvider);
             Map<String, Set<String>> routingMap = indexNameExpressionResolver.resolveSearchRouting(
                 clusterState,
                 searchRequest.routing(),

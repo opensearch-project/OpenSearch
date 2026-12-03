@@ -55,7 +55,12 @@ public class StarTreeQueryHelper {
         return context.aggregations() != null
             && context.mapperService().isCompositeIndexPresent()
             && context.parsedPostFilter() == null
-            && hasAliasFilter(context) == false;
+            && hasAliasFilter(context) == false
+            // The star-tree pre-computes whole segments: it cannot apply a minimum score, stop after a number of documents,
+            // or keep only one slice's documents
+            && context.minimumScore() == null
+            && context.terminateAfter() == SearchContext.DEFAULT_TERMINATE_AFTER
+            && (context.request() == null || context.request().source() == null || context.request().source().slice() == null);
     }
 
     // Star-tree values cover the user's query only, so a filtered alias takes the normal path, as a post_filter does.
@@ -63,6 +68,17 @@ public class StarTreeQueryHelper {
     private static boolean hasAliasFilter(SearchContext context) {
         AliasFilter aliasFilter = context.request() == null ? null : context.request().getAliasFilter();
         return aliasFilter != null && aliasFilter.getQueryBuilder() != null;
+    }
+
+    /**
+     * Star-tree pre-computation covers whole segments: on a partition of a segment it would add the whole segment once
+     * per partition. The search service never partitions a request the star-tree resolves; this keeps that invariant
+     * checked with assertions disabled, failing the request rather than returning multiplied results.
+     */
+    private static void requireWholeSegments(SearchContext context) {
+        if (context.shouldUseIntraSegmentSearch()) {
+            throw new IllegalStateException("star-tree pre-computation covers whole segments, not partitions");
+        }
     }
 
     public static CompositeIndexFieldInfo getSupportedStarTree(QueryShardContext context) {
@@ -102,7 +118,7 @@ public class StarTreeQueryHelper {
         // Obtain a FixedBitSet of matched star tree document IDs
         FixedBitSet filteredValues = getStarTreeFilteredValues(context, ctx, starTreeValues);
 
-        int numBits = filteredValues.length();  // Get the number of the filtered values (matching docs)
+        int numBits = filteredValues.length();  // An upper bound on the matching entry ids, not their count
         if (numBits > 0) {
             // Iterate over the filtered values
             for (int bit = filteredValues.nextSetBit(0); bit != DocIdSetIterator.NO_MORE_DOCS; bit = (bit + 1 < numBits)
@@ -132,6 +148,7 @@ public class StarTreeQueryHelper {
      */
     public static FixedBitSet getStarTreeFilteredValues(SearchContext context, LeafReaderContext ctx, StarTreeValues starTreeValues)
         throws IOException {
+        requireWholeSegments(context);
         FixedBitSet result = context.getQueryShardContext().getStarTreeQueryContext().maybeGetCachedNodeIdsForSegment(ctx.ord);
         if (result == null) {
             result = StarTreeTraversalUtil.getStarTreeResult(
@@ -243,6 +260,7 @@ public class StarTreeQueryHelper {
         SearchContext context,
         List<DimensionFilter> dimensionFiltersToMerge
     ) throws IOException {
+        requireWholeSegments(context);
         StarTreeFilter starTreeFilter = context.getQueryShardContext().getStarTreeQueryContext().getBaseQueryStarTreeFilter();
         for (DimensionFilter dimensionFilter : dimensionFiltersToMerge) {
             starTreeFilter = StarTreeQueryHelper.mergeDimensionFilterIfNotExists(
