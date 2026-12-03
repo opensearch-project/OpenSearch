@@ -92,12 +92,8 @@ class ReactorNetty4NonStreamingRequestConsumer<T extends HttpContent> implements
     void process(HttpContent in, FluxSink<HttpContent> emitter) {
         final ByteBuf chunk = in.content();
 
-        // Enforce http.max_content_length on the received content (already decompressed if the request
-        // body is compressed) before retaining it, the same way the netty4 transport does. As with the netty4
-        // transport, the decoded chunk that crosses the limit has already been allocated by the decompressor
-        // and is released right away: Netty's decoders emit at most 64 KiB per chunk with the default
-        // http.max_chunk_size and HTTP/2 frame size, but a gzip/deflate chunk can reach about twice the
-        // compressed body for a cleartext h2c upgrade request, which is aggregated before it is decoded.
+        // Enforce http.max_content_length on the received (decompressed) content before retaining it, as the netty4
+        // transport does; as there, the decoded chunk that crosses the limit has already been allocated and is released right away.
         if ((long) content.readableBytes() + chunk.readableBytes() > maxContentLength) {
             rejectContentTooLarge(emitter);
             return;
