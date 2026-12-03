@@ -58,6 +58,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Transport action for field capabilities requests
@@ -66,7 +67,7 @@ import java.util.Set;
  */
 public class TransportFieldCapabilitiesAction extends HandledTransportAction<FieldCapabilitiesRequest, FieldCapabilitiesResponse>
     implements
-        TransportIndicesResolvingAction<FieldCapabilitiesRequest> {
+    TransportIndicesResolvingAction<FieldCapabilitiesRequest> {
     private final ThreadPool threadPool;
     private final ClusterService clusterService;
     private final TransportFieldCapabilitiesIndexAction shardAction;
@@ -101,9 +102,12 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
         final int totalNumRequest = concreteIndices.size() + remoteClusterIndices.size();
         final CountDown completionCounter = new CountDown(totalNumRequest);
         final List<FieldCapabilitiesIndexResponse> indexResponses = Collections.synchronizedList(new ArrayList<>());
+        final AtomicReference<Exception> discoveryFailure = new AtomicReference<>();
         final Runnable onResponse = () -> {
             if (completionCounter.countDown()) {
-                if (request.isMergeResults()) {
+                if (discoveryFailure.get() != null) {
+                    listener.onFailure(discoveryFailure.get());
+                } else if (request.isMergeResults()) {
                     listener.onResponse(merge(indexResponses, request.includeUnmapped()));
                 } else {
                     listener.onResponse(new FieldCapabilitiesResponse(indexResponses));
@@ -124,13 +128,23 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
 
                 @Override
                 public void onFailure(Exception e) {
-                    // TODO we should somehow inform the user that we failed
+                    // Discovery requires every shard; preserve the legacy best-effort behavior otherwise.
+                    if (request.includeDynamicProperties()) {
+                        discoveryFailure.compareAndSet(null, e);
+                    }
                     onResponse.run();
                 }
             };
             for (String index : concreteIndices) {
                 shardAction.execute(
-                    new FieldCapabilitiesIndexRequest(request.fields(), index, localIndices, request.indexFilter(), nowInMillis),
+                    new FieldCapabilitiesIndexRequest(
+                        request.fields(),
+                        index,
+                        localIndices,
+                        request.indexFilter(),
+                        nowInMillis,
+                        request.includeDynamicProperties()
+                    ),
                     innerListener
                 );
             }
@@ -147,6 +161,7 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
                 remoteRequest.indices(originalIndices.indices());
                 remoteRequest.fields(request.fields());
                 remoteRequest.indexFilter(request.indexFilter());
+                remoteRequest.includeDynamicProperties(request.includeDynamicProperties());
                 remoteRequest.nowInMillis(nowInMillis);
                 remoteClusterClient.fieldCaps(remoteRequest, ActionListener.wrap(response -> {
                     for (FieldCapabilitiesIndexResponse res : response.getIndexResponses()) {
@@ -159,7 +174,7 @@ public class TransportFieldCapabilitiesAction extends HandledTransportAction<Fie
                         );
                     }
                     onResponse.run();
-                }, failure -> onResponse.run()));
+                }, innerListener::onFailure));
             }
         }
     }
