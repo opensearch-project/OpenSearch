@@ -49,8 +49,11 @@ import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Microbenchmark measuring the parse-phase cost scoring overhead of {@link StarTreeSelector}
- * across varying numbers of configured star-trees per index (1 to 10).
+ * Microbenchmark measuring the structural cost-scoring and deterministic candidate selection loop
+ * of {@link StarTreeSelector#computeCost} across 1, 2, 5, and 10 configured star-trees per index.
+ * <p>
+ * This benchmark isolates pure scoring and tie-breaking overhead (excluding query filter
+ * translation and end-to-end search execution).
  */
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
@@ -58,6 +61,7 @@ import java.util.concurrent.TimeUnit;
 @Measurement(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)
 @Fork(1)
 @State(Scope.Benchmark)
+@SuppressWarnings("unused") // invoked by benchmarking framework
 public class StarTreeSelectorBenchmark {
 
     @Param({ "1", "2", "5", "10" })
@@ -112,7 +116,7 @@ public class StarTreeSelectorBenchmark {
             List.of(new RangeMatchDimFilter("@timestamp", 1_700_000_000_000L, 1_700_086_400_000L, true, false, "@timestamp_day"))
         );
         multiDimFilter = new StarTreeFilter(filterMap);
-        factories = AggregatorFactories.EMPTY;
+        factories = null;
     }
 
     @Benchmark
