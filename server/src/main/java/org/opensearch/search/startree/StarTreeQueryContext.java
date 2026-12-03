@@ -57,18 +57,6 @@ public class StarTreeQueryContext {
 
     // TODO : Implement storing and aggregating aggregation specific filters.
 
-    public StarTreeQueryContext(SearchContext context, QueryBuilder baseQueryBuilder) {
-        this.baseQueryBuilder = baseQueryBuilder;
-        StarTreeSelector.SelectedStarTree selected = StarTreeSelector.selectBest(context, baseQueryBuilder);
-        if (selected != null) {
-            this.compositeMappedFieldType = selected.fieldType();
-            this.baseStarTreeFilter = selected.baseStarTreeFilter();
-        } else {
-            this.compositeMappedFieldType = (CompositeDataCubeFieldType) context.mapperService().getCompositeFieldTypes().iterator().next();
-        }
-        this.perSegmentNodeIdsCache = createPerSegmentNodeIdsCache(context);
-    }
-
     private StarTreeQueryContext(
         CompositeDataCubeFieldType compositeMappedFieldType,
         QueryBuilder baseQueryBuilder,
@@ -99,6 +87,9 @@ public class StarTreeQueryContext {
     }
 
     private static FixedBitSet[] createPerSegmentNodeIdsCache(SearchContext context) {
+        if (context.aggregations() == null || context.aggregations().factories() == null) {
+            return null;
+        }
         // need to cache star tree values only for multiple aggregations
         boolean cacheStarTreeValues = context.aggregations().factories().getFactories().length > 1;
         if (cacheStarTreeValues == false) {

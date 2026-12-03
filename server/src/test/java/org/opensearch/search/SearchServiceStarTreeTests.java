@@ -725,21 +725,45 @@ public class SearchServiceStarTreeTests extends OpenSearchSingleNodeTestCase {
         when(indexShard.segments(false)).thenReturn(List.of(segment, segment));
         when(searchContext.aggregations()).thenReturn(searchContextAggregations);
         when(searchContextAggregations.factories()).thenReturn(aggregatorFactories);
-        when(aggregatorFactories.getFactories()).thenReturn(new AggregatorFactory[] { null, null });
-        StarTreeQueryContext starTreeQueryContext = new StarTreeQueryContext(searchContext, baseQuery);
 
+        org.opensearch.search.aggregations.metrics.MetricAggregatorFactory validAgg1 = mock(
+            org.opensearch.search.aggregations.metrics.MetricAggregatorFactory.class
+        );
+        org.opensearch.search.aggregations.metrics.MetricAggregatorFactory validAgg2 = mock(
+            org.opensearch.search.aggregations.metrics.MetricAggregatorFactory.class
+        );
+        AggregatorFactories emptySub = mock(AggregatorFactories.class);
+        when(emptySub.getFactories()).thenReturn(new AggregatorFactory[0]);
+        when(validAgg1.getSubFactories()).thenReturn(emptySub);
+        when(validAgg1.getField()).thenReturn("metricField");
+        when(validAgg1.getMetricStat()).thenReturn(MetricStat.SUM);
+        when(validAgg2.getSubFactories()).thenReturn(emptySub);
+        when(validAgg2.getField()).thenReturn("metricField");
+        when(validAgg2.getMetricStat()).thenReturn(MetricStat.MAX);
+
+        when(aggregatorFactories.getFactories()).thenReturn(new AggregatorFactory[] { validAgg1, validAgg2 });
+        StarTreeQueryContext starTreeQueryContext = StarTreeQueryContext.create(searchContext, baseQuery);
+        assertNotNull(starTreeQueryContext);
         assertEquals(2, starTreeQueryContext.getAllCachedValues().length);
 
-        // Asserting null values are ignored
-        when(aggregatorFactories.getFactories()).thenReturn(new AggregatorFactory[] {});
-        starTreeQueryContext = new StarTreeQueryContext(searchContext, baseQuery);
+        // Single aggregation does not allocate per-segment cache; null/out-of-bounds setters are ignored.
+        when(aggregatorFactories.getFactories()).thenReturn(new AggregatorFactory[] { validAgg1 });
+        starTreeQueryContext = StarTreeQueryContext.create(searchContext, baseQuery);
+        assertNotNull(starTreeQueryContext);
         starTreeQueryContext.maybeSetCachedNodeIdsForSegment(-1, null);
         assertNull(starTreeQueryContext.getAllCachedValues());
         assertNull(starTreeQueryContext.maybeGetCachedNodeIdsForSegment(0));
 
-        // Assert correct cached value is returned
+        // Empty or incompatible aggregations return null rather than falling back arbitrarily.
+        when(aggregatorFactories.getFactories()).thenReturn(new AggregatorFactory[] {});
+        assertNull(StarTreeQueryContext.create(searchContext, baseQuery));
         when(aggregatorFactories.getFactories()).thenReturn(new AggregatorFactory[] { null, null });
-        starTreeQueryContext = new StarTreeQueryContext(searchContext, baseQuery);
+        assertNull(StarTreeQueryContext.create(searchContext, baseQuery));
+
+        // Assert correct cached value is returned for multiple aggregations.
+        when(aggregatorFactories.getFactories()).thenReturn(new AggregatorFactory[] { validAgg1, validAgg2 });
+        starTreeQueryContext = StarTreeQueryContext.create(searchContext, baseQuery);
+        assertNotNull(starTreeQueryContext);
         FixedBitSet cachedValues = new FixedBitSet(22);
         starTreeQueryContext.maybeSetCachedNodeIdsForSegment(0, cachedValues);
         assertEquals(2, starTreeQueryContext.getAllCachedValues().length);
@@ -1740,6 +1764,52 @@ public class SearchServiceStarTreeTests extends OpenSearchSingleNodeTestCase {
             var sizeResp = client().prepareSearch("multi_st_idx").setSource(sizeQuery).get();
             org.opensearch.search.aggregations.metrics.Sum sizeSum = sizeResp.getAggregations().get("total_size");
             assertEquals(200.0, sizeSum.getValue(), 0.001);
+
+            // Unsupported aggregation (max not in star-tree metrics) must not select any star-tree
+            // and must fall back cleanly to normal Lucene aggregation execution.
+            SearchSourceBuilder unsupportedAggQuery = new SearchSourceBuilder().size(0)
+                .query(new TermQueryBuilder("status", 200))
+                .aggregation(max("max_size").field("size"));
+            request.source(unsupportedAggQuery);
+            try (ReaderContext readerContext = searchService.createOrGetReaderContext(request, false)) {
+                SearchContext context = searchService.createContext(readerContext, request, null, true);
+                assertNull(context.getQueryShardContext().getStarTreeQueryContext());
+            }
+            var maxResp = client().prepareSearch("multi_st_idx").setSource(unsupportedAggQuery).get();
+            org.opensearch.search.aggregations.metrics.Max maxSize = maxResp.getAggregations().get("max_size");
+            assertEquals(250.0, maxSize.getValue(), 0.001);
+
+            // Default STAR_TREE_MAX_FIELDS_SETTING (1) rejects creating an index with 2 star-trees,
+            // and out-of-range setting values (0, 11) are rejected.
+            Settings defaultMaxSettings = Settings.builder()
+                .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+                .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                .put(StarTreeIndexSettings.IS_COMPOSITE_INDEX_SETTING.getKey(), true)
+                .put(IndexMetadata.INDEX_APPEND_ONLY_ENABLED_SETTING.getKey(), true)
+                .build();
+            org.opensearch.index.mapper.MapperParsingException defaultMaxEx = expectThrows(
+                org.opensearch.index.mapper.MapperParsingException.class,
+                () -> client().admin()
+                    .indices()
+                    .prepareCreate("default_max_st_idx")
+                    .setSettings(defaultMaxSettings)
+                    .setMapping(mapping)
+                    .get()
+            );
+            assertTrue(defaultMaxEx.getMessage().contains("Composite fields cannot have more than [1] fields"));
+
+            expectThrows(
+                IllegalArgumentException.class,
+                () -> StarTreeIndexSettings.STAR_TREE_MAX_FIELDS_SETTING.get(
+                    Settings.builder().put(StarTreeIndexSettings.STAR_TREE_MAX_FIELDS_SETTING.getKey(), 0).build()
+                )
+            );
+            expectThrows(
+                IllegalArgumentException.class,
+                () -> StarTreeIndexSettings.STAR_TREE_MAX_FIELDS_SETTING.get(
+                    Settings.builder().put(StarTreeIndexSettings.STAR_TREE_MAX_FIELDS_SETTING.getKey(), 11).build()
+                )
+            );
         } finally {
             setStarTreeIndexSetting(null);
         }

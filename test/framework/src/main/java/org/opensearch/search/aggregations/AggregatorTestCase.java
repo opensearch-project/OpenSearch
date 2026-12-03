@@ -486,9 +486,8 @@ public abstract class AggregatorTestCase extends OpenSearchTestCase {
             when(searchContext.getQueryShardContext().fieldMapper(dimension.getField())).thenReturn(supportedDimensions.get(dimension));
         }
 
-        StarTreeQueryContext starTreeQueryContext = new StarTreeQueryContext(searchContext, queryBuilder);
-        boolean consolidated = starTreeQueryContext.consolidateAllFilters(searchContext);
-        if (consolidated) {
+        StarTreeQueryContext starTreeQueryContext = StarTreeQueryContext.create(searchContext, queryBuilder);
+        if (starTreeQueryContext != null) {
             searchContext.getQueryShardContext().setStarTreeQueryContext(starTreeQueryContext);
         }
 
