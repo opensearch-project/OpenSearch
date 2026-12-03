@@ -30,8 +30,10 @@ import org.opensearch.common.Rounding;
 import org.opensearch.common.lucene.Lucene;
 import org.opensearch.common.util.io.IOUtils;
 import org.opensearch.core.common.breaker.CircuitBreaker;
+import org.opensearch.core.indices.breaker.CircuitBreakerService;
 import org.opensearch.core.indices.breaker.NoneCircuitBreakerService;
 import org.opensearch.core.xcontent.XContentBuilder;
+import org.opensearch.index.IndexSettings;
 import org.opensearch.index.codec.composite.CompositeIndexFieldInfo;
 import org.opensearch.index.codec.composite.CompositeIndexReader;
 import org.opensearch.index.codec.composite.composite104.Composite104Codec;
@@ -51,7 +53,6 @@ import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.AggregatorFactories;
-import org.opensearch.search.aggregations.InternalAggregation;
 import org.opensearch.search.aggregations.MultiBucketConsumerService.MultiBucketConsumer;
 import org.opensearch.search.aggregations.SearchContextAggregations;
 import org.opensearch.search.aggregations.bucket.histogram.DateHistogramAggregationBuilder;
@@ -62,6 +63,7 @@ import org.opensearch.search.aggregations.bucket.terms.InternalTerms;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.search.aggregations.support.ValuesSourceAggregationBuilder;
 import org.opensearch.search.internal.SearchContext;
+import org.opensearch.search.profile.Profilers;
 import org.opensearch.search.startree.StarTreeQueryContext;
 
 import java.io.Closeable;
@@ -533,29 +535,28 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
 
     private boolean profile;
 
-    /**
-     * Searches as a search does: from the star-tree if {@link StarTreeQueryContext#consolidateAllFilters} accepts the request,
-     * else from the documents.
-     */
-    private InternalAggregation search(StarTreeSegment segment, Query query, AggregationBuilder aggregation) throws IOException {
-        boolean starTree = searchUsesStarTree(segment, query, null, aggregation);
-        return searchAndReduceStarTree(
-            createIndexSettings(),
-            segment.searcher(),
+    @Override
+    protected SearchContext createSearchContext(
+        IndexSearcher indexSearcher,
+        IndexSettings indexSettings,
+        Query query,
+        MultiBucketConsumer bucketConsumer,
+        CircuitBreakerService circuitBreakerService,
+        MappedFieldType... fieldTypes
+    ) throws IOException {
+        SearchContext searchContext = super.createSearchContext(
+            indexSearcher,
+            indexSettings,
             query,
-            null,
-            aggregation,
-            starTree ? segment.starTree() : null,
-            starTree ? segment.dimensions() : null,
-            null,
-            DEFAULT_MAX_BUCKETS,
-            false,
-            null,
-            starTree,
-            TIMESTAMP_FIELD_TYPE,
-            NUMBER_FIELD_TYPE,
-            SIZE_FIELD_TYPE
+            bucketConsumer,
+            circuitBreakerService,
+            fieldTypes
         );
+        if (profile) {
+            Profilers profilers = new Profilers(searchContext.searcher(), false);
+            when(searchContext.getProfilers()).thenReturn(profilers);
+        }
+        return searchContext;
     }
 
     private static List<String> describe(InternalTerms<?, ?> terms) {
@@ -623,12 +624,6 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         return dateHistogram("by_" + interval).field(TIMESTAMP_FIELD)
             .calendarInterval(interval)
             .subAggregation(sum("status_sum").field(FIELD_NAME));
-    }
-
-    private static List<String> describe(List<InternalDateHistogram.Bucket> buckets) {
-        return buckets.stream()
-            .map(bucket -> bucket.getKeyAsString() + ": " + bucket.getDocCount() + " docs, " + bucket.getAggregations().asList())
-            .toList();
     }
 
     /**

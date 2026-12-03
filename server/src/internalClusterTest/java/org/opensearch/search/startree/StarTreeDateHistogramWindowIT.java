@@ -9,11 +9,9 @@
 package org.opensearch.search.startree;
 
 import org.opensearch.action.bulk.BulkRequestBuilder;
-import org.opensearch.action.search.SearchResponse;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.xcontent.XContentFactory;
-import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.Aggregations;
@@ -31,10 +29,9 @@ import java.util.function.IntFunction;
 import java.util.function.IntPredicate;
 
 /**
- * Star-tree date histograms, and terms aggregations on the date field, on a real index, against the documents they
- * must count. Every node of the star-tree is split, so filters are matched against tree nodes, and each request is
- * checked to be answered by the star-tree, or not where it must take the regular path. Concurrent segment search is
- * off, so the tests do not depend on it.
+ * Star-tree date aggregations on a real index, against the documents they must count. Every node of the star-tree is
+ * split, so filters are matched against tree nodes, and each request is checked for whether the star-tree answered it.
+ * Concurrent segment search is off, so the tests do not depend on it.
  */
 @OpenSearchIntegTestCase.ClusterScope(scope = OpenSearchIntegTestCase.Scope.SUITE, numDataNodes = 1, numClientNodes = 0)
 public class StarTreeDateHistogramWindowIT extends OpenSearchIntegTestCase {
@@ -86,20 +83,6 @@ public class StarTreeDateHistogramWindowIT extends OpenSearchIntegTestCase {
             }
         }
         return expected;
-    }
-
-    /** Runs the request and checks that the star-tree answered it. */
-    private Aggregations search(QueryBuilder query, AggregationBuilder aggregation) {
-        long starTreeBefore = starTreeQueries();
-        SearchResponse response = client().prepareSearch(INDEX)
-            .setSize(0)
-            .setTrackTotalHits(false)
-            .setRequestCache(false)
-            .setQuery(query)
-            .addAggregation(aggregation)
-            .get();
-        assertEquals("requests the star-tree answered", starTreeBefore + 1, starTreeQueries());
-        return response.getAggregations();
     }
 
     private static void readHistogram(Aggregations aggregations, String prefix, Map<String, long[]> into) {
