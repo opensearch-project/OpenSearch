@@ -746,7 +746,7 @@ public class MapperService extends AbstractIndexComponent implements Closeable {
     /**
      * Returns the derived field types defined in the mapping, without iterating every mapped field.
      */
-    public Collection<MappedFieldType> derivedFieldTypes() {
+    Collection<MappedFieldType> derivedFieldTypes() {
         return this.mapper == null ? Collections.emptySet() : this.mapper.fieldTypes().derivedFieldTypes();
     }
 
