@@ -232,6 +232,7 @@ public abstract class TopDocsCollectorContext extends QueryCollectorContext impl
         private final Collector collector;
         private final Function<CollapseTopFieldDocs, Float> maxScoreSupplier;
         private final CollapseContext collapseContext;
+        private final SearchContext searchContext;
         private final boolean trackMaxScore;
         private final Sort sort;
         private final boolean sortByScore;
@@ -240,22 +241,7 @@ public abstract class TopDocsCollectorContext extends QueryCollectorContext impl
 
         /**
          * Ctr
-         * @param collapseContext The collapsing context
-         * @param sortAndFormats The query sort
-         * @param numHits The number of collapsed top hits to retrieve.
-         * @param trackMaxScore True if max score should be tracked
-         */
-        private CollapsingTopDocsCollectorContext(
-            CollapseContext collapseContext,
-            @Nullable SortAndFormats sortAndFormats,
-            int numHits,
-            boolean trackMaxScore
-        ) {
-            this(collapseContext, sortAndFormats, numHits, trackMaxScore, null, SearchContext.TRACK_TOTAL_HITS_ACCURATE);
-        }
-
-        /**
-         * Ctr
+         * @param searchContext The search context
          * @param collapseContext The collapsing context
          * @param sortAndFormats The query sort
          * @param numHits The number of collapsed top hits to retrieve.
@@ -264,6 +250,7 @@ public abstract class TopDocsCollectorContext extends QueryCollectorContext impl
          * @param trackTotalHitsUpTo The total hit count up to which an accurate count is required
          */
         private CollapsingTopDocsCollectorContext(
+            SearchContext searchContext,
             CollapseContext collapseContext,
             @Nullable SortAndFormats sortAndFormats,
             int numHits,
@@ -274,12 +261,13 @@ public abstract class TopDocsCollectorContext extends QueryCollectorContext impl
             super(REASON_SEARCH_TOP_HITS, numHits);
             assert numHits > 0;
             assert collapseContext != null;
+            this.searchContext = searchContext;
             this.sort = sortAndFormats == null ? Sort.RELEVANCE : sortAndFormats.sort;
             this.sortFmt = sortAndFormats == null ? new DocValueFormat[] { DocValueFormat.RAW } : sortAndFormats.formats;
             this.collapseContext = collapseContext;
             this.searchAfter = searchAfter;
             this.totalHitsThreshold = trackTotalHitsUpTo == SearchContext.TRACK_TOTAL_HITS_DISABLED ? 0 : trackTotalHitsUpTo;
-            this.topDocsCollector = collapseContext.createTopDocs(sort, numHits, searchAfter, totalHitsThreshold);
+            this.topDocsCollector = newCollapsingCollector();
             this.trackMaxScore = trackMaxScore;
             this.sortByScore = sortAndFormats == null || SortField.FIELD_SCORE.equals(sortAndFormats.sort.getSort()[0]);
 
@@ -302,6 +290,18 @@ public abstract class TopDocsCollectorContext extends QueryCollectorContext impl
             }
 
             this.collector = MultiCollector.wrap(topDocsCollector, maxScoreCollector);
+        }
+
+        private CollapsingTopDocsCollector<?> newCollapsingCollector() {
+            CollapsingTopDocsCollector<?> collector = collapseContext.createTopDocs(
+                sort,
+                numHits,
+                searchAfter,
+                totalHitsThreshold,
+                searchContext.bigArrays()
+            );
+            searchContext.addReleasable(collector);
+            return collector;
         }
 
         @Override
@@ -327,10 +327,7 @@ public abstract class TopDocsCollectorContext extends QueryCollectorContext impl
                         maxScoreCollector = new MaxScoreCollector();
                     }
 
-                    return MultiCollector.wrap(
-                        collapseContext.createTopDocs(sort, numHits, searchAfter, totalHitsThreshold),
-                        maxScoreCollector
-                    );
+                    return MultiCollector.wrap(newCollapsingCollector(), maxScoreCollector);
                 }
 
                 @Override
@@ -865,6 +862,7 @@ public abstract class TopDocsCollectorContext extends QueryCollectorContext impl
         } else if (searchContext.collapse() != null) {
             int numDocs = Math.min(searchContext.from() + searchContext.size(), totalNumDocs);
             return new CollapsingTopDocsCollectorContext(
+                searchContext,
                 searchContext.collapse(),
                 searchContext.sort(),
                 numDocs,
