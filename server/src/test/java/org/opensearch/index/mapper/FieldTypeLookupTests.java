@@ -112,6 +112,8 @@ public class FieldTypeLookupTests extends OpenSearchTestCase {
         assertEquals(Set.of("foo", "foo.alias", "foo.bar", "foo.bar.baz", "foo/bar"), lookup.simpleMatchToFullName("foo*"));
         assertEquals(Set.of("fo", "foo", "foo.alias", "foo.bar", "foo.bar.baz", "foo/bar"), lookup.simpleMatchToFullName("*"));
         assertEquals(Set.of(), lookup.simpleMatchToFullName("bar*"));
+        assertEquals(Set.of("foo.bar", "foo.bar.baz", "foo/bar"), lookup.simpleMatchToFullName("foo*bar*"));
+        assertEquals(Set.of(), lookup.simpleMatchToFullName(null));
     }
 
     public void testSimpleMatchToFullNameMatchesFullScan() {
