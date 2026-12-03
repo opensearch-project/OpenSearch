@@ -211,6 +211,218 @@ public class IndexAwareContextTests extends OpenSearchTestCase {
         assertEquals(Collections.emptyMap(), context.getFieldMapping("not-a-target-index", "title"));
     }
 
+    // --- getFieldMapping and isObjectsDisabled: disable_objects, where a dotted name is one field's name ---
+
+    // With disable_objects on the mapping root, "a.b.c" is a single flat field, not a path into objects.
+    public void testGetFieldMappingResolvesALiteralDottedFieldUnderRootDisableObjects() {
+        Map<String, Object> flatMapping = Map.of("type", "keyword");
+        IndexAwareContext context = contextFor(
+            Map.of("my-index", indexWithMapping("my-index", Map.of("disable_objects", true, "properties", Map.of("a.b.c", flatMapping)))),
+            new IndexMappingSourceCache()
+        );
+
+        assertEquals(flatMapping, context.getFieldMapping("my-index", "a.b.c"));
+    }
+
+    // A prefix of a literal dotted field name is not itself a field.
+    public void testGetFieldMappingDoesNotResolveAPrefixOfALiteralDottedField() {
+        IndexAwareContext context = contextFor(
+            Map.of(
+                "my-index",
+                indexWithMapping("my-index", Map.of("disable_objects", true, "properties", Map.of("a.b.c", Map.of("type", "keyword"))))
+            ),
+            new IndexMappingSourceCache()
+        );
+
+        assertEquals(Collections.emptyMap(), context.getFieldMapping("my-index", "a"));
+        assertEquals(Collections.emptyMap(), context.getFieldMapping("my-index", "a.b"));
+    }
+
+    // disable_objects on an object field: the root is ordinary, and below "attributes" the keys are
+    // literal names. This is the arrangement the field_caps REST tests cover, and what dynamic mapping
+    // of a nested document under such an object produces.
+    public void testGetFieldMappingResolvesALiteralDottedFieldUnderAnObjectWithDisableObjects() {
+        Map<String, Object> flatMapping = Map.of("type", "text");
+        IndexAwareContext context = contextFor(
+            Map.of(
+                "my-index",
+                indexWithMapping(
+                    "my-index",
+                    Map.of(
+                        "properties",
+                        Map.of("attributes", Map.of("disable_objects", true, "properties", Map.of("foo.bar", flatMapping)))
+                    )
+                )
+            ),
+            new IndexMappingSourceCache()
+        );
+
+        assertEquals(flatMapping, context.getFieldMapping("my-index", "attributes.foo.bar"));
+    }
+
+    // A multi-field of a literal dotted field: "attributes.foo.bar.raw" is the "raw" sub-field of the
+    // field named "foo.bar" under "attributes", which is the field name the query path resolves too.
+    public void testGetFieldMappingResolvesAMultiFieldOfALiteralDottedField() {
+        Map<String, Object> rawMapping = Map.of("type", "keyword");
+        IndexAwareContext context = contextFor(
+            Map.of(
+                "my-index",
+                indexWithMapping(
+                    "my-index",
+                    Map.of(
+                        "properties",
+                        Map.of(
+                            "attributes",
+                            Map.of(
+                                "disable_objects",
+                                true,
+                                "properties",
+                                Map.of("foo.bar", Map.of("type", "text", "fields", Map.of("raw", rawMapping)))
+                            )
+                        )
+                    )
+                )
+            ),
+            new IndexMappingSourceCache()
+        );
+
+        assertEquals(rawMapping, context.getFieldMapping("my-index", "attributes.foo.bar.raw"));
+    }
+
+    // Under disable_objects a field named "a.b" and a field named "a.b.c" are two unrelated flat fields,
+    // and "a.b.c" is the longer one, not the "c" multi-field of "a.b" -- the same field the query path
+    // resolves, which matches a field's full name exactly.
+    public void testGetFieldMappingPrefersTheLongestLiteralFieldName() {
+        Map<String, Object> longestMapping = Map.of("type", "integer");
+        IndexAwareContext context = contextFor(
+            Map.of(
+                "my-index",
+                indexWithMapping(
+                    "my-index",
+                    Map.of(
+                        "disable_objects",
+                        true,
+                        "properties",
+                        Map.of("a.b", Map.of("type", "text", "fields", Map.of("c", Map.of("type", "keyword"))), "a.b.c", longestMapping)
+                    )
+                )
+            ),
+            new IndexMappingSourceCache()
+        );
+
+        assertEquals(longestMapping, context.getFieldMapping("my-index", "a.b.c"));
+    }
+
+    // A shorter key is still tried when the rest of the path does not resolve below the longer one.
+    public void testGetFieldMappingFallsBackToAShorterKeyWhenTheRestDoesNotResolve() {
+        Map<String, Object> keywordMapping = Map.of("type", "keyword");
+        IndexAwareContext context = contextFor(
+            Map.of(
+                "my-index",
+                indexWithMapping(
+                    "my-index",
+                    Map.of(
+                        "disable_objects",
+                        true,
+                        "properties",
+                        Map.of("a.b", Map.of("type", "text", "fields", Map.of("c", keywordMapping)), "a.b.d", Map.of("type", "integer"))
+                    )
+                )
+            ),
+            new IndexMappingSourceCache()
+        );
+
+        assertEquals(keywordMapping, context.getFieldMapping("my-index", "a.b.c"));
+    }
+
+    // An alias may point at a literal dotted field name.
+    public void testGetFieldMappingFollowsAnAliasToALiteralDottedField() {
+        Map<String, Object> flatMapping = Map.of("type", "keyword");
+        IndexAwareContext context = contextFor(
+            Map.of(
+                "my-index",
+                indexWithMapping(
+                    "my-index",
+                    Map.of(
+                        "disable_objects",
+                        true,
+                        "properties",
+                        Map.of("a.b.c", flatMapping, "shortcut", Map.of("type", "alias", "path", "a.b.c"))
+                    )
+                )
+            ),
+            new IndexMappingSourceCache()
+        );
+
+        assertEquals(flatMapping, context.getFieldMapping("my-index", "shortcut"));
+    }
+
+    public void testIsObjectsDisabledWhenTheRootDisablesObjects() {
+        IndexAwareContext context = contextFor(
+            Map.of(
+                "my-index",
+                indexWithMapping("my-index", Map.of("disable_objects", true, "properties", Map.of("a.b", Map.of("type", "text"))))
+            ),
+            new IndexMappingSourceCache()
+        );
+
+        assertTrue(context.isObjectsDisabled("my-index"));
+    }
+
+    public void testIsObjectsDisabledWhenTheRootDoesNot() {
+        IndexAwareContext context = contextFor(
+            Map.of("my-index", indexWithMapping("my-index", Map.of("properties", Map.of("title", Map.of("type", "text"))))),
+            new IndexMappingSourceCache()
+        );
+
+        assertFalse(context.isObjectsDisabled("my-index"));
+    }
+
+    // disable_objects on an object field is in the field mappings; it does not make the root's flag true.
+    public void testIsObjectsDisabledIsTheRootsFlagOnly() {
+        IndexAwareContext context = contextFor(
+            Map.of(
+                "my-index",
+                indexWithMapping(
+                    "my-index",
+                    Map.of("properties", Map.of("attributes", Map.of("disable_objects", true, "properties", Map.of("a.b", Map.of()))))
+                )
+            ),
+            new IndexMappingSourceCache()
+        );
+
+        assertFalse(context.isObjectsDisabled("my-index"));
+    }
+
+    // Two indices behind one request that disagree: each reports its own root flag.
+    public void testIsObjectsDisabledIsPerIndex() {
+        IndexAwareContext context = contextFor(
+            Map.of(
+                "flat-index",
+                indexWithMapping("flat-index", Map.of("disable_objects", true, "properties", Map.of("a.b", Map.of("type", "text")))),
+                "object-index",
+                indexWithMapping("object-index", Map.of("properties", Map.of("a", Map.of("properties", Map.of("b", Map.of())))))
+            ),
+            new IndexMappingSourceCache()
+        );
+
+        assertTrue(context.isObjectsDisabled("flat-index"));
+        assertFalse(context.isObjectsDisabled("object-index"));
+    }
+
+    public void testIsObjectsDisabledUnknownIndexIsFalse() {
+        IndexAwareContext context = contextFor(Collections.emptyMap(), new IndexMappingSourceCache());
+
+        assertFalse(context.isObjectsDisabled("not-a-target-index"));
+    }
+
+    public void testIsObjectsDisabledWithALookupReturningNullIsFalse() {
+        IndexMetadata metadata = indexWithMapping("my-index", Map.of("disable_objects", true, "properties", Map.of()));
+        IndexAwareContext context = IndexAwareContext.builder(Map.of("my-index", metadata)).fieldMappingsLookup(m -> null).build();
+
+        assertFalse(context.isObjectsDisabled("my-index"));
+    }
+
     public void testAllowPartialSearchResultsWhenTheRequestAllowsThem() {
         assertTrue(contextAllowingPartialResults(true).allowPartialSearchResults());
     }

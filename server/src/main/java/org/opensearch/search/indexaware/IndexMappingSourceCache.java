@@ -15,6 +15,7 @@ import org.opensearch.common.cache.CacheBuilder;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Setting.Property;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.xcontent.support.XContentMapValues;
 import org.opensearch.core.common.unit.ByteSizeValue;
 import org.opensearch.core.index.Index;
 
@@ -33,9 +34,11 @@ import java.util.concurrent.ExecutionException;
  * caching of its own. Without this, an alias over many indices with large mappings pays that cost on every
  * single search, forever, even when nothing about those mappings ever changes.
  * <p>
- * Only the {@code properties} section of a mapping is kept: the field definitions are what a processor
- * reads. The rest of the mapping ({@code dynamic}, {@code _meta}, {@code _routing}, {@code _source},
- * {@code dynamic_templates}, {@code runtime}) is not held in memory for it.
+ * Only the {@code properties} section of a mapping is kept, plus the root's {@code disable_objects} flag,
+ * which decides how a field name resolves against those properties ({@link IndexFieldMappings}): the field
+ * definitions are what a processor reads. The rest of the mapping ({@code dynamic}, {@code _meta},
+ * {@code _routing}, {@code _source}, {@code dynamic_templates}, {@code runtime}) is not held in memory for
+ * it.
  * <p>
  * Holds at most one entry per index UUID: the field mappings of the newest mapping version any request has
  * asked for. A mapping update replaces that index's entry instead of adding a second one, and
@@ -74,7 +77,9 @@ public final class IndexMappingSourceCache {
     );
     private static final long LIST_BYTES = RamUsageEstimator.shallowSizeOfInstance(ArrayList.class) + RamUsageEstimator
         .shallowSizeOfInstance(Collections.unmodifiableList(new ArrayList<>()).getClass());
-    private static final long ENTRY_BYTES = RamUsageEstimator.shallowSizeOfInstance(Entry.class);
+    private static final long ENTRY_BYTES = RamUsageEstimator.shallowSizeOfInstance(Entry.class) + RamUsageEstimator.shallowSizeOfInstance(
+        IndexFieldMappings.class
+    );
 
     private final Cache<String, Entry> byIndexUuid;
 
@@ -106,17 +111,18 @@ public final class IndexMappingSourceCache {
 
     /**
      * Returns the field mappings of the index {@code metadata} describes: the {@code properties} section of
-     * its mapping, parsed into a map from field name to that field's mapping. A second call for the same
-     * index at the same mapping version returns the same instance without parsing again, whichever request
-     * or processor it comes from, as long as the entry has not been evicted in between.
+     * its mapping, parsed into a map from field name to that field's mapping, with the root's
+     * {@code disable_objects} flag. A second call for the same index at the same mapping version returns the
+     * same instance without parsing again, whichever request or processor it comes from, as long as the entry
+     * has not been evicted in between.
      *
      * @param metadata the index whose field mappings to return
-     * @return the field mappings, unmodifiable at every level, or an empty map if the index has no mapping
-     *         or its mapping has no fields
+     * @return the field mappings, unmodifiable at every level, or {@link IndexFieldMappings#EMPTY} if the
+     *         index has no mapping or its mapping has no fields
      */
-    public Map<String, Object> getFieldMappings(IndexMetadata metadata) {
+    public IndexFieldMappings getFieldMappings(IndexMetadata metadata) {
         if (metadata.mapping() == null) {
-            return Collections.emptyMap();
+            return IndexFieldMappings.EMPTY;
         }
         final String indexUuid = metadata.getIndexUUID();
         if (IndexMetadata.INDEX_UUID_NA_VALUE.equals(indexUuid)) {
@@ -172,12 +178,16 @@ public final class IndexMappingSourceCache {
     }
 
     private static Entry parse(IndexMetadata metadata) {
-        final Object properties = metadata.mapping().sourceAsMap().get("properties");
+        final Map<String, Object> mapping = metadata.mapping().sourceAsMap();
+        final Object properties = mapping.get("properties");
         final long[] bytes = { ENTRY_BYTES };
         final Map<String, Object> fieldMappings = properties instanceof Map<?, ?> fields
             ? deepUnmodifiableMap(fields, bytes)
             : Collections.emptyMap();
-        return new Entry(metadata.getMappingVersion(), fieldMappings, bytes[0]);
+        // The root's disable_objects is a sibling of "properties", so it would be dropped with the rest of
+        // the mapping; it is what makes a dotted key in those properties a literal field name.
+        final boolean objectsDisabled = XContentMapValues.nodeBooleanValue(mapping.get("disable_objects"), false);
+        return new Entry(metadata.getMappingVersion(), new IndexFieldMappings(fieldMappings, objectsDisabled), bytes[0]);
     }
 
     private static Map<String, Object> deepUnmodifiableMap(Map<?, ?> map, long[] bytes) {
@@ -218,6 +228,6 @@ public final class IndexMappingSourceCache {
         return needed <= 1 ? 1 : Integer.highestOneBit(needed - 1) << 1;
     }
 
-    private record Entry(long mappingVersion, Map<String, Object> fieldMappings, long ramBytesUsed) {
+    private record Entry(long mappingVersion, IndexFieldMappings fieldMappings, long ramBytesUsed) {
     }
 }
