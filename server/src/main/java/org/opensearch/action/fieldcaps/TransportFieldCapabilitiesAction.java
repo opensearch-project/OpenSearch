@@ -67,7 +67,7 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public class TransportFieldCapabilitiesAction extends HandledTransportAction<FieldCapabilitiesRequest, FieldCapabilitiesResponse>
     implements
-    TransportIndicesResolvingAction<FieldCapabilitiesRequest> {
+        TransportIndicesResolvingAction<FieldCapabilitiesRequest> {
     private final ThreadPool threadPool;
     private final ClusterService clusterService;
     private final TransportFieldCapabilitiesIndexAction shardAction;
