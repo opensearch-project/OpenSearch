@@ -57,18 +57,48 @@ public class StarTreeQueryContext {
 
     // TODO : Implement storing and aggregating aggregation specific filters.
 
-    public StarTreeQueryContext(SearchContext context, QueryBuilder baseQueryBuilder) {
+    private StarTreeQueryContext(
+        CompositeDataCubeFieldType compositeMappedFieldType,
+        QueryBuilder baseQueryBuilder,
+        StarTreeFilter baseStarTreeFilter,
+        FixedBitSet[] perSegmentNodeIdsCache
+    ) {
+        this.compositeMappedFieldType = compositeMappedFieldType;
         this.baseQueryBuilder = baseQueryBuilder;
-        // TODO : We need to select the most appropriate one from multiple star tree field types.
-        compositeMappedFieldType = (CompositeDataCubeFieldType) context.mapperService().getCompositeFieldTypes().iterator().next();
+        this.baseStarTreeFilter = baseStarTreeFilter;
+        this.perSegmentNodeIdsCache = perSegmentNodeIdsCache;
+    }
+
+    /**
+     * Selects the lowest-cost compatible star-tree for the request and returns a fully consolidated
+     * {@link StarTreeQueryContext}, or {@code null} if no star-tree supports the request.
+     */
+    public static StarTreeQueryContext create(SearchContext context, QueryBuilder baseQueryBuilder) {
+        StarTreeSelector.SelectedStarTree selected = StarTreeSelector.selectBest(context, baseQueryBuilder);
+        if (selected == null) {
+            return null;
+        }
+        return new StarTreeQueryContext(
+            selected.fieldType(),
+            baseQueryBuilder,
+            selected.baseStarTreeFilter(),
+            createPerSegmentNodeIdsCache(context)
+        );
+    }
+
+    private static FixedBitSet[] createPerSegmentNodeIdsCache(SearchContext context) {
+        if (context.aggregations() == null || context.aggregations().factories() == null) {
+            return null;
+        }
         // need to cache star tree values only for multiple aggregations
         boolean cacheStarTreeValues = context.aggregations().factories().getFactories().length > 1;
-        int cacheSize = cacheStarTreeValues ? context.indexShard().segments(false).size() : -1;
-        if (cacheSize > -1) {
-            perSegmentNodeIdsCache = new FixedBitSet[cacheSize];
-        } else {
-            perSegmentNodeIdsCache = null;
+        if (cacheStarTreeValues == false) {
+            return null;
         }
+        int cacheSize = context.searcher() != null
+            ? context.searcher().getIndexReader().leaves().size()
+            : context.indexShard().segments(false).size();
+        return cacheSize > -1 ? new FixedBitSet[cacheSize] : null;
     }
 
     // TODO : Make changes to change visibility into package private. Handle the same in @org.opensearch.search.SearchServiceStarTreeTests
@@ -172,7 +202,7 @@ public class StarTreeQueryContext {
             .anyMatch(dimension -> rangeAggregatorFactory.getField().equals(dimension.getField()) && dimension instanceof NumericDimension);
     }
 
-    private StarTreeFilter getStarTreeFilter(
+    static StarTreeFilter getStarTreeFilter(
         SearchContext context,
         QueryBuilder queryBuilder,
         CompositeDataCubeFieldType compositeMappedFieldType
@@ -245,7 +275,7 @@ public class StarTreeQueryContext {
             .containsAll(multiTermsAggregationFactory.getRequestFields());
     }
 
-    private static boolean validateNestedAggregationStructure(
+    static boolean validateNestedAggregationStructure(
         CompositeDataCubeFieldType compositeIndexFieldInfo,
         AggregatorFactory aggregatorFactory
     ) {
