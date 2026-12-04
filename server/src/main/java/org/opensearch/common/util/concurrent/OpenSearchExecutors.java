@@ -43,8 +43,6 @@ import org.opensearch.node.Node;
 import org.opensearch.threadpool.RunnableTaskExecutionListener;
 import org.opensearch.threadpool.TaskAwareRunnable;
 
-import java.security.AccessController;
-import java.security.PrivilegedAction;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.AbstractExecutorService;
@@ -52,6 +50,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedTransferQueue;
 import java.util.concurrent.RunnableFuture;
 import java.util.concurrent.ScheduledExecutorService;
@@ -267,6 +266,25 @@ public class OpenSearchExecutors {
     }
 
     /**
+     * Returns a new executor that creates a new virtual thread for each task.
+     *
+     * @param nodeName       the name of the node
+     * @param namePrefix     the name prefix for virtual threads
+     * @param threadContext  the thread context to preserve across task execution
+     * @return a new virtual-thread-per-task executor
+     */
+    public static ExecutorService newVirtualThreadPerTaskExecutor(
+        final String nodeName,
+        final String namePrefix,
+        final ThreadContext threadContext
+    ) {
+        assert nodeName != null && false == nodeName.isEmpty();
+        final ThreadFactory threadFactory = Thread.ofVirtual().name(threadName(nodeName, namePrefix) + "#", 0).factory();
+        final ExecutorService delegate = Executors.newThreadPerTaskExecutor(threadFactory);
+        return new VirtualThreadPerTaskExecutorService(delegate, threadContext);
+    }
+
+    /**
      * Checks if the runnable arose from asynchronous submission of a task to an executor. If an uncaught exception was thrown
      * during the execution of this task, we need to inspect this runnable and see if it is an error that should be propagated
      * to the uncaught exception handler.
@@ -384,19 +402,6 @@ public class OpenSearchExecutors {
         return new OpenSearchThreadFactory(namePrefix);
     }
 
-    public static ThreadFactory privilegedDaemonThreadFactory(Settings settings, String namePrefix) {
-        return privilegedDaemonThreadFactory(threadName(settings, namePrefix));
-    }
-
-    public static ThreadFactory privilegedDaemonThreadFactory(String nodeName, String namePrefix) {
-        assert nodeName != null && false == nodeName.isEmpty();
-        return privilegedDaemonThreadFactory(threadName(nodeName, namePrefix));
-    }
-
-    public static ThreadFactory privilegedDaemonThreadFactory(String namePrefix) {
-        return new PrivilegedOpenSearchThreadFactory(namePrefix);
-    }
-
     /**
      * A thread factory
      *
@@ -418,42 +423,6 @@ public class OpenSearchExecutors {
         @Override
         public Thread newThread(Runnable r) {
             Thread t = new Thread(group, r, namePrefix + "[T#" + threadNumber.getAndIncrement() + "]", 0);
-            t.setDaemon(true);
-            return t;
-        }
-
-    }
-
-    /**
-     * A thread factory
-     *
-     * @opensearch.internal
-     */
-    static class PrivilegedOpenSearchThreadFactory implements ThreadFactory {
-
-        final ThreadGroup group;
-        final AtomicInteger threadNumber = new AtomicInteger(1);
-        final String namePrefix;
-
-        @SuppressWarnings("removal")
-        PrivilegedOpenSearchThreadFactory(String namePrefix) {
-            this.namePrefix = namePrefix;
-            SecurityManager s = System.getSecurityManager();
-            group = (s != null) ? s.getThreadGroup() : Thread.currentThread().getThreadGroup();
-        }
-
-        @Override
-        public Thread newThread(Runnable r) {
-            final Thread t = new Thread(group, new Runnable() {
-                @SuppressWarnings({ "deprecation", "removal" })
-                @Override
-                public void run() {
-                    AccessController.doPrivileged((PrivilegedAction<Void>) () -> {
-                        r.run();
-                        return null;
-                    });
-                }
-            }, namePrefix + "[T#" + threadNumber.getAndIncrement() + "]", 0);
             t.setDaemon(true);
             return t;
         }

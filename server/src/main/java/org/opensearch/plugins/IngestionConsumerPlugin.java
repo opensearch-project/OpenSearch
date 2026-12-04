@@ -9,7 +9,10 @@
 package org.opensearch.plugins;
 
 import org.opensearch.common.annotation.ExperimentalApi;
+import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.index.IngestionConsumerFactory;
+import org.opensearch.index.IngestionPayloadDecoderFactory;
+import org.opensearch.index.IngestionWriterFactory;
 
 import java.util.Map;
 
@@ -18,7 +21,7 @@ import java.util.Map;
  *
  * @opensearch.api
  */
-@ExperimentalApi
+@PublicApi(since = "3.6.0")
 public interface IngestionConsumerPlugin {
 
     /**
@@ -33,4 +36,26 @@ public interface IngestionConsumerPlugin {
      * @return the type of the ingestion consumer plugin. the type name shall be in upper case
      */
     String getType();
+
+    /**
+     * Returns a map of decoder-name → factory contributed by this plugin.
+     *
+     * <p>Decoder names must be globally unique across all installed plugins and core built-ins.
+     * Node startup fails with a duplicate-registration error if two sources register the same name.
+     *
+     * @return map of decoder names to their factories; empty map if this plugin provides no decoders
+     */
+    default Map<String, IngestionPayloadDecoderFactory> getIngestionPayloadDecoderFactories() {
+        return Map.of();
+    }
+
+    /**
+     * Returns a map of source type → writer factory, for the source types this plugin also accepts writes for.
+     *
+     * @return map of source types to their writer factories; empty map if this plugin's sources are read-only
+     */
+    @ExperimentalApi
+    default Map<String, IngestionWriterFactory> getIngestionWriterFactories() {
+        return Map.of();
+    }
 }

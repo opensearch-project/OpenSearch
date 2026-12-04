@@ -40,6 +40,7 @@ import org.opensearch.common.settings.SettingsException;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.common.settings.SecureString;
+import org.opensearch.secure_sm.AccessController;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -59,12 +60,23 @@ import static org.opensearch.common.settings.Setting.timeSetting;
 
 /**
  * Container for Google Cloud Storage clients settings.
+ * @param credential the credentials used by the client to connect to the Storage endpoint.
+ * @param endpoint the Storage endpoint URL the client should talk to. Null value sets the default.
+ * @param projectId the Google project ID overriding the default way to infer it. Null value sets the default.
+ * @param connectTimeout the timeout to establish a connection
+ * @param readTimeout the timeout to read data from an established connection
+ * @param applicationName the Storage client application name
+ * @param tokenUri the token server URI. This leases access tokens in the oauth flow.
+ * @param proxySettings the GCS SDK Proxy settings.
+ * @param truststoreSettings the GCS SDK Truststore settings.
  */
-public class GoogleCloudStorageClientSettings {
+public record GoogleCloudStorageClientSettings(ServiceAccountCredentials credential, String endpoint, String projectId,
+    TimeValue connectTimeout, TimeValue readTimeout, String applicationName, URI tokenUri, ProxySettings proxySettings,
+    TruststoreSettings truststoreSettings) {
 
     private static final String PREFIX = "gcs.client.";
 
-    /** A json Service Account file loaded from secure settings. */
+    /** A JSON Service Account file loaded from secure settings. */
     static final Setting.AffixSetting<InputStream> CREDENTIALS_FILE_SETTING = Setting.affixKeySetting(
         PREFIX,
         "credentials_file",
@@ -143,104 +155,49 @@ public class GoogleCloudStorageClientSettings {
     static final Setting.AffixSetting<Integer> PROXY_PORT_SETTING = Setting.affixKeySetting(
         PREFIX,
         "proxy.port",
-        key -> Setting.intSetting(key, 0, 0, (1 << 16) - 1, Setting.Property.NodeScope),
-        () -> PROXY_TYPE_SETTING,
-        () -> PROXY_HOST_SETTING
+        key -> Setting.intSetting(key, 0, 0, (1 << 16) - 1, Setting.Property.NodeScope)
     );
 
     /** The username of a proxy to connect */
     static final Setting.AffixSetting<SecureString> PROXY_USERNAME_SETTING = Setting.affixKeySetting(
         PREFIX,
         "proxy.username",
-        key -> SecureSetting.secureString(key, null),
-        () -> PROXY_TYPE_SETTING,
-        () -> PROXY_HOST_SETTING
+        key -> SecureSetting.secureString(key, null)
     );
 
     /** The password of a proxy to connect */
     static final Setting.AffixSetting<SecureString> PROXY_PASSWORD_SETTING = Setting.affixKeySetting(
         PREFIX,
         "proxy.password",
-        key -> SecureSetting.secureString(key, null),
-        () -> PROXY_TYPE_SETTING,
-        () -> PROXY_HOST_SETTING,
-        () -> PROXY_USERNAME_SETTING
+        key -> SecureSetting.secureString(key, null)
     );
 
-    /** The credentials used by the client to connect to the Storage endpoint. */
-    private final ServiceAccountCredentials credential;
+    /** The path to the truststore file for SSL/TLS connections */
+    static final Setting.AffixSetting<String> TRUSTSTORE_PATH_SETTING = Setting.affixKeySetting(
+        PREFIX,
+        "truststore.path",
+        key -> Setting.simpleString(key, Setting.Property.NodeScope)
+    );
 
-    /** The Storage endpoint URL the client should talk to. Null value sets the default. */
-    private final String endpoint;
+    /** The secure password for the truststore */
+    static final Setting.AffixSetting<SecureString> TRUSTSTORE_PASSWORD_SETTING = Setting.affixKeySetting(
+        PREFIX,
+        "truststore.password",
+        key -> SecureSetting.secureString(key, null)
+    );
 
-    /** The Google project ID overriding the default way to infer it. Null value sets the default. */
-    private final String projectId;
+    /** The type of the truststore (e.g., BCFKS, PKCS11, PKCS12, JKS) */
+    static final Setting.AffixSetting<String> TRUSTSTORE_TYPE_SETTING = Setting.affixKeySetting(
+        PREFIX,
+        "truststore.type",
+        key -> Setting.simpleString(key, Setting.Property.NodeScope)
+    );
 
-    /** The timeout to establish a connection */
-    private final TimeValue connectTimeout;
-
-    /** The timeout to read data from an established connection */
-    private final TimeValue readTimeout;
-
-    /** The Storage client application name */
-    private final String applicationName;
-
-    /** The token server URI. This leases access tokens in the oauth flow. */
-    private final URI tokenUri;
-
-    /** The GCS SDK Proxy settings. */
-    private final ProxySettings proxySettings;
-
-    GoogleCloudStorageClientSettings(
-        final ServiceAccountCredentials credential,
-        final String endpoint,
-        final String projectId,
-        final TimeValue connectTimeout,
-        final TimeValue readTimeout,
-        final String applicationName,
-        final URI tokenUri,
-        final ProxySettings proxySettings
-    ) {
-        this.credential = credential;
-        this.endpoint = endpoint;
-        this.projectId = projectId;
-        this.connectTimeout = connectTimeout;
-        this.readTimeout = readTimeout;
-        this.applicationName = applicationName;
-        this.tokenUri = tokenUri;
-        this.proxySettings = proxySettings;
-    }
-
-    public ServiceAccountCredentials getCredential() {
-        return credential;
-    }
-
-    public String getHost() {
-        return endpoint;
-    }
-
-    public String getProjectId() {
-        return Strings.hasLength(projectId) ? projectId : (credential != null ? credential.getProjectId() : null);
-    }
-
-    public TimeValue getConnectTimeout() {
-        return connectTimeout;
-    }
-
-    public TimeValue getReadTimeout() {
-        return readTimeout;
-    }
-
-    public String getApplicationName() {
-        return applicationName;
-    }
-
-    public URI getTokenUri() {
-        return tokenUri;
-    }
-
-    public ProxySettings getProxySettings() {
-        return proxySettings;
+    public String resolvedProjectId() {
+        if (Strings.hasLength(projectId)) {
+            return projectId();
+        }
+        return credential != null ? credential.getProjectId() : null;
     }
 
     public static Map<String, GoogleCloudStorageClientSettings> load(final Settings settings) {
@@ -265,7 +222,8 @@ public class GoogleCloudStorageClientSettings {
             getConfigValue(settings, clientName, READ_TIMEOUT_SETTING),
             getConfigValue(settings, clientName, APPLICATION_NAME_SETTING),
             getConfigValue(settings, clientName, TOKEN_URI_SETTING),
-            validateAndCreateProxySettings(settings, clientName)
+            validateAndCreateProxySettings(settings, clientName),
+            validateAndCreateTruststoreSettings(settings, clientName)
         );
     }
 
@@ -297,6 +255,36 @@ public class GoogleCloudStorageClientSettings {
         }
     }
 
+    static TruststoreSettings validateAndCreateTruststoreSettings(final Settings settings, final String clientName) {
+        final String truststorePathString = getConfigValue(settings, clientName, TRUSTSTORE_PATH_SETTING);
+        final String truststoreType = getConfigValue(settings, clientName, TRUSTSTORE_TYPE_SETTING);
+        final SecureString truststorePassword = getConfigValue(settings, clientName, TRUSTSTORE_PASSWORD_SETTING);
+        final SecureString password = (truststorePassword != null) ? truststorePassword : new SecureString(new char[0]);
+        final boolean hasPath = Strings.hasText(truststorePathString);
+        final boolean hasType = Strings.hasText(truststoreType);
+        final boolean hasPassword = Strings.hasText(password);
+
+        if (!hasPath && !hasType && !hasPassword) {
+            return TruststoreSettings.NO_TRUSTSTORE_SETTINGS;
+        }
+        if (!hasType) {
+            throw new SettingsException(
+                "Google Cloud Storage truststore type is missing. Use '"
+                    + TRUSTSTORE_TYPE_SETTING.getConcreteSettingForNamespace(clientName).getKey()
+                    + "' setting to configure the truststore type."
+            );
+        }
+        if (!hasPath) {
+            throw new SettingsException(
+                "Google Cloud Storage truststore path is missing. Use '"
+                    + TRUSTSTORE_PATH_SETTING.getConcreteSettingForNamespace(clientName).getKey()
+                    + "' setting to configure the truststore path."
+            );
+        }
+
+        return new TruststoreSettings(java.nio.file.Path.of(truststorePathString), truststoreType, password);
+    }
+
     /**
      * Loads the service account file corresponding to a given client name. If no
      * file is defined for the client, a {@code null} credential is returned.
@@ -318,7 +306,7 @@ public class GoogleCloudStorageClientSettings {
             }
             try (InputStream credStream = CREDENTIALS_FILE_SETTING.getConcreteSettingForNamespace(clientName).get(settings)) {
                 final Collection<String> scopes = Collections.singleton(StorageScopes.DEVSTORAGE_FULL_CONTROL);
-                return SocketAccess.doPrivilegedIOException(() -> {
+                return AccessController.doPrivilegedChecked(() -> {
                     final ServiceAccountCredentials credentials = ServiceAccountCredentials.fromStream(credStream);
                     if (credentials.createScopedRequired()) {
                         return (ServiceAccountCredentials) credentials.createScoped(scopes);

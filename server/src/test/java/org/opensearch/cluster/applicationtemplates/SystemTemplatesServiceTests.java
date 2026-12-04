@@ -23,12 +23,14 @@ import java.util.List;
 import org.mockito.Mockito;
 
 import static org.opensearch.common.settings.ClusterSettings.BUILT_IN_CLUSTER_SETTINGS;
+import static org.opensearch.common.util.FeatureFlags.APPLICATION_BASED_CONFIGURATION_TEMPLATES;
 import static org.mockito.Mockito.when;
 
 public class SystemTemplatesServiceTests extends OpenSearchTestCase {
 
     private SystemTemplatesService systemTemplatesService;
 
+    @LockFeatureFlag(APPLICATION_BASED_CONFIGURATION_TEMPLATES)
     public void testSystemTemplatesLoaded() throws IOException {
         setupService(true);
 
@@ -43,6 +45,7 @@ public class SystemTemplatesServiceTests extends OpenSearchTestCase {
         }
     }
 
+    @LockFeatureFlag(APPLICATION_BASED_CONFIGURATION_TEMPLATES)
     public void testSystemTemplatesVerifyAndLoad() throws IOException {
         setupService(false);
 
@@ -61,6 +64,7 @@ public class SystemTemplatesServiceTests extends OpenSearchTestCase {
         assertEquals(stats.getFailedLoadingRepositories(), 0L);
     }
 
+    @LockFeatureFlag(APPLICATION_BASED_CONFIGURATION_TEMPLATES)
     public void testSystemTemplatesVerifyWithFailingRepository() throws IOException {
         setupService(true);
 
@@ -77,8 +81,6 @@ public class SystemTemplatesServiceTests extends OpenSearchTestCase {
     }
 
     private void setupService(boolean errorFromMockPlugin) throws IOException {
-        FeatureFlags.initializeFeatureFlags(Settings.builder().put(FeatureFlags.APPLICATION_BASED_CONFIGURATION_TEMPLATES, true).build());
-
         ThreadPool mockPool = Mockito.mock(ThreadPool.class);
         when(mockPool.generic()).thenReturn(OpenSearchExecutors.newDirectExecutorService());
 
@@ -98,5 +100,37 @@ public class SystemTemplatesServiceTests extends OpenSearchTestCase {
             mockSettings,
             Settings.builder().put(SystemTemplatesService.SETTING_APPLICATION_BASED_CONFIGURATION_TEMPLATES_ENABLED.getKey(), true).build()
         );
+    }
+
+    public void testEnablingWithoutFeatureFlagRejectedAtValidation() throws Exception {
+        FeatureFlags.TestUtils.with(APPLICATION_BASED_CONFIGURATION_TEMPLATES, false, () -> {
+            // Enabling the setting must be rejected during settings-update validation (before commit), not at apply time.
+            ClusterSettings cs = new ClusterSettings(Settings.EMPTY, BUILT_IN_CLUSTER_SETTINGS);
+            Settings enable = Settings.builder()
+                .put(SystemTemplatesService.SETTING_APPLICATION_BASED_CONFIGURATION_TEMPLATES_ENABLED.getKey(), true)
+                .build();
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> cs.validate(enable, true));
+            assertTrue(e.getMessage().contains("experimental feature"));
+        });
+    }
+
+    public void testValidatorDoesNotThrowOnDefaultOrDisableWhenFlagOff() throws Exception {
+        FeatureFlags.TestUtils.with(APPLICATION_BASED_CONFIGURATION_TEMPLATES, false, () -> {
+            // Regression guard for the DoS hazard: settings-update validation runs a setting's validator against its
+            // CURRENT/DEFAULT value on every _cluster/settings update. If this validator threw on false, every cluster
+            // settings update would be rejected whenever the (off-by-default) experimental flag is disabled. So with the
+            // flag off it must accept both the default and an explicit false. Asserting the validator directly, because
+            // ClusterSettings.validate only invokes a setting's validator when that setting's key is present in the update.
+            SystemTemplatesService.ApplicationTemplatesEnabledValidator validator =
+                new SystemTemplatesService.ApplicationTemplatesEnabledValidator();
+            validator.validate(false); // default / explicit disable — must not throw with the flag off
+
+            // And an explicit disable through the settings path is accepted too.
+            ClusterSettings cs = new ClusterSettings(Settings.EMPTY, BUILT_IN_CLUSTER_SETTINGS);
+            Settings disable = Settings.builder()
+                .put(SystemTemplatesService.SETTING_APPLICATION_BASED_CONFIGURATION_TEMPLATES_ENABLED.getKey(), false)
+                .build();
+            cs.validate(disable, true);
+        });
     }
 }

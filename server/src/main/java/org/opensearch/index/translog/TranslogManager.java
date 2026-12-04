@@ -11,6 +11,7 @@ package org.opensearch.index.translog;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.common.lease.Releasable;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.util.stream.Stream;
 
@@ -20,7 +21,7 @@ import java.util.stream.Stream;
  * @opensearch.api
  */
 @PublicApi(since = "1.0.0")
-public interface TranslogManager {
+public interface TranslogManager extends Closeable {
 
     /**
      * Rolls the translog generation and cleans unneeded.
@@ -120,6 +121,22 @@ public interface TranslogManager {
     Translog.Location add(Translog.Operation operation) throws IOException;
 
     /**
+     * Adds a batch of operations to the translog in a single critical section, returning per-operation locations.
+     * Default implementation falls back to repeated single adds; implementations backed by a real translog should
+     * override this to amortise buffer allocation and locking across the batch.
+     * @param operations to add to translog, in order
+     * @return the locations in the translog, parallel to {@code operations}
+     * @throws IOException throws an IO exception if adding an operation fails
+     */
+    default Translog.Location[] add(java.util.List<Translog.Operation> operations) throws IOException {
+        final Translog.Location[] locations = new Translog.Location[operations.size()];
+        for (int i = 0; i < operations.size(); i++) {
+            locations[i] = add(operations.get(i));
+        }
+        return locations;
+    }
+
+    /**
      * Checks if the translog has a pending recovery
      */
     void ensureCanFlush();
@@ -142,4 +159,54 @@ public interface TranslogManager {
     Releasable drainSync();
 
     Translog.TranslogGeneration getTranslogGeneration();
+
+    /**
+     * Retrieves last synced global checkpoint.
+     */
+    long getLastSyncedGlobalCheckpoint();
+
+    /**
+     * Retrieves the max seq no.
+     */
+    long getMaxSeqNo();
+
+    /**
+     * Trims unreferenced translog generations by asking {@link TranslogDeletionPolicy} for the minimum required
+     * generation.
+     */
+    void trimUnreferencedReaders() throws IOException;
+
+    /**
+     *
+     * @param localCheckpointOfLastCommit local checkpoint reference of last commit to translog
+     * @param flushThreshold threshold to flush to translog
+     * @return if the translog should be flushed
+     */
+    boolean shouldPeriodicallyFlush(long localCheckpointOfLastCommit, long flushThreshold);
+
+    /**
+     * Retrieves the underlying translog tragic exception
+     * @return the tragic exception
+     */
+    Exception getTragicExceptionIfClosed();
+
+    /**
+     * Retrieves the translog deletion policy
+     * @return TranslogDeletionPolicy
+     */
+    TranslogDeletionPolicy getDeletionPolicy();
+
+    /**
+     * Retrieves the translog unique identifier
+     * @return the uuid of the translog
+     */
+    String getTranslogUUID();
+
+    /**
+     * Acquire retention lock on the translog
+     * @return releasable for releasing the lock
+     */
+    default Closeable acquireHistoryRetentionLock() {
+        return () -> {};
+    }
 }

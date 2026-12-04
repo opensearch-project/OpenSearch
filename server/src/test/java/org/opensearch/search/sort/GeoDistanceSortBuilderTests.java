@@ -32,11 +32,27 @@
 
 package org.opensearch.search.sort;
 
+import org.apache.lucene.document.Document;
 import org.apache.lucene.document.LatLonDocValuesField;
+import org.apache.lucene.document.LatLonPoint;
+import org.apache.lucene.geo.GeoEncodingUtils;
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.DocValuesSkipper;
+import org.apache.lucene.index.FilterDirectoryReader;
+import org.apache.lucene.index.FilterLeafReader;
+import org.apache.lucene.index.LeafReader;
+import org.apache.lucene.index.PointValues;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.search.FieldDoc;
+import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
+import org.apache.lucene.search.ScoreDoc;
+import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.search.TopFieldDocs;
+import org.apache.lucene.store.Directory;
+import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.opensearch.OpenSearchParseException;
 import org.opensearch.common.geo.GeoDistance;
 import org.opensearch.common.geo.GeoPoint;
@@ -59,11 +75,15 @@ import org.opensearch.index.query.QueryShardContext;
 import org.opensearch.index.query.RangeQueryBuilder;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.MultiValueMode;
+import org.opensearch.search.approximate.ApproximateMatchAllQuery;
+import org.opensearch.search.approximate.ApproximateScoreQuery;
 import org.opensearch.test.geo.RandomGeoGenerator;
+import org.hamcrest.CoreMatchers;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -466,6 +486,110 @@ public class GeoDistanceSortBuilderTests extends AbstractSortTestCase<GeoDistanc
     }
 
     /**
+     * A geo distance sort that doesn't use {@link LatLonDocValuesField#newDistanceSort} computes distances from doc values,
+     * so there are no point values or doc values skippers to skip with. It must not ask the reader for either: it has no
+     * field name to ask for, and a reader wrapper isn't required to accept a null field name.
+     */
+    public void testCustomComparatorDoesNotRequestPointValues() throws IOException {
+        double originLat = 47.6;
+        double originLon = -122.3;
+        double[] latitudes = { 48.0, 47.6, 47.7 };
+        try (Directory dir = newDirectory(); RandomIndexWriter writer = new RandomIndexWriter(random(), dir)) {
+            for (double lat : latitudes) {
+                Document doc = new Document();
+                doc.add(new LatLonPoint("location", lat, originLon));
+                doc.add(new LatLonDocValuesField("location", lat, originLon));
+                writer.addDocument(doc);
+            }
+            try (DirectoryReader reader = new NullFieldRejectingDirectoryReader(writer.getReader())) {
+                IndexSearcher searcher = new IndexSearcher(reader);
+                QueryShardContext context = createMockShardContext(searcher);
+                List<GeoDistanceSortBuilder> builders = List.of(
+                    new GeoDistanceSortBuilder("location", originLat, originLon).unit(DistanceUnit.MILES),
+                    new GeoDistanceSortBuilder("location", originLat, originLon).order(SortOrder.DESC),
+                    new GeoDistanceSortBuilder("location", new GeoPoint(originLat, originLon), new GeoPoint(0, 0)),
+                    new GeoDistanceSortBuilder("location", originLat, originLon).sortMode(SortMode.MAX)
+                );
+                for (GeoDistanceSortBuilder builder : builders) {
+                    SortField sortField = builder.build(context).field;
+                    assertEquals(SortField.class, sortField.getClass()); // the custom comparator, not the LatLon optimized sort
+                    TopFieldDocs topDocs = searcher.search(new MatchAllDocsQuery(), latitudes.length, new Sort(sortField));
+
+                    // All documents are on the origin's meridian, and (0, 0) is farther from each of them than the origin.
+                    // Doc values store coordinates in Lucene's encoding, so the expected distances use the encoded coordinates.
+                    List<Double> expected = new ArrayList<>();
+                    for (double lat : latitudes) {
+                        expected.add(
+                            GeoDistance.ARC.calculate(originLat, originLon, encoded(lat, true), encoded(originLon, false), builder.unit())
+                        );
+                    }
+                    expected.sort(builder.order() == SortOrder.DESC ? Comparator.reverseOrder() : Comparator.naturalOrder());
+                    List<Double> actual = new ArrayList<>();
+                    for (ScoreDoc scoreDoc : topDocs.scoreDocs) {
+                        actual.add((Double) ((FieldDoc) scoreDoc).fields[0]);
+                    }
+                    assertEquals(builder.toString(), expected.size(), actual.size());
+                    for (int i = 0; i < expected.size(); i++) {
+                        assertEquals(builder.toString(), expected.get(i), actual.get(i), 1e-6);
+                    }
+                }
+            }
+        }
+    }
+
+    private static double encoded(double degrees, boolean latitude) {
+        return latitude
+            ? GeoEncodingUtils.decodeLatitude(GeoEncodingUtils.encodeLatitude(degrees))
+            : GeoEncodingUtils.decodeLongitude(GeoEncodingUtils.encodeLongitude(degrees));
+    }
+
+    /**
+     * Fails any call to {@link LeafReader#getPointValues} or {@link LeafReader#getDocValuesSkipper} with a null field name.
+     */
+    private static class NullFieldRejectingDirectoryReader extends FilterDirectoryReader {
+        NullFieldRejectingDirectoryReader(DirectoryReader in) throws IOException {
+            super(in, new SubReaderWrapper() {
+                @Override
+                public LeafReader wrap(LeafReader reader) {
+                    return new FilterLeafReader(reader) {
+                        @Override
+                        public PointValues getPointValues(String field) throws IOException {
+                            assertNotNull("getPointValues was called with a null field name", field);
+                            return super.getPointValues(field);
+                        }
+
+                        @Override
+                        public DocValuesSkipper getDocValuesSkipper(String field) throws IOException {
+                            assertNotNull("getDocValuesSkipper was called with a null field name", field);
+                            return super.getDocValuesSkipper(field);
+                        }
+
+                        @Override
+                        public CacheHelper getCoreCacheHelper() {
+                            return in.getCoreCacheHelper();
+                        }
+
+                        @Override
+                        public CacheHelper getReaderCacheHelper() {
+                            return in.getReaderCacheHelper();
+                        }
+                    };
+                }
+            });
+        }
+
+        @Override
+        protected DirectoryReader doWrapDirectoryReader(DirectoryReader in) throws IOException {
+            return new NullFieldRejectingDirectoryReader(in);
+        }
+
+        @Override
+        public CacheHelper getReaderCacheHelper() {
+            return in.getReaderCacheHelper();
+        }
+    }
+
+    /**
      * Test that the sort builder order gets transferred correctly to the SortField
      */
     public void testBuildSortFieldOrder() throws IOException {
@@ -544,7 +668,10 @@ public class GeoDistanceSortBuilderTests extends AbstractSortTestCase<GeoDistanc
         XFieldComparatorSource comparatorSource = (XFieldComparatorSource) sortField.getComparatorSource();
         Nested nested = comparatorSource.nested();
         assertNotNull(nested);
-        assertEquals(new MatchAllDocsQuery(), nested.getInnerQuery());
+        assertThat(nested.getInnerQuery(), CoreMatchers.instanceOf(ApproximateScoreQuery.class));
+        ApproximateScoreQuery approxQuery = (ApproximateScoreQuery) nested.getInnerQuery();
+        assertThat(approxQuery.getOriginalQuery(), CoreMatchers.instanceOf(MatchAllDocsQuery.class));
+        assertThat(approxQuery.getApproximationQuery(), CoreMatchers.instanceOf(ApproximateMatchAllQuery.class));
 
         sortBuilder = new GeoDistanceSortBuilder("fieldName", 1.0, 1.0).setNestedPath("path");
         sortField = sortBuilder.build(shardContextMock).field;
@@ -561,7 +688,10 @@ public class GeoDistanceSortBuilderTests extends AbstractSortTestCase<GeoDistanc
         comparatorSource = (XFieldComparatorSource) sortField.getComparatorSource();
         nested = comparatorSource.nested();
         assertNotNull(nested);
-        assertEquals(new MatchAllDocsQuery(), nested.getInnerQuery());
+        assertThat(nested.getInnerQuery(), CoreMatchers.instanceOf(ApproximateScoreQuery.class));
+        approxQuery = (ApproximateScoreQuery) nested.getInnerQuery();
+        assertThat(approxQuery.getOriginalQuery(), CoreMatchers.instanceOf(MatchAllDocsQuery.class));
+        assertThat(approxQuery.getApproximationQuery(), CoreMatchers.instanceOf(ApproximateMatchAllQuery.class));
 
         // if nested path is missing, we omit any filter and return a regular SortField
         // (LatLonSortField)

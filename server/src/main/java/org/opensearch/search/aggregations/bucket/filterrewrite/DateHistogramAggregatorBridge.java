@@ -23,8 +23,6 @@ import java.util.OptionalLong;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 
-import static org.opensearch.search.aggregations.bucket.filterrewrite.PointTreeTraversal.multiRangesTraverse;
-
 /**
  * For date histogram aggregation
  */
@@ -33,24 +31,38 @@ public abstract class DateHistogramAggregatorBridge extends AggregatorBridge {
     int maxRewriteFilters;
 
     protected boolean canOptimize(ValuesSourceConfig config, Rounding rounding) {
-        /**
-         * The filter rewrite optimized path does not support bucket intervals which are not fixed.
-         * For this reason we exclude non UTC timezones.
-         */
+        // Runtime path: FilterRewriteOptimizationContext#canOptimize already gates on parent == null before
+        // reaching here, so parent is passed as null.
+        if (filterRewriteFastPathApplies(null, config, rounding)) {
+            this.fieldType = config.fieldType();
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Whether the date-histogram filter-rewrite fast path applies for this aggregation. The single source of
+     * truth for the fast-path preconditions — top-level only ({@code parent == null}), UTC rounding (non-UTC
+     * has variable-width buckets), no script/missing, and a searchable date field. Used both at runtime
+     * ({@link #canOptimize}) and by aggregator factories to decide intra-segment eligibility: intra-segment
+     * search is used only when this returns false (the fast path is unavailable and the doc-by-doc fallback,
+     * which parallelizes, runs).
+     */
+    public static boolean filterRewriteFastPathApplies(Object parent, ValuesSourceConfig config, Rounding rounding) {
+        // The fast path (BKD point-tree precompute) only runs for a top-level agg; nested aggs collect
+        // doc-by-doc under their parent's buckets.
+        if (parent != null) {
+            return false;
+        }
+        // The filter rewrite optimized path does not support non-fixed bucket intervals, so exclude non-UTC.
         if (rounding.isUTC() == false) {
             return false;
         }
-
-        if (config.script() == null && config.missing() == null) {
-            MappedFieldType fieldType = config.fieldType();
-            if (fieldType instanceof DateFieldMapper.DateFieldType) {
-                if (fieldType.isSearchable()) {
-                    this.fieldType = fieldType;
-                    return true;
-                }
-            }
+        if (config.script() != null || config.missing() != null) {
+            return false;
         }
-        return false;
+        MappedFieldType fieldType = config.fieldType();
+        return fieldType != null && fieldType.unwrap() instanceof DateFieldMapper.DateFieldType && fieldType.isSearchable();
     }
 
     protected void buildRanges(SearchContext context) throws IOException {
@@ -123,31 +135,35 @@ public abstract class DateHistogramAggregatorBridge extends AggregatorBridge {
     }
 
     private DateFieldMapper.DateFieldType getFieldType() {
-        assert fieldType instanceof DateFieldMapper.DateFieldType;
+        assert fieldType != null && fieldType.unwrap() instanceof DateFieldMapper.DateFieldType;
         return (DateFieldMapper.DateFieldType) fieldType;
     }
 
+    /**
+     * Get the size of buckets to stop early
+     */
     protected int getSize() {
         return Integer.MAX_VALUE;
     }
 
     @Override
-    final FilterRewriteOptimizationContext.DebugInfo tryOptimize(
+    final FilterRewriteOptimizationContext.OptimizeResult tryOptimize(
         PointValues values,
         BiConsumer<Long, Long> incrementDocCount,
-        Ranges ranges
+        Ranges ranges,
+        FilterRewriteOptimizationContext.SubAggCollectorParam subAggCollectorParam
     ) throws IOException {
         int size = getSize();
 
         DateFieldMapper.DateFieldType fieldType = getFieldType();
-        BiConsumer<Integer, Integer> incrementFunc = (activeIndex, docCount) -> {
+
+        Function<Integer, Long> getBucketOrd = (activeIndex) -> {
             long rangeStart = LongPoint.decodeDimension(ranges.lowers[activeIndex], 0);
             rangeStart = fieldType.convertNanosToMillis(rangeStart);
-            long bucketOrd = getBucketOrd(bucketOrdProducer().apply(rangeStart));
-            incrementDocCount.accept(bucketOrd, (long) docCount);
+            return getBucketOrd(bucketOrdProducer().apply(rangeStart));
         };
 
-        return multiRangesTraverse(values.getPointTree(), ranges, incrementFunc, size);
+        return getResult(values, incrementDocCount, ranges, getBucketOrd, size, subAggCollectorParam);
     }
 
     private static long getBucketOrd(long bucketOrd) {

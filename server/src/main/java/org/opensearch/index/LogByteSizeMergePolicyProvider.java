@@ -23,9 +23,8 @@ import static org.apache.lucene.index.LogMergePolicy.DEFAULT_NO_CFS_RATIO;
  * <p>
  * The LogByteSizeMergePolicy is an alternative merge policy primarily used here to optimize the merging of segments in scenarios
  * with index with timestamps.
- * While the TieredMergePolicy is the default choice, the LogByteSizeMergePolicy can be configured
+ * For composite engine, we have LogByteSizeMergePolicy as the default choice while the TieredMergePolicy is the default choice for non-composite engine indexes, the LogByteSizeMergePolicy can be configured
  * as the default merge policy for time-index data using the <code>index.datastream_merge.policy</code> setting.
- *
  * <p>
  * Unlike the TieredMergePolicy, which prioritizes merging segments of equal sizes, the LogByteSizeMergePolicy
  * specializes in merging adjacent segments efficiently.
@@ -50,7 +49,11 @@ public class LogByteSizeMergePolicyProvider implements MergePolicyProvider {
     private final Logger logger;
     private final boolean mergesEnabled;
 
-    public static final ByteSizeValue DEFAULT_MIN_MERGE = new ByteSizeValue(2, ByteSizeUnit.MB);
+    /**
+     *  Use 16MB floor size to match Lucene default.
+     *  See <a href="https://github.com/apache/lucene/pull/14189">...</a>
+     */
+    public static final ByteSizeValue DEFAULT_MIN_MERGE = new ByteSizeValue(16, ByteSizeUnit.MB);
     public static final int DEFAULT_MERGE_FACTOR = 10;
 
     public static final ByteSizeValue DEFAULT_MAX_MERGED_SEGMENT = new ByteSizeValue(5, ByteSizeUnit.GB);

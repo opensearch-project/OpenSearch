@@ -53,6 +53,7 @@ import org.opensearch.cluster.routing.allocation.decider.AllocationDeciders;
 import org.opensearch.cluster.routing.allocation.decider.AwarenessAllocationDecider;
 import org.opensearch.cluster.routing.allocation.decider.ClusterRebalanceAllocationDecider;
 import org.opensearch.cluster.routing.allocation.decider.Decision;
+import org.opensearch.cluster.routing.allocation.decider.FilterAllocationDecider;
 import org.opensearch.cluster.routing.allocation.decider.ThrottlingAllocationDecider;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
@@ -67,7 +68,6 @@ import static org.opensearch.cluster.routing.ShardRoutingState.INITIALIZING;
 import static org.opensearch.cluster.routing.ShardRoutingState.RELOCATING;
 import static org.opensearch.cluster.routing.ShardRoutingState.STARTED;
 import static org.opensearch.cluster.routing.ShardRoutingState.UNASSIGNED;
-import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.sameInstance;
@@ -1061,6 +1061,262 @@ public class AwarenessAllocationTests extends OpenSearchAllocationTestCase {
                 );
             }
 
+        }
+    }
+
+    public void testAllocationAwarenessWhenNotEnabled() {
+        AllocationService strategy = createAllocationService(Settings.builder().build());
+
+        logger.info("--> Building initial routing table");
+        Metadata metadata = Metadata.builder()
+            .put(IndexMetadata.builder("test").settings(settings(Version.CURRENT)).numberOfShards(1).numberOfReplicas(1))
+            .build();
+
+        RoutingTable initialRoutingTable = RoutingTable.builder().addAsNew(metadata.index("test")).build();
+        ClusterState clusterState = ClusterState.builder(org.opensearch.cluster.ClusterName.CLUSTER_NAME_SETTING.getDefault(Settings.EMPTY))
+            .metadata(metadata)
+            .routingTable(initialRoutingTable)
+            .build();
+
+        logger.info("--> adding two nodes on same zone and do rerouting");
+        clusterState = ClusterState.builder(clusterState)
+            .nodes(
+                DiscoveryNodes.builder().add(newNode("node1", singletonMap("zone", "a"))).add(newNode("node2", singletonMap("zone", "a")))
+            )
+            .build();
+        clusterState = strategy.reroute(clusterState, "reroute");
+        assertThat(clusterState.getRoutingNodes().shardsWithState(INITIALIZING).size(), equalTo(1));
+
+        logger.info("--> start the shards (primaries)");
+        clusterState = startInitializingShardsAndReroute(strategy, clusterState);
+
+        logger.info("--> start the shards (replicas)");
+        clusterState = startInitializingShardsAndReroute(strategy, clusterState);
+        assertThat(clusterState.getRoutingNodes().shardsWithState(STARTED).size(), equalTo(2));
+
+        logger.info("--> add a a nodes without zone and reroute");
+        clusterState = ClusterState.builder(clusterState).nodes(DiscoveryNodes.builder(clusterState.nodes()).add(newNode("node3"))).build();
+
+        logger.info("--> try to move the replica to new node");
+        AllocationService.CommandsResult commandsResult = strategy.reroute(
+            clusterState,
+            new AllocationCommands(new MoveAllocationCommand("test", 0, "node2", "node3")),
+            true,
+            false
+        );
+
+        assertEquals(commandsResult.explanations().explanations().size(), 1);
+        assertEquals(commandsResult.explanations().explanations().get(0).decisions().type(), Decision.Type.YES);
+        List<Decision> decisions = commandsResult.explanations()
+            .explanations()
+            .get(0)
+            .decisions()
+            .getDecisions()
+            .stream()
+            .filter(item -> item.getExplanation().startsWith("allocation awareness is not enabled"))
+            .toList();
+        assertEquals(
+            "allocation awareness is not enabled, set cluster setting " + "[cluster.routing.allocation.awareness.attributes] to enable it",
+            decisions.get(0).getExplanation()
+        );
+    }
+
+    public void testIgnoredByAutoExpandReplicasToAll() {
+        final Settings settings = Settings.builder()
+            .put(AwarenessAllocationDecider.CLUSTER_ROUTING_ALLOCATION_AWARENESS_ATTRIBUTE_SETTING.getKey(), "zone")
+            .build();
+
+        final AllocationService strategy = createAllocationService(settings);
+
+        final IndexMetadata.Builder metadataBuilder = IndexMetadata.builder("test")
+            .settings(
+                settings(Version.CURRENT).put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 100)
+                    .put(IndexMetadata.SETTING_AUTO_EXPAND_REPLICAS, "0-all")
+            );
+
+        final Metadata metadata = Metadata.builder().put(metadataBuilder).build();
+
+        final DiscoveryNodes nodes = DiscoveryNodes.builder()
+            .add(newNode("A-0", singletonMap("zone", "a")))
+            .add(newNode("A-1", singletonMap("zone", "a")))
+            .add(newNode("A-2", singletonMap("zone", "a")))
+            .add(newNode("B-0", singletonMap("zone", "b")))
+            .build();
+
+        final ClusterState clusterState = applyStartedShardsUntilNoChange(
+            ClusterState.builder(ClusterName.CLUSTER_NAME_SETTING.get(Settings.EMPTY))
+                .metadata(metadata)
+                .routingTable(RoutingTable.builder().addAsNew(metadata.index("test")).build())
+                .nodes(nodes)
+                .build(),
+            strategy
+        );
+
+        assertThat(clusterState.getRoutingNodes().shardsWithState(UNASSIGNED).size(), equalTo(0));
+    }
+
+    public void testExcludedZoneIsIgnoredInAwarenessCount() {
+        // zone awareness is enabled and zone "b" is fully excluded from allocation via the cluster exclude filter
+        final Settings settings = Settings.builder()
+            .put(AwarenessAllocationDecider.CLUSTER_ROUTING_ALLOCATION_AWARENESS_ATTRIBUTE_SETTING.getKey(), "zone")
+            .put("cluster.routing.allocation.exclude.zone", "b")
+            .build();
+
+        final AllocationService strategy = createAllocationService(settings);
+
+        // 1 primary + 2 replicas = 3 copies of the shard
+        final Metadata metadata = Metadata.builder()
+            .put(IndexMetadata.builder("test").settings(settings(Version.CURRENT)).numberOfShards(1).numberOfReplicas(2))
+            .build();
+
+        // zone a has two nodes, zone c has one, and the excluded zone b has one
+        final DiscoveryNodes nodes = DiscoveryNodes.builder()
+            .add(newNode("a1", singletonMap("zone", "a")))
+            .add(newNode("a2", singletonMap("zone", "a")))
+            .add(newNode("c1", singletonMap("zone", "c")))
+            .add(newNode("b1", singletonMap("zone", "b")))
+            .build();
+
+        final ClusterState clusterState = applyStartedShardsUntilNoChange(
+            ClusterState.builder(ClusterName.CLUSTER_NAME_SETTING.get(Settings.EMPTY))
+                .metadata(metadata)
+                .routingTable(RoutingTable.builder().addAsNew(metadata.index("test")).build())
+                .nodes(nodes)
+                .build(),
+            strategy
+        );
+
+        // Because every node in zone b is excluded, awareness counts only zones {a, c}, so the per-zone cap is
+        // ceil(3/2) = 2. All three copies allocate onto the two remaining zones and nothing is left unassigned.
+        // Previously all three zones were counted (ceil(3/3) = 1) and the third copy would stay UNASSIGNED.
+        final RoutingNodes routingNodes = clusterState.getRoutingNodes();
+        assertThat(routingNodes.shardsWithState(STARTED).size(), equalTo(3));
+        assertThat(routingNodes.shardsWithState(UNASSIGNED).size(), equalTo(0));
+        assertThat(routingNodes.node("b1").size(), equalTo(0));
+        assertThat(routingNodes.node("a1").size(), equalTo(1));
+        assertThat(routingNodes.node("a2").size(), equalTo(1));
+        assertThat(routingNodes.node("c1").size(), equalTo(1));
+    }
+
+    public void testAllZonesCountedWhenNothingExcluded() {
+        // same topology as the excluded-zone test but with no exclude filter: all three zones must still count
+        final Settings settings = Settings.builder()
+            .put(AwarenessAllocationDecider.CLUSTER_ROUTING_ALLOCATION_AWARENESS_ATTRIBUTE_SETTING.getKey(), "zone")
+            .build();
+
+        final AllocationService strategy = createAllocationService(settings);
+
+        final Metadata metadata = Metadata.builder()
+            .put(IndexMetadata.builder("test").settings(settings(Version.CURRENT)).numberOfShards(1).numberOfReplicas(2))
+            .build();
+
+        final DiscoveryNodes nodes = DiscoveryNodes.builder()
+            .add(newNode("a1", singletonMap("zone", "a")))
+            .add(newNode("a2", singletonMap("zone", "a")))
+            .add(newNode("c1", singletonMap("zone", "c")))
+            .add(newNode("b1", singletonMap("zone", "b")))
+            .build();
+
+        final ClusterState clusterState = applyStartedShardsUntilNoChange(
+            ClusterState.builder(ClusterName.CLUSTER_NAME_SETTING.get(Settings.EMPTY))
+                .metadata(metadata)
+                .routingTable(RoutingTable.builder().addAsNew(metadata.index("test")).build())
+                .nodes(nodes)
+                .build(),
+            strategy
+        );
+
+        // With nothing excluded, awareness counts all three zones {a, b, c}, so the per-zone cap is ceil(3/3) = 1.
+        // The three copies spread one per zone: zone a receives a single copy (not two), and zone b is used.
+        final RoutingNodes routingNodes = clusterState.getRoutingNodes();
+        assertThat(routingNodes.shardsWithState(STARTED).size(), equalTo(3));
+        assertThat(routingNodes.shardsWithState(UNASSIGNED).size(), equalTo(0));
+        assertThat(routingNodes.node("a1").size() + routingNodes.node("a2").size(), equalTo(1));
+        assertThat(routingNodes.node("b1").size(), equalTo(1));
+        assertThat(routingNodes.node("c1").size(), equalTo(1));
+    }
+
+    public void testZoneStillCountedWhenOnlySomeOfItsNodesExcluded() {
+        // exclude a single node in zone a by id; zone a still has a non-excluded node, so zone a must keep counting
+        final Settings settings = Settings.builder()
+            .put(AwarenessAllocationDecider.CLUSTER_ROUTING_ALLOCATION_AWARENESS_ATTRIBUTE_SETTING.getKey(), "zone")
+            .put("cluster.routing.allocation.exclude._id", "a1")
+            .build();
+
+        final AllocationService strategy = createAllocationService(settings);
+
+        // 1 primary + 3 replicas = 4 copies of the shard
+        final Metadata metadata = Metadata.builder()
+            .put(IndexMetadata.builder("test").settings(settings(Version.CURRENT)).numberOfShards(1).numberOfReplicas(3))
+            .build();
+
+        // zone a: a1 (excluded) and a2 (usable); zone b: three usable nodes
+        final DiscoveryNodes nodes = DiscoveryNodes.builder()
+            .add(newNode("a1", singletonMap("zone", "a")))
+            .add(newNode("a2", singletonMap("zone", "a")))
+            .add(newNode("b1", singletonMap("zone", "b")))
+            .add(newNode("b2", singletonMap("zone", "b")))
+            .add(newNode("b3", singletonMap("zone", "b")))
+            .build();
+
+        final ClusterState clusterState = applyStartedShardsUntilNoChange(
+            ClusterState.builder(ClusterName.CLUSTER_NAME_SETTING.get(Settings.EMPTY))
+                .metadata(metadata)
+                .routingTable(RoutingTable.builder().addAsNew(metadata.index("test")).build())
+                .nodes(nodes)
+                .build(),
+            strategy
+        );
+
+        // Zone a keeps counting because a2 is not excluded, so awareness sees zones {a, b} and the per-zone cap is
+        // ceil(4/2) = 2. Only a2 is usable in zone a (1 copy) and zone b is capped at 2, so a fourth copy cannot be
+        // placed and stays UNASSIGNED. If zone a had been wrongly dropped, the cap would be ceil(4/1) = 4 and all
+        // four copies would fit, so this asserts we drop a value only when every one of its nodes is excluded.
+        final RoutingNodes routingNodes = clusterState.getRoutingNodes();
+        assertThat(routingNodes.shardsWithState(STARTED).size(), equalTo(3));
+        assertThat(routingNodes.shardsWithState(UNASSIGNED).size(), equalTo(1));
+        assertThat(routingNodes.node("a1").size(), equalTo(0));
+        assertThat(routingNodes.node("a2").size(), equalTo(1));
+        assertThat(routingNodes.node("b1").size() + routingNodes.node("b2").size() + routingNodes.node("b3").size(), equalTo(2));
+    }
+
+    public void testAwarenessDoesNotVetoWhenEveryZoneIsExcluded() {
+        // every node in every zone is excluded, so no awareness attribute values remain to balance across
+        final Settings settings = Settings.builder()
+            .put(AwarenessAllocationDecider.CLUSTER_ROUTING_ALLOCATION_AWARENESS_ATTRIBUTE_SETTING.getKey(), "zone")
+            .put("cluster.routing.allocation.exclude.zone", "a,b")
+            .build();
+
+        final Metadata metadata = Metadata.builder()
+            .persistentSettings(settings)
+            .put(IndexMetadata.builder("test").settings(settings(Version.CURRENT)).numberOfShards(1).numberOfReplicas(1))
+            .build();
+
+        final ClusterState clusterState = ClusterState.builder(ClusterName.CLUSTER_NAME_SETTING.get(Settings.EMPTY))
+            .metadata(metadata)
+            .routingTable(RoutingTable.builder().addAsNew(metadata.index("test")).build())
+            .nodes(DiscoveryNodes.builder().add(newNode("a1", singletonMap("zone", "a"))).add(newNode("b1", singletonMap("zone", "b"))))
+            .build();
+
+        final ClusterSettings clusterSettings = new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
+        final AwarenessAllocationDecider awarenessDecider = new AwarenessAllocationDecider(settings, clusterSettings);
+        final FilterAllocationDecider filterDecider = new FilterAllocationDecider(settings, clusterSettings);
+        final RoutingAllocation allocation = new RoutingAllocation(
+            new AllocationDeciders(List.of(awarenessDecider, filterDecider)),
+            clusterState.getRoutingNodes(),
+            clusterState,
+            null,
+            null,
+            0L
+        );
+
+        final ShardRouting primary = clusterState.getRoutingTable().shardsWithState(UNASSIGNED).get(0);
+        for (RoutingNode node : clusterState.getRoutingNodes()) {
+            // with zero attribute values left, awareness must not veto (and must not divide by zero) ...
+            assertEquals(Decision.Type.YES, awarenessDecider.canAllocate(primary, node, allocation).type());
+            // ... leaving FilterAllocationDecider as the decider that keeps shards off the excluded nodes
+            assertEquals(Decision.Type.NO, filterDecider.canAllocate(primary, node, allocation).type());
         }
     }
 }

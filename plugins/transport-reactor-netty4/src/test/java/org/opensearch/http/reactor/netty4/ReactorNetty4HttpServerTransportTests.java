@@ -32,7 +32,6 @@
 
 package org.opensearch.http.reactor.netty4;
 
-import org.apache.logging.log4j.message.ParameterizedMessage;
 import org.opensearch.common.network.NetworkAddress;
 import org.opensearch.common.network.NetworkService;
 import org.opensearch.common.settings.ClusterSettings;
@@ -41,7 +40,6 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.MockBigArrays;
 import org.opensearch.common.util.MockPageCacheRecycler;
-import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.common.transport.TransportAddress;
 import org.opensearch.core.common.unit.ByteSizeValue;
@@ -52,11 +50,8 @@ import org.opensearch.http.HttpServerTransport;
 import org.opensearch.http.HttpTransportSettings;
 import org.opensearch.http.NullDispatcher;
 import org.opensearch.rest.BytesRestResponse;
-import org.opensearch.rest.RestChannel;
-import org.opensearch.rest.RestRequest;
 import org.opensearch.telemetry.tracing.noop.NoopTracer;
 import org.opensearch.test.OpenSearchTestCase;
-import org.opensearch.test.rest.FakeRestRequest;
 import org.opensearch.threadpool.TestThreadPool;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.NettyAllocator;
@@ -64,23 +59,34 @@ import org.opensearch.transport.reactor.SharedGroupFactory;
 import org.junit.After;
 import org.junit.Before;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 
 import io.netty.bootstrap.Bootstrap;
+import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.PoolArenaMetric;
 import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.buffer.PooledByteBufAllocatorMetric;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerAdapter;
+import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
-import io.netty.channel.nio.NioEventLoopGroup;
+import io.netty.channel.EventLoopGroup;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
+import io.netty.channel.SimpleChannelInboundHandler;
+import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.handler.codec.http.DefaultFullHttpRequest;
@@ -94,12 +100,19 @@ import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
+import reactor.netty.http.HttpProtocol;
 
 import static org.opensearch.core.rest.RestStatus.OK;
 import static org.opensearch.http.HttpTransportSettings.SETTING_CORS_ALLOW_ORIGIN;
 import static org.opensearch.http.HttpTransportSettings.SETTING_CORS_ENABLED;
+import static org.opensearch.http.TestDispatcherBuilder.dispatcherBuilderWithDefaults;
+import static org.opensearch.http.reactor.netty4.MaxContentLengthTestUtils.chunks;
+import static org.opensearch.http.reactor.netty4.MaxContentLengthTestUtils.gzip;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.startsWith;
 
 /**
  * Tests for the {@link ReactorNetty4HttpServerTransport} class.
@@ -112,7 +125,7 @@ public class ReactorNetty4HttpServerTransportTests extends OpenSearchTestCase {
     private ClusterSettings clusterSettings;
 
     @Before
-    public void setup() throws Exception {
+    public void setup() {
         networkService = new NetworkService(Collections.emptyList());
         threadPool = new TestThreadPool("test");
         bigArrays = new MockBigArrays(new MockPageCacheRecycler(Settings.EMPTY), new NoneCircuitBreakerService());
@@ -120,7 +133,7 @@ public class ReactorNetty4HttpServerTransportTests extends OpenSearchTestCase {
     }
 
     @After
-    public void shutdown() throws Exception {
+    public void shutdown() {
         if (threadPool != null) {
             threadPool.shutdownNow();
         }
@@ -132,6 +145,7 @@ public class ReactorNetty4HttpServerTransportTests extends OpenSearchTestCase {
 
     /**
      * Test that {@link ReactorNetty4HttpServerTransport} supports the "Expect: 100-continue" HTTP header
+     *
      * @throws InterruptedException if the client communication with the server is interrupted
      */
     public void testExpectContinueHeader() throws InterruptedException {
@@ -141,21 +155,8 @@ public class ReactorNetty4HttpServerTransportTests extends OpenSearchTestCase {
     }
 
     /**
-     * Test that {@link ReactorNetty4HttpServerTransport} responds to a
-     * 100-continue expectation with too large a content-length
-     * with a 413 status.
-     * @throws InterruptedException if the client communication with the server is interrupted
-     */
-    public void testExpectContinueHeaderContentLengthTooLong() throws InterruptedException {
-        final String key = HttpTransportSettings.SETTING_HTTP_MAX_CONTENT_LENGTH.getKey();
-        final int maxContentLength = randomIntBetween(1, 104857600);
-        final Settings settings = createBuilderWithPort().put(key, maxContentLength + "b").build();
-        final int contentLength = randomIntBetween(maxContentLength + 1, Integer.MAX_VALUE);
-        runExpectHeaderTest(settings, HttpHeaderValues.CONTINUE.toString(), contentLength, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE);
-    }
-
-    /**
      * Test that {@link ReactorNetty4HttpServerTransport} responds to an unsupported expectation with a 417 status.
+     *
      * @throws InterruptedException if the client communication with the server is interrupted
      */
     public void testExpectUnsupportedExpectation() throws InterruptedException {
@@ -169,21 +170,12 @@ public class ReactorNetty4HttpServerTransportTests extends OpenSearchTestCase {
         final int contentLength,
         final HttpResponseStatus expectedStatus
     ) throws InterruptedException {
-        final HttpServerTransport.Dispatcher dispatcher = new HttpServerTransport.Dispatcher() {
-            @Override
-            public void dispatchRequest(RestRequest request, RestChannel channel, ThreadContext threadContext) {
-                channel.sendResponse(new BytesRestResponse(OK, BytesRestResponse.TEXT_CONTENT_TYPE, new BytesArray("done")));
-            }
+        HttpServerTransport.Dispatcher dispatcher = dispatcherBuilderWithDefaults().withDispatchRequest(
+            (request, channel, threadContext) -> channel.sendResponse(
+                new BytesRestResponse(OK, BytesRestResponse.TEXT_CONTENT_TYPE, new BytesArray("done"))
+            )
+        ).build();
 
-            @Override
-            public void dispatchBadRequest(RestChannel channel, ThreadContext threadContext, Throwable cause) {
-                logger.error(
-                    new ParameterizedMessage("--> Unexpected bad request [{}]", FakeRestRequest.requestToString(channel.request())),
-                    cause
-                );
-                throw new AssertionError();
-            }
-        };
         try (
             ReactorNetty4HttpServerTransport transport = new ReactorNetty4HttpServerTransport(
                 settings,
@@ -199,7 +191,7 @@ public class ReactorNetty4HttpServerTransportTests extends OpenSearchTestCase {
         ) {
             transport.start();
             final TransportAddress remoteAddress = randomFrom(transport.boundAddress().boundAddresses());
-            try (ReactorHttpClient client = ReactorHttpClient.create()) {
+            try (ReactorHttpClient client = ReactorHttpClient.create(settings)) {
                 final FullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/");
                 request.headers().set(HttpHeaderNames.EXPECT, expectation);
                 HttpUtil.setContentLength(request, contentLength);
@@ -208,8 +200,13 @@ public class ReactorNetty4HttpServerTransportTests extends OpenSearchTestCase {
                 final HttpContent continuationRequest = new DefaultHttpContent(Unpooled.EMPTY_BUFFER);
                 final FullHttpResponse continuationResponse = client.send(remoteAddress.address(), request, continuationRequest);
                 try {
-                    assertThat(continuationResponse.status(), is(HttpResponseStatus.OK));
-                    assertThat(new String(ByteBufUtil.getBytes(continuationResponse.content()), StandardCharsets.UTF_8), is("done"));
+                    if (expectedStatus == HttpResponseStatus.EXPECTATION_FAILED && client.protocol() != HttpProtocol.HTTP11) {
+                        assertThat(continuationResponse.status(), is(HttpResponseStatus.EXPECTATION_FAILED));
+                        assertThat(new String(ByteBufUtil.getBytes(continuationResponse.content()), StandardCharsets.UTF_8), is(""));
+                    } else {
+                        assertThat(continuationResponse.status(), is(HttpResponseStatus.OK));
+                        assertThat(new String(ByteBufUtil.getBytes(continuationResponse.content()), StandardCharsets.UTF_8), is("done"));
+                    }
                 } finally {
                     continuationResponse.release();
                 }
@@ -258,20 +255,7 @@ public class ReactorNetty4HttpServerTransportTests extends OpenSearchTestCase {
     }
 
     public void testBadRequest() throws InterruptedException {
-        final HttpServerTransport.Dispatcher dispatcher = new HttpServerTransport.Dispatcher() {
-            @Override
-            public void dispatchRequest(final RestRequest request, final RestChannel channel, final ThreadContext threadContext) {
-                logger.error("--> Unexpected successful request [{}]", FakeRestRequest.requestToString(request));
-                throw new AssertionError();
-            }
-
-            @Override
-            public void dispatchBadRequest(final RestChannel channel, final ThreadContext threadContext, final Throwable cause) {
-                logger.error("--> Unexpected bad request request");
-                throw new AssertionError(cause);
-            }
-        };
-
+        final HttpServerTransport.Dispatcher dispatcher = dispatcherBuilderWithDefaults().build();
         final Settings settings;
         final int maxInitialLineLength;
         final Setting<ByteSizeValue> httpMaxInitialLineLengthSetting = HttpTransportSettings.SETTING_HTTP_MAX_INITIAL_LINE_LENGTH;
@@ -299,7 +283,7 @@ public class ReactorNetty4HttpServerTransportTests extends OpenSearchTestCase {
             transport.start();
             final TransportAddress remoteAddress = randomFrom(transport.boundAddress().boundAddresses());
 
-            try (ReactorHttpClient client = ReactorHttpClient.create()) {
+            try (ReactorHttpClient client = ReactorHttpClient.create(settings)) {
                 final String url = "/" + randomAlphaOfLength(maxInitialLineLength);
                 final FullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, url);
 
@@ -315,18 +299,11 @@ public class ReactorNetty4HttpServerTransportTests extends OpenSearchTestCase {
     }
 
     public void testDispatchFailed() throws InterruptedException {
-        final HttpServerTransport.Dispatcher dispatcher = new HttpServerTransport.Dispatcher() {
-            @Override
-            public void dispatchRequest(final RestRequest request, final RestChannel channel, final ThreadContext threadContext) {
+        final HttpServerTransport.Dispatcher dispatcher = dispatcherBuilderWithDefaults().withDispatchRequest(
+            (request, channel, threadContext) -> {
                 throw new RuntimeException("Bad things happen");
             }
-
-            @Override
-            public void dispatchBadRequest(final RestChannel channel, final ThreadContext threadContext, final Throwable cause) {
-                logger.error("--> Unexpected bad request request");
-                throw new AssertionError(cause);
-            }
-        };
+        ).build();
 
         final Settings settings = createSettings();
         try (
@@ -345,7 +322,7 @@ public class ReactorNetty4HttpServerTransportTests extends OpenSearchTestCase {
             transport.start();
             final TransportAddress remoteAddress = randomFrom(transport.boundAddress().boundAddresses());
 
-            try (ReactorHttpClient client = ReactorHttpClient.create()) {
+            try (ReactorHttpClient client = ReactorHttpClient.create(settings)) {
                 final FullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/");
 
                 final FullHttpResponse response = client.send(remoteAddress.address(), request);
@@ -360,12 +337,11 @@ public class ReactorNetty4HttpServerTransportTests extends OpenSearchTestCase {
     }
 
     public void testLargeCompressedResponse() throws InterruptedException {
+        final Settings settings = createSettings();
         final String responseString = randomAlphaOfLength(4 * 1024 * 1024);
         final String url = "/thing/";
-        final HttpServerTransport.Dispatcher dispatcher = new HttpServerTransport.Dispatcher() {
-
-            @Override
-            public void dispatchRequest(final RestRequest request, final RestChannel channel, final ThreadContext threadContext) {
+        final HttpServerTransport.Dispatcher dispatcher = dispatcherBuilderWithDefaults().withDispatchRequest(
+            (request, channel, threadContext) -> {
                 if (url.equals(request.uri())) {
                     channel.sendResponse(new BytesRestResponse(OK, responseString));
                 } else {
@@ -373,35 +349,25 @@ public class ReactorNetty4HttpServerTransportTests extends OpenSearchTestCase {
                     throw new AssertionError();
                 }
             }
-
-            @Override
-            public void dispatchBadRequest(final RestChannel channel, final ThreadContext threadContext, final Throwable cause) {
-                logger.error(
-                    new ParameterizedMessage("--> Unexpected bad request [{}]", FakeRestRequest.requestToString(channel.request())),
-                    cause
-                );
-                throw new AssertionError();
-            }
-
-        };
+        ).build();
 
         try (
             ReactorNetty4HttpServerTransport transport = new ReactorNetty4HttpServerTransport(
-                Settings.EMPTY,
+                settings,
                 networkService,
                 bigArrays,
                 threadPool,
                 xContentRegistry(),
                 dispatcher,
                 clusterSettings,
-                new SharedGroupFactory(Settings.EMPTY),
+                new SharedGroupFactory(settings),
                 NoopTracer.INSTANCE
             )
         ) {
             transport.start();
             final TransportAddress remoteAddress = randomFrom(transport.boundAddress().boundAddresses());
 
-            try (ReactorHttpClient client = ReactorHttpClient.create()) {
+            try (ReactorHttpClient client = ReactorHttpClient.create(settings)) {
                 DefaultFullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, url);
                 request.headers().add(HttpHeaderNames.ACCEPT_ENCODING, randomFrom("deflate", "gzip"));
                 long numOfHugeAllocations = getHugeAllocationCount();
@@ -431,26 +397,56 @@ public class ReactorNetty4HttpServerTransportTests extends OpenSearchTestCase {
         return numOfHugAllocations;
     }
 
+    public void testConnectionsGettingClosed() throws InterruptedException {
+        final String responseString = "ok";
+        final String url = "/thing/";
+        final HttpServerTransport.Dispatcher dispatcher = dispatcherBuilderWithDefaults().withDispatchRequest(
+            (request, channel, threadContext) -> {
+                if (url.equals(request.uri())) {
+                    channel.sendResponse(new BytesRestResponse(OK, responseString));
+                } else {
+                    logger.error("--> Unexpected successful uri [{}]", request.uri());
+                    throw new AssertionError();
+                }
+            }
+        ).build();
+
+        try (
+            ReactorNetty4HttpServerTransport transport = new ReactorNetty4HttpServerTransport(
+                Settings.EMPTY,
+                networkService,
+                bigArrays,
+                threadPool,
+                xContentRegistry(),
+                dispatcher,
+                clusterSettings,
+                new SharedGroupFactory(Settings.EMPTY),
+                NoopTracer.INSTANCE
+            );
+            ReactorHttpClient client = ReactorHttpClient.create(Settings.EMPTY)
+        ) {
+            transport.start();
+            TransportAddress remoteAddress = randomFrom(transport.boundAddress().boundAddresses());
+            long numRequests = randomLongBetween(5L, 15L);
+
+            for (int i = 0; i < numRequests; i++) {
+                DefaultFullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, url);
+                logger.info("Sending request {}/{}", i + 1, numRequests);
+                final FullHttpResponse response = client.send(remoteAddress.address(), request);
+                try {
+                    assertThat(response.status(), equalTo(HttpResponseStatus.OK));
+                } finally {
+                    response.release();
+                }
+            }
+
+            assertThat(transport.stats().getServerOpen(), equalTo(0L));
+            assertThat(transport.stats().getTotalOpen(), equalTo(numRequests));
+        }
+    }
+
     public void testCorsRequest() throws InterruptedException {
-        final HttpServerTransport.Dispatcher dispatcher = new HttpServerTransport.Dispatcher() {
-
-            @Override
-            public void dispatchRequest(final RestRequest request, final RestChannel channel, final ThreadContext threadContext) {
-                logger.error("--> Unexpected successful request [{}]", FakeRestRequest.requestToString(request));
-                throw new AssertionError();
-            }
-
-            @Override
-            public void dispatchBadRequest(final RestChannel channel, final ThreadContext threadContext, final Throwable cause) {
-                logger.error(
-                    new ParameterizedMessage("--> Unexpected bad request [{}]", FakeRestRequest.requestToString(channel.request())),
-                    cause
-                );
-                throw new AssertionError();
-            }
-
-        };
-
+        final HttpServerTransport.Dispatcher dispatcher = dispatcherBuilderWithDefaults().build();
         final Settings settings = createBuilderWithPort().put(SETTING_CORS_ENABLED.getKey(), true)
             .put(SETTING_CORS_ALLOW_ORIGIN.getKey(), "test-cors.org")
             .build();
@@ -472,7 +468,7 @@ public class ReactorNetty4HttpServerTransportTests extends OpenSearchTestCase {
             final TransportAddress remoteAddress = randomFrom(transport.boundAddress().boundAddresses());
 
             // Test pre-flight request
-            try (ReactorHttpClient client = ReactorHttpClient.create()) {
+            try (ReactorHttpClient client = ReactorHttpClient.create(settings)) {
                 final FullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.OPTIONS, "/");
                 request.headers().add(CorsHandler.ORIGIN, "test-cors.org");
                 request.headers().add(CorsHandler.ACCESS_CONTROL_REQUEST_METHOD, "POST");
@@ -489,7 +485,7 @@ public class ReactorNetty4HttpServerTransportTests extends OpenSearchTestCase {
             }
 
             // Test short-circuited request
-            try (ReactorHttpClient client = ReactorHttpClient.create()) {
+            try (ReactorHttpClient client = ReactorHttpClient.create(settings)) {
                 final FullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/");
                 request.headers().add(CorsHandler.ORIGIN, "google.com");
 
@@ -504,31 +500,13 @@ public class ReactorNetty4HttpServerTransportTests extends OpenSearchTestCase {
     }
 
     public void testConnectTimeout() throws Exception {
-        final HttpServerTransport.Dispatcher dispatcher = new HttpServerTransport.Dispatcher() {
-
-            @Override
-            public void dispatchRequest(final RestRequest request, final RestChannel channel, final ThreadContext threadContext) {
-                logger.error("--> Unexpected successful request [{}]", FakeRestRequest.requestToString(request));
-                throw new AssertionError("Should not have received a dispatched request");
-            }
-
-            @Override
-            public void dispatchBadRequest(final RestChannel channel, final ThreadContext threadContext, final Throwable cause) {
-                logger.error(
-                    new ParameterizedMessage("--> Unexpected bad request [{}]", FakeRestRequest.requestToString(channel.request())),
-                    cause
-                );
-                throw new AssertionError("Should not have received a dispatched request");
-            }
-
-        };
-
+        HttpServerTransport.Dispatcher dispatcher = dispatcherBuilderWithDefaults().build();
         Settings settings = createBuilderWithPort().put(
             HttpTransportSettings.SETTING_HTTP_CONNECT_TIMEOUT.getKey(),
             new TimeValue(randomIntBetween(100, 300))
         ).build();
 
-        NioEventLoopGroup group = new NioEventLoopGroup();
+        EventLoopGroup group = new MultiThreadIoEventLoopGroup(NioIoHandler.newFactory());
         try (
             ReactorNetty4HttpServerTransport transport = new ReactorNetty4HttpServerTransport(
                 settings,
@@ -567,6 +545,296 @@ public class ReactorNetty4HttpServerTransportTests extends OpenSearchTestCase {
         } finally {
             group.shutdownGracefully().await();
         }
+    }
+
+    /**
+     * Test that a request body larger than {@code http.max_content_length} is rejected with a 413 status
+     * and never reaches the dispatcher.
+     */
+    public void testRequestExceedingMaxContentLengthIsRejected() throws InterruptedException {
+        final int maxContentLength = randomIntBetween(1024, 64 * 1024);
+        final byte[] body = new byte[maxContentLength + randomIntBetween(1, 1024)];
+        Arrays.fill(body, (byte) 'a');
+        runMaxContentLengthTest(maxContentLength, body, false, false, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE, -1);
+    }
+
+    /**
+     * Test that a compressed request body that decompresses to more than {@code http.max_content_length}
+     * is rejected with a 413 status and never reaches the dispatcher: the limit applies to the decoded body.
+     */
+    public void testCompressedRequestExceedingMaxContentLengthIsRejected() throws Exception {
+        final int maxContentLength = randomIntBetween(1024, 64 * 1024);
+        final byte[] body = new byte[randomIntBetween(maxContentLength + 1, 64 * maxContentLength)];
+        Arrays.fill(body, (byte) 'a');
+        final byte[] compressed = gzip(body);
+        assertThat("the compressed body must be within the limit for this test", compressed.length < maxContentLength, is(true));
+        runMaxContentLengthTest(maxContentLength, compressed, true, false, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE, -1);
+    }
+
+    /**
+     * Test that a compressed request body that decompresses to no more than {@code http.max_content_length}
+     * is decompressed and dispatched.
+     */
+    public void testCompressedRequestWithinMaxContentLengthIsDispatched() throws Exception {
+        final int maxContentLength = randomIntBetween(1024, 64 * 1024);
+        final byte[] body = randomAlphaOfLength(randomIntBetween(1, maxContentLength)).getBytes(StandardCharsets.UTF_8);
+        runMaxContentLengthTest(maxContentLength, gzip(body), true, false, HttpResponseStatus.OK, body.length);
+    }
+
+    /**
+     * Test that a request body without a content length (sent in chunks) that is larger than {@code http.max_content_length}
+     * is rejected with a 413 status once the limit is exceeded and never reaches the dispatcher.
+     */
+    public void testRequestWithoutContentLengthExceedingMaxContentLengthIsRejected() throws InterruptedException {
+        final int maxContentLength = randomIntBetween(1024, 64 * 1024);
+        final byte[] body = new byte[maxContentLength + randomIntBetween(1, 1024)];
+        Arrays.fill(body, (byte) 'a');
+        runMaxContentLengthTest(maxContentLength, body, false, true, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE, -1);
+    }
+
+    /**
+     * Test that a request body without a content length (sent in chunks) that is no larger than
+     * {@code http.max_content_length} is dispatched.
+     */
+    public void testRequestWithoutContentLengthWithinMaxContentLengthIsDispatched() throws InterruptedException {
+        final int maxContentLength = randomIntBetween(1024, 64 * 1024);
+        final byte[] body = randomAlphaOfLength(randomIntBetween(1, maxContentLength)).getBytes(StandardCharsets.UTF_8);
+        runMaxContentLengthTest(maxContentLength, body, false, true, HttpResponseStatus.OK, body.length);
+    }
+
+    /**
+     * Test that a compressed request whose decoded body exceeds {@code http.max_content_length} is rejected with
+     * a 413 status and the connection is closed as soon as the limit is exceeded, before the request completes.
+     */
+    public void testCompressedRequestExceedingMaxContentLengthIsRejectedBeforeCompletion() throws Exception {
+        final int maxContentLength = randomIntBetween(1024, 64 * 1024);
+        final byte[] body = new byte[64 * maxContentLength];
+        Arrays.fill(body, (byte) 'a');
+        final byte[] compressed = gzip(body);
+        assertThat("the compressed body must be within the limit for this test", compressed.length < maxContentLength, is(true));
+
+        final String head = "POST / HTTP/1.1\r\n"
+            + "Host: localhost\r\n"
+            + "Content-Type: application/json\r\n"
+            + "Content-Encoding: gzip\r\n"
+            + "Content-Length: "
+            + compressed.length
+            + "\r\n\r\n";
+        // Send only part of the body so that the request is not complete
+        final byte[] partialBody = Arrays.copyOf(compressed, compressed.length - 8);
+
+        final String response = runRawMaxContentLengthTest(maxContentLength, head, partialBody);
+        assertThat(response, startsWith("HTTP/1.1 413"));
+    }
+
+    /**
+     * Test that a request with a 100-continue expectation and a declared content length larger than
+     * {@code http.max_content_length} is rejected with a 413 status instead of being asked for its body.
+     */
+    public void testExpectContinueWithContentLengthExceedingMaxContentLengthIsRejected() throws Exception {
+        final int maxContentLength = randomIntBetween(1, 64 * 1024);
+        final long contentLength = randomLongBetween(maxContentLength + 1L, Long.MAX_VALUE);
+        final String head = "POST / HTTP/1.1\r\n"
+            + "Host: localhost\r\n"
+            + "Content-Type: application/json\r\n"
+            + "Expect: 100-continue\r\n"
+            + "Content-Length: "
+            + contentLength
+            + "\r\n\r\n";
+
+        // The body is never asked for, so the connection is closed after the 413 (by Reactor Netty) instead of waiting for it
+        final String response = runRawMaxContentLengthTest(maxContentLength, head, new byte[0]);
+        assertThat(response, startsWith("HTTP/1.1 413"));
+        assertThat(response.contains("100 Continue"), is(false));
+    }
+
+    /**
+     * Test that a request whose declared content length exceeds {@code http.max_content_length} is rejected with a 413
+     * status without closing a keep-alive connection: the rest of its body is discarded and the next request on the
+     * same connection is served, as with the netty4 transport.
+     */
+    public void testConnectionIsReusedAfterContentLengthExceedingMaxContentLength() throws Exception {
+        final int maxContentLength = randomIntBetween(1024, 64 * 1024);
+        final byte[] body = new byte[maxContentLength + randomIntBetween(1, 4 * maxContentLength)];
+        Arrays.fill(body, (byte) 'a');
+        final String tooLarge = "POST / HTTP/1.1\r\n"
+            + "Host: localhost\r\n"
+            + "Content-Type: application/json\r\n"
+            + "Content-Length: "
+            + body.length
+            + "\r\n\r\n";
+        final String next = "POST /next HTTP/1.1\r\n"
+            + "Host: localhost\r\n"
+            + "Content-Type: application/json\r\n"
+            + "Content-Length: 2\r\n\r\n"
+            + "{}";
+
+        final RawExchange exchange = runRawExchange(
+            maxContentLength,
+            response -> response.contains("HTTP/1.1 200"),
+            tooLarge.getBytes(StandardCharsets.US_ASCII),
+            body,
+            next.getBytes(StandardCharsets.US_ASCII)
+        );
+        assertThat(exchange.response(), startsWith("HTTP/1.1 413"));
+        assertThat(exchange.response(), containsString("HTTP/1.1 200"));
+        assertThat("the connection should have been kept open", exchange.closed(), is(false));
+        assertThat(exchange.dispatchedUris(), equalTo(List.of("/next")));
+    }
+
+    /**
+     * Test that a chunked request, which has no content length, whose body is larger than {@code http.max_content_length}
+     * is rejected with a 413 status and the connection is closed as soon as the limit is exceeded, whether or not the
+     * last chunk has been sent.
+     */
+    public void testChunkedRequestExceedingMaxContentLengthIsRejected() throws Exception {
+        final int maxContentLength = randomIntBetween(1024, 64 * 1024);
+        final byte[] body = new byte[maxContentLength + randomIntBetween(1, 1024)];
+        Arrays.fill(body, (byte) 'a');
+        final String head = "POST / HTTP/1.1\r\n"
+            + "Host: localhost\r\n"
+            + "Content-Type: application/json\r\n"
+            + "Transfer-Encoding: chunked\r\n\r\n";
+
+        final byte[] chunkedBody = chunkedBody(body, randomIntBetween(2, 16), randomBoolean());
+        final String response = runRawMaxContentLengthTest(maxContentLength, head, chunkedBody);
+        assertThat(response, startsWith("HTTP/1.1 413"));
+    }
+
+    /**
+     * Sends the given raw HTTP/1.1 request head and body over a plain connection and returns everything the server
+     * responds with until it closes the connection; fails if the server keeps the connection open instead, or if the
+     * request is dispatched.
+     */
+    private String runRawMaxContentLengthTest(int maxContentLength, String head, byte[] body) throws InterruptedException {
+        final RawExchange exchange = runRawExchange(maxContentLength, response -> false, head.getBytes(StandardCharsets.US_ASCII), body);
+        // The server is expected to respond and close the connection without waiting for the rest of the request
+        assertThat("the connection should have been closed by the server", exchange.closed(), is(true));
+        assertThat(exchange.dispatchedUris(), empty());
+        return exchange.response();
+    }
+
+    /**
+     * Sends the given raw HTTP/1.1 bytes over a new plain connection to a transport with the given
+     * {@code http.max_content_length}, and collects everything the server responds with until {@code done} matches it
+     * or the server closes the connection (waiting up to 30 seconds).
+     */
+    private RawExchange runRawExchange(int maxContentLength, Predicate<String> done, byte[]... request) throws InterruptedException {
+        final Settings settings = createBuilderWithPort().put(
+            HttpTransportSettings.SETTING_HTTP_MAX_CONTENT_LENGTH.getKey(),
+            maxContentLength + "b"
+        ).build();
+        final List<String> dispatchedUris = new CopyOnWriteArrayList<>();
+        final HttpServerTransport.Dispatcher dispatcher = dispatcherBuilderWithDefaults().withDispatchRequest(
+            (restRequest, channel, threadContext) -> {
+                dispatchedUris.add(restRequest.uri());
+                channel.sendResponse(new BytesRestResponse(OK, BytesRestResponse.TEXT_CONTENT_TYPE, new BytesArray("done")));
+            }
+        ).build();
+
+        try (
+            ReactorNetty4HttpServerTransport transport = new ReactorNetty4HttpServerTransport(
+                settings,
+                networkService,
+                bigArrays,
+                threadPool,
+                xContentRegistry(),
+                dispatcher,
+                clusterSettings,
+                new SharedGroupFactory(settings),
+                NoopTracer.INSTANCE
+            )
+        ) {
+            transport.start();
+            final TransportAddress remoteAddress = randomFrom(transport.boundAddress().boundAddresses());
+
+            final ByteArrayOutputStream received = new ByteArrayOutputStream();
+            final CountDownLatch completed = new CountDownLatch(1);
+            final EventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+            try {
+                final Bootstrap clientBootstrap = new Bootstrap().option(ChannelOption.ALLOCATOR, NettyAllocator.getAllocator())
+                    .channel(NioSocketChannel.class)
+                    .handler(new ChannelInitializer<SocketChannel>() {
+                        @Override
+                        protected void initChannel(SocketChannel ch) {
+                            ch.pipeline().addLast(new SimpleChannelInboundHandler<ByteBuf>() {
+                                @Override
+                                protected void channelRead0(ChannelHandlerContext ctx, ByteBuf msg) {
+                                    synchronized (received) {
+                                        received.writeBytes(ByteBufUtil.getBytes(msg));
+                                        if (done.test(received.toString(StandardCharsets.US_ASCII))) {
+                                            completed.countDown();
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    })
+                    .group(group);
+
+                final Channel channel = clientBootstrap.connect(remoteAddress.address()).sync().channel();
+                channel.closeFuture().addListener(future -> completed.countDown());
+                channel.writeAndFlush(Unpooled.wrappedBuffer(request)).sync();
+                completed.await(30, TimeUnit.SECONDS);
+
+                final boolean closed = channel.closeFuture().isDone();
+                synchronized (received) {
+                    return new RawExchange(received.toString(StandardCharsets.US_ASCII), closed, List.copyOf(dispatchedUris));
+                }
+            } finally {
+                group.shutdownGracefully().await();
+            }
+        }
+    }
+
+    private record RawExchange(String response, boolean closed, List<String> dispatchedUris) {
+    }
+
+    private void runMaxContentLengthTest(
+        int maxContentLength,
+        byte[] content,
+        boolean gzip,
+        boolean chunked,
+        HttpResponseStatus expectedStatus,
+        int expectedDispatchedContentLength
+    ) throws InterruptedException {
+        final Settings settings = createBuilderWithPort().put(
+            HttpTransportSettings.SETTING_HTTP_MAX_CONTENT_LENGTH.getKey(),
+            maxContentLength + "b"
+        ).build();
+        MaxContentLengthTestUtils.runMaxContentLengthTest(
+            dispatcher -> new ReactorNetty4HttpServerTransport(
+                settings,
+                networkService,
+                bigArrays,
+                threadPool,
+                xContentRegistry(),
+                dispatcher,
+                clusterSettings,
+                new SharedGroupFactory(settings),
+                NoopTracer.INSTANCE
+            ),
+            new HttpProtocol[] { HttpProtocol.HTTP11, HttpProtocol.H2C },
+            protocol -> ReactorHttpClient.create(false, settings, protocol),
+            content,
+            gzip,
+            chunked,
+            expectedStatus,
+            expectedDispatchedContentLength
+        );
+    }
+
+    private static byte[] chunkedBody(byte[] content, int count, boolean lastChunk) {
+        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        for (byte[] chunk : chunks(content, count)) {
+            bytes.writeBytes((Integer.toHexString(chunk.length) + "\r\n").getBytes(StandardCharsets.US_ASCII));
+            bytes.writeBytes(chunk);
+            bytes.writeBytes("\r\n".getBytes(StandardCharsets.US_ASCII));
+        }
+        if (lastChunk) {
+            bytes.writeBytes("0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+        }
+        return bytes.toByteArray();
     }
 
     private Settings createSettings() {

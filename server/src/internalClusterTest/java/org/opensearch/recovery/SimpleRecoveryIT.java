@@ -43,10 +43,10 @@ import org.opensearch.test.ParameterizedStaticSettingsOpenSearchIntegTestCase;
 
 import java.util.Collection;
 
-import static org.opensearch.client.Requests.flushRequest;
-import static org.opensearch.client.Requests.getRequest;
-import static org.opensearch.client.Requests.indexRequest;
 import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertAcked;
+import static org.opensearch.transport.client.Requests.flushRequest;
+import static org.opensearch.transport.client.Requests.getRequest;
+import static org.opensearch.transport.client.Requests.indexRequest;
 import static org.hamcrest.Matchers.equalTo;
 
 public class SimpleRecoveryIT extends ParameterizedStaticSettingsOpenSearchIntegTestCase {
@@ -110,7 +110,6 @@ public class SimpleRecoveryIT extends ParameterizedStaticSettingsOpenSearchInteg
 
         // now start another one so we move some primaries
         allowNodes("test", 3);
-        Thread.sleep(200);
         logger.info("Running Cluster Health");
         ensureGreen();
 

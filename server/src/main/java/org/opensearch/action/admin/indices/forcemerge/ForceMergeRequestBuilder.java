@@ -33,8 +33,8 @@
 package org.opensearch.action.admin.indices.forcemerge;
 
 import org.opensearch.action.support.broadcast.BroadcastOperationRequestBuilder;
-import org.opensearch.client.OpenSearchClient;
 import org.opensearch.common.annotation.PublicApi;
+import org.opensearch.transport.client.OpenSearchClient;
 
 /**
  * A request to force merge one or more indices. In order to force merge all
@@ -87,6 +87,15 @@ public class ForceMergeRequestBuilder extends BroadcastOperationRequestBuilder<
      */
     public ForceMergeRequestBuilder setPrimaryOnly(boolean primaryOnly) {
         request.primaryOnly(primaryOnly);
+        return this;
+    }
+
+    /**
+     * Should the force merge upgrade Lucene segments written by an older Lucene version to the
+     * current Lucene version. Composes with {@link #setMaxNumSegments(int)}. Defaults to {@code false}.
+     */
+    public ForceMergeRequestBuilder setUpgrade(boolean upgrade) {
+        request.upgrade(upgrade);
         return this;
     }
 }

@@ -39,6 +39,7 @@ import org.opensearch.action.ActionRequestValidationException;
 import org.opensearch.action.IndicesRequest;
 import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.common.Nullable;
+import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.common.io.stream.BytesStreamOutput;
 import org.opensearch.common.unit.TimeValue;
@@ -51,6 +52,11 @@ import org.opensearch.search.Scroll;
 import org.opensearch.search.builder.PointInTimeBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.internal.SearchContext;
+import org.opensearch.search.sort.FieldSortBuilder;
+import org.opensearch.search.sort.ShardDocSortBuilder;
+import org.opensearch.search.sort.SortBuilder;
+import org.opensearch.transport.client.Client;
+import org.opensearch.transport.client.Requests;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -62,14 +68,14 @@ import static org.opensearch.action.ValidateActions.addValidationError;
 
 /**
  * A request to execute search against one or more indices (or all). Best created using
- * {@link org.opensearch.client.Requests#searchRequest(String...)}.
+ * {@link Requests#searchRequest(String...)}.
  * <p>
  * Note, the search {@link #source(org.opensearch.search.builder.SearchSourceBuilder)}
  * is required. The search source is the different search options, including aggregations and such.
  * </p>
  *
- * @see org.opensearch.client.Requests#searchRequest(String...)
- * @see org.opensearch.client.Client#search(SearchRequest)
+ * @see Requests#searchRequest(String...)
+ * @see Client#search(SearchRequest)
  * @see SearchResponse
  *
  * @opensearch.api
@@ -122,6 +128,30 @@ public class SearchRequest extends ActionRequest implements IndicesRequest.Repla
     private String pipeline;
 
     private Boolean phaseTook = null;
+
+    /**
+     * Whether index-aware search request processors leave this request, and every request copied from
+     * it, alone.
+     * <p>
+     * A request's processors run once, the first time this node dispatches it, right before the
+     * coordinator query rewrite. A request this node later derives from that one -- for example
+     * {@link ExpandSearchPhase}'s per-collapse-group search, built with this class's own copy
+     * constructor and sent through a fresh {@code multi_search} -- re-enters {@code
+     * TransportSearchAction} from scratch: a brand-new {@code SearchRequestContext} is built for it,
+     * with no link back to the parent request's. The source the processors already rewrote is the only
+     * thing that actually travels to the derived request (it is built from the parent's source after the
+     * rewrite); this flag travels alongside it, on the {@link SearchRequest} instance itself, for the
+     * same reason {@code cancelAfterTimeInterval} and {@code phaseTook} do -- it is the one thing
+     * guaranteed to survive a hop through code that builds a new top-level request rather than reusing
+     * the current one's context.
+     * <p>
+     * Without it, a derived request would have its already-processed source run through the processors
+     * again: at best redundant work, at worst a second rewrite of a query a processor does not expect to
+     * see twice (for example, one that looks up an external model and embeds the response once).
+     * <p>
+     * Only the coordinating node sets and reads it, so it is not serialized.
+     */
+    private boolean skipIndexAwareProcessors;
 
     public SearchRequest() {
         this.localClusterAlias = null;
@@ -228,6 +258,7 @@ public class SearchRequest extends ActionRequest implements IndicesRequest.Repla
         this.finalReduce = finalReduce;
         this.cancelAfterTimeInterval = searchRequest.cancelAfterTimeInterval;
         this.phaseTook = searchRequest.phaseTook;
+        this.skipIndexAwareProcessors = searchRequest.skipIndexAwareProcessors;
     }
 
     /**
@@ -347,16 +378,63 @@ public class SearchRequest extends ActionRequest implements IndicesRequest.Repla
                 validationException = addValidationError("using [point in time] is not allowed in a scroll context", validationException);
             }
         }
+
+        // _shard_doc validation
+        if (source != null && source.sorts() != null && !source.sorts().isEmpty()) {
+            int shardDocCount = 0;
+            for (SortBuilder<?> sb : source.sorts()) {
+                if (isShardDocSort(sb)) shardDocCount++;
+            }
+            final boolean hasPit = pointInTimeBuilder() != null;
+
+            if (shardDocCount > 0 && scroll) {
+                validationException = addValidationError(
+                    "_shard_doc cannot be used with scroll. Use PIT + search_after instead.",
+                    validationException
+                );
+            }
+            if (shardDocCount > 0 && !hasPit) {
+                validationException = addValidationError(
+                    "_shard_doc is only supported with point-in-time (PIT). Add a PIT or remove _shard_doc.",
+                    validationException
+                );
+            }
+            if (shardDocCount > 1) {
+                validationException = addValidationError(
+                    "duplicate _shard_doc sort detected. Specify it at most once.",
+                    validationException
+                );
+            }
+        }
         return validationException;
+    }
+
+    private static boolean isShardDocSort(SortBuilder<?> sb) {
+        if (sb instanceof ShardDocSortBuilder) return true;
+        if (sb instanceof FieldSortBuilder) {
+            return ShardDocSortBuilder.NAME.equals(((FieldSortBuilder) sb).getFieldName());
+        }
+        return false;
     }
 
     /**
      * Returns the alias of the cluster that this search request is being executed on. A non-null value indicates that this search request
      * is being executed as part of a locally reduced cross-cluster search request. The cluster alias is used to prefix index names
      * returned as part of search hits with the alias of the cluster they came from.
+     * <p>
+     * A request carries this mark only when it originates in {@link #subSearchRequest(SearchRequest, String[], String, long, boolean)}, on
+     * the coordinating node of a cross-cluster search that minimizes round-trips; the copy constructor and wire deserialization preserve
+     * it, and nothing else sets it. A request submitted by a user therefore always returns null here, and so does the coordinating node's
+     * own request before it is split. A null return therefore means only that this request is not a forwarded sub-request, not that the
+     * search is not a cross-cluster one, so a caller that must also recognise the forwarding side has to look at the request's indices as
+     * well. The sub-request for the local half of a multi-cluster search carries an empty alias rather than a null one, so a caller asking
+     * only whether this request is a cross-cluster sub-request must test for null and not for an empty string.
+     *
+     * @return the alias this sub-request was created with, or null when this request is not a cross-cluster sub-request
      */
     @Nullable
-    String getLocalClusterAlias() {
+    @ExperimentalApi
+    public String getLocalClusterAlias() {
         return localClusterAlias;
     }
 
@@ -609,6 +687,15 @@ public class SearchRequest extends ActionRequest implements IndicesRequest.Repla
     }
 
     /**
+     * Returns the raw value of maxConcurrentShardRequests without applying the default.
+     * A value of {@code 0} means the user has not explicitly set this parameter.
+     */
+    @ExperimentalApi
+    public int getMaxConcurrentShardRequestsRaw() {
+        return maxConcurrentShardRequests;
+    }
+
+    /**
      * Sets the number of shard requests that should be executed concurrently on a single node. This value should be used as a
      * protection mechanism to reduce the number of shard requests fired per high level search request. Searches that hit the entire
      * cluster can be throttled with this number to reduce the cluster load. The default is {@code 5}
@@ -713,7 +800,7 @@ public class SearchRequest extends ActionRequest implements IndicesRequest.Repla
 
     @Override
     public SearchTask createTask(long id, String type, String action, TaskId parentTaskId, Map<String, String> headers) {
-        return new SearchTask(id, type, action, this::buildDescription, parentTaskId, headers, cancelAfterTimeInterval);
+        return new SearchTask(id, type, action, this::buildDescription, parentTaskId, headers, cancelAfterTimeInterval, true);
     }
 
     public final String buildDescription() {
@@ -737,6 +824,23 @@ public class SearchRequest extends ActionRequest implements IndicesRequest.Repla
             sb.append("source[]");
         }
         return sb.toString();
+    }
+
+    /**
+     * Makes index-aware search request processors leave this request, and every request copied from it,
+     * alone (see the {@code skipIndexAwareProcessors} field's own javadoc for why a derived request
+     * needs its own copy of this rather than relying on the current request's context). The coordinating
+     * node calls this once a request's source is no longer open to the processors: either because they
+     * already ran on it, or because the request carries no query of the caller's for them to act on in
+     * the first place (for example, one created only to open a point in time).
+     */
+    void skipIndexAwareProcessors() {
+        this.skipIndexAwareProcessors = true;
+    }
+
+    /** Whether {@link #skipIndexAwareProcessors()} was called on this request or on one it was copied from. */
+    boolean indexAwareProcessorsSkipped() {
+        return skipIndexAwareProcessors;
     }
 
     @Override

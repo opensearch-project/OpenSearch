@@ -34,7 +34,10 @@ package org.opensearch.cluster.routing;
 
 import org.apache.lucene.util.CollectionUtil;
 import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.deployment.DeploymentState;
+import org.opensearch.cluster.deployment.DeploymentStateService;
 import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.metadata.VirtualShardRoutingHelper;
 import org.opensearch.cluster.metadata.WeightedRoutingMetadata;
 import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.cluster.routing.allocation.decider.AwarenessAllocationDecider;
@@ -118,6 +121,13 @@ public class OperationRouting {
         Preference.PREFER_NODES
     );
 
+    public static final Setting<Boolean> STRICT_SEARCH_REPLICA_ROUTING_ENABLED = Setting.boolSetting(
+        "cluster.routing.search_replica.strict",
+        true,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
     private volatile List<String> awarenessAttributes;
     private volatile boolean useAdaptiveReplicaSelection;
     private volatile boolean ignoreAwarenessAttr;
@@ -125,7 +135,7 @@ public class OperationRouting {
     private volatile boolean isFailOpenEnabled;
     private volatile boolean isStrictWeightedShardRouting;
     private volatile boolean ignoreWeightedRouting;
-    private final boolean isReaderWriterSplitEnabled;
+    private volatile boolean isStrictSearchOnlyShardRouting;
 
     public OperationRouting(Settings settings, ClusterSettings clusterSettings) {
         // whether to ignore awareness attributes when routing requests
@@ -140,13 +150,14 @@ public class OperationRouting {
         this.isFailOpenEnabled = WEIGHTED_ROUTING_FAILOPEN_ENABLED.get(settings);
         this.isStrictWeightedShardRouting = STRICT_WEIGHTED_SHARD_ROUTING_ENABLED.get(settings);
         this.ignoreWeightedRouting = IGNORE_WEIGHTED_SHARD_ROUTING.get(settings);
+        this.isStrictSearchOnlyShardRouting = STRICT_SEARCH_REPLICA_ROUTING_ENABLED.get(settings);
         clusterSettings.addSettingsUpdateConsumer(USE_ADAPTIVE_REPLICA_SELECTION_SETTING, this::setUseAdaptiveReplicaSelection);
         clusterSettings.addSettingsUpdateConsumer(IGNORE_AWARENESS_ATTRIBUTES_SETTING, this::setIgnoreAwarenessAttributes);
         clusterSettings.addSettingsUpdateConsumer(WEIGHTED_ROUTING_DEFAULT_WEIGHT, this::setWeightedRoutingDefaultWeight);
         clusterSettings.addSettingsUpdateConsumer(WEIGHTED_ROUTING_FAILOPEN_ENABLED, this::setFailOpenEnabled);
         clusterSettings.addSettingsUpdateConsumer(STRICT_WEIGHTED_SHARD_ROUTING_ENABLED, this::setStrictWeightedShardRouting);
         clusterSettings.addSettingsUpdateConsumer(IGNORE_WEIGHTED_SHARD_ROUTING, this::setIgnoreWeightedRouting);
-        this.isReaderWriterSplitEnabled = FeatureFlags.READER_WRITER_SPLIT_EXPERIMENTAL_SETTING.get(settings);
+        clusterSettings.addSettingsUpdateConsumer(STRICT_SEARCH_REPLICA_ROUTING_ENABLED, this::setStrictSearchOnlyShardRouting);
     }
 
     void setUseAdaptiveReplicaSelection(boolean useAdaptiveReplicaSelection) {
@@ -191,6 +202,10 @@ public class OperationRouting {
 
     public double getWeightedRoutingDefaultWeight() {
         return this.weightedRoutingDefaultWeight;
+    }
+
+    void setStrictSearchOnlyShardRouting(boolean strictSearchOnlyShardRouting) {
+        this.isStrictSearchOnlyShardRouting = strictSearchOnlyShardRouting;
     }
 
     public ShardIterator indexShards(ClusterState clusterState, String index, String id, @Nullable String routing) {
@@ -247,38 +262,50 @@ public class OperationRouting {
         @Nullable SliceBuilder slice
     ) {
         final Set<IndexShardRoutingTable> shards = computeTargetedShards(clusterState, concreteIndices, routing);
+        final Map<String, DeploymentState> drainedNodes = DeploymentStateService.getNodeDeploymentStates(clusterState);
 
         Map<Index, List<ShardIterator>> shardIterators = new HashMap<>();
         for (IndexShardRoutingTable shard : shards) {
-
-            IndexMetadata indexMetadataForShard = indexMetadata(clusterState, shard.shardId.getIndex().getName());
-            if (indexMetadataForShard.isRemoteSnapshot() && (preference == null || preference.isEmpty())) {
-                preference = Preference.PRIMARY.type();
+            IndexShardRoutingTable effectiveShard = shard;
+            if (!drainedNodes.isEmpty()) {
+                effectiveShard = filterDrainedNodes(shard, drainedNodes);
             }
 
-            if (FeatureFlags.isEnabled(FeatureFlags.TIERED_REMOTE_INDEX)
-                && IndexModule.DataLocalityType.PARTIAL.name()
-                    .equals(indexMetadataForShard.getSettings().get(IndexModule.INDEX_STORE_LOCALITY_SETTING.getKey()))
-                && (preference == null || preference.isEmpty())) {
-                preference = Preference.PRIMARY_FIRST.type();
+            IndexMetadata indexMetadataForShard = indexMetadata(clusterState, effectiveShard.shardId.getIndex().getName());
+            // Server-injected preferences are scoped per index: compute the effective preference for each shard
+            // instead of mutating the caller-supplied preference, so that a preference injected for one index
+            // (e.g. a remote snapshot or writable warm index) does not leak into other indices of the same
+            // multi-index search request.
+            String effectivePreference = preference;
+            boolean serverInjectedPreference = false;
+            if (indexMetadataForShard.isRemoteSnapshot() && (effectivePreference == null || effectivePreference.isEmpty())) {
+                effectivePreference = Preference.PRIMARY.type();
+                serverInjectedPreference = true;
             }
 
-            if (isReaderWriterSplitEnabled) {
-                if (preference == null || preference.isEmpty()) {
-                    if (indexMetadataForShard.getNumberOfSearchOnlyReplicas() > 0) {
-                        preference = Preference.SEARCH_REPLICA.type();
-                    }
+            if (FeatureFlags.isEnabled(FeatureFlags.WRITABLE_WARM_INDEX_EXPERIMENTAL_FLAG)
+                && indexMetadataForShard.getSettings().getAsBoolean(IndexModule.IS_WARM_INDEX_SETTING.getKey(), false)
+                && (effectivePreference == null || effectivePreference.isEmpty())) {
+                effectivePreference = Preference.PRIMARY_FIRST.type();
+                serverInjectedPreference = true;
+            }
+
+            if (effectivePreference == null || effectivePreference.isEmpty()) {
+                if (indexMetadataForShard.getNumberOfSearchOnlyReplicas() > 0 && isStrictSearchOnlyShardRouting) {
+                    effectivePreference = Preference.SEARCH_REPLICA.type();
+                    serverInjectedPreference = true;
                 }
             }
 
             ShardIterator iterator = preferenceActiveShardIterator(
-                shard,
+                effectiveShard,
                 clusterState.nodes().getLocalNodeId(),
                 clusterState.nodes(),
-                preference,
+                effectivePreference,
                 collectorService,
                 nodeCounts,
-                clusterState.metadata().weightedRoutingMetadata()
+                clusterState.metadata().weightedRoutingMetadata(),
+                serverInjectedPreference
             );
             if (iterator != null) {
                 shardIterators.computeIfAbsent(iterator.shardId().getIndex(), k -> new ArrayList<>()).add(iterator);
@@ -314,6 +341,22 @@ public class OperationRouting {
     }
 
     private static final Map<String, Set<String>> EMPTY_ROUTING = Collections.emptyMap();
+
+    private static IndexShardRoutingTable filterDrainedNodes(IndexShardRoutingTable shard, Map<String, DeploymentState> drainedNodes) {
+        IndexShardRoutingTable.Builder builder = new IndexShardRoutingTable.Builder(shard.shardId);
+        for (ShardRouting shardRouting : shard) {
+            DeploymentState nodeState = drainedNodes.get(shardRouting.currentNodeId());
+            if (nodeState != DeploymentState.DRAIN) {
+                builder.addShard(shardRouting);
+            }
+        }
+        IndexShardRoutingTable filtered = builder.build();
+        if (filtered.size() == 0) {
+            // Fall back to original if all shards were filtered out
+            return shard;
+        }
+        return filtered;
+    }
 
     private Set<IndexShardRoutingTable> computeTargetedShards(
         ClusterState clusterState,
@@ -353,6 +396,28 @@ public class OperationRouting {
         @Nullable Map<String, Long> nodeCounts,
         @Nullable WeightedRoutingMetadata weightedRoutingMetadata
     ) {
+        return preferenceActiveShardIterator(
+            indexShard,
+            localNodeId,
+            nodes,
+            preference,
+            collectorService,
+            nodeCounts,
+            weightedRoutingMetadata,
+            false
+        );
+    }
+
+    private ShardIterator preferenceActiveShardIterator(
+        IndexShardRoutingTable indexShard,
+        String localNodeId,
+        DiscoveryNodes nodes,
+        @Nullable String preference,
+        @Nullable ResponseCollectorService collectorService,
+        @Nullable Map<String, Long> nodeCounts,
+        @Nullable WeightedRoutingMetadata weightedRoutingMetadata,
+        boolean serverInjectedPreference
+    ) {
         if (preference == null || preference.isEmpty()) {
             return shardRoutings(indexShard, nodes, collectorService, nodeCounts, weightedRoutingMetadata);
         }
@@ -389,7 +454,7 @@ public class OperationRouting {
                 }
             }
             preferenceType = Preference.parse(preference);
-            checkPreferenceBasedRoutingAllowed(preferenceType, weightedRoutingMetadata);
+            checkPreferenceBasedRoutingAllowed(preferenceType, weightedRoutingMetadata, serverInjectedPreference);
             switch (preferenceType) {
                 case PREFER_NODES:
                     final Set<String> nodesIds = Arrays.stream(preference.substring(Preference.PREFER_NODES.type().length() + 1).split(","))
@@ -437,10 +502,8 @@ public class OperationRouting {
                 isFailOpenEnabled,
                 routingHash
             );
-        } else if (ignoreAwarenessAttributes()) {
-            return indexShard.activeInitializingShardsIt(routingHash);
         } else {
-            return indexShard.preferAttributesActiveInitializingShardsIt(awarenessAttributes, nodes, routingHash);
+            return indexShard.activeInitializingShardsIt(routingHash);
         }
     }
 
@@ -491,12 +554,26 @@ public class OperationRouting {
         return clusterState.getRoutingTable().shardRoutingTable(index, shardId);
     }
 
+    public ShardId shardWithRecoveringChild(ClusterState clusterState, String index, String id, String routing, Index shardIndex) {
+        int shardId = generateShardId(indexMetadata(clusterState, index), id, routing, true);
+        return new ShardId(shardIndex, shardId);
+    }
+
     public ShardId shardId(ClusterState clusterState, String index, String id, @Nullable String routing) {
         IndexMetadata indexMetadata = indexMetadata(clusterState, index);
         return new ShardId(indexMetadata.getIndex(), generateShardId(indexMetadata, id, routing));
     }
 
     public static int generateShardId(IndexMetadata indexMetadata, @Nullable String id, @Nullable String routing) {
+        return generateShardId(indexMetadata, id, routing, false);
+    }
+
+    public static int generateShardId(
+        IndexMetadata indexMetadata,
+        @Nullable String id,
+        @Nullable String routing,
+        boolean includeInProgressChild
+    ) {
         final String effectiveRouting;
         final int partitionOffset;
 
@@ -514,23 +591,51 @@ public class OperationRouting {
             partitionOffset = 0;
         }
 
-        return calculateScaledShardId(indexMetadata, effectiveRouting, partitionOffset);
+        int numVirtualShards = indexMetadata.getNumberOfVirtualShards();
+        if (numVirtualShards != -1) {
+            final int hash = Murmur3HashFunction.hash(effectiveRouting) + partitionOffset;
+            int vShardId = Math.floorMod(hash, numVirtualShards);
+            return VirtualShardRoutingHelper.resolvePhysicalShardId(indexMetadata, vShardId);
+        }
+
+        return calculateShardIdOfChild(indexMetadata, effectiveRouting, partitionOffset, includeInProgressChild);
     }
 
     private static int calculateScaledShardId(IndexMetadata indexMetadata, String effectiveRouting, int partitionOffset) {
+        return calculateShardIdOfChild(indexMetadata, effectiveRouting, partitionOffset, false);
+    }
+
+    private static int calculateShardIdOfChild(
+        IndexMetadata indexMetadata,
+        String effectiveRouting,
+        int partitionOffset,
+        boolean includeInProgressChild
+    ) {
         final int hash = Murmur3HashFunction.hash(effectiveRouting) + partitionOffset;
 
         // we don't use IMD#getNumberOfShards since the index might have been shrunk such that we need to use the size
         // of original index to hash documents
-        return Math.floorMod(hash, indexMetadata.getRoutingNumShards()) / indexMetadata.getRoutingFactor();
+        int rootShardId = Math.floorMod(hash, indexMetadata.getRoutingNumShards()) / indexMetadata.getRoutingFactor();
+
+        return indexMetadata.getSplitShardsMetadata().getShardIdOfHash(rootShardId, hash, includeInProgressChild);
     }
 
-    private void checkPreferenceBasedRoutingAllowed(Preference preference, @Nullable WeightedRoutingMetadata weightedRoutingMetadata) {
-        if (WeightedRoutingUtils.shouldPerformStrictWeightedRouting(
-            isStrictWeightedShardRouting,
-            ignoreWeightedRouting,
-            weightedRoutingMetadata
-        ) && WEIGHTED_ROUTING_RESTRICTED_PREFERENCES.contains(preference)) {
+    // package-private for testing
+    void checkPreferenceBasedRoutingAllowed(
+        Preference preference,
+        @Nullable WeightedRoutingMetadata weightedRoutingMetadata,
+        boolean serverInjectedPreference
+    ) {
+        // Preferences injected by the server for specific index types (e.g. remote snapshot or writable warm
+        // indices) are the engine's own routing decision and are exempt from this check, which exists to stop
+        // caller-supplied preferences from bypassing weighted shard routing.
+        if (serverInjectedPreference == false
+            && WeightedRoutingUtils.shouldPerformStrictWeightedRouting(
+                isStrictWeightedShardRouting,
+                ignoreWeightedRouting,
+                weightedRoutingMetadata
+            )
+            && WEIGHTED_ROUTING_RESTRICTED_PREFERENCES.contains(preference)) {
             throw new PreferenceBasedSearchNotAllowedException(
                 "Preference type based routing not allowed with strict weighted shard routing enabled"
             );

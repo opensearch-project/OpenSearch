@@ -43,6 +43,7 @@ import org.apache.lucene.store.FilterDirectory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.opensearch.ExceptionsHelper;
+import org.opensearch.Version;
 import org.opensearch.action.StepListener;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.MappingMetadata;
@@ -122,7 +123,11 @@ final class StoreRecovery {
         if (canRecover(indexShard)) {
             ActionListener.completeWith(recoveryListener(indexShard, listener), () -> {
                 logger.debug("starting recovery from store ...");
-                internalRecoverFromStore(indexShard);
+                if (indexShard.shardRouting.isSearchOnly()) {
+                    internalRecoverFromStoreForSearchReplica(indexShard);
+                } else {
+                    internalRecoverFromStore(indexShard);
+                }
                 return true;
             });
         } else {
@@ -175,6 +180,9 @@ final class StoreRecovery {
                     final Directory directory = indexShard.store().directory(); // don't close this directory!!
                     final Directory[] sources = shards.stream().map(LocalShardSnapshot::getSnapshotDirectory).toArray(Directory[]::new);
                     final long maxSeqNo = shards.stream().mapToLong(LocalShardSnapshot::maxSeqNo).max().getAsLong();
+                    final boolean isParentFieldEnabledVersion = indexShard.indexSettings()
+                        .getIndexVersionCreated()
+                        .onOrAfter(Version.V_3_2_0);
                     final long maxUnsafeAutoIdTimestamp = shards.stream()
                         .mapToLong(LocalShardSnapshot::maxUnsafeAutoIdTimestamp)
                         .max()
@@ -187,6 +195,7 @@ final class StoreRecovery {
                         maxSeqNo,
                         maxUnsafeAutoIdTimestamp,
                         indexShard.indexSettings().getIndexMetadata(),
+                        isParentFieldEnabledVersion,
                         indexShard.shardId().id(),
                         isSplit,
                         hasNested
@@ -194,7 +203,7 @@ final class StoreRecovery {
                     internalRecoverFromStore(indexShard);
                     // just trigger a merge to do housekeeping on the
                     // copied segments - we will also see them in stats etc.
-                    indexShard.getEngine().forceMerge(false, -1, false, false, false, UUIDs.randomBase64UUID());
+                    indexShard.getIndexer().forceMerge(false, -1, false, false, false, UUIDs.randomBase64UUID());
                     if (indexShard.isRemoteTranslogEnabled() && indexShard.shardRouting.primary()) {
                         indexShard.waitForRemoteStoreSync();
                     }
@@ -216,6 +225,7 @@ final class StoreRecovery {
         final long maxSeqNo,
         final long maxUnsafeAutoIdTimestamp,
         IndexMetadata indexMetadata,
+        final boolean isParentFieldEnabledVersion,
         int shardId,
         boolean split,
         boolean hasNested
@@ -236,6 +246,9 @@ final class StoreRecovery {
             .setIndexCreatedVersionMajor(luceneIndexCreatedVersionMajor);
         if (indexSort != null) {
             iwc.setIndexSort(indexSort);
+            if (isParentFieldEnabledVersion) {
+                iwc.setParentField(Lucene.PARENT_FIELD);
+            }
         }
 
         try (IndexWriter writer = new IndexWriter(new StatsDirectoryWrapper(hardLinkOrCopyTarget, indexRecoveryStats), iwc)) {
@@ -405,11 +418,16 @@ final class StoreRecovery {
                     threadPool,
                     segmentsPathFixedPrefix
                 );
+                // Pass IndexSettings so DFA indices route to DataFormatAwareRemoteDirectory; Lucene-only falls through unchanged.
                 RemoteSegmentStoreDirectory sourceRemoteDirectory = (RemoteSegmentStoreDirectory) directoryFactory.newDirectory(
                     remoteStoreRepository,
                     indexUUID,
                     shardId,
-                    shallowCopyShardMetadata.getRemoteStorePathStrategy()
+                    shallowCopyShardMetadata.getRemoteStorePathStrategy(),
+                    null,
+                    RemoteStoreUtils.isServerSideEncryptionEnabledIndex(indexShard.indexSettings.getIndexMetadata()),
+                    false,
+                    indexShard.indexSettings
                 );
                 RemoteSegmentMetadata remoteSegmentMetadata = sourceRemoteDirectory.initializeToSpecificCommit(
                     primaryTerm,
@@ -431,7 +449,7 @@ final class StoreRecovery {
                 } else {
                     indexShard.openEngineAndRecoverFromTranslog();
                 }
-                indexShard.getEngine().fillSeqNoGaps(indexShard.getPendingPrimaryTerm());
+                indexShard.getIndexer().fillSeqNoGaps(indexShard.getPendingPrimaryTerm());
                 indexShard.finalizeRecovery();
                 if (indexShard.isRemoteTranslogEnabled() && indexShard.shardRouting.primary()) {
                     indexShard.waitForRemoteStoreSync();
@@ -490,7 +508,11 @@ final class StoreRecovery {
                         remoteSegmentStoreRepository,
                         prevIndexMetadata.getIndexUUID(),
                         shardId,
-                        remoteStorePathStrategy
+                        remoteStorePathStrategy,
+                        null,
+                        RemoteStoreUtils.isServerSideEncryptionEnabledIndex(prevIndexMetadata),
+                        false,
+                        indexShard.indexSettings
                     );
                     RemoteSegmentMetadata remoteSegmentMetadata = sourceRemoteDirectory.initializeToSpecificTimestamp(
                         recoverySource.pinnedTimestamp()
@@ -510,14 +532,15 @@ final class StoreRecovery {
                         new ShardId(prevIndexMetadata.getIndex(), shardId.id()),
                         remoteStorePathStrategy,
                         RemoteStoreUtils.determineTranslogMetadataEnabled(prevIndexMetadata),
-                        recoverySource.pinnedTimestamp()
+                        recoverySource.pinnedTimestamp(),
+                        RemoteStoreUtils.isServerSideEncryptionEnabledIndex(indexShard.indexSettings.getIndexMetadata())
                     );
 
                     assert indexShard.shardRouting.primary() : "only primary shards can recover from store";
                     writeEmptyRetentionLeasesFile(indexShard);
                     indexShard.recoveryState().getIndex().setFileDetailsComplete();
                     indexShard.openEngineAndRecoverFromTranslog(false);
-                    indexShard.getEngine().fillSeqNoGaps(indexShard.getPendingPrimaryTerm());
+                    indexShard.getIndexer().fillSeqNoGaps(indexShard.getPendingPrimaryTerm());
                     indexShard.finalizeRecovery();
                     if (indexShard.isRemoteTranslogEnabled() && indexShard.shardRouting.primary()) {
                         indexShard.waitForRemoteStoreSync();
@@ -525,7 +548,7 @@ final class StoreRecovery {
                     indexShard.postRecovery("post recovery from remote_store");
                     SegmentInfos committedSegmentInfos = indexShard.store().readLastCommittedSegmentsInfo();
                     try {
-                        indexShard.getEngine()
+                        indexShard.getIndexer()
                             .translogManager()
                             .setMinSeqNoToKeep(Long.parseLong(committedSegmentInfos.getUserData().get(SequenceNumbers.MAX_SEQ_NO)) + 1);
                     } catch (IllegalArgumentException e) {
@@ -646,24 +669,32 @@ final class StoreRecovery {
         try {
             // Download segments from remote segment store
             indexShard.syncSegmentsFromRemoteSegmentStore(true);
-            indexShard.syncTranslogFilesFromRemoteTranslog();
 
-            // On index creation, the only segment file that is created is segments_N. We can safely discard this file
-            // as there is no data associated with this shard as part of segments.
-            if (store.directory().listAll().length <= 1) {
-                Path location = indexShard.shardPath().resolveTranslog();
-                Checkpoint checkpoint = Checkpoint.read(location.resolve(CHECKPOINT_FILE_NAME));
-                final Path translogFile = location.resolve(Translog.getFilename(checkpoint.getGeneration()));
-                try (FileChannel channel = FileChannel.open(translogFile, StandardOpenOption.READ)) {
-                    TranslogHeader translogHeader = TranslogHeader.read(translogFile, channel);
-                    store.createEmpty(indexShard.indexSettings().getIndexVersionCreated().luceneVersion, translogHeader.getTranslogUUID());
+            if (indexShard.indexSettings().isTranslogDurableInRemoteStore()) {
+                indexShard.syncTranslogFilesFromRemoteTranslog();
+
+                // On index creation, the only segment file that is created is segments_N. We can safely discard this file
+                // as there is no data associated with this shard as part of segments.
+                if (store.directory().listAll().length <= 1) {
+                    Path location = indexShard.shardPath().resolveTranslog();
+                    Checkpoint checkpoint = Checkpoint.read(location.resolve(CHECKPOINT_FILE_NAME));
+                    final Path translogFile = location.resolve(Translog.getFilename(checkpoint.getGeneration()));
+                    try (FileChannel channel = FileChannel.open(translogFile, StandardOpenOption.READ)) {
+                        TranslogHeader translogHeader = TranslogHeader.read(translogFile, channel);
+                        store.createEmpty(
+                            indexShard.indexSettings().getIndexVersionCreated().luceneVersion,
+                            translogHeader.getTranslogUUID()
+                        );
+                    }
                 }
+            } else {
+                recoverSegmentsOnlyShardFromRemoteStore(indexShard, store);
             }
 
             assert indexShard.shardRouting.primary() : "only primary shards can recover from store";
             indexShard.recoveryState().getIndex().setFileDetailsComplete();
             indexShard.openEngineAndRecoverFromTranslog();
-            indexShard.getEngine().fillSeqNoGaps(indexShard.getPendingPrimaryTerm());
+            indexShard.getIndexer().fillSeqNoGaps(indexShard.getPendingPrimaryTerm());
             indexShard.finalizeRecovery();
             indexShard.postRecovery("post recovery from remote_store");
         } catch (IOException | IndexShardRecoveryException e) {
@@ -747,17 +778,7 @@ final class StoreRecovery {
                 writeEmptyRetentionLeasesFile(indexShard);
                 indexShard.recoveryState().getIndex().setFileDetailsComplete();
             }
-            if (indexShard.routingEntry().isSearchOnly() == false) {
-                indexShard.openEngineAndRecoverFromTranslog();
-            } else {
-                // Opens the engine for pull based replica copies that are
-                // not primary eligible. This will skip any checkpoint tracking and ensure
-                // that the shards are sync'd with remote store before opening.
-                //
-                // first bootstrap new history / translog so that the TranslogUUID matches the UUID from the latest commit.
-                bootstrapForSnapshot(indexShard, store);
-                indexShard.openEngineAndSkipTranslogRecoveryFromSnapshot();
-            }
+            indexShard.openEngineAndRecoverFromTranslog();
             if (indexShard.shouldSeedRemoteStore()) {
                 indexShard.getThreadPool().executor(ThreadPool.Names.GENERIC).execute(() -> {
                     logger.info("Attempting to seed Remote Store via local recovery for {}", indexShard.shardId());
@@ -766,7 +787,7 @@ final class StoreRecovery {
                 indexShard.waitForRemoteStoreSync();
                 logger.info("Remote Store is now seeded via local recovery for {}", indexShard.shardId());
             }
-            indexShard.getEngine().fillSeqNoGaps(indexShard.getPendingPrimaryTerm());
+            indexShard.getIndexer().fillSeqNoGaps(indexShard.getPendingPrimaryTerm());
             indexShard.finalizeRecovery();
             indexShard.postRecovery("post recovery from shard_store");
         } catch (EngineException | IOException e) {
@@ -774,6 +795,88 @@ final class StoreRecovery {
         } finally {
             store.decRef();
         }
+    }
+
+    private void internalRecoverFromStoreForSearchReplica(IndexShard indexShard) throws IndexShardRecoveryException {
+        indexShard.preRecovery();
+        final RecoveryState recoveryState = indexShard.recoveryState();
+
+        assert recoveryState.getRecoverySource().getType().equals(RecoverySource.Type.EMPTY_STORE)
+            || recoveryState.getRecoverySource().getType().equals(RecoverySource.Type.EXISTING_STORE)
+            : "unsupported recovery source for search replica: " + recoveryState.getRecoverySource().getType();
+
+        indexShard.prepareForIndexRecovery();
+        final Store store = indexShard.store();
+        store.incRef();
+
+        try {
+            if (recoveryState.getRecoverySource().getType().equals(RecoverySource.Type.EXISTING_STORE)) {
+                SegmentInfos segmentInfos = readSegmentInfosFromStore(store);
+                if (segmentInfos != null) {
+                    recoverLocalFiles(recoveryState, segmentInfos, store);
+                } else {
+                    // During a node-left scenario where the search shard was unassigned
+                    // and is now recovering on a new node.
+                    // The node lacks SegmentsInfo for that shard, it falls back to Empty Store recovery.
+                    recoverEmptyStore(indexShard, store);
+                }
+            } else {
+                recoverEmptyStore(indexShard, store);
+            }
+            completeRecovery(indexShard, store);
+        } catch (EngineException | IOException e) {
+            throw new IndexShardRecoveryException(shardId, "Failed to recover from gateway", e);
+        } finally {
+            store.decRef();
+        }
+    }
+
+    private SegmentInfos readSegmentInfosFromStore(Store store) throws IndexShardRecoveryException {
+        SegmentInfos segmentInfos = null;
+        try {
+            store.failIfCorrupted();
+            try {
+                segmentInfos = store.readLastCommittedSegmentsInfo();
+            } catch (Exception ignored) {
+                // Ignore the exception
+                logger.error("Failed to readLastCommittedSegmentsInfo");
+            }
+        } catch (Exception e) {
+            throw new IndexShardRecoveryException(shardId, "failed to fetch index version", e);
+        }
+        return segmentInfos;
+    }
+
+    private void completeRecovery(IndexShard indexShard, Store store) throws IOException {
+        // Opens the engine for pull-based replica copies that are
+        // not primary eligible.
+        // This will skip any checkpoint tracking and ensure that the shards are sync with remote store before opening.
+        // First bootstrap new history / translog so that the TranslogUUID matches the UUID from the latest commit.
+        bootstrapForSnapshot(indexShard, store);
+        indexShard.openEngineAndSkipTranslogRecoveryFromSnapshot();
+
+        indexShard.getIndexer().fillSeqNoGaps(indexShard.getPendingPrimaryTerm());
+        indexShard.finalizeRecovery();
+        indexShard.postRecovery("Post recovery from shard_store");
+    }
+
+    private void recoverEmptyStore(IndexShard indexShard, Store store) throws IOException {
+        store.createEmpty(indexShard.indexSettings().getIndexVersionCreated().luceneVersion);
+        final String translogUUID = Translog.createEmptyTranslog(
+            indexShard.shardPath().resolveTranslog(),
+            SequenceNumbers.NO_OPS_PERFORMED,
+            shardId,
+            indexShard.getPendingPrimaryTerm()
+        );
+        store.associateIndexWithNewTranslog(translogUUID);
+        writeEmptyRetentionLeasesFile(indexShard);
+        indexShard.recoveryState().getIndex().setFileDetailsComplete();
+    }
+
+    private void recoverLocalFiles(RecoveryState recoveryState, SegmentInfos segmentInfos, Store store) throws IOException {
+        final ReplicationLuceneIndex index = recoveryState.getIndex();
+        addRecoveredFileDetails(segmentInfos, store, index);
+        index.setFileDetailsComplete();
     }
 
     private static void writeEmptyRetentionLeasesFile(IndexShard indexShard) throws IOException {
@@ -823,7 +926,7 @@ final class StoreRecovery {
             } else {
                 indexShard.openEngineAndRecoverFromTranslog();
             }
-            indexShard.getEngine().fillSeqNoGaps(indexShard.getPendingPrimaryTerm());
+            indexShard.getIndexer().fillSeqNoGaps(indexShard.getPendingPrimaryTerm());
             indexShard.finalizeRecovery();
             if (indexShard.isRemoteTranslogEnabled() && indexShard.shardRouting.primary()) {
                 indexShard.waitForRemoteStoreSync();
@@ -852,7 +955,7 @@ final class StoreRecovery {
             } else {
                 indexIdListener.onResponse(indexId);
             }
-            assert indexShard.getEngineOrNull() == null;
+            assert indexShard.getIndexerOrNull() == null;
             indexIdListener.whenComplete(
                 idx -> repository.restoreShard(
                     indexShard.store(),
@@ -867,6 +970,26 @@ final class StoreRecovery {
         } catch (Exception e) {
             restoreListener.onFailure(e);
         }
+    }
+
+    /**
+     * Finishes a remote store recovery for a shard whose translog is local. Only segments were uploaded, so the shard
+     * comes up at the last uploaded segment with an empty translog, where a shallow snapshot restore also leaves it.
+     */
+    private void recoverSegmentsOnlyShardFromRemoteStore(final IndexShard indexShard, final Store store) throws IOException {
+        logger.warn(
+            "{} recovering from the remote store without a remote translog, so the shard is restored to its last"
+                + " uploaded segment and any operation acknowledged after that is not recoverable",
+            indexShard.shardId()
+        );
+        // A shard that never refreshed uploaded nothing, so the download left only the segments_N written here.
+        if (store.directory().listAll().length <= 1) {
+            store.createEmpty(indexShard.indexSettings().getIndexVersionCreated().luceneVersion);
+            bootstrap(indexShard, store);
+        } else {
+            bootstrapForSnapshot(indexShard, store);
+        }
+        writeEmptyRetentionLeasesFile(indexShard);
     }
 
     private void bootstrapForSnapshot(final IndexShard indexShard, final Store store) throws IOException {

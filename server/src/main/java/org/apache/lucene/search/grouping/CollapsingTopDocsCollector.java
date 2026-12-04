@@ -31,18 +31,26 @@
 
 package org.apache.lucene.search.grouping;
 
+import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.search.FieldComparator;
 import org.apache.lucene.search.FieldDoc;
+import org.apache.lucene.search.LeafFieldComparator;
+import org.apache.lucene.search.Pruning;
 import org.apache.lucene.search.Scorable;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.TotalHits;
+import org.opensearch.common.lease.Releasable;
+import org.opensearch.common.lease.Releasables;
+import org.opensearch.common.util.BigArrays;
 import org.opensearch.index.mapper.MappedFieldType;
 
 import java.io.IOException;
 import java.util.Collection;
 import java.util.Iterator;
+import java.util.Objects;
 
 import static org.apache.lucene.search.SortField.Type.SCORE;
 
@@ -54,18 +62,50 @@ import static org.apache.lucene.search.SortField.Type.SCORE;
  * TODO: If the sort is based on score we should propagate the mininum competitive score when <code>orderedGroups</code> is full.
  * This is safe for collapsing since the group <code>sort</code> is the same as the query sort.
  */
-public final class CollapsingTopDocsCollector<T> extends FirstPassGroupingCollector<T> {
+public final class CollapsingTopDocsCollector<T> extends FirstPassGroupingCollector<T> implements Releasable {
     protected final String collapseField;
 
     protected final Sort sort;
     protected Scorable scorer;
 
     private int totalHitCount;
+    private final FieldDoc after;
+    private FieldComparator<?> afterComparator;
+    private LeafFieldComparator leafComparator;
+    private final int reverseMul;
 
     CollapsingTopDocsCollector(GroupSelector<T> groupSelector, String collapseField, Sort sort, int topN) {
         super(groupSelector, sort, topN);
         this.collapseField = collapseField;
         this.sort = sort;
+        this.after = null;
+        this.reverseMul = 1;
+    }
+
+    CollapsingTopDocsCollector(GroupSelector<T> groupSelector, String collapseField, Sort sort, int topN, FieldDoc after) {
+        super(groupSelector, sort, topN);
+        this.collapseField = collapseField;
+        this.sort = sort;
+        this.after = after;
+
+        if (after != null) {
+            // we should have only one sort field which is the collapse field
+            SortField[] sortFields = sort.getSort();
+            // SCORE/DOC sorts have a null field name; compare null-safely so this is a validation error, not an NPE
+            if (sortFields.length != 1 || Objects.equals(sortFields[0].getField(), collapseField) == false) {
+                throw new IllegalArgumentException("The after parameter can only be used when the sort is based on the collapse field");
+            }
+            SortField field = sortFields[0];
+            afterComparator = field.getComparator(1, Pruning.NONE);
+
+            @SuppressWarnings("unchecked")
+            FieldComparator<Object> comparator = (FieldComparator<Object>) afterComparator;
+            comparator.setTopValue(after.fields[0]);
+
+            reverseMul = field.getReverse() ? -1 : 1;
+        } else {
+            reverseMul = 1;
+        }
     }
 
     /**
@@ -76,7 +116,9 @@ public final class CollapsingTopDocsCollector<T> extends FirstPassGroupingCollec
     public CollapseTopFieldDocs getTopDocs() throws IOException {
         Collection<SearchGroup<T>> groups = super.getTopGroups(0);
         if (groups == null) {
-            TotalHits totalHits = new TotalHits(0, TotalHits.Relation.EQUAL_TO);
+            // For search_after, use totalHitCount to preserve hit information
+            // For non-search_after, totalHitCount equals 0 when no matches, so behavior unchanged
+            TotalHits totalHits = new TotalHits(totalHitCount, TotalHits.Relation.EQUAL_TO);
             return new CollapseTopFieldDocs(collapseField, totalHits, new ScoreDoc[0], sort.getSort(), new Object[0]);
         }
         FieldDoc[] docs = new FieldDoc[groups.size()];
@@ -123,8 +165,39 @@ public final class CollapsingTopDocsCollector<T> extends FirstPassGroupingCollec
 
     @Override
     public void collect(int doc) throws IOException {
+        if (after != null && !isAfterDoc(doc)) {
+            totalHitCount++;
+            return;
+        }
+
         super.collect(doc);
         totalHitCount++;
+    }
+
+    private boolean isAfterDoc(int doc) throws IOException {
+        if (leafComparator == null) return true;
+
+        int cmp = reverseMul * leafComparator.compareTop(doc);
+        if (cmp != 0) {
+            return cmp < 0;
+        }
+
+        return doc > after.doc;
+    }
+
+    @Override
+    protected void doSetNextReader(LeafReaderContext readerContext) throws IOException {
+        super.doSetNextReader(readerContext);
+        if (after != null) {
+            leafComparator = afterComparator.getLeafComparator(readerContext);
+        }
+    }
+
+    @Override
+    public void close() {
+        if (getGroupSelector() instanceof Releasable releasable) {
+            Releasables.close(releasable);
+        }
     }
 
     /**
@@ -151,6 +224,31 @@ public final class CollapsingTopDocsCollector<T> extends FirstPassGroupingCollec
     }
 
     /**
+     * Create a collapsing top docs collector on a {@link org.apache.lucene.index.NumericDocValues} field.
+     * It accepts also {@link org.apache.lucene.index.SortedNumericDocValues} field but
+     * the collect will fail with an {@link IllegalStateException} if a document contains more than one value for the
+     * field.
+     *
+     * @param collapseField     The sort field used to group documents.
+     * @param collapseFieldType The {@link MappedFieldType} for this sort field.
+     * @param sort              The {@link Sort} used to sort the collapsed hits.
+     *                          The collapsing keeps only the top sorted document per collapsed key.
+     *                          This must be non-null, ie, if you want to groupSort by relevance
+     *                          use Sort.RELEVANCE.
+     * @param topN              How many top groups to keep.
+     * @param after             The last sort value of the previous page. Pass null if this is the first page.
+     */
+    public static CollapsingTopDocsCollector<?> createNumeric(
+        String collapseField,
+        MappedFieldType collapseFieldType,
+        Sort sort,
+        int topN,
+        FieldDoc after
+    ) {
+        return new CollapsingTopDocsCollector<>(new CollapsingDocValuesSource.Numeric(collapseFieldType), collapseField, sort, topN, after);
+    }
+
+    /**
      * Create a collapsing top docs collector on a {@link org.apache.lucene.index.SortedDocValues} field.
      * It accepts also {@link org.apache.lucene.index.SortedSetDocValues} field but
      * the collect will fail with an {@link IllegalStateException} if a document contains more than one value for the
@@ -169,6 +267,62 @@ public final class CollapsingTopDocsCollector<T> extends FirstPassGroupingCollec
         Sort sort,
         int topN
     ) {
-        return new CollapsingTopDocsCollector<>(new CollapsingDocValuesSource.Keyword(collapseFieldType), collapseField, sort, topN);
+        return createKeyword(collapseField, collapseFieldType, sort, topN, null, BigArrays.NON_RECYCLING_INSTANCE);
+    }
+
+    /**
+     * Create a collapsing top docs collector on a {@link org.apache.lucene.index.SortedDocValues} field.
+     * It accepts also {@link org.apache.lucene.index.SortedSetDocValues} field but
+     * the collect will fail with an {@link IllegalStateException} if a document contains more than one value for the
+     * field.
+     *
+     * @param collapseField     The sort field used to group documents.
+     * @param collapseFieldType The {@link MappedFieldType} for this sort field.
+     * @param sort              The {@link Sort} used to sort the collapsed hits. The collapsing keeps only the top sorted
+     *                          document per collapsed key.
+     *                          This must be non-null, ie, if you want to groupSort by relevance use Sort.RELEVANCE.
+     * @param topN              How many top groups to keep.
+     * @param after             The last sort value of the previous page. Pass null if this is the first page.
+     */
+    public static CollapsingTopDocsCollector<?> createKeyword(
+        String collapseField,
+        MappedFieldType collapseFieldType,
+        Sort sort,
+        int topN,
+        FieldDoc after
+    ) {
+        return createKeyword(collapseField, collapseFieldType, sort, topN, after, BigArrays.NON_RECYCLING_INSTANCE);
+    }
+
+    /**
+     * Create a collapsing top docs collector on a {@link org.apache.lucene.index.SortedDocValues} field.
+     * It accepts also {@link org.apache.lucene.index.SortedSetDocValues} field but
+     * the collect will fail with an {@link IllegalStateException} if a document contains more than one value for the
+     * field.
+     *
+     * @param collapseField     The sort field used to group documents.
+     * @param collapseFieldType The {@link MappedFieldType} for this sort field.
+     * @param sort              The {@link Sort} used to sort the collapsed hits. The collapsing keeps only the top sorted
+     *                          document per collapsed key.
+     *                          This must be non-null, ie, if you want to groupSort by relevance use Sort.RELEVANCE.
+     * @param topN              How many top groups to keep.
+     * @param after             The last sort value of the previous page. Pass null if this is the first page.
+     * @param bigArrays         Accounts keyword ord-cache memory against the request circuit breaker.
+     */
+    public static CollapsingTopDocsCollector<?> createKeyword(
+        String collapseField,
+        MappedFieldType collapseFieldType,
+        Sort sort,
+        int topN,
+        FieldDoc after,
+        BigArrays bigArrays
+    ) {
+        return new CollapsingTopDocsCollector<>(
+            new CollapsingDocValuesSource.Keyword(collapseFieldType, bigArrays),
+            collapseField,
+            sort,
+            topN,
+            after
+        );
     }
 }

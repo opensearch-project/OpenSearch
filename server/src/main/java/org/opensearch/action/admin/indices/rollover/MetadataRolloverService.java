@@ -293,7 +293,7 @@ public class MetadataRolloverService {
             b.put(settings);
         }
         return new CreateIndexClusterStateUpdateRequest(cause, targetIndexName, providedIndexName).ackTimeout(createIndexRequest.timeout())
-            .masterNodeTimeout(createIndexRequest.clusterManagerNodeTimeout())
+            .clusterManagerNodeTimeout(createIndexRequest.clusterManagerNodeTimeout())
             .settings(b.build())
             .aliases(createIndexRequest.aliases())
             .waitForActiveShards(ActiveShardCount.NONE) // not waiting for shards here, will wait on the alias switch operation
@@ -324,7 +324,8 @@ public class MetadataRolloverService {
                         aliasMetadata.getIndexRouting(),
                         aliasMetadata.getSearchRouting(),
                         true,
-                        aliasMetadata.isHidden()
+                        aliasMetadata.isHidden(),
+                        aliasMetadata.scoringMode()
                     ),
                     new AliasAction.Add(
                         oldIndex,
@@ -333,7 +334,8 @@ public class MetadataRolloverService {
                         aliasMetadata.getIndexRouting(),
                         aliasMetadata.getSearchRouting(),
                         false,
-                        aliasMetadata.isHidden()
+                        aliasMetadata.isHidden(),
+                        aliasMetadata.scoringMode()
                     )
                 )
             );
@@ -347,7 +349,8 @@ public class MetadataRolloverService {
                         aliasMetadata.getIndexRouting(),
                         aliasMetadata.getSearchRouting(),
                         null,
-                        aliasMetadata.isHidden()
+                        aliasMetadata.isHidden(),
+                        aliasMetadata.scoringMode()
                     ),
                     new AliasAction.Remove(oldIndex, alias, null)
                 )

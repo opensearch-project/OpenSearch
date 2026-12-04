@@ -33,13 +33,12 @@ package org.opensearch.test;
 
 import com.carrotsearch.randomizedtesting.RandomizedContext;
 
+import org.opensearch.Version;
 import org.opensearch.action.admin.cluster.health.ClusterHealthRequest;
 import org.opensearch.action.admin.cluster.health.ClusterHealthResponse;
 import org.opensearch.action.admin.indices.create.CreateIndexRequestBuilder;
 import org.opensearch.action.admin.indices.get.GetIndexResponse;
 import org.opensearch.action.support.IndicesOptions;
-import org.opensearch.client.Client;
-import org.opensearch.client.Requests;
 import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.health.ClusterHealthStatus;
 import org.opensearch.cluster.metadata.IndexMetadata;
@@ -68,6 +67,7 @@ import org.opensearch.node.MockNode;
 import org.opensearch.node.Node;
 import org.opensearch.node.NodeValidationException;
 import org.opensearch.plugins.Plugin;
+import org.opensearch.plugins.PluginInfo;
 import org.opensearch.script.MockScriptService;
 import org.opensearch.search.SearchService;
 import org.opensearch.search.internal.SearchContext;
@@ -75,6 +75,8 @@ import org.opensearch.telemetry.TelemetrySettings;
 import org.opensearch.test.telemetry.MockTelemetryPlugin;
 import org.opensearch.test.telemetry.tracing.StrictCheckSpanProcessor;
 import org.opensearch.transport.TransportSettings;
+import org.opensearch.transport.client.Client;
+import org.opensearch.transport.client.Requests;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 
@@ -84,7 +86,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 import static org.opensearch.cluster.coordination.ClusterBootstrapService.INITIAL_CLUSTER_MANAGER_NODES_SETTING;
 import static org.opensearch.discovery.SettingsBasedSeedHostsProvider.DISCOVERY_SEED_HOSTS_SETTING;
@@ -100,6 +104,10 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 public abstract class OpenSearchSingleNodeTestCase extends OpenSearchTestCase {
 
     private static Node NODE = null;
+
+    // Set when a node was started with the sandbox feature flags merged into its settings, so tearDownClass can
+    // restore the process-wide FeatureFlags singleton those settings mutate (see newNode() and tearDownClass()).
+    private static volatile boolean sandboxFlagsInjected = false;
 
     protected void startNode(long seed) throws Exception {
         assert NODE == null;
@@ -191,6 +199,14 @@ public abstract class OpenSearchSingleNodeTestCase extends OpenSearchTestCase {
     @AfterClass
     public static void tearDownClass() throws Exception {
         stopNode();
+        // The sandbox feature flags we merge into node settings mutate the process-wide FeatureFlags singleton via
+        // Node -> FeatureFlags.initializeFeatureFlags(settings), and that state survives node stop. Re-initialise from
+        // empty settings so a subsequent flag-off suite reusing the same fork does not observe leaked true flags.
+        // FlagWriteLock-locked flags are skipped by initializeFeatureFlags, so @LockFeatureFlag tests are unaffected.
+        if (sandboxFlagsInjected) {
+            FeatureFlags.initializeFeatureFlags(Settings.EMPTY);
+            sandboxFlagsInjected = false;
+        }
         StrictCheckSpanProcessor.validateTracingStateOnShutdown();
     }
 
@@ -206,6 +222,52 @@ public abstract class OpenSearchSingleNodeTestCase extends OpenSearchTestCase {
     /** The plugin classes that should be added to the node. */
     protected Collection<Class<? extends Plugin>> getPlugins() {
         return Collections.emptyList();
+    }
+
+    /**
+     * Whether the sandbox engine stack (resolved by {@link SandboxStackPlugins}) should be loaded on top of
+     * {@link #getPlugins()} when {@code -Dsandbox.enabled=true} is forwarded into the test fork. Defaults to
+     * {@code true}. Override to return {@code false} only when a test genuinely cannot run with the stack (e.g. it
+     * registers a conflicting stream transport, or asserts on node internals the stack changes). This is the intended
+     * opt-out — overriding {@link #getPlugins()} alone does not remove the stack.
+     */
+    protected boolean installSandboxPlugins() {
+        return true;
+    }
+
+    /**
+     * The plugins actually loaded on the node: the test's {@link #getPlugins()} plus, when
+     * {@link SandboxStackPlugins#isEnabled()} and {@link #installSandboxPlugins()} are both true, the resolved sandbox
+     * stack. De-duplicated via a {@link LinkedHashSet} with the test's own plugins first; PluginsService still orders
+     * plugins by their {@code extendedPlugins} declarations at load time, so this insertion order only controls
+     * de-duplication precedence, not the classloader parent ordering. Returns a fresh mutable list so callers may add
+     * the framework's mock transport/script/telemetry plugins.
+     */
+    protected final Collection<Class<? extends Plugin>> effectiveNodePlugins() {
+        Collection<Class<? extends Plugin>> testPlugins = getPlugins();
+        // A subclass getPlugins() may return null; treat that as no test plugins rather than NPEing here.
+        if (testPlugins == null) {
+            testPlugins = Collections.emptyList();
+        }
+        if (shouldInstallSandboxStack() == false) {
+            return new ArrayList<>(testPlugins);
+        }
+        LinkedHashSet<Class<? extends Plugin>> all = new LinkedHashSet<>(testPlugins);
+        all.addAll(SandboxStackPlugins.resolve());
+        return new ArrayList<>(all);
+    }
+
+    /**
+     * Single source of truth for whether the resolved sandbox stack is installed on the node: the build forwarded
+     * {@code -Dsandbox.enabled=true} ({@link SandboxStackPlugins#isEnabled()}), the test did not opt out
+     * ({@link #installSandboxPlugins()}), and the plugin classes actually resolved on the test classpath
+     * ({@link SandboxStackPlugins#resolve()} non-empty). Shared by {@link #effectiveNodePlugins()} and {@link #newNode()}
+     * so the plugin set and the feature-flag/logging coupling can never diverge. Subclasses may call it from
+     * {@link #getPlugins()} to vary their own plugin list depending on whether the stack is installed (e.g. to avoid
+     * registering a second committer factory).
+     */
+    protected final boolean shouldInstallSandboxStack() {
+        return SandboxStackPlugins.isEnabled() && installSandboxPlugins() && SandboxStackPlugins.resolve().isEmpty() == false;
     }
 
     /** Helper method to create list of plugins without specifying generic types. */
@@ -228,6 +290,12 @@ public abstract class OpenSearchSingleNodeTestCase extends OpenSearchTestCase {
     private Node newNode() {
         final Path tempDir = createTempDir();
         final String nodeName = nodeSettings().get(Node.NODE_NAME_SETTING.getKey(), "node_s_0");
+
+        // Resolve the plugins actually loaded on the node up front so we can couple the sandbox feature flags to
+        // plugin presence: the stack is installed only when the build forwarded -Dsandbox.enabled=true, the test did
+        // not opt out, and the plugin classes are actually on the test classpath.
+        final Collection<Class<? extends Plugin>> effectivePlugins = effectiveNodePlugins();
+        final boolean sandboxStackInstalled = shouldInstallSandboxStack();
 
         final Settings featureFlagSettings = featureFlagSettings();
         Settings.Builder settingsBuilder = Settings.builder()
@@ -257,11 +325,27 @@ public abstract class OpenSearchSingleNodeTestCase extends OpenSearchTestCase {
             .put(TelemetrySettings.TRACER_FEATURE_ENABLED_SETTING.getKey(), true)
             // By default, for tests we will put the target slice count of 2. This will increase the probability of having multiple slices
             // when tests are run with concurrent segment search enabled
-            .put(SearchService.CONCURRENT_SEGMENT_SEARCH_TARGET_MAX_SLICE_COUNT_KEY, 2)
+            .put(SearchService.CONCURRENT_SEGMENT_SEARCH_MAX_SLICE_COUNT_KEY, 2)
             .put(nodeSettings()) // allow test cases to provide their own settings or override these
             .put(featureFlagSettings);
 
-        Collection<Class<? extends Plugin>> plugins = getPlugins();
+        if (sandboxStackInstalled) {
+            // Enable the sandbox feature flags via node settings LAST, so they win over both a subclass's
+            // nodeSettings() and the default-valued flags emitted by featureFlagSettings(). The flags must be in the
+            // settings before PluginsService starts the loaded plugins: Node's constructor calls
+            // FeatureFlags.initializeFeatureFlags(settings) early, and the loaded plugins (FlightStreamPlugin, the
+            // data-format plugins) only wire themselves up when their flag is enabled. Feature flags deliberately win
+            // this merge (matching the ICT branch) so a test cannot silently disable a flag whose plugin is loaded —
+            // override installSandboxPlugins() to run without the stack instead.
+            settingsBuilder.put(SandboxStackPlugins.featureFlagSettings());
+            sandboxFlagsInjected = true;
+            logger.info(
+                "Injecting sandbox engine stack into single-node test node: {}",
+                SandboxStackPlugins.resolve().stream().map(Class::getName).collect(Collectors.toList())
+            );
+        }
+
+        Collection<Class<? extends Plugin>> plugins = effectivePlugins;
         if (plugins.contains(getTestTransportPlugin()) == false) {
             plugins = new ArrayList<>(plugins);
             plugins.add(getTestTransportPlugin());
@@ -272,7 +356,26 @@ public abstract class OpenSearchSingleNodeTestCase extends OpenSearchTestCase {
         plugins.add(MockScriptService.TestPlugin.class);
 
         plugins.add(MockTelemetryPlugin.class);
-        Node node = new MockNode(settingsBuilder.build(), plugins, forbidPrivateIndexSettings());
+        Node node = new MockNode(
+            settingsBuilder.build(),
+            plugins.stream()
+                .map(
+                    p -> new PluginInfo(
+                        p.getName(),
+                        "classpath plugin",
+                        "NA",
+                        Version.CURRENT,
+                        "1.8",
+                        p.getName(),
+                        null,
+                        Collections.emptyList(),
+                        false
+                    )
+                )
+                .collect(Collectors.toList()),
+            null,
+            forbidPrivateIndexSettings()
+        );
         try {
             node.start();
         } catch (NodeValidationException e) {
@@ -317,17 +420,15 @@ public abstract class OpenSearchSingleNodeTestCase extends OpenSearchTestCase {
      * Create a new index on the singleton node with the provided index settings.
      */
     protected IndexService createIndex(String index, Settings settings) {
-        return createIndex(index, settings, null, (XContentBuilder) null);
+        return createIndex(index, settings, null);
     }
 
     /**
-     * Create a new index on the singleton node with the provided index settings.
-     * @deprecated types are being removed
+     * Create a new index on the singleton node with the provided index settings and mappings.
      */
-    @Deprecated
-    protected IndexService createIndex(String index, Settings settings, String type, XContentBuilder mappings) {
+    protected IndexService createIndex(String index, Settings settings, XContentBuilder mappings) {
         CreateIndexRequestBuilder createIndexRequestBuilder = client().admin().indices().prepareCreate(index).setSettings(settings);
-        if (type != null && mappings != null) {
+        if (mappings != null) {
             createIndexRequestBuilder.setMapping(mappings);
         }
         return createIndex(index, createIndexRequestBuilder);
@@ -335,13 +436,40 @@ public abstract class OpenSearchSingleNodeTestCase extends OpenSearchTestCase {
 
     /**
      * Create a new index on the singleton node with the provided index settings.
-     * @deprecated types are being removed
+     * @deprecated types have been removed
+     */
+    @Deprecated
+    protected IndexService createIndex(String index, Settings settings, String type, XContentBuilder mappings) {
+        return createIndex(index, settings, mappings);
+    }
+
+    /**
+     * Create a new index on the singleton node with the provided index settings.
+     * @deprecated types have been removed
      */
     @Deprecated
     protected IndexService createIndex(String index, Settings settings, String type, String... mappings) {
+        return createIndexWithSimpleMappings(index, settings, mappings);
+    }
+
+    /**
+     * Creates an index with mappings provided in the format expected by {@link org.opensearch.action.admin.indices.create.CreateIndexRequest#simpleMapping(String...)}
+     */
+    protected IndexService createIndexWithSimpleMappings(String index, Settings settings, String... mappings) {
         CreateIndexRequestBuilder createIndexRequestBuilder = client().admin().indices().prepareCreate(index).setSettings(settings);
         if (mappings != null) {
             createIndexRequestBuilder.setMapping(mappings);
+        }
+        return createIndex(index, createIndexRequestBuilder);
+    }
+
+    /**
+     * Create a new index on the singleton node with the provided index settings and mappings source.
+     */
+    protected IndexService createIndexWithMappingSource(String index, Settings settings, String mappingSource) {
+        CreateIndexRequestBuilder createIndexRequestBuilder = client().admin().indices().prepareCreate(index).setSettings(settings);
+        if (mappingSource != null) {
+            createIndexRequestBuilder.setMapping(mappingSource);
         }
         return createIndex(index, createIndexRequestBuilder);
     }

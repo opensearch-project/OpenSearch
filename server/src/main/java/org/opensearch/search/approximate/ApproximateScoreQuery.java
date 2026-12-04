@@ -12,10 +12,12 @@ import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryVisitor;
+import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Weight;
 import org.opensearch.search.internal.SearchContext;
 
 import java.io.IOException;
+import java.util.Objects;
 
 /**
  * Entry-point for the approximation framework.
@@ -42,19 +44,27 @@ public final class ApproximateScoreQuery extends Query {
     }
 
     @Override
-    public final Query rewrite(IndexSearcher indexSearcher) throws IOException {
+    public Query rewrite(IndexSearcher indexSearcher) throws IOException {
         if (resolvedQuery == null) {
-            throw new IllegalStateException("Cannot rewrite resolved query without setContext being called");
+            // Default to the original query. This suggests that we were not called from ContextIndexSearcher.
+            return originalQuery.rewrite(indexSearcher);
         }
-        return resolvedQuery.rewrite(indexSearcher);
+        Query rewritten = resolvedQuery.rewrite(indexSearcher);
+        if (rewritten == resolvedQuery) {
+            return this;
+        }
+        // Don't mutate: concurrent segment search slices share this instance
+        ApproximateScoreQuery rewrittenQuery = new ApproximateScoreQuery(originalQuery, approximationQuery);
+        rewrittenQuery.resolvedQuery = rewritten;
+        return rewrittenQuery;
     }
 
     public void setContext(SearchContext context) {
-        if (resolvedQuery != null) {
-            throw new IllegalStateException("Query already resolved, duplicate call to setContext");
+        // Resolve once so a later call can't undo the rewrite
+        if (resolvedQuery == null) {
+            resolvedQuery = approximationQuery.canApproximate(context) ? approximationQuery : originalQuery;
         }
-        resolvedQuery = approximationQuery.canApproximate(context) ? approximationQuery : originalQuery;
-    };
+    }
 
     @Override
     public String toString(String s) {
@@ -74,10 +84,21 @@ public final class ApproximateScoreQuery extends Query {
 
     @Override
     public boolean equals(Object o) {
-        if (!sameClassAs(o)) {
-            return false;
+        return sameClassAs(o) && equalsTo((ApproximateScoreQuery) o);
+    }
+
+    private boolean equalsTo(ApproximateScoreQuery other) {
+        // resolvedQuery is rewrite-time state and must not participate in equality
+        return Objects.equals(originalQuery, other.originalQuery) && Objects.equals(approximationQuery, other.approximationQuery);
+    }
+
+    @Override
+    public Weight createWeight(IndexSearcher indexSearcher, ScoreMode scoreMode, float boost) throws IOException {
+        if (resolvedQuery == null) {
+            // Default to the original query.
+            return originalQuery.createWeight(indexSearcher, scoreMode, boost);
         }
-        return true;
+        return resolvedQuery.createWeight(indexSearcher, scoreMode, boost);
     }
 
     @Override

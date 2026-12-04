@@ -31,7 +31,6 @@
 
 package org.opensearch.rest.action.cat;
 
-import org.opensearch.client.node.NodeClient;
 import org.opensearch.common.Table;
 import org.opensearch.common.breaker.ResponseLimitSettings;
 import org.opensearch.common.io.Streams;
@@ -41,6 +40,7 @@ import org.opensearch.core.rest.RestStatus;
 import org.opensearch.rest.BaseRestHandler;
 import org.opensearch.rest.BytesRestResponse;
 import org.opensearch.rest.RestRequest;
+import org.opensearch.transport.client.node.NodeClient;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -86,12 +86,14 @@ public abstract class AbstractCatAction extends BaseRestHandler {
                 channel.sendResponse(new BytesRestResponse(RestStatus.OK, BytesRestResponse.TEXT_CONTENT_TYPE, bytesOutput.bytes()));
             };
         } else {
+            // Reject an invalid limit before doing any work, rather than after the response table is built
+            RestTable.parseLimit(request);
             return doCatRequest(request, client);
         }
     }
 
     static Set<String> RESPONSE_PARAMS = Collections.unmodifiableSet(
-        new HashSet<>(Arrays.asList("format", "h", "v", "ts", "pri", "bytes", "size", "time", "s", "timeout"))
+        new HashSet<>(Arrays.asList("format", "h", "v", "ts", "pri", "bytes", "size", "time", "s", "timeout", "limit"))
     );
 
     @Override

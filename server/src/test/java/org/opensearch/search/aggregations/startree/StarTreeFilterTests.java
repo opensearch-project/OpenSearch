@@ -11,7 +11,7 @@ package org.opensearch.search.aggregations.startree;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.codecs.Codec;
-import org.apache.lucene.codecs.lucene101.Lucene101Codec;
+import org.apache.lucene.codecs.lucene104.Lucene104Codec;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.index.DirectoryReader;
@@ -24,12 +24,11 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.util.FixedBitSet;
 import org.opensearch.common.lucene.Lucene;
-import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.index.codec.composite.CompositeIndexFieldInfo;
 import org.opensearch.index.codec.composite.CompositeIndexReader;
-import org.opensearch.index.codec.composite.composite101.Composite101Codec;
+import org.opensearch.index.codec.composite.composite104.Composite104Codec;
 import org.opensearch.index.codec.composite912.datacube.startree.StarTreeDocValuesFormatTests;
 import org.opensearch.index.compositeindex.datacube.MetricStat;
 import org.opensearch.index.compositeindex.datacube.startree.index.StarTreeValues;
@@ -43,14 +42,15 @@ import org.opensearch.search.startree.StarTreeQueryHelper;
 import org.opensearch.search.startree.StarTreeTraversalUtil;
 import org.opensearch.search.startree.filter.DimensionFilter;
 import org.opensearch.search.startree.filter.ExactMatchDimFilter;
+import org.opensearch.search.startree.filter.MatchNoneFilter;
 import org.opensearch.search.startree.filter.RangeMatchDimFilter;
 import org.opensearch.search.startree.filter.StarTreeFilter;
-import org.junit.After;
-import org.junit.Before;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -60,6 +60,7 @@ import org.mockito.Mockito;
 import static org.opensearch.index.codec.composite912.datacube.startree.AbstractStarTreeDVFormatTests.topMapping;
 
 public class StarTreeFilterTests extends AggregatorTestCase {
+    private static FeatureFlags.TestUtils.FlagWriteLock fflock = null;
 
     private static final String FIELD_NAME = "field";
     private static final String SNDV = "sndv";
@@ -76,16 +77,6 @@ public class StarTreeFilterTests extends AggregatorTestCase {
         DIMENSION_TYPE_MAP.put(DV, "integer");
     }
 
-    @Before
-    public void setup() {
-        FeatureFlags.initializeFeatureFlags(Settings.builder().put(FeatureFlags.STAR_TREE_INDEX, true).build());
-    }
-
-    @After
-    public void teardown() throws IOException {
-        FeatureFlags.initializeFeatureFlags(Settings.EMPTY);
-    }
-
     protected Codec getCodec(int maxLeafDoc, boolean skipStarNodeCreationForSDVDimension) {
         final Logger testLogger = LogManager.getLogger(StarTreeFilterTests.class);
         MapperService mapperService;
@@ -96,7 +87,7 @@ public class StarTreeFilterTests extends AggregatorTestCase {
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
-        return new Composite101Codec(Lucene101Codec.Mode.BEST_SPEED, mapperService, testLogger);
+        return new Composite104Codec(Lucene104Codec.Mode.BEST_SPEED, mapperService, testLogger);
     }
 
     public void testStarTreeFilterWithNoDocsInSVDField() throws IOException {
@@ -189,6 +180,92 @@ public class StarTreeFilterTests extends AggregatorTestCase {
         iw.forceMerge(1);
         iw.close();
         return directory;
+    }
+
+    /**
+     * Star-tree results are never computed for a partition of a segment, with or without assertions: each partition would
+     * add the whole segment. Both entry points refuse a context that partitions segments.
+     */
+    public void testStarTreeResultsRefuseSegmentPartitions() {
+        SearchContext partitioned = Mockito.mock(SearchContext.class);
+        Mockito.when(partitioned.shouldUseIntraSegmentSearch()).thenReturn(true);
+        expectThrows(IllegalStateException.class, () -> StarTreeQueryHelper.getStarTreeFilteredValues(partitioned, null, null));
+        expectThrows(IllegalStateException.class, () -> StarTreeQueryHelper.getStarTreeResult(null, partitioned, List.of()));
+    }
+
+    /**
+     * Every first-level node is a leaf of six entries, and the entries right after a matching leaf belong to the next
+     * one: the traversal must mark exactly each leaf's range when a filter is then matched entry by entry, with one
+     * remaining column or two (the filtering bitset is then reused). A filter on the first dimension alone is answered
+     * by each node's aggregated entry.
+     */
+    public void testLeafRangesAreMatchedExactly() throws IOException {
+        Directory directory = newDirectory();
+        IndexWriterConfig conf = newIndexWriterConfig(null);
+        conf.setCodec(getCodec(10, false));
+        conf.setMergePolicy(newLogMergePolicy());
+        RandomIndexWriter iw = new RandomIndexWriter(random(), directory, conf);
+        List<Document> docs = new ArrayList<>();
+        for (int i = 0; i < 120; i++) {
+            Document doc = new Document();
+            // 10 values of the first dimension, each with 3 x 2 combinations of the other two
+            doc.add(new SortedNumericDocValuesField(SNDV, i % 10));
+            doc.add(new SortedNumericDocValuesField(SDV, (i / 10) % 3));
+            doc.add(new SortedNumericDocValuesField(DV, (i / 30) % 2));
+            doc.add(new SortedNumericDocValuesField(FIELD_NAME, i));
+            iw.addDocument(doc);
+            docs.add(doc);
+        }
+        iw.forceMerge(1);
+        iw.close();
+
+        DirectoryReader ir = DirectoryReader.open(directory);
+        initValuesSourceRegistry();
+        LeafReaderContext context = ir.leaves().get(0);
+        CompositeIndexReader starTreeDocValuesReader = (CompositeIndexReader) Lucene.segmentReader(context.reader()).getDocValuesReader();
+        MapperService mapperService = Mockito.mock(MapperService.class);
+        SearchContext searchContext = Mockito.mock(SearchContext.class);
+        Mockito.when(searchContext.mapperService()).thenReturn(mapperService);
+        for (String dimension : List.of(SNDV, SDV, DV)) {
+            Mockito.when(mapperService.fieldType(dimension))
+                .thenReturn(new NumberFieldMapper.NumberFieldType(dimension, NumberFieldMapper.NumberType.INTEGER));
+        }
+
+        for (long sndv = 0; sndv < 10; sndv++) {
+            assertLeafCount(docs, Map.of(SNDV, sndv), starTreeDocValuesReader, context, searchContext);
+            for (long dv = 0; dv < 2; dv++) {
+                assertLeafCount(docs, Map.of(SNDV, sndv, DV, dv), starTreeDocValuesReader, context, searchContext);
+            }
+        }
+        for (long sdv = 0; sdv < 3; sdv++) {
+            assertLeafCount(docs, Map.of(SDV, sdv), starTreeDocValuesReader, context, searchContext);
+            for (long dv = 0; dv < 2; dv++) {
+                assertLeafCount(docs, Map.of(SDV, sdv, DV, dv), starTreeDocValuesReader, context, searchContext);
+            }
+        }
+        for (long dv = 0; dv < 2; dv++) {
+            assertLeafCount(docs, Map.of(DV, dv), starTreeDocValuesReader, context, searchContext);
+        }
+        ir.close();
+        directory.close();
+    }
+
+    private void assertLeafCount(
+        List<Document> docs,
+        Map<String, Long> filters,
+        CompositeIndexReader starTreeDocValuesReader,
+        LeafReaderContext context,
+        SearchContext searchContext
+    ) throws IOException {
+        Map<String, List<DimensionFilter>> dimensionFilters = new HashMap<>();
+        filters.forEach((dimension, value) -> dimensionFilters.put(dimension, List.of(new ExactMatchDimFilter(dimension, List.of(value)))));
+        long expected = getDocCount(docs, filters);
+        assertTrue("every filter matches documents", expected > 0);
+        assertEquals(
+            filters.toString(),
+            expected,
+            getDocCountFromStarTree(starTreeDocValuesReader, new StarTreeFilter(dimensionFilters), context, searchContext)
+        );
     }
 
     private void testStarTreeFilter(int maxLeafDoc, boolean skipStarNodeCreationForSDVDimension) throws IOException {
@@ -479,5 +556,106 @@ public class StarTreeFilterTests extends AggregatorTestCase {
             }
             b.endObject();
         });
+    }
+
+    public void testStarTreeFilterWithBoolQueries() throws IOException {
+        List<Document> docs = new ArrayList<>();
+        Directory directory = createStarTreeIndex(5, true, docs);
+        DirectoryReader ir = DirectoryReader.open(directory);
+        initValuesSourceRegistry();
+        LeafReaderContext context = ir.leaves().get(0);
+        SegmentReader reader = Lucene.segmentReader(context.reader());
+        CompositeIndexReader starTreeDocValuesReader = (CompositeIndexReader) reader.getDocValuesReader();
+
+        MapperService mapperService = Mockito.mock(MapperService.class);
+        SearchContext searchContext = Mockito.mock(SearchContext.class);
+        Mockito.when(searchContext.mapperService()).thenReturn(mapperService);
+        Mockito.when(mapperService.fieldType(SNDV))
+            .thenReturn(new NumberFieldMapper.NumberFieldType(SNDV, NumberFieldMapper.NumberType.INTEGER));
+        Mockito.when(mapperService.fieldType(DV))
+            .thenReturn(new NumberFieldMapper.NumberFieldType(DV, NumberFieldMapper.NumberType.INTEGER));
+
+        // Test 'MUST' clause
+        StarTreeFilter mustFilter = new StarTreeFilter(
+            Map.of(SNDV, List.of(new ExactMatchDimFilter(SNDV, List.of(0L))), DV, List.of(new ExactMatchDimFilter(DV, List.of(0L))))
+        );
+        long starTreeDocCount = getDocCountFromStarTree(starTreeDocValuesReader, mustFilter, context, searchContext);
+        long docCount = getDocCount(docs, Map.of(SNDV, 0L, DV, 0L));
+        assertEquals(docCount, starTreeDocCount);
+
+        // Test 'SHOULD' clause (same dimension)
+        StarTreeFilter shouldFilter = new StarTreeFilter(
+            Map.of(SNDV, Arrays.asList(new ExactMatchDimFilter(SNDV, List.of(0L)), new ExactMatchDimFilter(SNDV, List.of(1L))))
+        );
+        starTreeDocCount = getDocCountFromStarTree(starTreeDocValuesReader, shouldFilter, context, searchContext);
+        docCount = getDocCount(docs, Map.of(SNDV, 0L)) + getDocCount(docs, Map.of(SNDV, 1L));
+        assertEquals(docCount, starTreeDocCount);
+
+        ir.close();
+        directory.close();
+    }
+
+    /**
+     * A filter that matches nothing, such as a numeric range beyond the field type's bounds, on a dimension below the
+     * leaves matches no entry. It used to fail the request: it names no dimension to read values from.
+     */
+    public void testMatchNoneFilterBelowTheLeavesMatchesNothing() throws IOException {
+        List<Document> docs = new ArrayList<>();
+        // Every value of the first dimension is unique, so every first-level node is a leaf
+        Directory directory = createStarTreeIndex(5, true, docs);
+        DirectoryReader ir = DirectoryReader.open(directory);
+        initValuesSourceRegistry();
+        LeafReaderContext context = ir.leaves().get(0);
+        CompositeIndexReader starTreeDocValuesReader = (CompositeIndexReader) Lucene.segmentReader(context.reader()).getDocValuesReader();
+        MapperService mapperService = Mockito.mock(MapperService.class);
+        SearchContext searchContext = Mockito.mock(SearchContext.class);
+        Mockito.when(searchContext.mapperService()).thenReturn(mapperService);
+        for (String dimension : List.of(SNDV, SDV, DV)) {
+            Mockito.when(mapperService.fieldType(dimension))
+                .thenReturn(new NumberFieldMapper.NumberFieldType(dimension, NumberFieldMapper.NumberType.INTEGER));
+        }
+
+        StarTreeFilter matchNone = new StarTreeFilter(Map.of(DV, List.of(new MatchNoneFilter())));
+        assertEquals(0, getDocCountFromStarTree(starTreeDocValuesReader, matchNone, context, searchContext));
+        StarTreeFilter withAnotherDimension = new StarTreeFilter(
+            Map.of(SNDV, List.of(new ExactMatchDimFilter(SNDV, List.of(0L))), DV, List.of(new MatchNoneFilter()))
+        );
+        assertEquals(0, getDocCountFromStarTree(starTreeDocValuesReader, withAnotherDimension, context, searchContext));
+        ir.close();
+        directory.close();
+    }
+
+    /**
+     * A filter that matches nothing, OR'd with one that matches, on a dimension below the leaves matches what the other one
+     * matches, in either order. The values of a dimension below the leaves are read from the dimension its first filter
+     * names, and a filter that matches nothing names none.
+     */
+    public void testMatchNoneFilterAmongAlternativesBelowTheLeavesMatchesTheOthers() throws IOException {
+        List<Document> docs = new ArrayList<>();
+        // Every value of the first dimension is unique, so every first-level node is a leaf
+        try (Directory directory = createStarTreeIndex(5, true, docs); DirectoryReader ir = DirectoryReader.open(directory)) {
+            initValuesSourceRegistry();
+            LeafReaderContext context = ir.leaves().get(0);
+            CompositeIndexReader starTreeDocValuesReader = (CompositeIndexReader) Lucene.segmentReader(context.reader())
+                .getDocValuesReader();
+            MapperService mapperService = Mockito.mock(MapperService.class);
+            SearchContext searchContext = Mockito.mock(SearchContext.class);
+            Mockito.when(searchContext.mapperService()).thenReturn(mapperService);
+            for (String dimension : List.of(SNDV, SDV, DV)) {
+                Mockito.when(mapperService.fieldType(dimension))
+                    .thenReturn(new NumberFieldMapper.NumberFieldType(dimension, NumberFieldMapper.NumberType.INTEGER));
+            }
+            long expected = getDocCount(docs, Map.of(DV, 4L));
+            assertEquals(1, expected);
+
+            StarTreeFilter matchNoneLast = new StarTreeFilter(
+                Map.of(DV, List.of(new ExactMatchDimFilter(DV, List.of(4L)), new MatchNoneFilter()))
+            );
+            assertEquals(expected, getDocCountFromStarTree(starTreeDocValuesReader, matchNoneLast, context, searchContext));
+            StarTreeFilter matchNoneFirst = new StarTreeFilter(
+                Map.of(DV, List.of(new MatchNoneFilter(), new ExactMatchDimFilter(DV, List.of(4L))))
+            );
+            assertEquals(expected, getDocCountFromStarTree(starTreeDocValuesReader, matchNoneFirst, context, searchContext));
+        }
     }
 }

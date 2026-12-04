@@ -67,7 +67,6 @@ import org.opensearch.common.io.stream.BytesStreamOutput;
 import org.opensearch.common.lucene.index.OpenSearchDirectoryReader;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
-import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.common.util.io.IOUtils;
 import org.opensearch.core.common.bytes.AbstractBytesReference;
 import org.opensearch.core.common.bytes.BytesReference;
@@ -82,12 +81,15 @@ import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.index.IndexService;
 import org.opensearch.index.cache.request.RequestCacheStats;
 import org.opensearch.index.cache.request.ShardRequestCache;
+import org.opensearch.index.engine.MergedSegmentWarmerFactory;
 import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.index.seqno.RetentionLeaseSyncer;
 import org.opensearch.index.shard.IndexShard;
 import org.opensearch.index.shard.IndexShardState;
 import org.opensearch.index.shard.IndexShardTestCase;
 import org.opensearch.index.shard.ShardNotFoundException;
+import org.opensearch.indices.replication.checkpoint.MergedSegmentPublisher;
+import org.opensearch.indices.replication.checkpoint.ReferencedSegmentsPublisher;
 import org.opensearch.indices.replication.checkpoint.SegmentReplicationCheckpointPublisher;
 import org.opensearch.node.Node;
 import org.opensearch.test.ClusterServiceUtils;
@@ -113,6 +115,7 @@ import java.util.concurrent.Phaser;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.Collections.emptyMap;
 import static java.util.Collections.emptySet;
@@ -151,58 +154,6 @@ public class IndicesRequestCacheTests extends OpenSearchSingleNodeTestCase {
     public void testBasicOperationsCache() throws Exception {
         threadPool = getThreadPool();
         cache = getIndicesRequestCache(Settings.EMPTY);
-        writer.addDocument(newDoc(0, "foo"));
-        DirectoryReader reader = getReader(writer, indexShard.shardId());
-
-        // initial cache
-        IndicesService.IndexShardCacheEntity entity = new IndicesService.IndexShardCacheEntity(indexShard);
-        Loader loader = new Loader(reader, 0);
-        BytesReference value = cache.getOrCompute(entity, loader, reader, getTermBytes());
-        assertEquals("foo", value.streamInput().readString());
-        ShardRequestCache requestCacheStats = indexShard.requestCache();
-        assertEquals(0, requestCacheStats.stats().getHitCount());
-        assertEquals(1, requestCacheStats.stats().getMissCount());
-        assertEquals(0, requestCacheStats.stats().getEvictions());
-        assertFalse(loader.loadedFromCache);
-        assertEquals(1, cache.count());
-
-        // cache hit
-        entity = new IndicesService.IndexShardCacheEntity(indexShard);
-        loader = new Loader(reader, 0);
-        value = cache.getOrCompute(entity, loader, reader, getTermBytes());
-        assertEquals("foo", value.streamInput().readString());
-        requestCacheStats = indexShard.requestCache();
-        assertEquals(1, requestCacheStats.stats().getHitCount());
-        assertEquals(1, requestCacheStats.stats().getMissCount());
-        assertEquals(0, requestCacheStats.stats().getEvictions());
-        assertTrue(loader.loadedFromCache);
-        assertEquals(1, cache.count());
-        assertTrue(requestCacheStats.stats().getMemorySize().bytesAsInt() > value.length());
-        assertEquals(1, cache.numRegisteredCloseListeners());
-
-        // Closing the cache doesn't modify an already returned CacheEntity
-        if (randomBoolean()) {
-            reader.close();
-        } else {
-            indexShard.close("test", true, true); // closed shard but reader is still open
-            cache.clear(entity);
-        }
-        cache.cacheCleanupManager.cleanCache();
-        assertEquals(1, requestCacheStats.stats().getHitCount());
-        assertEquals(1, requestCacheStats.stats().getMissCount());
-        assertEquals(0, requestCacheStats.stats().getEvictions());
-        assertTrue(loader.loadedFromCache);
-        assertEquals(0, cache.count());
-        assertEquals(0, requestCacheStats.stats().getMemorySize().bytesAsInt());
-
-        IOUtils.close(reader);
-        assertEquals(0, cache.numRegisteredCloseListeners());
-    }
-
-    public void testBasicOperationsCacheWithFeatureFlag() throws Exception {
-        threadPool = getThreadPool();
-        Settings settings = Settings.builder().put(super.featureFlagSettings()).put(FeatureFlags.PLUGGABLE_CACHE, "true").build();
-        cache = getIndicesRequestCache(settings);
         writer.addDocument(newDoc(0, "foo"));
         DirectoryReader reader = getReader(writer, indexShard.shardId());
 
@@ -460,6 +411,72 @@ public class IndicesRequestCacheTests extends OpenSearchSingleNodeTestCase {
         assertEquals(1, cache.count());
 
         IOUtils.close(secondReader);
+    }
+
+    /**
+     * Reproduces stale-entry retention in the cleanup sweep: a cache hit during the sweep relinks the
+     * accessed entry to the head of the on-heap cache's LRU list, and a live LRU iteration silently skips
+     * a not-yet-visited entry promoted behind its cursor. Because the cleanup marks are consumed before
+     * the scan, the skipped entry is never revisited and survives until size-based eviction. The hit is
+     * triggered deterministically from the entity lookup of the first swept entry, mimicking a concurrent
+     * search request. This test fails if the sweep iterates the live LRU view of the on-heap cache's keys
+     * and passes with the point-in-time snapshot.
+     */
+    public void testCleanCacheIsNotDefeatedByCacheHitPromotingEntryMidSweep() throws Exception {
+        threadPool = getThreadPool();
+        IndexShard secondShard = createIndex("second-test").getShard(0);
+        IndicesService indicesService = getInstanceFromNode(IndicesService.class);
+        AtomicReference<Runnable> onFirstLookup = new AtomicReference<>();
+        try (NodeEnvironment env = newNodeEnvironment(Settings.EMPTY)) {
+            cache = new IndicesRequestCache(Settings.EMPTY, shardId -> {
+                Runnable hook = onFirstLookup.getAndSet(null);
+                if (hook != null) {
+                    hook.run();
+                }
+                return indicesService.indicesRequestCache.cacheEntityLookup.apply(shardId);
+            },
+                new CacheModule(new ArrayList<>(), Settings.EMPTY).getCacheService(),
+                threadPool,
+                ClusterServiceUtils.createClusterService(threadPool),
+                env
+            );
+        }
+        writer.addDocument(newDoc(0, "foo"));
+        DirectoryReader readerB1 = getReader(writer, secondShard.shardId());
+        DirectoryReader readerA1 = getReader(writer, indexShard.shardId());
+        DirectoryReader readerA2 = getReader(writer, indexShard.shardId());
+        DirectoryReader readerB2 = getReader(writer, secondShard.shardId());
+
+        // LRU order after insertion, head to tail: B2, A2, A1, B1
+        cache.getOrCompute(getEntity(secondShard), getLoader(readerB1), readerB1, getTermBytes());
+        cache.getOrCompute(getEntity(indexShard), getLoader(readerA1), readerA1, getTermBytes());
+        cache.getOrCompute(getEntity(indexShard), getLoader(readerA2), readerA2, getTermBytes());
+        cache.getOrCompute(getEntity(secondShard), getLoader(readerB2), readerB2, getTermBytes());
+        assertEquals(4, cache.count());
+
+        // Mark all of the second shard's entries for cleanup; the marks are consumed by the next sweep
+        cache.clear(getEntity(secondShard));
+
+        // While the sweep processes its first entry, a concurrent request hits the second shard's
+        // not-yet-visited entry, relinking it at the head of the LRU list. The loader throws so the hit
+        // cannot re-insert the entry if the sweep already removed it (snapshot order is arbitrary).
+        onFirstLookup.set(() -> {
+            try {
+                cache.getOrCompute(
+                    getEntity(secondShard),
+                    () -> { throw new IOException("no reload during sweep"); },
+                    readerB1,
+                    getTermBytes()
+                );
+            } catch (Exception ignored) {
+                // a miss means the sweep already removed the entry; nothing to promote
+            }
+        });
+        cache.cacheCleanupManager.cleanCache();
+
+        // Both second-shard entries must be removed; only the two live first-shard entries remain
+        assertEquals(2, cache.count());
+        IOUtils.close(readerB1, readerA1, readerA2, readerB2);
     }
 
     // when a cache entry that is Stale is evicted for any reason, we have to deduct the count from our staleness count
@@ -856,8 +873,8 @@ public class IndicesRequestCacheTests extends OpenSearchSingleNodeTestCase {
         assertFalse(concurrentModificationExceptionDetected.get());
     }
 
-    public void testCacheMaxSize_WhenPluggableCachingOff() throws Exception {
-        // If pluggable caching is off, the IRC should put a max size value into the cache config that it uses to create its cache.
+    public void testCacheMaxSize_WhenStoreNameAbsent() throws Exception {
+        // If a store name is absent, the IRC should put a max size value into the cache config that it uses to create its cache.
         threadPool = getThreadPool();
         long cacheSize = 1000;
         Settings settings = Settings.builder().put(INDICES_CACHE_QUERY_SIZE.getKey(), cacheSize + "b").build();
@@ -871,12 +888,11 @@ public class IndicesRequestCacheTests extends OpenSearchSingleNodeTestCase {
         allowDeprecationWarning();
     }
 
-    public void testCacheMaxSize_WhenPluggableCachingOn() throws Exception {
-        // If pluggable caching is on, and a store name is present, the IRC should NOT put a max size value into the cache config.
+    public void testCacheMaxSize_WhenStoreNamePresent() throws Exception {
+        // If and a store name is present, the IRC should NOT put a max size value into the cache config.
         threadPool = getThreadPool();
         Settings settings = Settings.builder()
             .put(INDICES_CACHE_QUERY_SIZE.getKey(), 1000 + "b")
-            .put(FeatureFlags.PLUGGABLE_CACHE, true)
             .put(
                 CacheSettings.getConcreteStoreNameSettingForCacheType(CacheType.INDICES_REQUEST_CACHE).getKey(),
                 OpenSearchOnHeapCache.OpenSearchOnHeapCacheFactory.NAME
@@ -953,10 +969,7 @@ public class IndicesRequestCacheTests extends OpenSearchSingleNodeTestCase {
         }
 
         threadPool = getThreadPool();
-        Settings settings = Settings.builder()
-            .put(INDICES_REQUEST_CACHE_STALENESS_THRESHOLD_SETTING.getKey(), "0.001%")
-            .put(FeatureFlags.PLUGGABLE_CACHE, true)
-            .build();
+        Settings settings = Settings.builder().put(INDICES_REQUEST_CACHE_STALENESS_THRESHOLD_SETTING.getKey(), "0.001%").build();
         try (NodeEnvironment env = newNodeEnvironment(settings)) {
             cache = new IndicesRequestCache(settings, (shardId -> {
                 IndexService indexService = null;
@@ -1477,7 +1490,10 @@ public class IndicesRequestCacheTests extends OpenSearchSingleNodeTestCase {
             null,
             localNode,
             null,
-            DiscoveryNodes.builder().add(localNode).build()
+            DiscoveryNodes.builder().add(localNode).build(),
+            new MergedSegmentWarmerFactory(null, null, null),
+            MergedSegmentPublisher.EMPTY,
+            ReferencedSegmentsPublisher.EMPTY
         );
 
         // Verify that the new shard requestStats entries are empty.

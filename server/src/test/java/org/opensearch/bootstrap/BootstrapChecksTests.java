@@ -780,15 +780,58 @@ public class BootstrapChecksTests extends AbstractBootstrapCheckTestCase {
         BootstrapChecks.check(emptyContext, true, Collections.singletonList(check));
     }
 
+    public void testSystemCpuProbeCheck() throws NodeValidationException {
+        final Logger logger = mock(Logger.class);
+        final BootstrapCheck check = new BootstrapChecks.ProbesCheck() {
+            @Override
+            short getSystemCpuPercent() {
+                return -1;
+            }
+        };
+
+        BootstrapChecks.check(emptyContext, true, Collections.singletonList(check), logger);
+        verify(logger).warn("The recent CPU usage is not available");
+    }
+
+    public void testProcessCpuProbeCheck() throws NodeValidationException {
+        final Logger logger = mock(Logger.class);
+        final BootstrapCheck check = new BootstrapChecks.ProbesCheck() {
+            @Override
+            short getProcessCpuPercent() {
+                return -1;
+            }
+        };
+
+        BootstrapChecks.check(emptyContext, true, Collections.singletonList(check), logger);
+        verify(logger).warn("The recent process CPU usage is not available");
+    }
+
+    public void testProbesCheck() throws NodeValidationException {
+        final Logger logger = mock(Logger.class);
+        final BootstrapCheck check = new BootstrapChecks.ProbesCheck() {
+            @Override
+            short getSystemCpuPercent() {
+                return 0;
+            }
+
+            @Override
+            short getProcessCpuPercent() {
+                return 0;
+            }
+        };
+
+        BootstrapChecks.check(emptyContext, true, Collections.singletonList(check), logger);
+    }
+
     public void testMultipleDataPathsForSearchNodeCheck() {
         Path path = PathUtils.get(createTempDir().toString());
         String[] paths = new String[] { path.resolve("a").toString(), path.resolve("b").toString() };
 
         final NodeValidationException e = expectThrows(
             NodeValidationException.class,
-            () -> performDataPathsCheck(paths, DiscoveryNodeRole.SEARCH_ROLE.roleName())
+            () -> performDataPathsCheck(paths, DiscoveryNodeRole.WARM_ROLE.roleName())
         );
-        assertThat(e.getMessage(), containsString("Multiple data paths are not allowed for search nodes"));
+        assertThat(e.getMessage(), containsString("Multiple data paths are not allowed for warm nodes"));
     }
 
     public void testMultipleDataPathsForDataNodeCheck() throws NodeValidationException {
@@ -802,7 +845,7 @@ public class BootstrapChecksTests extends AbstractBootstrapCheckTestCase {
         Path path = PathUtils.get(createTempDir().toString());
         String[] paths = new String[] { path.resolve("a").toString() };
 
-        performDataPathsCheck(paths, DiscoveryNodeRole.SEARCH_ROLE.roleName());
+        performDataPathsCheck(paths, DiscoveryNodeRole.WARM_ROLE.roleName());
     }
 
     private void performDataPathsCheck(String[] paths, String roleName) throws NodeValidationException {

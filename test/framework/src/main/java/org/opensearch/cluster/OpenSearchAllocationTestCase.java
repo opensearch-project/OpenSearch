@@ -55,6 +55,7 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.gateway.GatewayAllocator;
 import org.opensearch.snapshots.SnapshotShardSizeInfo;
 import org.opensearch.snapshots.SnapshotsInfoService;
+import org.opensearch.telemetry.metrics.noop.NoopMetricsRegistry;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.gateway.TestGatewayAllocator;
 
@@ -106,7 +107,8 @@ public abstract class OpenSearchAllocationTestCase extends OpenSearchTestCase {
             new TestGatewayAllocator(),
             new BalancedShardsAllocator(settings),
             EmptyClusterInfoService.INSTANCE,
-            SNAPSHOT_INFO_SERVICE_WITH_NO_SHARD_SIZES
+            SNAPSHOT_INFO_SERVICE_WITH_NO_SHARD_SIZES,
+            settings
         );
     }
 
@@ -116,7 +118,8 @@ public abstract class OpenSearchAllocationTestCase extends OpenSearchTestCase {
             new TestGatewayAllocator(),
             new BalancedShardsAllocator(settings),
             clusterInfoService,
-            SNAPSHOT_INFO_SERVICE_WITH_NO_SHARD_SIZES
+            SNAPSHOT_INFO_SERVICE_WITH_NO_SHARD_SIZES,
+            settings
         );
     }
 
@@ -138,7 +141,24 @@ public abstract class OpenSearchAllocationTestCase extends OpenSearchTestCase {
             gatewayAllocator,
             new BalancedShardsAllocator(settings),
             EmptyClusterInfoService.INSTANCE,
-            snapshotsInfoService
+            snapshotsInfoService,
+            settings
+        );
+    }
+
+    public static MockAllocationService createAllocationService(
+        Settings settings,
+        ClusterSettings clusterSettings,
+        GatewayAllocator gatewayAllocator,
+        SnapshotsInfoService snapshotsInfoService
+    ) {
+        return new MockAllocationService(
+            randomAllocationDeciders(settings, EMPTY_CLUSTER_SETTINGS, random()),
+            gatewayAllocator,
+            new BalancedShardsAllocator(settings, clusterSettings),
+            EmptyClusterInfoService.INSTANCE,
+            snapshotsInfoService,
+            settings
         );
     }
 
@@ -154,8 +174,28 @@ public abstract class OpenSearchAllocationTestCase extends OpenSearchTestCase {
         new HashSet<>(Arrays.asList(DiscoveryNodeRole.CLUSTER_MANAGER_ROLE, DiscoveryNodeRole.DATA_ROLE))
     );
 
+    protected static Set<DiscoveryNodeRole> SEARCH_ROLE = Collections.unmodifiableSet(
+        new HashSet<>(Arrays.asList(DiscoveryNodeRole.SEARCH_ROLE, DiscoveryNodeRole.SEARCH_ROLE))
+    );
+
     protected static DiscoveryNode newNode(String nodeId) {
         return newNode(nodeId, Version.CURRENT);
+    }
+
+    protected static DiscoveryNode newSearchNode(String nodeId) {
+        return newSearchNode(nodeId, Version.CURRENT);
+    }
+
+    protected static DiscoveryNode newSearchNode(String nodeId, Version version) {
+        return new DiscoveryNode(nodeId, buildNewFakeTransportAddress(), emptyMap(), SEARCH_ROLE, version);
+    }
+
+    protected static DiscoveryNode newSearchNode(String nodeId, Map<String, String> attributes) {
+        return new DiscoveryNode(nodeId, buildNewFakeTransportAddress(), attributes, SEARCH_ROLE, Version.CURRENT);
+    }
+
+    protected static DiscoveryNode newSearchNode(String nodeName, String nodeId, Map<String, String> attributes) {
+        return new DiscoveryNode(nodeName, nodeId, buildNewFakeTransportAddress(), attributes, SEARCH_ROLE, Version.CURRENT);
     }
 
     protected static DiscoveryNode newNode(String nodeName, String nodeId, Map<String, String> attributes) {
@@ -452,6 +492,25 @@ public abstract class OpenSearchAllocationTestCase extends OpenSearchTestCase {
             SnapshotsInfoService snapshotsInfoService
         ) {
             super(allocationDeciders, gatewayAllocator, shardsAllocator, clusterInfoService, snapshotsInfoService);
+        }
+
+        public MockAllocationService(
+            AllocationDeciders allocationDeciders,
+            GatewayAllocator gatewayAllocator,
+            ShardsAllocator shardsAllocator,
+            ClusterInfoService clusterInfoService,
+            SnapshotsInfoService snapshotsInfoService,
+            Settings settings
+        ) {
+            super(
+                allocationDeciders,
+                shardsAllocator,
+                clusterInfoService,
+                snapshotsInfoService,
+                settings,
+                new ClusterManagerMetrics(NoopMetricsRegistry.INSTANCE)
+            );
+            setExistingShardsAllocators(Collections.singletonMap(GatewayAllocator.ALLOCATOR_NAME, gatewayAllocator));
         }
 
         public void setNanoTimeOverride(long nanoTime) {

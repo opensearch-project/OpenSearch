@@ -33,13 +33,13 @@ package org.opensearch.rest.action.admin.indices;
 
 import org.opensearch.action.admin.indices.alias.IndicesAliasesRequest;
 import org.opensearch.action.admin.indices.alias.IndicesAliasesRequest.AliasActions;
-import org.opensearch.client.node.NodeClient;
 import org.opensearch.common.logging.DeprecationLogger;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.xcontent.XContentParser;
 import org.opensearch.rest.BaseRestHandler;
 import org.opensearch.rest.RestRequest;
 import org.opensearch.rest.action.RestToXContentListener;
+import org.opensearch.transport.client.node.NodeClient;
 
 import java.io.IOException;
 import java.util.List;
@@ -89,6 +89,7 @@ public class RestIndexPutAliasAction extends BaseRestHandler {
         String alias = request.param("name");
         Map<String, Object> filter = null;
         String routing = null;
+        String scoringMode = null;
         String indexRouting = null;
         String searchRouting = null;
         Boolean writeIndex = null;
@@ -123,6 +124,8 @@ public class RestIndexPutAliasAction extends BaseRestHandler {
                                     writeIndex = parser.booleanValue();
                                 } else if ("is_hidden".equals(currentFieldName)) {
                                     isHidden = parser.booleanValue();
+                                } else if ("scoring_mode".equals(currentFieldName)) {
+                                    scoringMode = parser.textOrNull();
                                 } else {
                                     throw new IllegalArgumentException("unknown field [" + currentFieldName + "]");
                                 }
@@ -162,6 +165,9 @@ public class RestIndexPutAliasAction extends BaseRestHandler {
         }
         if (isHidden != null) {
             aliasAction.isHidden(isHidden);
+        }
+        if (scoringMode != null) {
+            aliasAction.scoringMode(scoringMode);
         }
         indicesAliasesRequest.addAliasAction(aliasAction);
         return channel -> client.admin().indices().aliases(indicesAliasesRequest, new RestToXContentListener<>(channel));

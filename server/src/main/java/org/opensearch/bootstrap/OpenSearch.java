@@ -48,7 +48,6 @@ import org.opensearch.node.NodeValidationException;
 
 import java.io.IOException;
 import java.nio.file.Path;
-import java.security.Permission;
 import java.security.Security;
 import java.util.Arrays;
 import java.util.Locale;
@@ -86,22 +85,11 @@ class OpenSearch extends EnvironmentAwareCommand {
     @SuppressWarnings("removal")
     public static void main(final String[] args) throws Exception {
         overrideDnsCachePolicyProperties();
-        /*
-         * We want the JVM to think there is a security manager installed so that if internal policy decisions that would be based on the
-         * presence of a security manager or lack thereof act as if there is a security manager present (e.g., DNS cache policy). This
-         * forces such policies to take effect immediately.
-         */
-        System.setSecurityManager(new SecurityManager() {
 
-            @Override
-            public void checkPermission(Permission perm) {
-                // grant all permissions so that we can later set the security manager to the one that we want
-            }
-
-        });
         LogConfigurator.registerErrorListener();
         final OpenSearch opensearch = new OpenSearch();
         int status = main(args, opensearch, Terminal.DEFAULT);
+
         if (status != ExitCodes.OK) {
             final String basePath = System.getProperty("opensearch.logs.base_path");
             // It's possible to fail before logging has been configured, in which case there's no point
@@ -135,7 +123,14 @@ class OpenSearch extends EnvironmentAwareCommand {
     }
 
     static int main(final String[] args, final OpenSearch opensearch, final Terminal terminal) throws Exception {
-        return opensearch.main(args, terminal);
+        try {
+            return opensearch.main(args, terminal);
+        } catch (StartupException e) {
+            // StartupException has custom printStackTrace formatting (truncates guice frames, etc.).
+            // Catch it here so the process exits rather than hanging, while preserving that output.
+            e.printStackTrace(terminal.getErrorWriter());
+            return ExitCodes.CODE_ERROR;
+        }
     }
 
     @Override

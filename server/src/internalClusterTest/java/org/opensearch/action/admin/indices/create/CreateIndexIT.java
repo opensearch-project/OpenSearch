@@ -32,6 +32,7 @@
 
 package org.opensearch.action.admin.indices.create;
 
+import org.opensearch.OpenSearchParseException;
 import org.opensearch.action.UnavailableShardsException;
 import org.opensearch.action.admin.cluster.state.ClusterStateResponse;
 import org.opensearch.action.admin.indices.alias.Alias;
@@ -56,6 +57,7 @@ import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.bytes.BytesReference;
+import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.index.IndexService;
 import org.opensearch.index.IndexSettings;
@@ -73,6 +75,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 
 import static org.opensearch.cluster.metadata.IndexMetadata.SETTING_WAIT_FOR_ACTIVE_SHARDS;
@@ -89,19 +92,6 @@ import static org.hamcrest.core.IsNull.notNullValue;
 
 @ClusterScope(scope = Scope.TEST)
 public class CreateIndexIT extends OpenSearchIntegTestCase {
-
-    public void testCreationDateGivenFails() {
-        try {
-            prepareCreate("test").setSettings(Settings.builder().put(IndexMetadata.SETTING_CREATION_DATE, 4L)).get();
-            fail();
-        } catch (SettingsException ex) {
-            assertEquals(
-                "unknown setting [index.creation_date] please check that any required plugins are installed, or check the "
-                    + "breaking changes documentation for removed settings",
-                ex.getMessage()
-            );
-        }
-    }
 
     public void testCreationDateGenerated() {
         long timeBeforeRequest = System.currentTimeMillis();
@@ -224,6 +214,15 @@ public class CreateIndexIT extends OpenSearchIntegTestCase {
         }
     }
 
+    public void testPrivateSettingFails() {
+        try {
+            prepareCreate("test").setSettings(Settings.builder().put(IndexMetadata.SETTING_INDEX_UUID, "uuid").build()).get();
+            fail("should have thrown an exception about private settings");
+        } catch (IllegalArgumentException e) {
+            assertTrue(e.getMessage().contains("private index setting [index.uuid] can not be set explicitly"));
+        }
+    }
+
     public void testInvalidShardCountSettingsWithoutPrefix() throws Exception {
         int value = randomIntBetween(-10, 0);
         try {
@@ -261,6 +260,7 @@ public class CreateIndexIT extends OpenSearchIntegTestCase {
         synchronized (indexVersionLock) { // not necessarily needed here but for completeness we lock here too
             indexVersion.incrementAndGet();
         }
+        final AtomicReference<Exception> deleteFailure = new AtomicReference<>();
         client().admin().indices().prepareDelete("test").execute(new ActionListener<AcknowledgedResponse>() { // this happens async!!!
             @Override
             public void onResponse(AcknowledgedResponse deleteIndexResponse) {
@@ -288,7 +288,8 @@ public class CreateIndexIT extends OpenSearchIntegTestCase {
 
             @Override
             public void onFailure(Exception e) {
-                throw new RuntimeException(e);
+                deleteFailure.set(e);
+                latch.countDown();
             }
         });
         numDocs = randomIntBetween(100, 200);
@@ -308,6 +309,7 @@ public class CreateIndexIT extends OpenSearchIntegTestCase {
             }
         }
         latch.await();
+        assertNull(deleteFailure.get());
         refresh();
 
         // we only really assert that we never reuse segments of old indices or anything like this here and that nothing fails with
@@ -440,6 +442,15 @@ public class CreateIndexIT extends OpenSearchIntegTestCase {
                 (int) indexService.getIndexSettings().getSettings().getAsInt(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, null)
             );
         }
+    }
+
+    public void testCreateIndexWithMappingsAsString() {
+        CreateIndexRequest request = new CreateIndexRequest("test");
+        OpenSearchParseException e = expectThrows(
+            OpenSearchParseException.class,
+            () -> request.source("{\"mappings\": \"{}\"}", MediaTypeRegistry.JSON)
+        );
+        assertEquals("key [mappings] must be an object", e.getMessage());
     }
 
     public void testCreateIndexWithContextSettingsAndTemplate() throws Exception {

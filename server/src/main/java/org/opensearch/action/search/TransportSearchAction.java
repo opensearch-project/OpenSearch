@@ -32,23 +32,29 @@
 
 package org.opensearch.action.search;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.apache.logging.log4j.message.ParameterizedMessage;
+import org.opensearch.ExceptionsHelper;
 import org.opensearch.action.OriginalIndices;
 import org.opensearch.action.admin.cluster.node.tasks.cancel.CancelTasksRequest;
 import org.opensearch.action.admin.cluster.shards.ClusterSearchShardsGroup;
 import org.opensearch.action.admin.cluster.shards.ClusterSearchShardsRequest;
 import org.opensearch.action.admin.cluster.shards.ClusterSearchShardsResponse;
+import org.opensearch.action.search.pruning.FieldDomainEvaluationContext;
+import org.opensearch.action.search.pruning.SearchIndexPruningResult;
 import org.opensearch.action.support.ActionFilters;
+import org.opensearch.action.support.ContextPreservingActionListener;
 import org.opensearch.action.support.HandledTransportAction;
 import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.action.support.TimeoutTaskCancellationUtility;
-import org.opensearch.client.Client;
-import org.opensearch.client.OriginSettingClient;
-import org.opensearch.client.node.NodeClient;
+import org.opensearch.action.support.TransportIndicesResolvingAction;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.block.ClusterBlockException;
 import org.opensearch.cluster.block.ClusterBlockLevel;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
+import org.opensearch.cluster.metadata.ResolvedIndices;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.cluster.routing.GroupShardsIterator;
@@ -62,6 +68,7 @@ import org.opensearch.common.settings.Setting.Property;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.concurrent.AtomicArray;
 import org.opensearch.common.util.concurrent.CountDown;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.common.breaker.CircuitBreaker;
@@ -70,14 +77,21 @@ import org.opensearch.core.common.io.stream.Writeable;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.indices.breaker.CircuitBreakerService;
+import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.core.tasks.TaskId;
+import org.opensearch.index.fielddomain.ClusterStateFieldDomainProvider;
 import org.opensearch.index.query.Rewriteable;
+import org.opensearch.indices.IndicesService;
 import org.opensearch.search.SearchPhaseResult;
 import org.opensearch.search.SearchService;
 import org.opensearch.search.SearchShardTarget;
 import org.opensearch.search.aggregations.InternalAggregation;
 import org.opensearch.search.aggregations.InternalAggregations;
 import org.opensearch.search.builder.SearchSourceBuilder;
+import org.opensearch.search.indexaware.IndexAwareContext;
+import org.opensearch.search.indexaware.IndexAwareSearchRequestProcessor;
+import org.opensearch.search.indexaware.IndexAwareSearchRequestScope;
+import org.opensearch.search.indexaware.SubSearchMarker;
 import org.opensearch.search.internal.AliasFilter;
 import org.opensearch.search.internal.InternalSearchResponse;
 import org.opensearch.search.internal.SearchContext;
@@ -100,15 +114,20 @@ import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.RemoteClusterAware;
 import org.opensearch.transport.RemoteClusterService;
 import org.opensearch.transport.RemoteTransportException;
+import org.opensearch.transport.StreamTransportService;
 import org.opensearch.transport.Transport;
 import org.opensearch.transport.TransportService;
-import org.opensearch.wlm.QueryGroupTask;
+import org.opensearch.transport.client.Client;
+import org.opensearch.transport.client.OriginSettingClient;
+import org.opensearch.transport.client.node.NodeClient;
+import org.opensearch.wlm.WorkloadGroupTask;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -121,6 +140,7 @@ import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 
@@ -134,7 +154,9 @@ import static org.opensearch.search.sort.FieldSortBuilder.hasPrimaryFieldSort;
  *
  * @opensearch.internal
  */
-public class TransportSearchAction extends HandledTransportAction<SearchRequest, SearchResponse> {
+public class TransportSearchAction extends HandledTransportAction<SearchRequest, SearchResponse>
+    implements
+        TransportIndicesResolvingAction<SearchRequest> {
 
     /** The maximum number of shards for a single search request. */
     public static final Setting<Long> SHARD_COUNT_LIMIT_SETTING = Setting.longSetting(
@@ -163,23 +185,31 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         Setting.Property.NodeScope
     );
 
-    private final NodeClient client;
+    // For static methods. A static field named logger would hide the logger that this class and its subclasses inherit.
+    private static final Logger staticLogger = LogManager.getLogger(TransportSearchAction.class);
+
+    final NodeClient client;
     private final ThreadPool threadPool;
-    private final ClusterService clusterService;
-    private final SearchTransportService searchTransportService;
+    final ClusterService clusterService;
+    final SearchTransportService searchTransportService;
     private final RemoteClusterService remoteClusterService;
-    private final SearchPhaseController searchPhaseController;
+    final SearchPhaseController searchPhaseController;
     private final SearchService searchService;
     private final IndexNameExpressionResolver indexNameExpressionResolver;
     private final NamedWriteableRegistry namedWriteableRegistry;
-    private final CircuitBreaker circuitBreaker;
+    final CircuitBreaker circuitBreaker;
     private final SearchPipelineService searchPipelineService;
     private final SearchRequestOperationsCompositeListenerFactory searchRequestOperationsCompositeListenerFactory;
-    private final Tracer tracer;
+    final Tracer tracer;
+    private final IndicesService indicesService;
 
     private final MetricsRegistry metricsRegistry;
 
     private TaskResourceTrackingService taskResourceTrackingService;
+    private final SearchExecutionGate searchExecutionGate;
+    private final SearchCancelAfterTimeIntervalResolver cancelAfterTimeIntervalResolver;
+
+    private final SearchIndexPruningService searchIndexPruningService;
 
     @Inject
     public TransportSearchAction(
@@ -198,7 +228,10 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         MetricsRegistry metricsRegistry,
         SearchRequestOperationsCompositeListenerFactory searchRequestOperationsCompositeListenerFactory,
         Tracer tracer,
-        TaskResourceTrackingService taskResourceTrackingService
+        TaskResourceTrackingService taskResourceTrackingService,
+        IndicesService indicesService,
+        SearchExecutionGate searchExecutionGate,
+        SearchCancelAfterTimeIntervalResolver cancelAfterTimeIntervalResolver
     ) {
         super(SearchAction.NAME, transportService, actionFilters, (Writeable.Reader<SearchRequest>) SearchRequest::new);
         this.client = client;
@@ -207,7 +240,11 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         this.searchPhaseController = searchPhaseController;
         this.searchTransportService = searchTransportService;
         this.remoteClusterService = searchTransportService.getRemoteClusterService();
-        SearchTransportService.registerRequestHandler(transportService, searchService);
+        if (transportService instanceof StreamTransportService) {
+            StreamSearchTransportService.registerStreamRequestHandler((StreamTransportService) transportService, searchService);
+        } else {
+            SearchTransportService.registerRequestHandler(transportService, searchService);
+        }
         this.clusterService = clusterService;
         this.searchService = searchService;
         this.indexNameExpressionResolver = indexNameExpressionResolver;
@@ -217,17 +254,24 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         this.searchRequestOperationsCompositeListenerFactory = searchRequestOperationsCompositeListenerFactory;
         this.tracer = tracer;
         this.taskResourceTrackingService = taskResourceTrackingService;
+        this.indicesService = indicesService;
+        this.searchIndexPruningService = new SearchIndexPruningService(
+            clusterService.getClusterSettings(),
+            new ClusterStateFieldDomainProvider()
+        );
+        this.searchExecutionGate = searchExecutionGate;
+        this.cancelAfterTimeIntervalResolver = cancelAfterTimeIntervalResolver;
     }
 
     private Map<String, AliasFilter> buildPerIndexAliasFilter(
         SearchRequest request,
         ClusterState clusterState,
-        Index[] concreteIndices,
+        ResolvedIndices.Local.Concrete concreteIndices,
         Map<String, AliasFilter> remoteAliasMap
     ) {
         final Map<String, AliasFilter> aliasFilterMap = new HashMap<>();
         final Set<String> indicesAndAliases = indexNameExpressionResolver.resolveExpressions(clusterState, request.indices());
-        for (Index index : concreteIndices) {
+        for (Index index : concreteIndices.concreteIndices()) {
             clusterState.blocks().indexBlockedRaiseException(ClusterBlockLevel.READ, index.getName());
             AliasFilter aliasFilter = searchService.buildAliasFilter(clusterState, index.getName(), indicesAndAliases);
             assert aliasFilter != null;
@@ -305,20 +349,79 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
 
     @Override
     protected void doExecute(Task task, SearchRequest searchRequest, ActionListener<SearchResponse> listener) {
+        // searchStatusStatsUpdateListener will execute the logic within the original listener but
+        // also track the response status of the searchResponse.
+        ActionListener<SearchResponse> searchStatusStatsUpdateListener;
+        // Resolve cancel_after_time_interval once, before admission, and write it back so requests copied from this one
+        // (ccs_minimize_roundtrips remote legs, collapse expansion sub-searches) inherit it.
+        final TimeValue cancelAfterTimeInterval = resolveCancelAfterTimeInterval(cancelAfterTimeIntervalResolver, task, searchRequest);
+        searchRequest.setCancelAfterTimeInterval(cancelAfterTimeInterval);
         // only if task is of type CancellableTask and support cancellation on timeout, treat this request eligible for timeout based
         // cancellation. There may be other top level requests like AsyncSearch which is using SearchRequest internally and has it's own
         // cancellation mechanism. For such cases, the SearchRequest when created can override the createTask and set the
         // cancelAfterTimeInterval to NO_TIMEOUT and bypass this mechanism
-        if (task instanceof CancellableTask) {
+        if (task instanceof CancellableTask cancellableTask) {
             listener = TimeoutTaskCancellationUtility.wrapWithCancellationListener(
                 client,
-                (CancellableTask) task,
+                cancellableTask,
+                cancellationTimerInterval(cancellableTask, cancelAfterTimeInterval),
                 clusterService.getClusterSettings().get(SEARCH_CANCEL_AFTER_TIME_INTERVAL_SETTING),
                 listener,
                 e -> {}
             );
         }
-        executeRequest(task, searchRequest, this::searchAsyncAction, listener);
+        final ActionListener<SearchResponse> finalListner = listener;
+        searchStatusStatsUpdateListener = ActionListener.wrap((searchResponse) -> {
+            try {
+                indicesService.getSearchResponseStatusStats().inc(searchResponse.status());
+            } finally {
+                finalListner.onResponse(searchResponse);
+            }
+        }, (e) -> {
+            try {
+                indicesService.getSearchResponseStatusStats().inc(ExceptionsHelper.status(e));
+            } finally {
+                finalListner.onFailure(e);
+            }
+        });
+        executeRequest(task, searchRequest, this::searchAsyncAction, searchStatusStatsUpdateListener);
+    }
+
+    /**
+     * The search's {@code cancel_after_time_interval} as the node's resolver decides it from the request's own, or {@code null} to
+     * use the cluster's {@code search.cancel_after_time_interval}. A resolver that throws does not fail the search: the exception is
+     * logged and the search keeps the request's own interval, exactly as without a resolver.
+     */
+    @Nullable
+    static TimeValue resolveCancelAfterTimeInterval(
+        SearchCancelAfterTimeIntervalResolver resolver,
+        Task task,
+        SearchRequest searchRequest
+    ) {
+        final TimeValue requested = searchRequest.getCancelAfterTimeInterval();
+        try {
+            return resolver.resolve(task, searchRequest, requested);
+        } catch (Exception e) {
+            staticLogger.warn(
+                () -> new ParameterizedMessage(
+                    "Failed to resolve the cancel_after_time_interval of task [{}], falling back to the requested interval",
+                    task.getId()
+                ),
+                e
+            );
+            return requested;
+        }
+    }
+
+    /**
+     * The interval after which the coordinator cancels the search running on {@code task}, or {@code null} to use the cluster's
+     * {@code search.cancel_after_time_interval}: the {@code resolved} interval when the task took its timeout from the request
+     * ({@link CancellableTask#isCancellationTimeoutFromRequest()}); otherwise the timeout the task's {@code createTask} chose itself,
+     * such as {@link SearchService#NO_TIMEOUT} for a search with its own cancellation mechanism.
+     */
+    @Nullable
+    static TimeValue cancellationTimerInterval(CancellableTask task, @Nullable TimeValue resolved) {
+        return task.isCancellationTimeoutFromRequest() ? resolved : task.getCancellationTimeout();
     }
 
     /**
@@ -343,6 +446,9 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         SinglePhaseSearchAction phaseSearchAction,
         ActionListener<SearchResponse> listener
     ) {
+        // A single-phase action, such as creating a point in time, runs no query, so the request holds
+        // nothing of the caller's for an index-aware search request processor to act on.
+        searchRequest.skipIndexAwareProcessors();
         executeRequest(task, searchRequest, new SearchAsyncActionProvider() {
             @Override
             public AbstractSearchAsyncAction<? extends SearchPhaseResult> asyncSearchAction(
@@ -413,7 +519,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         }, listener);
     }
 
-    private void executeRequest(
+    void executeRequest(
         Task task,
         SearchRequest originalSearchRequest,
         SearchAsyncActionProvider searchAsyncActionProvider,
@@ -432,7 +538,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         final Span requestSpan = tracer.startSpan(SpanBuilder.from(task, actionName));
         try (final SpanScope spanScope = tracer.withSpanInScope(requestSpan)) {
             SearchRequestOperationsListener.CompositeListener requestOperationsListeners;
-            final ActionListener<SearchResponse> updatedListener = TraceableActionListener.create(originalListener, requestSpan, tracer);
+            ActionListener<SearchResponse> updatedListener = TraceableActionListener.create(originalListener, requestSpan, tracer);
             requestOperationsListeners = searchRequestOperationsCompositeListenerFactory.buildCompositeListener(
                 originalSearchRequest,
                 logger,
@@ -443,18 +549,53 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 originalSearchRequest,
                 taskResourceTrackingService::getTaskResourceUsageFromThreadContext
             );
-            searchRequestContext.getSearchRequestOperationsListener().onRequestStart(searchRequestContext);
 
             // At this point either the QUERY_GROUP_ID header will be present in ThreadContext either via ActionFilter
             // or HTTP header (HTTP header will be deprecated once ActionFilter is implemented)
-            if (task instanceof QueryGroupTask) {
-                ((QueryGroupTask) task).setQueryGroupId(threadPool.getThreadContext());
+            if (task instanceof WorkloadGroupTask) {
+                ((WorkloadGroupTask) task).setWorkloadGroupId(threadPool.getThreadContext());
             }
+            // Every outcome, including a rejection or an unexpected admission exception, completes updatedListener, so the
+            // request span always ends.
+            searchExecutionGate.execute(
+                task,
+                originalSearchRequest,
+                updatedListener,
+                admittedListener -> proceedWithSearch(
+                    task,
+                    originalSearchRequest,
+                    searchAsyncActionProvider,
+                    admittedListener,
+                    searchRequestContext,
+                    timeProvider,
+                    requestSpan
+                )
+            );
+        }
+    }
+
+    /**
+     * Runs the search once the node's {@link SearchAdmission} admits it, or directly while admission is inactive, inline or
+     * from an asynchronous admission callback. Re-enters the request span, which may not be active on the callback's thread.
+     */
+    private void proceedWithSearch(
+        Task task,
+        SearchRequest originalSearchRequest,
+        SearchAsyncActionProvider searchAsyncActionProvider,
+        ActionListener<SearchResponse> updatedListener,
+        SearchRequestContext searchRequestContext,
+        SearchTimeProvider timeProvider,
+        Span requestSpan
+    ) {
+        try (final SpanScope ignore = tracer.withSpanInScope(requestSpan)) {
+            searchRequestContext.getSearchRequestOperationsListener().onRequestStart(searchRequestContext);
 
             PipelinedRequest searchRequest;
             ActionListener<SearchResponse> listener;
+            final Task parentTask;
             try {
-                searchRequest = searchPipelineService.resolvePipeline(originalSearchRequest, indexNameExpressionResolver);
+                parentTask = extractParentTask(originalSearchRequest);
+                searchRequest = searchPipelineService.resolvePipeline(originalSearchRequest, parentTask, indexNameExpressionResolver);
                 listener = searchRequest.transformResponseListener(updatedListener);
             } catch (Exception e) {
                 updatedListener.onFailure(e);
@@ -463,25 +604,317 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
 
             ActionListener<SearchRequest> requestTransformListener = ActionListener.wrap(sr -> {
 
-                ActionListener<SearchSourceBuilder> rewriteListener = buildRewriteListener(
-                    sr,
-                    task,
-                    timeProvider,
-                    searchAsyncActionProvider,
-                    listener,
-                    searchRequestContext
-                );
-                if (sr.source() == null) {
-                    rewriteListener.onResponse(sr.source());
-                } else {
-                    Rewriteable.rewriteAndFetch(
-                        sr.source(),
-                        searchService.getRewriteContext(timeProvider::getAbsoluteStartMillis, searchRequest),
-                        rewriteListener
+                final Runnable continueWithRewrite = () -> {
+                    // The processors have had their turn with this request. Searches the coordinating node
+                    // later derives from it, such as the search per group when collapsing with inner hits,
+                    // are copies of it and inherit this, so that they are not processed again.
+                    sr.skipIndexAwareProcessors();
+                    ActionListener<SearchSourceBuilder> rewriteListener = buildRewriteListener(
+                        sr,
+                        task,
+                        timeProvider,
+                        searchAsyncActionProvider,
+                        listener,
+                        searchRequestContext
+                    );
+                    if (sr.source() == null) {
+                        rewriteListener.onResponse(sr.source());
+                    } else {
+                        Rewriteable.rewriteAndFetch(
+                            sr.source(),
+                            // Parent rewrite searches on this task only when it is counted, so a nested search isn't charged twice.
+                            searchService.getRewriteContext(
+                                timeProvider::getAbsoluteStartMillis,
+                                searchRequest,
+                                isThrottleCounted(task) ? localTaskId(task) : TaskId.EMPTY_TASK_ID
+                            ),
+                            rewriteListener
+                        );
+                    }
+                };
+                maybeApplyIndexAwareSearchRequestProcessors(sr, task, parentTask, timeProvider, listener, continueWithRewrite);
+            }, listener::onFailure);
+            try {
+                searchRequest.transformRequest(requestTransformListener);
+            } catch (Exception e) {
+                // Same listener as the async failure path; it wraps updatedListener, so the permit is still released.
+                listener.onFailure(e);
+            }
+        }
+    }
+
+    /** Whether {@code task}'s work is accounted for against a throttle bucket, so a nested search can inherit it. */
+    private static boolean isThrottleCounted(final Task task) {
+        return task instanceof WorkloadGroupTask && ((WorkloadGroupTask) task).isThrottleCounted();
+    }
+
+    /** A {@link TaskId} addressing {@code task} on this node. */
+    private TaskId localTaskId(final Task task) {
+        return new TaskId(clusterService.localNode().getId(), task.getId());
+    }
+
+    /**
+     * The task that issued {@code searchRequest}, if it runs on this node: see
+     * {@link org.opensearch.tasks.TaskManager#getLocalTask(TaskId)}.
+     *
+     * @return the parent task, or {@code null} if the request has none, its parent runs on another node,
+     *         or the parent is no longer registered
+     */
+    // Package-private for testing.
+    Task extractParentTask(final SearchRequest searchRequest) {
+        return taskManager.getLocalTask(searchRequest.getParentTask());
+    }
+
+    /**
+     * Runs the registered {@link IndexAwareSearchRequestProcessor}s on {@code searchRequest}'s source,
+     * then calls {@code onComplete}.
+     * <p>
+     * This is the last step before the coordinator query rewrite. The request's search pipeline has
+     * already run, so processors see the source it left, and the rewrite sees the source they leave.
+     * <p>
+     * A request no processor runs for (see {@link #prepareIndexAwareDispatch}) is left untouched, and
+     * {@code onComplete} is called on the calling thread. Otherwise the processors run one after another,
+     * each reporting its result through a listener, so no thread waits for a processor.
+     * <p>
+     * Exactly one of {@code onComplete} and {@code listener.onFailure} is called, once, in the thread
+     * context this method was called in.
+     *
+     * @param searchRequest the request whose source the processors act on
+     * @param task          the search's own task, or {@code null}; processors parent their own requests
+     *                      to it, and its cancellation stops the chain
+     * @param parentTask    the task that issued the search, or {@code null}; processors are told its
+     *                      action
+     * @param timeProvider  the search's time provider, so that a date-math index name resolves here as it
+     *                      does when the search executes
+     * @param listener      the request's response listener; only its {@code onFailure} is used
+     * @param onComplete    continues the search once the processors have run or been skipped
+     */
+    // Package-private for testing.
+    void maybeApplyIndexAwareSearchRequestProcessors(
+        SearchRequest searchRequest,
+        @Nullable Task task,
+        @Nullable Task parentTask,
+        SearchTimeProvider timeProvider,
+        ActionListener<SearchResponse> listener,
+        Runnable onComplete
+    ) {
+        final List<IndexAwareSearchRequestProcessor> registered = searchService.getIndexAwareSearchRequestProcessors();
+        if (registered.isEmpty()) {
+            // No plugin registered a processor, or the setting is off: the search continues exactly as it
+            // would without this extension point, at the cost of the one volatile read above.
+            onComplete.run();
+            return;
+        }
+        final IndexAwareDispatch dispatch;
+        try {
+            dispatch = prepareIndexAwareDispatch(registered, searchRequest, task, parentTask, timeProvider);
+        } catch (Exception e) {
+            // For example an index that does not exist: the same failure the search itself would report.
+            listener.onFailure(e);
+            return;
+        }
+        if (dispatch == null) {
+            // No processor runs for this request. Not wrapped in a try: nothing was changed, so a failure
+            // of the continuation reaches the caller as it would without this extension point.
+            onComplete.run();
+            return;
+        }
+        // A processor completes its listener on whichever thread, and in whichever thread context, the
+        // thing it waited for completed in: the callback of a sub-search runs in that sub-search's context.
+        // The rest of this search has to run in this request's context, so capture it here.
+        final Supplier<ThreadContext.StoredContext> restoreRequestContext = threadPool.getThreadContext().newRestorableContext(false);
+        runIndexAwareSearchRequestProcessors(
+            dispatch.source,
+            dispatch.context,
+            dispatch.processors.iterator(),
+            searchRequest,
+            task,
+            restoreRequestContext,
+            listener,
+            onComplete
+        );
+    }
+
+    /**
+     * What it takes to run the processors for one request: the copy of the request's source they work on,
+     * the context they are given, and the processors that apply.
+     */
+    private record IndexAwareDispatch(SearchSourceBuilder source, IndexAwareContext context, List<
+        IndexAwareSearchRequestProcessor> processors) {
+    }
+
+    /**
+     * Decides which of the {@code registered} processors run for {@code searchRequest}, and builds what
+     * they need. The checks are ordered from cheapest to most expensive, so that a request no processor
+     * runs for costs as little as possible:
+     * <ol>
+     *   <li>the request has no source, is a sub-search a processor issued (see {@link SubSearchMarker}), or
+     *       is one the coordinating node excluded itself: a search derived from a request that was already
+     *       processed, or a single-phase action such as creating a point in time;</li>
+     *   <li>the request was forwarded to this node by the coordinating node of another cluster;</li>
+     *   <li>no processor's {@link IndexAwareSearchRequestProcessor#mayApplyTo} accepts the source;</li>
+     *   <li>only then are the target indices resolved: the request targets a remote index, or resolves
+     *       to none at all (a wildcard, alias or date-math expression matching no concrete index).</li>
+     * </ol>
+     * The source is copied last, once it is certain that a processor runs.
+     *
+     * @param registered the registered processors; not empty
+     * @return what to run, or {@code null} if no processor runs for this request
+     */
+    private IndexAwareDispatch prepareIndexAwareDispatch(
+        List<IndexAwareSearchRequestProcessor> registered,
+        SearchRequest searchRequest,
+        @Nullable Task task,
+        @Nullable Task parentTask,
+        SearchTimeProvider timeProvider
+    ) {
+        final SearchSourceBuilder source = searchRequest.source();
+        if (source == null || searchRequest.indexAwareProcessorsSkipped() || SubSearchMarker.isMarked(threadPool.getThreadContext())) {
+            return null;
+        }
+        // A cluster alias means the coordinating node of another cluster sent this request here as its
+        // part of a cross-cluster search. The other cluster skipped its processors for that search (it
+        // has remote indices), so this side skips them too, rather than processing only its own part.
+        if (searchRequest.getLocalClusterAlias() != null) {
+            return null;
+        }
+
+        final List<IndexAwareSearchRequestProcessor> processors = new ArrayList<>(registered.size());
+        for (IndexAwareSearchRequestProcessor processor : registered) {
+            if (processor.mayApplyTo(source)) {
+                processors.add(processor);
+            }
+        }
+        if (processors.isEmpty()) {
+            return null;
+        }
+
+        // One cluster state for everything below: the indices, their metadata and the node versions.
+        final ClusterState clusterState = clusterService.state();
+        final OriginalIndicesAndSearchContextId requestedIndices = extractRequestedIndices(searchRequest, clusterState);
+        if (IndexAwareSearchRequestScope.hasRemoteIndices(requestedIndices.remoteClusterIndices)) {
+            return null;
+        }
+        // The same local-index resolution resolveIndices() performs and executeSearch() itself uses, so
+        // a point-in-time search sees the indices it was created against rather than whatever those
+        // names currently resolve to (see resolveLocalIndices's own javadoc).
+        final ResolvedIndices.Local.Concrete resolvedLocalIndices = resolveLocalIndices(
+            requestedIndices.localOriginalIndices,
+            clusterState,
+            timeProvider,
+            requestedIndices.searchContextId
+        );
+        final Map<String, IndexMetadata> targetIndices = new HashMap<>();
+        for (Index index : resolvedLocalIndices.concreteIndices()) {
+            final IndexMetadata metadata = clusterState.metadata().index(index);
+            if (metadata != null) {
+                targetIndices.put(index.getName(), metadata);
+            }
+        }
+        if (targetIndices.isEmpty()) {
+            // A wildcard, alias or date-math expression that matches no concrete index: the search itself
+            // returns zero hits without error (given the request's indices options allow it), and a
+            // processor is never guaranteed at least one target index to inspect -- most reasonably treat
+            // this the same as "no local index to process" rather than being handed an empty map.
+            return null;
+        }
+
+        final IndexAwareContext context = IndexAwareContext.builder(targetIndices)
+            .fieldMappingsLookup(searchService.getIndexMappingSourceCache()::getFieldMappings)
+            .searchTaskId(task == null ? TaskId.EMPTY_TASK_ID : localTaskId(task))
+            // The search applies the cluster default later, when it executes. Processors need the
+            // effective value now.
+            .allowPartialSearchResults(
+                searchRequest.allowPartialSearchResults() != null
+                    ? searchRequest.allowPartialSearchResults()
+                    : searchService.defaultAllowPartialSearchResults()
+            )
+            // The same value system-generated search processor factories receive as parent_action.
+            .parentAction(parentTask == null ? null : parentTask.getAction())
+            .build();
+        // Processors work on a copy of the source safe for an additive setter (see
+        // SearchSourceBuilder#copyForRewrite's own javadoc): plain shallowCopy() assigns its mutable
+        // lists by reference, so a processor calling source.sort(...) or .indexBoost(...) would otherwise
+        // change the caller's own request. The copy still refers to the caller's query/aggregation
+        // builder instances: code that attached state to one of those before the search started finds
+        // the same instance afterwards.
+        return new IndexAwareDispatch(SearchSourceBuilder.copyForRewrite(source), context, processors);
+    }
+
+    /**
+     * Runs the {@code remaining} processors on {@code source} one at a time, each completing a listener
+     * before the next one starts, then sets the result on {@code searchRequest} and calls
+     * {@code onComplete}.
+     * <p>
+     * A processor's listener is deliberately not built with {@code ActionListener.wrap}. That would send
+     * an exception thrown by the response handler to the failure handler, and the response handler here
+     * is everything that follows the processor: the remaining processors and {@code onComplete}, which is
+     * the coordinator rewrite. A failure of the rewrite would then be reported as a failure of the
+     * processor. Instead, a failure of {@code onComplete} is caught where {@code onComplete} is called.
+     */
+    private void runIndexAwareSearchRequestProcessors(
+        SearchSourceBuilder source,
+        IndexAwareContext context,
+        Iterator<IndexAwareSearchRequestProcessor> remaining,
+        SearchRequest searchRequest,
+        @Nullable Task task,
+        Supplier<ThreadContext.StoredContext> restoreRequestContext,
+        ActionListener<SearchResponse> listener,
+        Runnable onComplete
+    ) {
+        if (task instanceof CancellableTask cancellableTask && cancellableTask.isCancelled()) {
+            listener.onFailure(new TaskCancelledException("search was cancelled while running index-aware search request processors"));
+            return;
+        }
+        if (remaining.hasNext() == false) {
+            try {
+                searchRequest.source(source);
+                onComplete.run();
+            } catch (Exception e) {
+                // A processor may have completed its listener on a thread with no caller left to throw
+                // to. Without this, the request would never get a response.
+                listener.onFailure(e);
+            }
+            return;
+        }
+        final IndexAwareSearchRequestProcessor processor = remaining.next();
+        // notifyOnce: the first completion counts, later ones are ignored.
+        // ContextPreservingActionListener: continue in the request's thread context, not the caller's.
+        final ActionListener<SearchSourceBuilder> next = ActionListener.notifyOnce(
+            new ContextPreservingActionListener<>(restoreRequestContext, new ActionListener<>() {
+                @Override
+                public void onResponse(SearchSourceBuilder newSource) {
+                    if (newSource == null) {
+                        onFailure(
+                            new IllegalStateException(
+                                "IndexAwareSearchRequestProcessor [" + processor.getName() + "] returned a null search source"
+                            )
+                        );
+                        return;
+                    }
+                    runIndexAwareSearchRequestProcessors(
+                        newSource,
+                        context,
+                        remaining,
+                        searchRequest,
+                        task,
+                        restoreRequestContext,
+                        listener,
+                        onComplete
                     );
                 }
-            }, listener::onFailure);
-            searchRequest.transformRequest(requestTransformListener);
+
+                @Override
+                public void onFailure(Exception e) {
+                    listener.onFailure(e);
+                }
+            })
+        );
+        try {
+            processor.process(source, context, next);
+        } catch (Exception e) {
+            // If the processor had already completed its listener, this does nothing (notifyOnce).
+            next.onFailure(e);
         }
     }
 
@@ -500,20 +933,10 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 searchRequest.source(source);
             }
             final ClusterState clusterState = clusterService.state();
-            final SearchContextId searchContext;
-            final Map<String, OriginalIndices> remoteClusterIndices;
-            if (searchRequest.pointInTimeBuilder() != null) {
-                searchContext = SearchContextId.decode(namedWriteableRegistry, searchRequest.pointInTimeBuilder().getId());
-                remoteClusterIndices = getIndicesFromSearchContexts(searchContext, searchRequest.indicesOptions());
-            } else {
-                searchContext = null;
-                remoteClusterIndices = remoteClusterService.groupIndices(
-                    searchRequest.indicesOptions(),
-                    searchRequest.indices(),
-                    idx -> indexNameExpressionResolver.hasIndexAbstraction(idx, clusterState)
-                );
-            }
-            OriginalIndices localIndices = remoteClusterIndices.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
+            final OriginalIndicesAndSearchContextId requestedIndices = extractRequestedIndices(searchRequest, clusterState);
+            final SearchContextId searchContext = requestedIndices.searchContextId;
+            final Map<String, OriginalIndices> remoteClusterIndices = requestedIndices.remoteClusterIndices;
+            OriginalIndices localIndices = requestedIndices.localOriginalIndices;
             if (remoteClusterIndices.isEmpty()) {
                 executeLocalSearch(
                     task,
@@ -991,11 +1414,77 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         return remoteShardIterators;
     }
 
-    private Index[] resolveLocalIndices(OriginalIndices localIndices, ClusterState clusterState, SearchTimeProvider timeProvider) {
-        if (localIndices == null) {
-            return Index.EMPTY_ARRAY; // don't search on any local index (happens when only remote indices were specified)
+    @Override
+    public ResolvedIndices resolveIndices(SearchRequest searchRequest) {
+        ClusterState clusterState = clusterService.state();
+        OriginalIndicesAndSearchContextId requestedIndices = extractRequestedIndices(searchRequest, clusterState);
+        ResolvedIndices.Local.Concrete localConcreteIndices = resolveLocalIndices(
+            requestedIndices.localOriginalIndices,
+            clusterState,
+            new SearchTimeProvider(searchRequest.getOrCreateAbsoluteStartMillis(), System.nanoTime(), System::nanoTime),
+            requestedIndices.searchContextId
+        );
+
+        return ResolvedIndices.of(localConcreteIndices).withRemoteIndices(requestedIndices.remoteClusterIndices);
+    }
+
+    private OriginalIndicesAndSearchContextId extractRequestedIndices(SearchRequest searchRequest, ClusterState clusterState) {
+        final SearchContextId searchContext;
+        final Map<String, OriginalIndices> remoteClusterIndices;
+        if (searchRequest.pointInTimeBuilder() != null) {
+            searchContext = SearchContextId.decode(namedWriteableRegistry, searchRequest.pointInTimeBuilder().getId());
+            remoteClusterIndices = getIndicesFromSearchContexts(searchContext, searchRequest.indicesOptions());
+        } else {
+            searchContext = null;
+            remoteClusterIndices = remoteClusterService.groupIndices(
+                searchRequest.indicesOptions(),
+                searchRequest.indices(),
+                idx -> indexNameExpressionResolver.hasIndexAbstraction(idx, clusterState)
+            );
         }
-        return indexNameExpressionResolver.concreteIndices(clusterState, localIndices, timeProvider.getAbsoluteStartMillis());
+        OriginalIndices localIndices = remoteClusterIndices.remove(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
+        return new OriginalIndicesAndSearchContextId(localIndices, remoteClusterIndices, searchContext);
+    }
+
+    /**
+     * Resolves {@code localIndices} to the concrete indices a search of them actually targets.
+     * <p>
+     * A point-in-time search is different: {@code searchContext} carries the exact {@link Index}
+     * identity (name and UUID) each of its shards belongs to, recorded when the PIT was created. Using
+     * those identities directly, instead of re-resolving {@code localIndices}' names as ordinary index
+     * expressions against {@code clusterState}, matters in two cases current metadata cannot answer
+     * correctly: the original index no longer exists (resolving its name would throw, even though the
+     * PIT's own shard copies may still be open and searchable), and the name was reused by an unrelated
+     * index created after the PIT (resolving its name would silently return that unrelated index's
+     * identity instead of the one the PIT was actually created against).
+     *
+     * @param searchContext the request's point-in-time context, or {@code null} for an ordinary search
+     */
+    private ResolvedIndices.Local.Concrete resolveLocalIndices(
+        OriginalIndices localIndices,
+        ClusterState clusterState,
+        SearchTimeProvider timeProvider,
+        @Nullable SearchContextId searchContext
+    ) {
+        if (localIndices == null) {
+            // don't search on any local index (happens when only remote indices were specified)
+            return ResolvedIndices.Local.Concrete.empty();
+        }
+        if (searchContext != null) {
+            // The PIT's own shards each know their index's name and UUID; read that identity straight
+            // from them instead of re-resolving names against current metadata (see this method's own
+            // javadoc). A cluster alias other than the local one belongs to a remote shard, already
+            // split out into remoteClusterIndices by extractRequestedIndices.
+            Index[] pitLocalIndices = searchContext.shards()
+                .entrySet()
+                .stream()
+                .filter(entry -> Strings.isEmpty(entry.getValue().getClusterAlias()))
+                .map(entry -> entry.getKey().getIndex())
+                .distinct()
+                .toArray(Index[]::new);
+            return ResolvedIndices.Local.Concrete.of(pitLocalIndices);
+        }
+        return indexNameExpressionResolver.concreteResolvedIndices(clusterState, localIndices, timeProvider.getAbsoluteStartMillis());
     }
 
     private void executeSearch(
@@ -1021,12 +1510,13 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         final Map<String, AliasFilter> aliasFilter;
         final Map<String, Set<String>> indexRoutings;
 
+        final ResolvedIndices.Local.Concrete indices = resolveLocalIndices(localIndices, clusterState, timeProvider, searchContext);
         final String[] concreteLocalIndices;
         if (searchContext != null) {
             assert searchRequest.pointInTimeBuilder() != null;
             aliasFilter = searchContext.aliasFilter();
             indexRoutings = Collections.emptyMap();
-            concreteLocalIndices = localIndices == null ? new String[0] : localIndices.indices();
+            concreteLocalIndices = indices.namesAsArray();
             localShardIterators = getLocalLocalShardsIteratorFromPointInTime(
                 clusterState,
                 localIndices,
@@ -1035,17 +1525,13 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 searchRequest.pointInTimeBuilder().getKeepAlive()
             );
         } else {
-            final Index[] indices = resolveLocalIndices(localIndices, clusterState, timeProvider);
             Map<String, Set<String>> routingMap = indexNameExpressionResolver.resolveSearchRouting(
                 clusterState,
                 searchRequest.routing(),
                 searchRequest.indices()
             );
             routingMap = routingMap == null ? Collections.emptyMap() : Collections.unmodifiableMap(routingMap);
-            concreteLocalIndices = new String[indices.length];
-            for (int i = 0; i < indices.length; i++) {
-                concreteLocalIndices[i] = indices[i].getName();
-            }
+            concreteLocalIndices = indices.namesOfConcreteIndicesAsArray();
             Map<String, Long> nodeSearchCounts = searchTransportService.getPendingSearchRequests();
             SliceBuilder slice = searchRequest.source() == null ? null : searchRequest.source().slice();
             GroupShardsIterator<ShardIterator> localShardRoutings = clusterService.operationRouting()
@@ -1203,7 +1689,69 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         );
     }
 
-    private AbstractSearchAsyncAction<? extends SearchPhaseResult> searchAsyncAction(
+    AbstractSearchAsyncAction<? extends SearchPhaseResult> searchAsyncAction(
+        SearchTask task,
+        SearchRequest searchRequest,
+        Executor executor,
+        GroupShardsIterator<SearchShardIterator> shardIterators,
+        SearchTimeProvider timeProvider,
+        BiFunction<String, String, Transport.Connection> connectionLookup,
+        ClusterState clusterState,
+        Map<String, AliasFilter> aliasFilter,
+        Map<String, Float> concreteIndexBoosts,
+        Map<String, Set<String>> indexRoutings,
+        ActionListener<SearchResponse> listener,
+        boolean preFilter,
+        ThreadPool threadPool,
+        SearchResponse.Clusters clusters,
+        SearchRequestContext searchRequestContext
+    ) {
+        maybeApplySearchIndexPruning(searchRequest, shardIterators, clusterState, timeProvider);
+        return createSearchAsyncAction(
+            task,
+            searchRequest,
+            executor,
+            shardIterators,
+            timeProvider,
+            connectionLookup,
+            clusterState,
+            aliasFilter,
+            concreteIndexBoosts,
+            indexRoutings,
+            listener,
+            preFilter,
+            threadPool,
+            clusters,
+            searchRequestContext
+        );
+    }
+
+    /**
+     * Applies index pruning results to the request-local shard iterators.
+     */
+    private void maybeApplySearchIndexPruning(
+        SearchRequest searchRequest,
+        GroupShardsIterator<SearchShardIterator> shardIterators,
+        ClusterState clusterState,
+        SearchTimeProvider timeProvider
+    ) {
+        final SearchIndexPruningResult pruningResult = searchIndexPruningService.prune(
+            searchRequest,
+            shardIterators,
+            clusterState,
+            new FieldDomainEvaluationContext(timeProvider::getAbsoluteStartMillis)
+        );
+        if (pruningResult.pruned() == false) {
+            return;
+        }
+        for (int i = 0; i < pruningResult.originalShardGroups(); i++) {
+            if (pruningResult.isPrunedShardGroup(i)) {
+                pruningResult.shardIterators().get(i).resetAndSkip();
+            }
+        }
+    }
+
+    private AbstractSearchAsyncAction<? extends SearchPhaseResult> createSearchAsyncAction(
         SearchTask task,
         SearchRequest searchRequest,
         Executor executor,
@@ -1236,7 +1784,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 clusterState,
                 task,
                 (iter) -> new WrappingSearchAsyncActionPhase(
-                    searchAsyncAction(
+                    createSearchAsyncAction(
                         task,
                         searchRequest,
                         executor,
@@ -1265,7 +1813,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 task.getProgressListener(),
                 searchRequest,
                 shardIterators.size(),
-                exc -> cancelTask(task, exc)
+                exc -> cancelTask(task, exc),
+                task::isCancelled
             );
             AbstractSearchAsyncAction<? extends SearchPhaseResult> searchAsyncAction;
             switch (searchRequest.searchType()) {
@@ -1320,7 +1869,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         }
     }
 
-    private void cancelTask(SearchTask task, Exception exc) {
+    void cancelTask(SearchTask task, Exception exc) {
         String errorMsg = exc.getMessage() != null ? exc.getMessage() : "";
         CancelTasksRequest req = new CancelTasksRequest().setTaskId(new TaskId(client.getLocalNodeId(), task.getId()))
             .setReason("Fatal failure during search: " + errorMsg);
@@ -1466,5 +2015,10 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             }
         }
         return iterators;
+    }
+
+    record OriginalIndicesAndSearchContextId(OriginalIndices localOriginalIndices, Map<String, OriginalIndices> remoteClusterIndices,
+        SearchContextId searchContextId) {
+
     }
 }

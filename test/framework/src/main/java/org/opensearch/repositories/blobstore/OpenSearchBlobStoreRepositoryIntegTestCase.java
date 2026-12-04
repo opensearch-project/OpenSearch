@@ -40,7 +40,6 @@ import org.opensearch.action.admin.cluster.snapshots.restore.RestoreSnapshotRequ
 import org.opensearch.action.admin.cluster.snapshots.restore.RestoreSnapshotResponse;
 import org.opensearch.action.index.IndexRequestBuilder;
 import org.opensearch.action.support.PlainActionFuture;
-import org.opensearch.client.Client;
 import org.opensearch.common.SetOnce;
 import org.opensearch.common.blobstore.BlobContainer;
 import org.opensearch.common.blobstore.BlobMetadata;
@@ -59,6 +58,7 @@ import org.opensearch.snapshots.SnapshotMissingException;
 import org.opensearch.snapshots.SnapshotRestoreException;
 import org.opensearch.test.OpenSearchIntegTestCase;
 import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.transport.client.Client;
 import org.hamcrest.CoreMatchers;
 
 import java.io.IOException;
@@ -124,6 +124,8 @@ public abstract class OpenSearchBlobStoreRepositoryIntegTestCase extends OpenSea
     }
 
     public void testReadNonExistingPath() throws IOException {
+        ensureGreen();
+
         try (BlobStore store = newBlobStore()) {
             final BlobContainer container = store.blobContainer(new BlobPath());
             expectThrows(NoSuchFileException.class, () -> {
@@ -135,6 +137,8 @@ public abstract class OpenSearchBlobStoreRepositoryIntegTestCase extends OpenSea
     }
 
     public void testWriteRead() throws IOException {
+        ensureGreen();
+
         try (BlobStore store = newBlobStore()) {
             final BlobContainer container = store.blobContainer(new BlobPath());
             byte[] data = randomBytes(randomIntBetween(10, scaledRandomIntBetween(1024, 1 << 16)));
@@ -164,6 +168,8 @@ public abstract class OpenSearchBlobStoreRepositoryIntegTestCase extends OpenSea
     }
 
     public void testReadRange() throws IOException {
+        ensureGreen();
+
         try (BlobStore store = newBlobStore()) {
             final BlobContainer container = store.blobContainer(new BlobPath());
             final byte[] data = randomBytes(4096);
@@ -185,6 +191,8 @@ public abstract class OpenSearchBlobStoreRepositoryIntegTestCase extends OpenSea
     }
 
     public void testList() throws IOException {
+        ensureGreen();
+
         try (BlobStore store = newBlobStore()) {
             final BlobContainer container = store.blobContainer(new BlobPath());
             assertThat(container.listBlobs().size(), CoreMatchers.equalTo(0));
@@ -225,6 +233,8 @@ public abstract class OpenSearchBlobStoreRepositoryIntegTestCase extends OpenSea
     }
 
     public void testDeleteBlobs() throws IOException {
+        ensureGreen();
+
         try (BlobStore store = newBlobStore()) {
             final List<String> blobNames = Arrays.asList("foobar", "barfoo");
             final BlobContainer container = store.blobContainer(new BlobPath());
@@ -257,6 +267,8 @@ public abstract class OpenSearchBlobStoreRepositoryIntegTestCase extends OpenSea
     }
 
     public void testContainerCreationAndDeletion() throws IOException {
+        ensureGreen();
+
         try (BlobStore store = newBlobStore()) {
             final BlobContainer containerFoo = store.blobContainer(new BlobPath().add("foo"));
             final BlobContainer containerBar = store.blobContainer(new BlobPath().add("bar"));
@@ -315,6 +327,8 @@ public abstract class OpenSearchBlobStoreRepositoryIntegTestCase extends OpenSea
     }
 
     public void testSnapshotAndRestore() throws Exception {
+        ensureGreen();
+
         final String repoName = createRepository(randomName());
         int indexCount = randomIntBetween(1, 5);
         int[] docCounts = new int[indexCount];
@@ -391,6 +405,8 @@ public abstract class OpenSearchBlobStoreRepositoryIntegTestCase extends OpenSea
     }
 
     public void testMultipleSnapshotAndRollback() throws Exception {
+        ensureGreen();
+
         final String repoName = createRepository(randomName());
         int iterationCount = randomIntBetween(2, 5);
         int[] docCounts = new int[iterationCount];
@@ -455,7 +471,9 @@ public abstract class OpenSearchBlobStoreRepositoryIntegTestCase extends OpenSea
     }
 
     public void testIndicesDeletedFromRepository() throws Exception {
-        final String repoName = createRepository("test-repo");
+        ensureGreen();
+
+        final String repoName = createRepository("test-repo-" + randomAlphaOfLength(8));
         Client client = client();
         createIndex("test-idx-1", "test-idx-2", "test-idx-3");
         ensureGreen();
@@ -563,6 +581,6 @@ public abstract class OpenSearchBlobStoreRepositoryIntegTestCase extends OpenSea
     }
 
     protected static String randomName() {
-        return randomAlphaOfLength(randomIntBetween(1, 10)).toLowerCase(Locale.ROOT);
+        return randomAlphaOfLength(randomIntBetween(5, 10)).toLowerCase(Locale.ROOT);
     }
 }

@@ -42,7 +42,6 @@ import java.util.Set;
 
 import static org.opensearch.cluster.ClusterName.CLUSTER_NAME_SETTING;
 import static org.opensearch.cluster.routing.ShardRoutingState.STARTED;
-import static org.opensearch.cluster.routing.allocation.decider.SearchReplicaAllocationDecider.SEARCH_REPLICA_ROUTING_INCLUDE_GROUP_SETTING;
 import static org.opensearch.node.remotestore.RemoteStoreNodeAttribute.REMOTE_STORE_CLUSTER_STATE_REPOSITORY_NAME_ATTRIBUTE_KEY;
 import static org.opensearch.node.remotestore.RemoteStoreNodeAttribute.REMOTE_STORE_SEGMENT_REPOSITORY_NAME_ATTRIBUTE_KEY;
 import static org.opensearch.node.remotestore.RemoteStoreNodeAttribute.REMOTE_STORE_TRANSLOG_REPOSITORY_NAME_ATTRIBUTE_KEY;
@@ -50,15 +49,9 @@ import static org.opensearch.node.remotestore.RemoteStoreNodeAttribute.REMOTE_ST
 public class SearchReplicaAllocationDeciderTests extends OpenSearchAllocationTestCase {
 
     public void testSearchReplicaRoutingDedicatedIncludes() {
-        // we aren't using a settingsModule here so we need to set feature flag gated setting
         Set<Setting<?>> settings = new HashSet<>(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
-        settings.add(SEARCH_REPLICA_ROUTING_INCLUDE_GROUP_SETTING);
         ClusterSettings clusterSettings = new ClusterSettings(Settings.builder().build(), settings);
-        Settings initialSettings = Settings.builder()
-            .put("cluster.routing.allocation.search.replica.dedicated.include._id", "node1,node2")
-            .build();
-
-        SearchReplicaAllocationDecider filterAllocationDecider = new SearchReplicaAllocationDecider(initialSettings, clusterSettings);
+        SearchReplicaAllocationDecider filterAllocationDecider = new SearchReplicaAllocationDecider();
         AllocationDeciders allocationDeciders = new AllocationDeciders(
             Arrays.asList(
                 filterAllocationDecider,
@@ -102,59 +95,59 @@ public class SearchReplicaAllocationDeciderTests extends OpenSearchAllocationTes
             new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, "")
         );
 
+        // Tests for canAllocate
+        // Can allocate searchReplica on search node
         Decision.Single decision = (Decision.Single) filterAllocationDecider.canAllocate(
             searchReplica,
             state.getRoutingNodes().node("node2"),
             allocation
         );
         assertEquals(decision.toString(), Decision.Type.YES, decision.type());
-        decision = (Decision.Single) filterAllocationDecider.canAllocate(searchReplica, state.getRoutingNodes().node("node1"), allocation);
-        assertEquals(decision.toString(), Decision.Type.YES, decision.type());
 
+        // Cannot allocate searchReplica on data node
+        decision = (Decision.Single) filterAllocationDecider.canAllocate(searchReplica, state.getRoutingNodes().node("node1"), allocation);
+        assertEquals(decision.toString(), Decision.Type.NO, decision.type());
+
+        // Cannot allocate regularReplica on search node
         decision = (Decision.Single) filterAllocationDecider.canAllocate(regularReplica, state.getRoutingNodes().node("node2"), allocation);
         assertEquals(decision.toString(), Decision.Type.NO, decision.type());
-        decision = (Decision.Single) filterAllocationDecider.canAllocate(regularReplica, state.getRoutingNodes().node("node1"), allocation);
-        assertEquals(decision.toString(), Decision.Type.NO, decision.type());
 
+        // Can allocate regularReplica on data node
+        decision = (Decision.Single) filterAllocationDecider.canAllocate(regularReplica, state.getRoutingNodes().node("node1"), allocation);
+        assertEquals(decision.toString(), Decision.Type.YES, decision.type());
+
+        // Can allocate primary on data node
         decision = (Decision.Single) filterAllocationDecider.canAllocate(primary, state.getRoutingNodes().node("node1"), allocation);
-        assertEquals(decision.toString(), Decision.Type.NO, decision.type());
+        assertEquals(decision.toString(), Decision.Type.YES, decision.type());
+
+        // Cannot allocate primary on search node
         decision = (Decision.Single) filterAllocationDecider.canAllocate(primary, state.getRoutingNodes().node("node2"), allocation);
         assertEquals(decision.toString(), Decision.Type.NO, decision.type());
 
-        Settings updatedSettings = Settings.builder()
-            .put("cluster.routing.allocation.search.replica.dedicated.include._id", "node2")
-            .build();
-        clusterSettings.applySettings(updatedSettings);
-
-        decision = (Decision.Single) filterAllocationDecider.canAllocate(searchReplica, state.getRoutingNodes().node("node2"), allocation);
+        // Tests for canRemain
+        decision = (Decision.Single) filterAllocationDecider.canRemain(searchReplica, state.getRoutingNodes().node("node2"), allocation);
         assertEquals(decision.toString(), Decision.Type.YES, decision.type());
-        decision = (Decision.Single) filterAllocationDecider.canAllocate(searchReplica, state.getRoutingNodes().node("node1"), allocation);
-        assertEquals(decision.toString(), Decision.Type.NO, decision.type());
+
         decision = (Decision.Single) filterAllocationDecider.canRemain(searchReplica, state.getRoutingNodes().node("node1"), allocation);
         assertEquals(decision.toString(), Decision.Type.NO, decision.type());
 
-        decision = (Decision.Single) filterAllocationDecider.canAllocate(regularReplica, state.getRoutingNodes().node("node2"), allocation);
+        decision = (Decision.Single) filterAllocationDecider.canRemain(regularReplica, state.getRoutingNodes().node("node2"), allocation);
         assertEquals(decision.toString(), Decision.Type.NO, decision.type());
-        decision = (Decision.Single) filterAllocationDecider.canAllocate(regularReplica, state.getRoutingNodes().node("node1"), allocation);
-        assertEquals(decision.toString(), Decision.Type.YES, decision.type());
+
         decision = (Decision.Single) filterAllocationDecider.canRemain(regularReplica, state.getRoutingNodes().node("node1"), allocation);
         assertEquals(decision.toString(), Decision.Type.YES, decision.type());
 
-        decision = (Decision.Single) filterAllocationDecider.canAllocate(primary, state.getRoutingNodes().node("node1"), allocation);
-        assertEquals(decision.toString(), Decision.Type.YES, decision.type());
-        decision = (Decision.Single) filterAllocationDecider.canAllocate(primary, state.getRoutingNodes().node("node2"), allocation);
-        assertEquals(decision.toString(), Decision.Type.NO, decision.type());
         decision = (Decision.Single) filterAllocationDecider.canRemain(primary, state.getRoutingNodes().node("node1"), allocation);
         assertEquals(decision.toString(), Decision.Type.YES, decision.type());
+
+        decision = (Decision.Single) filterAllocationDecider.canRemain(primary, state.getRoutingNodes().node("node2"), allocation);
+        assertEquals(decision.toString(), Decision.Type.NO, decision.type());
     }
 
     public void testSearchReplicaWithThrottlingDecider_PrimaryBasedReplication() {
         TestGatewayAllocator gatewayAllocator = new TestGatewayAllocator();
         // throttle outgoing on primary
         AllocationService strategy = createAllocationService(Settings.EMPTY, gatewayAllocator);
-
-        Set<Setting<?>> settings = new HashSet<>(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
-        settings.add(SEARCH_REPLICA_ROUTING_INCLUDE_GROUP_SETTING);
         Metadata metadata = Metadata.builder()
             .put(
                 IndexMetadata.builder("test")
@@ -168,7 +161,9 @@ public class SearchReplicaAllocationDeciderTests extends OpenSearchAllocationTes
         ClusterState clusterState = initializeClusterStateWithSingleIndexAndShard(newNode("node1"), metadata, gatewayAllocator);
         clusterState = strategy.reroute(clusterState, "reroute");
         clusterState = startInitializingShardsAndReroute(strategy, clusterState);
-        clusterState = ClusterState.builder(clusterState).nodes(DiscoveryNodes.builder(clusterState.nodes()).add(newNode("node2"))).build();
+        clusterState = ClusterState.builder(clusterState)
+            .nodes(DiscoveryNodes.builder(clusterState.nodes()).add(newSearchNode("node2")))
+            .build();
         clusterState = strategy.reroute(clusterState, "reroute");
         clusterState = startInitializingShardsAndReroute(strategy, clusterState);
         assertEquals(2, clusterState.routingTable().shardsWithState(STARTED).size());
@@ -206,10 +201,40 @@ public class SearchReplicaAllocationDeciderTests extends OpenSearchAllocationTes
     }
 
     public void testSearchReplicaWithThrottlingDeciderWithoutPrimary_RemoteStoreEnabled() {
+        Decision decision = throttlingDecisionForSearchReplicaMoveWithoutPrimary(
+            newRemoteNode("node1"),
+            newRemoteSearchNode("node2"),
+            newRemoteNode("node3")
+        );
+        assertEquals("Remote based search replica below incoming recovery limit: [0 < 2]", decision.getExplanation());
+        assertEquals(Decision.Type.YES, decision.type());
+    }
+
+    /**
+     * A {@code segments_only} node has no translog repository, but a search replica recovers from the remote segment
+     * store, so it must keep the same exemption a full remote store node gets.
+     */
+    public void testSearchReplicaWithThrottlingDeciderWithoutPrimary_SegmentsOnly() {
+        Decision decision = throttlingDecisionForSearchReplicaMoveWithoutPrimary(
+            newSegmentsOnlyNode("node1"),
+            newSegmentsOnlySearchNode("node2"),
+            newSegmentsOnlyNode("node3")
+        );
+        assertEquals("Remote based search replica below incoming recovery limit: [0 < 2]", decision.getExplanation());
+        assertEquals(Decision.Type.YES, decision.type());
+    }
+
+    /**
+     * Starts the primary on {@code primaryNode} and the search replica on {@code searchNode}, kills the primary, then
+     * asks to move the search replica to {@code targetNode} and returns the throttling decider's decision.
+     */
+    private Decision throttlingDecisionForSearchReplicaMoveWithoutPrimary(
+        DiscoveryNode primaryNode,
+        DiscoveryNode searchNode,
+        DiscoveryNode targetNode
+    ) {
         TestGatewayAllocator gatewayAllocator = new TestGatewayAllocator();
         AllocationService strategy = createAllocationService(Settings.EMPTY, gatewayAllocator);
-        Set<Setting<?>> settings = new HashSet<>(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
-        settings.add(SEARCH_REPLICA_ROUTING_INCLUDE_GROUP_SETTING);
         Metadata metadata = Metadata.builder()
             .put(
                 IndexMetadata.builder("test")
@@ -220,24 +245,22 @@ public class SearchReplicaAllocationDeciderTests extends OpenSearchAllocationTes
             )
             .build();
 
-        ClusterState clusterState = initializeClusterStateWithSingleIndexAndShard(newRemoteNode("node1"), metadata, gatewayAllocator);
+        ClusterState clusterState = initializeClusterStateWithSingleIndexAndShard(primaryNode, metadata, gatewayAllocator);
 
         clusterState = strategy.reroute(clusterState, "reroute");
         clusterState = startInitializingShardsAndReroute(strategy, clusterState);
-        DiscoveryNode node2 = newRemoteNode("node2");
-        clusterState = ClusterState.builder(clusterState).nodes(DiscoveryNodes.builder(clusterState.nodes()).add(node2)).build();
+        clusterState = ClusterState.builder(clusterState).nodes(DiscoveryNodes.builder(clusterState.nodes()).add(searchNode)).build();
         clusterState = strategy.reroute(clusterState, "reroute");
         clusterState = startInitializingShardsAndReroute(strategy, clusterState);
         assertEquals(2, clusterState.routingTable().shardsWithState(STARTED).size());
-        assertEquals(clusterState.getRoutingNodes().getOutgoingRecoveries("node1"), 0);
+        assertEquals(clusterState.getRoutingNodes().getOutgoingRecoveries(primaryNode.getId()), 0);
         // start a third node, we will try and move the SR to this node
-        DiscoveryNode node3 = newRemoteNode("node3");
-        clusterState = ClusterState.builder(clusterState).nodes(DiscoveryNodes.builder(clusterState.nodes()).add(node3)).build();
+        clusterState = ClusterState.builder(clusterState).nodes(DiscoveryNodes.builder(clusterState.nodes()).add(targetNode)).build();
         clusterState = strategy.reroute(clusterState, "reroute");
         // remove the primary and reroute - this would throw an NPE for search replicas but *not* regular.
         // regular replicas would get promoted to primary before the CanMoveAway call.
         clusterState = strategy.disassociateDeadNodes(
-            ClusterState.builder(clusterState).nodes(DiscoveryNodes.builder(clusterState.nodes()).remove("node1")).build(),
+            ClusterState.builder(clusterState).nodes(DiscoveryNodes.builder(clusterState.nodes()).remove(primaryNode.getId())).build(),
             true,
             "test"
         );
@@ -245,22 +268,19 @@ public class SearchReplicaAllocationDeciderTests extends OpenSearchAllocationTes
         // attempt to move the replica
         AllocationService.CommandsResult commandsResult = strategy.reroute(
             clusterState,
-            new AllocationCommands(new MoveAllocationCommand("test", 0, "node2", "node3")),
+            new AllocationCommands(new MoveAllocationCommand("test", 0, searchNode.getId(), targetNode.getId())),
             true,
             false
         );
 
         assertEquals(commandsResult.explanations().explanations().size(), 1);
         assertEquals(commandsResult.explanations().explanations().get(0).decisions().type(), Decision.Type.NO);
-        boolean foundYesMessage = false;
         for (Decision decision : commandsResult.explanations().explanations().get(0).decisions().getDecisions()) {
             if (decision.label().equals(ThrottlingAllocationDecider.NAME)) {
-                assertEquals("Remote based search replica below incoming recovery limit: [0 < 2]", decision.getExplanation());
-                assertEquals(Decision.Type.YES, decision.type());
-                foundYesMessage = true;
+                return decision;
             }
         }
-        assertTrue(foundYesMessage);
+        throw new AssertionError("no " + ThrottlingAllocationDecider.NAME + " decision was returned");
     }
 
     private ClusterState initializeClusterStateWithSingleIndexAndShard(
@@ -313,5 +333,28 @@ public class SearchReplicaAllocationDeciderTests extends OpenSearchAllocationTes
                 "translog-repo"
             )
         );
+    }
+
+    private static DiscoveryNode newRemoteSearchNode(String name) {
+        return newSearchNode(
+            name,
+            name,
+            Map.of(
+                REMOTE_STORE_CLUSTER_STATE_REPOSITORY_NAME_ATTRIBUTE_KEY,
+                "cluster-repo",
+                REMOTE_STORE_SEGMENT_REPOSITORY_NAME_ATTRIBUTE_KEY,
+                "segment-repo",
+                REMOTE_STORE_TRANSLOG_REPOSITORY_NAME_ATTRIBUTE_KEY,
+                "translog-repo"
+            )
+        );
+    }
+
+    private static DiscoveryNode newSegmentsOnlyNode(String name) {
+        return newNode(name, name, Map.of(REMOTE_STORE_SEGMENT_REPOSITORY_NAME_ATTRIBUTE_KEY, "segment-repo"));
+    }
+
+    private static DiscoveryNode newSegmentsOnlySearchNode(String name) {
+        return newSearchNode(name, name, Map.of(REMOTE_STORE_SEGMENT_REPOSITORY_NAME_ATTRIBUTE_KEY, "segment-repo"));
     }
 }

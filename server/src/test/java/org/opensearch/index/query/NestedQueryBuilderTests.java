@@ -50,6 +50,8 @@ import org.opensearch.index.IndexSettings;
 import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.query.functionscore.FunctionScoreQueryBuilder;
 import org.opensearch.index.search.OpenSearchToParentBlockJoinQuery;
+import org.opensearch.search.approximate.ApproximateMatchAllQuery;
+import org.opensearch.search.approximate.ApproximateScoreQuery;
 import org.opensearch.search.fetch.subphase.InnerHitsContext;
 import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.sort.FieldSortBuilder;
@@ -493,7 +495,10 @@ public class NestedQueryBuilderTests extends AbstractQueryTestCase<NestedQueryBu
                 .filter(c -> c.occur() == BooleanClause.Occur.MUST)
                 .findFirst();
             assertTrue(childLeg.isPresent());
-            assertEquals(new MatchAllDocsQuery(), childLeg.get().query());
+            assertThat(childLeg.get().query(), instanceOf(ApproximateScoreQuery.class));
+            ApproximateScoreQuery approxQuery = (ApproximateScoreQuery) childLeg.get().query();
+            assertThat(approxQuery.getOriginalQuery(), instanceOf(MatchAllDocsQuery.class));
+            assertThat(approxQuery.getApproximationQuery(), instanceOf(ApproximateMatchAllQuery.class));
         };
         check.accept(createShardContext());
         doWithDepth(randomIntBetween(1, 20), check);
@@ -580,4 +585,42 @@ public class NestedQueryBuilderTests extends AbstractQueryTestCase<NestedQueryBu
 
         assertEquals(2, visitedQueries.size());
     }
+
+    public void testVisitRecursivelyVisitsNestedChildren() {
+        BoolQueryBuilder boolQuery = new BoolQueryBuilder().must(new MatchAllQueryBuilder()).filter(new TermQueryBuilder("field", "value"));
+        NestedQueryBuilder builder = new NestedQueryBuilder("path", boolQuery, ScoreMode.None);
+
+        List<QueryBuilder> visitedQueries = new ArrayList<>();
+        builder.visit(createTestVisitor(visitedQueries));
+
+        // Should visit: NestedQueryBuilder, BoolQueryBuilder, MatchAllQueryBuilder, TermQueryBuilder
+        assertEquals(4, visitedQueries.size());
+        assertThat(visitedQueries.get(0), instanceOf(NestedQueryBuilder.class));
+        assertThat(visitedQueries.get(1), instanceOf(BoolQueryBuilder.class));
+        assertThat(visitedQueries.get(2), instanceOf(MatchAllQueryBuilder.class));
+        assertThat(visitedQueries.get(3), instanceOf(TermQueryBuilder.class));
+    }
+
+    public void testVisitWithNullChildVisitor() {
+        NestedQueryBuilder builder = new NestedQueryBuilder("path", new MatchAllQueryBuilder(), ScoreMode.None);
+
+        List<QueryBuilder> visitedQueries = new ArrayList<>();
+        QueryBuilderVisitor visitor = new QueryBuilderVisitor() {
+            @Override
+            public void accept(QueryBuilder qb) {
+                visitedQueries.add(qb);
+            }
+
+            @Override
+            public QueryBuilderVisitor getChildVisitor(BooleanClause.Occur occur) {
+                return null;
+            }
+        };
+        builder.visit(visitor);
+
+        // Should only visit the NestedQueryBuilder itself, not recurse into children
+        assertEquals(1, visitedQueries.size());
+        assertThat(visitedQueries.get(0), instanceOf(NestedQueryBuilder.class));
+    }
+
 }

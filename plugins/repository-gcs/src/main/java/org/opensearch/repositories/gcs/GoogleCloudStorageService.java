@@ -36,6 +36,7 @@ import com.google.api.client.googleapis.GoogleUtils;
 import com.google.api.client.http.HttpRequestInitializer;
 import com.google.api.client.http.HttpTransport;
 import com.google.api.client.http.javanet.NetHttpTransport;
+import com.google.api.client.util.SecurityUtils;
 import com.google.auth.oauth2.GoogleCredentials;
 import com.google.auth.oauth2.ServiceAccountCredentials;
 import com.google.cloud.ServiceOptions;
@@ -48,12 +49,19 @@ import org.apache.logging.log4j.message.ParameterizedMessage;
 import org.opensearch.common.collect.MapBuilder;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.common.Strings;
+import org.opensearch.core.common.settings.SecureString;
+import org.opensearch.secure_sm.AccessController;
 
 import java.io.IOException;
 import java.net.Authenticator;
 import java.net.PasswordAuthentication;
 import java.net.Proxy;
 import java.net.URI;
+import java.nio.file.Files;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
+import java.security.Security;
+import java.util.Enumeration;
 import java.util.Map;
 
 import static java.util.Collections.emptyMap;
@@ -133,7 +141,7 @@ public class GoogleCloudStorageService {
             }
 
             logger.debug(
-                () -> new ParameterizedMessage("creating GCS client with client_name [{}], endpoint [{}]", clientName, settings.getHost())
+                () -> new ParameterizedMessage("creating GCS client with client_name [{}], endpoint [{}]", clientName, settings.endpoint())
             );
             final Storage storage = createClient(settings, stats);
             clientCache = MapBuilder.newMapBuilder(clientCache).put(repositoryName, storage).immutableMap();
@@ -161,8 +169,8 @@ public class GoogleCloudStorageService {
 
         final HttpTransportOptions httpTransportOptions = new HttpTransportOptions(
             HttpTransportOptions.newBuilder()
-                .setConnectTimeout(toTimeout(clientSettings.getConnectTimeout()))
-                .setReadTimeout(toTimeout(clientSettings.getReadTimeout()))
+                .setConnectTimeout(toTimeout(clientSettings.connectTimeout()))
+                .setReadTimeout(toTimeout(clientSettings.readTimeout()))
                 .setHttpTransportFactory(() -> httpTransport)
         ) {
 
@@ -183,25 +191,57 @@ public class GoogleCloudStorageService {
     }
 
     private HttpTransport createHttpTransport(final GoogleCloudStorageClientSettings clientSettings) throws IOException {
-        return SocketAccess.doPrivilegedIOException(() -> {
-            final NetHttpTransport.Builder builder = new NetHttpTransport.Builder();
+        return AccessController.doPrivilegedChecked(() -> {
+            try {
+                final NetHttpTransport.Builder builder = new NetHttpTransport.Builder();
+                final TruststoreSettings truststoreSettings = clientSettings.truststoreSettings();
+                builder.trustCertificates(loadTrustStore(truststoreSettings));
+
+                final ProxySettings proxySettings = clientSettings.proxySettings();
+                if (proxySettings != ProxySettings.NO_PROXY_SETTINGS) {
+                    if (proxySettings.authenticated()) {
+                        Authenticator.setDefault(new Authenticator() {
+                            @Override
+                            protected PasswordAuthentication getPasswordAuthentication() {
+                                return new PasswordAuthentication(proxySettings.username(), proxySettings.password().toCharArray());
+                            }
+                        });
+                    }
+                    builder.setProxy(new Proxy(proxySettings.type(), proxySettings.socketAddress()));
+                }
+                return builder.build();
+            } catch (GeneralSecurityException e) {
+                throw new IOException("Failed to configure HTTP transport security", e);
+            } catch (IOException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new IOException(e);
+            }
+        });
+    }
+
+    private KeyStore loadTrustStore(TruststoreSettings truststoreSettings) throws GeneralSecurityException, IOException {
+        KeyStore certTrustStore;
+        if (truststoreSettings.isConfigured()) {
+            final var truststorePath = truststoreSettings.path();
+            final var truststoreType = truststoreSettings.type();
+            final SecureString truststorePassword = truststoreSettings.password();
+            certTrustStore = KeyStore.getInstance(truststoreType);
+            try (var trustStoreStream = Files.newInputStream(truststorePath)) {
+                SecurityUtils.loadKeyStore(certTrustStore, trustStoreStream, truststorePassword.toString());
+            }
+            logger.debug("Loaded custom truststore from path: {} with type: {}", truststorePath, truststoreType);
+        } else if (Security.getProvider("BCFIPS") != null) {
+            // FIPS mode is active: create FIPS-compliant (BCFKS) truststore with Google default certs
+            certTrustStore = createFipsCompliantGoogleTrustStore();
+            logger.debug("Using FIPS-compliant Google default certificate trust store");
+        } else {
             // requires java.lang.RuntimePermission "setFactory"
             // Pin the TLS trust certificates.
-            builder.trustCertificates(GoogleUtils.getCertificateTrustStore());
-            final ProxySettings proxySettings = clientSettings.getProxySettings();
-            if (proxySettings != ProxySettings.NO_PROXY_SETTINGS) {
-                if (proxySettings.isAuthenticated()) {
-                    Authenticator.setDefault(new Authenticator() {
-                        @Override
-                        protected PasswordAuthentication getPasswordAuthentication() {
-                            return new PasswordAuthentication(proxySettings.getUsername(), proxySettings.getPassword().toCharArray());
-                        }
-                    });
-                }
-                builder.setProxy(new Proxy(proxySettings.getType(), proxySettings.getAddress()));
-            }
-            return builder.build();
-        });
+            certTrustStore = GoogleUtils.getCertificateTrustStore();
+            logger.debug("Using Google default certificate trust store");
+        }
+        return certTrustStore;
     }
 
     StorageOptions createStorageOptions(
@@ -212,27 +252,28 @@ public class GoogleCloudStorageService {
             .setTransportOptions(httpTransportOptions)
             .setHeaderProvider(() -> {
                 final MapBuilder<String, String> mapBuilder = MapBuilder.newMapBuilder();
-                if (Strings.hasLength(clientSettings.getApplicationName())) {
-                    mapBuilder.put("user-agent", clientSettings.getApplicationName());
+                if (Strings.hasLength(clientSettings.applicationName())) {
+                    mapBuilder.put("user-agent", clientSettings.applicationName());
                 }
                 return mapBuilder.immutableMap();
-            });
-        if (Strings.hasLength(clientSettings.getHost())) {
-            storageOptionsBuilder.setHost(clientSettings.getHost());
+            })
+            .setStorageRetryStrategy(new GoogleShouldRetryStorageStrategy());
+        if (Strings.hasLength(clientSettings.endpoint())) {
+            storageOptionsBuilder.setHost(clientSettings.endpoint());
         }
-        if (Strings.hasLength(clientSettings.getProjectId())) {
-            storageOptionsBuilder.setProjectId(clientSettings.getProjectId());
+        if (Strings.hasLength(clientSettings.resolvedProjectId())) {
+            storageOptionsBuilder.setProjectId(clientSettings.resolvedProjectId());
         }
-        if (clientSettings.getCredential() == null) {
+        if (clientSettings.credential() == null) {
             logger.info("\"Application Default Credentials\" will be in use");
             final GoogleCredentials credentials = googleApplicationDefaultCredentials.get();
             if (credentials != null) {
                 storageOptionsBuilder.setCredentials(credentials);
             }
         } else {
-            ServiceAccountCredentials serviceAccountCredentials = clientSettings.getCredential();
+            ServiceAccountCredentials serviceAccountCredentials = clientSettings.credential();
             // override token server URI
-            final URI tokenServerUri = clientSettings.getTokenUri();
+            final URI tokenServerUri = clientSettings.tokenUri();
             if (Strings.hasLength(tokenServerUri.toString())) {
                 // Rebuild the service account credentials in order to use a custom Token url.
                 // This is mostly used for testing purpose.
@@ -240,7 +281,7 @@ public class GoogleCloudStorageService {
             }
             storageOptionsBuilder.setCredentials(serviceAccountCredentials);
         }
-        return SocketAccess.doPrivilegedException(() -> storageOptionsBuilder.build());
+        return AccessController.doPrivileged(storageOptionsBuilder::build);
     }
 
     /**
@@ -259,5 +300,26 @@ public class GoogleCloudStorageService {
             return 0;
         }
         return Math.toIntExact(timeout.getMillis());
+    }
+
+    private KeyStore createFipsCompliantGoogleTrustStore() throws GeneralSecurityException, IOException {
+        // Use BCFKS KeyStore type which is required for FIPS mode
+        KeyStore trustStore = KeyStore.getInstance("BCFKS", "BCFIPS");
+        // Initialize empty BCFKS trust store
+        trustStore.load(null, null);
+
+        // Load Google's built-in default trust store
+        KeyStore googleDefaultStore = GoogleUtils.getCertificateTrustStore();
+        Enumeration<String> aliases = googleDefaultStore.aliases();
+
+        // Copy all certificate entries into the FIPS-compliant BCFKS trust store
+        while (aliases.hasMoreElements()) {
+            String alias = aliases.nextElement();
+            if (googleDefaultStore.isCertificateEntry(alias)) {
+                trustStore.setCertificateEntry(alias, googleDefaultStore.getCertificate(alias));
+            }
+        }
+
+        return trustStore;
     }
 }

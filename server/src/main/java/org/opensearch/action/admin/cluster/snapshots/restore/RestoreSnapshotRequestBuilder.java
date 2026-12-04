@@ -34,10 +34,10 @@ package org.opensearch.action.admin.cluster.snapshots.restore;
 
 import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.action.support.clustermanager.ClusterManagerNodeOperationRequestBuilder;
-import org.opensearch.client.OpenSearchClient;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.xcontent.XContentType;
+import org.opensearch.transport.client.OpenSearchClient;
 
 import java.util.List;
 import java.util.Map;
@@ -300,6 +300,15 @@ public class RestoreSnapshotRequestBuilder extends ClusterManagerNodeOperationRe
      */
     public RestoreSnapshotRequestBuilder setSourceRemoteTranslogRepository(String repositoryName) {
         request.setSourceRemoteTranslogRepository(repositoryName);
+        return this;
+    }
+
+    /**
+     * If set to true, a restored index whose name matches the data stream backing-index convention is attached to a
+     * pre-existing data stream of the same name instead of being restored as a standalone index.
+     */
+    public RestoreSnapshotRequestBuilder setAttachToDataStream(boolean attachToDataStream) {
+        request.attachToDataStream(attachToDataStream);
         return this;
     }
 }

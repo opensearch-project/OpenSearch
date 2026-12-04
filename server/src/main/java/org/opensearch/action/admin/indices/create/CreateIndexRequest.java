@@ -60,6 +60,8 @@ import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.core.xcontent.XContentParser;
 import org.opensearch.index.mapper.MapperService;
+import org.opensearch.transport.client.IndicesAdminClient;
+import org.opensearch.transport.client.Requests;
 
 import java.io.IOException;
 import java.util.Collections;
@@ -74,12 +76,12 @@ import static org.opensearch.common.settings.Settings.readSettingsFromStream;
 import static org.opensearch.common.settings.Settings.writeSettingsToStream;
 
 /**
- * A request to create an index. Best created with {@link org.opensearch.client.Requests#createIndexRequest(String)}.
+ * A request to create an index. Best created with {@link Requests#createIndexRequest(String)}.
  * <p>
  * The index created can optionally be created with {@link #settings(org.opensearch.common.settings.Settings)}.
  *
- * @see org.opensearch.client.IndicesAdminClient#create(CreateIndexRequest)
- * @see org.opensearch.client.Requests#createIndexRequest(String)
+ * @see IndicesAdminClient#create(CreateIndexRequest)
+ * @see Requests#createIndexRequest(String)
  * @see CreateIndexResponse
  *
  * @opensearch.api
@@ -525,6 +527,9 @@ public class CreateIndexRequest extends AcknowledgedRequest<CreateIndexRequest> 
                 }
                 settings((Map<String, Object>) entry.getValue());
             } else if (MAPPINGS.match(name, deprecationHandler)) {
+                if (entry.getValue() instanceof Map == false) {
+                    throw new OpenSearchParseException("key [mappings] must be an object");
+                }
                 Map<String, Object> mappings = (Map<String, Object>) entry.getValue();
                 for (Map.Entry<String, Object> entry1 : mappings.entrySet()) {
                     mapping(entry1.getKey(), (Map<String, Object>) entry1.getValue());

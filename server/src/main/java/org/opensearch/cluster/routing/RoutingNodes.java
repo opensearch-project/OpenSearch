@@ -42,6 +42,7 @@ import org.opensearch.cluster.routing.UnassignedInfo.AllocationStatus;
 import org.opensearch.cluster.routing.allocation.ExistingShardsAllocator;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.Randomness;
+import org.opensearch.common.annotation.DeprecatedApi;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.common.collect.Tuple;
 import org.opensearch.core.Assertions;
@@ -59,7 +60,6 @@ import java.util.List;
 import java.util.ListIterator;
 import java.util.Map;
 import java.util.NoSuchElementException;
-import java.util.Objects;
 import java.util.Queue;
 import java.util.Set;
 import java.util.function.Function;
@@ -103,6 +103,7 @@ public class RoutingNodes implements Iterable<RoutingNode> {
     private int relocatingShards = 0;
 
     private final Map<String, Set<String>> nodesPerAttributeNames;
+    private final Map<String, Set<String>> searchNodesPerAttributeNames;
     private final Map<String, Recoveries> recoveriesPerNode = new HashMap<>();
     private final Map<String, Recoveries> initialReplicaRecoveries = new HashMap<>();
     private final Map<String, Recoveries> initialPrimaryRecoveries = new HashMap<>();
@@ -116,6 +117,7 @@ public class RoutingNodes implements Iterable<RoutingNode> {
         this.readOnly = readOnly;
         final RoutingTable routingTable = clusterState.routingTable();
         this.nodesPerAttributeNames = Collections.synchronizedMap(new HashMap<>());
+        this.searchNodesPerAttributeNames = Collections.synchronizedMap(new HashMap<>());
 
         // fill in the nodeToShards with the "live" nodes
         for (final DiscoveryNode cursor : clusterState.nodes().getDataNodes().values()) {
@@ -127,7 +129,8 @@ public class RoutingNodes implements Iterable<RoutingNode> {
         // also fill replicaSet information
         for (final IndexRoutingTable indexRoutingTable : routingTable.indicesRouting().values()) {
             for (IndexShardRoutingTable indexShard : indexRoutingTable) {
-                assert indexShard.primary != null;
+                assert indexShard.shards().stream().allMatch(ShardRouting::isSearchOnly) || indexShard.primary != null
+                    : "Primary shard routing can't be null if non-search-only replicas exist";
                 for (ShardRouting shard : indexShard) {
                     // to get all the shards belonging to an index, including the replicas,
                     // we define a replica set and keep track of it. A replica set is identified
@@ -165,6 +168,7 @@ public class RoutingNodes implements Iterable<RoutingNode> {
                 }
             }
         }
+        assert nodesToShards.values().stream().allMatch(RoutingNode::invariant);
     }
 
     private void addRecovery(ShardRouting routing) {
@@ -183,8 +187,18 @@ public class RoutingNodes implements Iterable<RoutingNode> {
 
         final int howMany = increment ? 1 : -1;
         assert routing.initializing() : "routing must be initializing: " + routing;
+
+        IndexMetadata idxMetadata = metadata.index(routing.index());
+        boolean isSearchOnlyClusterBlockEnabled = false;
+        if (idxMetadata != null) {
+            isSearchOnlyClusterBlockEnabled = idxMetadata.getSettings()
+                .getAsBoolean(IndexMetadata.INDEX_BLOCKS_SEARCH_ONLY_SETTING.getKey(), false);
+        }
+
         // TODO: check primary == null || primary.active() after all tests properly add ReplicaAfterPrimaryActiveAllocationDecider
-        assert primary == null || primary.assignedToNode() : "shard is initializing but its primary is not assigned to a node";
+        if (isSearchOnlyClusterBlockEnabled == false) {
+            assert primary == null || primary.assignedToNode() : "shard is initializing but its primary is not assigned to a node";
+        }
 
         // Primary shard routing, excluding the relocating primaries.
         if (routing.primary() && (primary == null || primary == routing)) {
@@ -297,10 +311,28 @@ public class RoutingNodes implements Iterable<RoutingNode> {
         return nodesToShards.values().stream();
     }
 
+    /**
+     * Retrieves all unique values for a specific awareness attribute across all nodes
+     * Eg: "zone" : ["zone1", "zone2", "zone3"]
+     * @param attributeName The name of the awareness attribute to collect values for
+     * @return A set of unique attribute values for the specified attribute
+     */
     public Set<String> nodesPerAttributesCounts(String attributeName) {
+        return nodesPerAttributesCounts(attributeName, routingNode -> true);
+    }
+
+    /**
+     * Retrieves all unique values for a specific awareness attribute across filtered nodes
+     * Eg: "zone" : ["zone1", "zone2", "zone3"]
+     * @param attributeName The name of the awareness attribute to collect values for
+     * @param routingNodeFilter filters the routing nodes based on given condition
+     * @return A set of unique attribute values for the specified attribute
+     */
+    public Set<String> nodesPerAttributesCounts(String attributeName, Predicate<RoutingNode> routingNodeFilter) {
+
         return nodesPerAttributeNames.computeIfAbsent(
             attributeName,
-            ignored -> stream().map(r -> r.node().getAttributes().get(attributeName)).filter(Objects::nonNull).collect(Collectors.toSet())
+            ignored -> stream().filter(routingNodeFilter).map(r -> r.node().getAttributes().get(attributeName)).collect(Collectors.toSet())
         );
     }
 
@@ -375,9 +407,16 @@ public class RoutingNodes implements Iterable<RoutingNode> {
      * no active replica is found.
      * <p>
      * Since replicas could possibly be on nodes with an older version of OpenSearch than
-     * the primary is, this will return replicas on the highest version of OpenSearch when document
-     * replication is enabled.
+     * the primary is, this will return replicas on the highest version of OpenSearch.
+     *
+     * @deprecated no longer used for primary promotion. Promoting the highest-version replica
+     * raises the primary's version, after which
+     * {@link org.opensearch.cluster.routing.allocation.decider.NodeVersionAllocationDecider}
+     * refuses to allocate that shard's replicas onto any not-yet-upgraded node. Both replication
+     * types now promote via {@link #activeReplicaWithOldestVersion(ShardId)}.
      */
+    @Deprecated
+    @DeprecatedApi(since = "3.9.0", forRemoval = "4.0.0")
     public ShardRouting activeReplicaWithHighestVersion(ShardId shardId) {
         // It's possible for replicaNodeVersion to be null, when disassociating dead nodes
         // that have been removed, the shards are failed, and part of the shard failing
@@ -401,9 +440,9 @@ public class RoutingNodes implements Iterable<RoutingNode> {
      * no active replica is found.
      * <p>
      * Since replicas could possibly be on nodes with a higher version of OpenSearch than
-     * the primary is, this will return replicas on the oldest version of OpenSearch when segment
-     * replication is enabled to allow for replica to read segments from primary.
-     *
+     * the primary is, this will return replicas on the oldest version of OpenSearch so that
+     * remaining nodes (including not-yet-upgraded ones) are able to read/replicate the
+     * promoted primary's segments and remain eligible allocation targets.
      */
     public ShardRouting activeReplicaWithOldestVersion(ShardId shardId) {
         // It's possible for replicaNodeVersion to be null. Therefore, we need to protect against the version being null
@@ -526,6 +565,7 @@ public class RoutingNodes implements Iterable<RoutingNode> {
         assert unassignedShard.unassigned() : "expected an unassigned shard " + unassignedShard;
         ShardRouting initializedShard = unassignedShard.initialize(nodeId, existingAllocationId, expectedSize);
         node(nodeId).add(initializedShard);
+        assert node(nodeId).invariant();
         inactiveShardCount++;
         if (initializedShard.primary()) {
             inactivePrimaryCount++;
@@ -554,6 +594,7 @@ public class RoutingNodes implements Iterable<RoutingNode> {
         ShardRouting target = source.getTargetRelocatingShard();
         updateAssigned(startedShard, source);
         node(target.currentNodeId()).add(target);
+        assert node(target.currentNodeId()).invariant();
         assignedShardsAdd(target);
         addRecovery(target);
         changes.relocationStarted(startedShard, target);
@@ -757,11 +798,10 @@ public class RoutingNodes implements Iterable<RoutingNode> {
             activeReplica = activeReplicaOnRemoteNode(failedShard.shardId());
         }
         if (activeReplica == null) {
-            if (metadata.isSegmentReplicationEnabled(failedShard.getIndexName())) {
-                activeReplica = activeReplicaWithOldestVersion(failedShard.shardId());
-            } else {
-                activeReplica = activeReplicaWithHighestVersion(failedShard.shardId());
-            }
+            // Promote the oldest-version in-sync replica for both document and segment replication so the
+            // new primary stays at the minimum version present, keeping it a valid recovery source/target for
+            // any not-yet-upgraded node during a rolling upgrade.
+            activeReplica = activeReplicaWithOldestVersion(failedShard.shardId());
         }
         if (activeReplica == null) {
             moveToUnassigned(failedShard, unassignedInfo);
@@ -835,6 +875,7 @@ public class RoutingNodes implements Iterable<RoutingNode> {
     private void remove(ShardRouting shard) {
         assert shard.unassigned() == false : "only assigned shards can be removed here (" + shard + ")";
         node(shard.currentNodeId()).remove(shard);
+        assert node(shard.currentNodeId()).invariant();
         if (shard.initializing() && shard.relocatingNodeId() == null) {
             inactiveShardCount--;
             assert inactiveShardCount >= 0;
@@ -914,6 +955,7 @@ public class RoutingNodes implements Iterable<RoutingNode> {
             + " by shard assigned to same node but was "
             + newShard;
         node(oldShard.currentNodeId()).update(oldShard, newShard);
+        assert node(oldShard.currentNodeId()).invariant();
         List<ShardRouting> shardsWithMatchingShardId = assignedShards.computeIfAbsent(oldShard.shardId(), k -> new ArrayList<>());
         int previousShardIndex = shardsWithMatchingShardId.indexOf(oldShard);
         assert previousShardIndex >= 0 : "shard to update " + oldShard + " does not exist in list of assigned shards";

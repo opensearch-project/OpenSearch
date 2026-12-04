@@ -31,17 +31,23 @@ import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 /**
- * The {@link TranslogManager} implementation capable of orchestrating all read/write {@link Translog} operations while
- * interfacing with the {@link org.opensearch.index.engine.InternalEngine}
+ * The {@link TranslogManager} implementation capable of orchestrating all read/write {@link Translog} operations for
+ * the {@link org.opensearch.index.engine.InternalEngine}
  *
  * @opensearch.internal
  */
-public class InternalTranslogManager implements TranslogManager, Closeable {
+public class InternalTranslogManager implements TranslogManager, RemoteStoreFenceOwnership {
 
     private final ReleasableLock readLock;
     private final LifecycleAware engineLifeCycleAware;
     private final ShardId shardId;
     private final Translog translog;
+    /**
+     * The translog's fence, or {@code null} when it has none. A fence is an object-store construct, so only a
+     * remote-backed translog has one; narrowing once here keeps that out of {@link Translog} without repeating the test
+     * on every call. Safe to hold because {@link #translog} is assigned once.
+     */
+    private final RemoteStoreFenceOwnership fence;
     private final AtomicBoolean pendingTranslogRecovery = new AtomicBoolean(false);
     private final TranslogEventListener translogEventListener;
     private final Supplier<LocalCheckpointTracker> localCheckpointTrackerSupplier;
@@ -59,7 +65,8 @@ public class InternalTranslogManager implements TranslogManager, Closeable {
         TranslogEventListener translogEventListener,
         LifecycleAware engineLifeCycleAware,
         TranslogFactory translogFactory,
-        BooleanSupplier startedPrimarySupplier
+        BooleanSupplier startedPrimarySupplier,
+        TranslogOperationHelper translogOperationHelper
     ) throws IOException {
         this.shardId = shardId;
         this.readLock = readLock;
@@ -72,9 +79,10 @@ public class InternalTranslogManager implements TranslogManager, Closeable {
             if (tracker != null) {
                 tracker.markSeqNoAsPersisted(seqNo);
             }
-        }, translogUUID, translogFactory, startedPrimarySupplier);
+        }, translogUUID, translogFactory, startedPrimarySupplier, translogOperationHelper);
         assert translog.getGeneration() != null;
         this.translog = translog;
+        this.fence = translog instanceof RemoteStoreFenceOwnership fenceAware ? fenceAware : null;
         assert pendingTranslogRecovery.get() == false : "translog recovery can't be pending before we set it";
         // don't allow commits until we are done with recovering
         pendingTranslogRecovery.set(true);
@@ -312,6 +320,31 @@ public class InternalTranslogManager implements TranslogManager, Closeable {
         return translog.drainSync();
     }
 
+    /*
+     * Fence operations, delegated when this translog has a fence. The absent case is answered here, beside the reason
+     * for each answer, rather than by defaults on the shared Translog base. IndexShard additionally gates these on the
+     * index setting, so a fencing-enabled shard never relies on the fallbacks below.
+     */
+
+    @Override
+    public boolean isRemoteStoreFenceSuperseded() throws IOException {
+        // No fence means nothing can have superseded us; matches the fail-open choice documented on the caller.
+        return fence != null && fence.isRemoteStoreFenceSuperseded();
+    }
+
+    @Override
+    public void transferFenceOwnership(String targetAllocationId) throws IOException {
+        if (fence != null) {
+            fence.transferFenceOwnership(targetAllocationId);
+        }
+    }
+
+    @Override
+    public boolean revertFenceOwnership() throws IOException {
+        // With no fence there is no ownership to lose, so an aborted handoff leaves this copy free to resume.
+        return fence == null || fence.revertFenceOwnership();
+    }
+
     @Override
     public Translog.TranslogGeneration getTranslogGeneration() {
         return translog.getGeneration();
@@ -337,6 +370,11 @@ public class InternalTranslogManager implements TranslogManager, Closeable {
     @Override
     public Translog.Location add(Translog.Operation operation) throws IOException {
         return translog.add(operation);
+    }
+
+    @Override
+    public Translog.Location[] add(java.util.List<Translog.Operation> operations) throws IOException {
+        return translog.add(operations);
     }
 
     /**
@@ -369,7 +407,8 @@ public class InternalTranslogManager implements TranslogManager, Closeable {
         LongConsumer persistedSequenceNumberConsumer,
         String translogUUID,
         TranslogFactory translogFactory,
-        BooleanSupplier startedPrimarySupplier
+        BooleanSupplier startedPrimarySupplier,
+        TranslogOperationHelper translogOperationHelper
     ) throws IOException {
         return translogFactory.newTranslog(
             translogConfig,
@@ -378,7 +417,8 @@ public class InternalTranslogManager implements TranslogManager, Closeable {
             globalCheckpointSupplier,
             primaryTermSupplier,
             persistedSequenceNumberConsumer,
-            startedPrimarySupplier
+            startedPrimarySupplier,
+            translogOperationHelper
         );
     }
 
@@ -428,6 +468,11 @@ public class InternalTranslogManager implements TranslogManager, Closeable {
      */
     public String getTranslogUUID() {
         return translog.getTranslogUUID();
+    }
+
+    @Override
+    public Closeable acquireHistoryRetentionLock() {
+        return translog.acquireRetentionLock();
     }
 
     /**

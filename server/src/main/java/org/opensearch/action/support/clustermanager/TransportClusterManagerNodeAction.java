@@ -161,35 +161,16 @@ public abstract class TransportClusterManagerNodeAction<Request extends ClusterM
 
     protected abstract Response read(StreamInput in) throws IOException;
 
-    /**
-     * @deprecated As of 2.2, because supporting inclusive language, replaced by {@link #clusterManagerOperation(ClusterManagerNodeRequest, ClusterState, ActionListener)}
-     */
-    @Deprecated
-    protected void masterOperation(Request request, ClusterState state, ActionListener<Response> listener) throws Exception {
-        throw new UnsupportedOperationException("Must be overridden");
-    }
-
     // TODO: Add abstract keyword after removing the deprecated masterOperation()
-    protected void clusterManagerOperation(Request request, ClusterState state, ActionListener<Response> listener) throws Exception {
-        masterOperation(request, state, listener);
-    }
-
-    /**
-     * Override this operation if access to the task parameter is needed
-     * @deprecated As of 2.2, because supporting inclusive language, replaced by {@link #clusterManagerOperation(Task, ClusterManagerNodeRequest, ClusterState, ActionListener)}
-     */
-    @Deprecated
-    protected void masterOperation(Task task, Request request, ClusterState state, ActionListener<Response> listener) throws Exception {
-        clusterManagerOperation(request, state, listener);
-    }
+    protected abstract void clusterManagerOperation(Request request, ClusterState state, ActionListener<Response> listener)
+        throws Exception;
 
     /**
      * Override this operation if access to the task parameter is needed
      */
-    // TODO: Change the implementation to call 'clusterManagerOperation(request...)' after removing the deprecated masterOperation()
     protected void clusterManagerOperation(Task task, Request request, ClusterState state, ActionListener<Response> listener)
         throws Exception {
-        masterOperation(task, request, state, listener);
+        clusterManagerOperation(request, state, listener);
     }
 
     protected boolean localExecute(Request request) {
@@ -265,7 +246,7 @@ public abstract class TransportClusterManagerNodeAction<Request extends ClusterM
          */
         @Override
         public Exception getTimeoutException(Exception e) {
-            return new ProcessClusterEventTimeoutException(request.masterNodeTimeout, actionName);
+            return new ProcessClusterEventTimeoutException(request.clusterManagerNodeTimeout, actionName);
         }
 
         protected void doStart(ClusterState clusterState) {
@@ -305,10 +286,20 @@ public abstract class TransportClusterManagerNodeAction<Request extends ClusterM
         }
 
         private void retryOnMasterChange(ClusterState state, Throwable failure) {
-            retry(state, failure, ClusterManagerNodeChangePredicate.build(state));
+            retryOnMasterChange(state.version(), state.nodes().getClusterManagerNode(), failure);
         }
 
-        private void retry(ClusterState state, final Throwable failure, final Predicate<ClusterState> statePredicate) {
+        private void retryOnMasterChange(long stateVersion, DiscoveryNode clusterManagerNode, Throwable failure) {
+            final String ephemeralNodeId = clusterManagerNode != null ? clusterManagerNode.getEphemeralId() : null;
+            retry(stateVersion, clusterManagerNode, failure, ClusterManagerNodeChangePredicate.build(stateVersion, ephemeralNodeId));
+        }
+
+        private void retry(
+            final long stateVersion,
+            final DiscoveryNode clusterManagerNode,
+            final Throwable failure,
+            final Predicate<ClusterState> statePredicate
+        ) {
             if (observer == null) {
                 final long remainingTimeoutMS = request.clusterManagerNodeTimeout().millis() - (threadPool.relativeTimeInMillis()
                     - startTime);
@@ -317,9 +308,11 @@ public abstract class TransportClusterManagerNodeAction<Request extends ClusterM
                     listener.onFailure(new ClusterManagerNotDiscoveredException(failure));
                     return;
                 }
+                final String persistentNodeId = clusterManagerNode != null ? clusterManagerNode.getId() : null;
                 this.observer = new ClusterStateObserver(
-                    state,
-                    clusterService,
+                    persistentNodeId,
+                    stateVersion,
+                    clusterService.getClusterApplierService(),
                     TimeValue.timeValueMillis(remainingTimeoutMS),
                     logger,
                     threadPool.getThreadContext()
@@ -348,6 +341,10 @@ public abstract class TransportClusterManagerNodeAction<Request extends ClusterM
         }
 
         private ActionListener<Response> getDelegateForLocalExecute(ClusterState clusterState) {
+            // Extract version and cluster manager node before creating closure to avoid retaining full ClusterState
+            final long stateVersion = clusterState.version();
+            final DiscoveryNode clusterManagerNode = clusterState.nodes().getClusterManagerNode();
+
             return ActionListener.delegateResponse(listener, (delegatedListener, t) -> {
                 if (t instanceof FailedToCommitClusterStateException || t instanceof NotClusterManagerException) {
                     logger.debug(
@@ -359,7 +356,7 @@ public abstract class TransportClusterManagerNodeAction<Request extends ClusterM
                         t
                     );
 
-                    retryOnMasterChange(clusterState, t);
+                    retryOnMasterChange(stateVersion, clusterManagerNode, t);
                 } else {
                     delegatedListener.onFailure(t);
                 }
@@ -474,7 +471,9 @@ public abstract class TransportClusterManagerNodeAction<Request extends ClusterM
                     listener.onFailure(blockException);
                 } else {
                     logger.debug("can't execute due to a cluster block, retrying", blockException);
-                    retry(localClusterState, blockException, newState -> {
+                    final long blockStateVersion = localClusterState.version();
+                    final DiscoveryNode blockClusterManagerNode = localClusterState.nodes().getClusterManagerNode();
+                    retry(blockStateVersion, blockClusterManagerNode, blockException, newState -> {
                         try {
                             ClusterBlockException newException = checkBlock(request, newState);
                             return (newException == null || !newException.retryable());
@@ -549,17 +548,6 @@ public abstract class TransportClusterManagerNodeAction<Request extends ClusterM
      */
     protected String getClusterManagerActionName(DiscoveryNode node) {
         return actionName;
-    }
-
-    /**
-     * Allows to conditionally return a different cluster-manager node action name in the case an action gets renamed.
-     * This mainly for backwards compatibility should be used rarely
-     *
-     * @deprecated As of 2.1, because supporting inclusive language, replaced by {@link #getClusterManagerActionName(DiscoveryNode)}
-     */
-    @Deprecated
-    protected String getMasterActionName(DiscoveryNode node) {
-        return getClusterManagerActionName(node);
     }
 
     /**

@@ -34,23 +34,22 @@ package org.opensearch.gradle.docker;
 import org.apache.tools.ant.taskdefs.condition.Os;
 import org.opensearch.gradle.Version;
 import org.opensearch.gradle.info.BuildParams;
+import org.opensearch.gradle.util.ExecutableUtils;
 import org.gradle.api.GradleException;
 import org.gradle.api.logging.Logger;
 import org.gradle.api.logging.Logging;
+import org.gradle.api.provider.ProviderFactory;
 import org.gradle.api.services.BuildService;
 import org.gradle.api.services.BuildServiceParameters;
-import org.gradle.process.ExecOperations;
-import org.gradle.process.ExecResult;
+import org.gradle.process.ExecOutput;
 
 import javax.inject.Inject;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -65,33 +64,29 @@ import java.util.stream.Collectors;
  */
 public abstract class DockerSupportService implements BuildService<DockerSupportService.Parameters> {
 
-    private static Logger LOGGER = Logging.getLogger(DockerSupportService.class);
-    // Defines the possible locations of the Docker CLI. These will be searched in order.
-    private static String[] DOCKER_BINARIES_UNIX = { "/usr/bin/docker", "/usr/local/bin/docker" };
+    private static final Logger LOGGER = Logging.getLogger(DockerSupportService.class);
 
-    private static String[] DOCKER_BINARIES_WINDOWS = {
-        System.getenv("PROGRAMFILES") + "\\Docker\\Docker\\resources\\bin\\docker.exe",
-        System.getenv("SystemRoot") + "\\System32\\docker.exe" /* Github Actions */ };
+    private static final String DOCKER_FILENAME = Os.isFamily(Os.FAMILY_WINDOWS) ? "docker.exe" : "docker";
 
-    private static String[] DOCKER_BINARIES = Os.isFamily(Os.FAMILY_WINDOWS) ? DOCKER_BINARIES_WINDOWS : DOCKER_BINARIES_UNIX;
+    private static final String DOCKER_COMPOSE_FILENAME = Os.isFamily(Os.FAMILY_WINDOWS) ? "docker-compose.exe" : "docker-compose";
 
-    private static String[] DOCKER_COMPOSE_BINARIES_UNIX = { "/usr/local/bin/docker-compose", "/usr/bin/docker-compose" };
+    private static final String[] DEFAULT_PATH_UNIX = { "/usr/bin", "/usr/local/bin" };
 
-    private static String[] DOCKER_COMPOSE_BINARIES_WINDOWS = {
-        System.getenv("PROGRAMFILES") + "\\Docker\\Docker\\resources\\bin\\docker-compose.exe" };
+    private static final String[] DEFAULT_PATH_WINDOWS = {
+        System.getenv("PROGRAMFILES") + "\\Docker\\Docker\\resources\\bin",
+        System.getenv("SystemRoot") + "\\System32" /* Github Actions */
+    };
 
-    private static String[] DOCKER_COMPOSE_BINARIES = Os.isFamily(Os.FAMILY_WINDOWS)
-        ? DOCKER_COMPOSE_BINARIES_WINDOWS
-        : DOCKER_COMPOSE_BINARIES_UNIX;
+    private static final String[] DEFAULT_PATH = Os.isFamily(Os.FAMILY_WINDOWS) ? DEFAULT_PATH_WINDOWS : DEFAULT_PATH_UNIX;
 
     private static final Version MINIMUM_DOCKER_VERSION = Version.fromString("17.05.0");
 
-    private final ExecOperations execOperations;
+    private final ProviderFactory providers;
     private DockerAvailability dockerAvailability;
 
     @Inject
-    public DockerSupportService(ExecOperations execOperations) {
-        this.execOperations = execOperations;
+    public DockerSupportService(ProviderFactory providers) {
+        this.providers = providers;
     }
 
     /**
@@ -113,19 +108,35 @@ public abstract class DockerSupportService implements BuildService<DockerSupport
                 dockerPath = dockerBinary.get();
 
                 // Since we use a multi-stage Docker build, check the Docker version meets minimum requirement
-                lastResult = runCommand(execOperations, dockerPath, "version", "--format", "{{.Server.Version}}");
+                lastResult = runCommand(providers, dockerPath, "version", "--format", "{{.Server.Version}}");
 
                 if (lastResult.isSuccess()) {
-                    version = Version.fromString(lastResult.stdout.trim(), Version.Mode.RELAXED);
+                    // On some systems, Docker reports version prefixed with 'v', on some without,
+                    // for example:
+                    //
+                    // $ docker info
+                    // Client: Docker Engine - Community
+                    // Version: v29.1.2
+                    // Context: default
+                    // Debug Mode: false
+                    //
+                    // $ docker info
+                    // Client:
+                    // Version: 28.2.2
+                    // Context: default
+                    // Debug Mode: false
+                    //
+                    final String versionString = lastResult.stdout.trim().replaceAll("^v", "");
+                    version = Version.fromString(versionString, Version.Mode.RELAXED);
 
                     isVersionHighEnough = version.onOrAfter(MINIMUM_DOCKER_VERSION);
 
                     if (isVersionHighEnough) {
                         // Check that we can execute a privileged command
-                        lastResult = runCommand(execOperations, dockerPath, "images");
+                        lastResult = runCommand(providers, dockerPath, "images");
                         // If docker all checks out, see if docker-compose is available and working
                         if (lastResult.isSuccess()) {
-                            dockerComposeAvailability = DockerComposeAvailability.detect(execOperations, dockerPath).orElse(null);
+                            dockerComposeAvailability = DockerComposeAvailability.detect(providers, dockerPath).orElse(null);
                         }
                     }
                 }
@@ -161,10 +172,11 @@ public abstract class DockerSupportService implements BuildService<DockerSupport
 
         // No Docker binary was located
         if (availability.path == null) {
+            final String[] dockerPaths = ExecutableUtils.mergePaths(DEFAULT_PATH, ExecutableUtils.getPathEnv());
             final String message = String.format(
                 Locale.ROOT,
                 "Docker (checked [%s]) is required to run the following task%s: \n%s",
-                String.join(", ", DOCKER_BINARIES),
+                String.join(", ", dockerPaths),
                 tasks.size() > 1 ? "s" : "",
                 String.join("\n", tasks)
             );
@@ -274,15 +286,14 @@ public abstract class DockerSupportService implements BuildService<DockerSupport
     }
 
     /**
-     * Searches the entries in {@link #DOCKER_BINARIES} for the Docker CLI. This method does
+     * Searches for the Docker CLI in the system PATH and default locations. This method does
      * not check whether the Docker installation appears usable, see {@link #getDockerAvailability()}
      * instead.
      *
      * @return the path to a CLI, if available.
      */
     private Optional<String> getDockerPath() {
-        // Check if the Docker binary exists
-        return Arrays.asList(DOCKER_BINARIES).stream().filter(path -> new File(path).exists()).findFirst();
+        return ExecutableUtils.findExecutableInKnownPaths(DOCKER_FILENAME, DEFAULT_PATH);
     }
 
     private void throwDockerRequiredException(final String message) {
@@ -300,26 +311,23 @@ public abstract class DockerSupportService implements BuildService<DockerSupport
      * Runs a command and captures the exit code, standard output and standard error.
      *
      * @param args the command and any arguments to execute
-     * @return a object that captures the result of running the command. If an exception occurring
-     * while running the command, or the process was killed after reaching the 10s timeout,
-     * then the exit code will be -1.
+     * @return the exit code and captured output, including output from unsuccessful commands
      */
-    private static Result runCommand(ExecOperations execOperations, String... args) {
+    static Result runCommand(ProviderFactory providers, String... args) {
         if (args.length == 0) {
             throw new IllegalArgumentException("Cannot execute with no command");
         }
 
-        ByteArrayOutputStream stdout = new ByteArrayOutputStream();
-        ByteArrayOutputStream stderr = new ByteArrayOutputStream();
-
-        final ExecResult execResult = execOperations.exec(spec -> {
+        final ExecOutput output = providers.exec(spec -> {
             // The redundant cast is to silence a compiler warning.
             spec.setCommandLine((Object[]) args);
-            spec.setStandardOutput(stdout);
-            spec.setErrorOutput(stderr);
             spec.setIgnoreExitValue(true);
         });
-        return new Result(execResult.getExitValue(), stdout.toString(), stderr.toString());
+        return new Result(
+            output.getResult().get().getExitValue(),
+            output.getStandardOutput().getAsText().get(),
+            output.getStandardError().getAsText().get()
+        );
     }
 
     /**
@@ -387,52 +395,75 @@ public abstract class DockerSupportService implements BuildService<DockerSupport
     /**
      * Marker interface for Docker Compose availability
      */
-    private interface DockerComposeAvailability {
+    public interface DockerComposeAvailability {
         /**
          * Detects Docker Compose V1/V2 availability
          */
-        private static Optional<DockerComposeAvailability> detect(ExecOperations execOperations, String dockerPath) {
+        private static Optional<DockerComposeAvailability> detect(ProviderFactory providers, String dockerPath) {
             Optional<String> composePath = getDockerComposePath();
             if (composePath.isPresent()) {
-                if (runCommand(execOperations, composePath.get(), "version").isSuccess()) {
-                    return Optional.of(new DockerComposeV1Availability());
+                if (runCommand(providers, composePath.get(), "version").isSuccess()) {
+                    return Optional.of(new DockerComposeV1Availability(composePath.get()));
                 }
             }
 
-            if (runCommand(execOperations, dockerPath, "compose", "version").isSuccess()) {
-                return Optional.of(new DockerComposeV2Availability());
+            if (runCommand(providers, dockerPath, "compose", "version").isSuccess()) {
+                return Optional.of(new DockerComposeV2Availability(dockerPath));
             }
 
             return Optional.empty();
         }
 
         /**
-         * Searches the entries in {@link #DOCKER_COMPOSE_BINARIES} for the Docker Compose CLI. This method does
+         * Searches the entries in env variable PATH with fallback to {@link #DEFAULT_PATH} for the Docker Compose CLI. This method does
          * not check whether the installation appears usable, see {@link #getDockerAvailability()} instead.
          *
          * @return the path to a CLI, if available.
          */
         private static Optional<String> getDockerComposePath() {
-            // Check if the Docker binary exists
-            return Arrays.asList(DOCKER_COMPOSE_BINARIES).stream().filter(path -> new File(path).exists()).findFirst();
+            return ExecutableUtils.findExecutableInKnownPaths(DOCKER_COMPOSE_FILENAME, DEFAULT_PATH);
         }
 
+        /**
+         * The path to the Docker CLI, or null
+         */
+        public String getPath();
     }
 
     /**
      * Docker Compose V1 availability
      */
-    public static class DockerComposeV1Availability implements DockerComposeAvailability {}
+    public static class DockerComposeV1Availability implements DockerComposeAvailability {
+        private final String path;
+
+        DockerComposeV1Availability(String path) {
+            this.path = path;
+        }
+
+        public String getPath() {
+            return this.path;
+        }
+    }
 
     /**
      * Docker Compose V2 availability
      */
-    public static class DockerComposeV2Availability implements DockerComposeAvailability {}
+    public static class DockerComposeV2Availability implements DockerComposeAvailability {
+        private final String path;
+
+        DockerComposeV2Availability(String path) {
+            this.path = path;
+        }
+
+        public String getPath() {
+            return this.path;
+        }
+    }
 
     /**
      * This class models the result of running a command. It captures the exit code, standard output and standard error.
      */
-    private static class Result {
+    static class Result {
         final int exitCode;
         final String stdout;
         final String stderr;

@@ -34,7 +34,6 @@ package org.opensearch.lucene.util;
 
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BitSet;
-import org.apache.lucene.util.CombinedBitSet;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.SparseFixedBitSet;
 import org.opensearch.test.OpenSearchTestCase;
@@ -80,6 +79,7 @@ public class CombinedBitSetTests extends OpenSearchTestCase {
         for (int i = 0; i < numBits; ++i) {
             assertEquals(expected.nextSetBit(i), actual.nextSetBit(i));
             assertEquals(Integer.toString(i), expected.prevSetBit(i), actual.prevSetBit(i));
+            assertEquals(Integer.toString(i), expected.nextClearBit(i, numBits), actual.nextClearBit(i, numBits));
         }
     }
 

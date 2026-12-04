@@ -33,6 +33,7 @@ import com.github.jengelman.gradle.plugins.shadow.ShadowBasePlugin
 
 apply plugin: 'opensearch.validate-rest-spec'
 apply plugin: 'opensearch.yaml-rest-test'
+apply plugin: 'opensearch.java-rest-test'
 apply plugin: 'opensearch.internal-cluster-test'
 
 opensearchplugin {
@@ -54,12 +55,8 @@ testClusters.all {
 }
 
 dependencies {
-  api "org.antlr:antlr4-runtime:${versions.antlr4}"
-  api "org.ow2.asm:asm-util:${versions.asm}"
-  api "org.ow2.asm:asm-tree:${versions.asm}"
-  api "org.ow2.asm:asm-commons:${versions.asm}"
-  api "org.ow2.asm:asm-analysis:${versions.asm}"
-  api "org.ow2.asm:asm:${versions.asm}"
+  api(libs.antlr4.runtime)
+  api(libs.bundles.asm)
   api project('spi')
 }
 
@@ -199,6 +196,10 @@ tasks.register("regen") {
       replace: '\\1',
       encoding: 'UTF-8') {
       fileset(dir: outputPath, includes: 'Painless*.java')
+    }
+    // Avoid inheritDoc warnings for the package-private visitor interface.
+    ant.replaceregexp(match: '(?m)^\\s*\\* \\{@inheritDoc\\}\\r?\\n\\s*\\*\\r?\\n', flags: 'g', replace: '', encoding: 'UTF-8') {
+      fileset(dir: outputPath, includes: 'PainlessParserBaseVisitor.java')
     }
     // make the lexer abstract
     ant.replaceregexp(match: '(class \\QPainless\\ELexer)',
