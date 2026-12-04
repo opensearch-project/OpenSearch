@@ -77,13 +77,16 @@ import org.opensearch.telemetry.metrics.tags.Tags;
 import org.opensearch.threadpool.Scheduler;
 import org.opensearch.threadpool.ThreadPool;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -109,6 +112,40 @@ public class ClusterManagerService extends AbstractLifecycleComponent {
         Setting.Property.NodeScope
     );
 
+    // When enabled, the cluster-manager accumulates the cluster states computed for consecutive task batches and
+    // publishes them together in a single publication, instead of publishing (and blocking on) each batch separately.
+    // This trades per-task publication latency for higher throughput when many tasks are submitted in bursts
+    // (e.g. bulk index creation or a storm of shard-started events). Disabled by default.
+    public static final Setting<Boolean> CLUSTER_MANAGER_BATCH_PENDING_TASKS_ENABLED_SETTING = Setting.boolSetting(
+        "cluster.service.cluster_manager_batch_pending_tasks.enabled",
+        false,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    // The maximum number of consecutive task batches whose resulting cluster states are merged into a single
+    // publication when batching is enabled. A merged publication is also emitted eagerly whenever the task queue
+    // drains, so this value is only an upper bound on how many batches can be coalesced.
+    public static final Setting<Integer> CLUSTER_MANAGER_BATCH_PENDING_TASKS_BATCH_SIZE_SETTING = Setting.intSetting(
+        "cluster.service.cluster_manager_batch_pending_tasks.batch_size",
+        100,
+        1,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    // A time-based safety valve for batching: if the oldest buffered batch has been waiting at least this long, the
+    // buffer is flushed on the next batch even though neither the batch size nor an empty queue triggered it. This
+    // bounds the publication latency of buffered tasks when the queue stays busy but the batch size is never reached.
+    // A value of zero disables the time-based flush (batch size and queue-drain remain the only triggers).
+    public static final Setting<TimeValue> CLUSTER_MANAGER_BATCH_PENDING_TASKS_MAX_WAIT_SETTING = Setting.timeSetting(
+        "cluster.service.cluster_manager_batch_pending_tasks.max_wait",
+        TimeValue.timeValueMillis(100),
+        TimeValue.ZERO,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
     static final String CLUSTER_MANAGER_UPDATE_THREAD_NAME = "clusterManagerService#updateTask";
 
     ClusterStatePublisher clusterStatePublisher;
@@ -119,14 +156,25 @@ public class ClusterManagerService extends AbstractLifecycleComponent {
 
     private volatile TimeValue slowTaskLoggingThreshold;
 
+    // Batching of pending-task publications. These volatile fields only need visibility for dynamic setting updates;
+    // the actual accumulator below is touched by the update thread and by cleanup after that executor has stopped.
+    private volatile boolean batchPendingTasksEnabled;
+    private volatile int batchPendingTasksBatchSize;
+    private volatile long batchPendingTasksMaxWaitMillis;
+
     protected final ThreadPool threadPool;
 
     private volatile PrioritizedOpenSearchThreadPoolExecutor threadPoolExecutor;
+    private volatile boolean shutdownCleanupComplete = true;
     private volatile Batcher taskBatcher;
     protected final ClusterManagerTaskThrottler clusterManagerTaskThrottler;
     private final ClusterManagerThrottlingStats throttlingStats;
     private final ClusterStateStats stateStats;
     private final ClusterManagerMetrics clusterManagerMetrics;
+
+    // Accumulates the outputs of consecutive task batches so they can be published together. Only ever accessed from
+    // the master update thread (runTasks), so it deliberately holds no locks of its own.
+    private final UpdateTaskBatchExec updateTaskBatchExec = new UpdateTaskBatchExec();
 
     public ClusterManagerService(Settings settings, ClusterSettings clusterSettings, ThreadPool threadPool) {
         this(settings, clusterSettings, threadPool, new ClusterManagerMetrics(NoopMetricsRegistry.INSTANCE));
@@ -146,6 +194,16 @@ public class ClusterManagerService extends AbstractLifecycleComponent {
             this::setSlowTaskLoggingThreshold
         );
 
+        this.batchPendingTasksEnabled = CLUSTER_MANAGER_BATCH_PENDING_TASKS_ENABLED_SETTING.get(settings);
+        this.batchPendingTasksBatchSize = CLUSTER_MANAGER_BATCH_PENDING_TASKS_BATCH_SIZE_SETTING.get(settings);
+        this.batchPendingTasksMaxWaitMillis = CLUSTER_MANAGER_BATCH_PENDING_TASKS_MAX_WAIT_SETTING.get(settings).millis();
+        clusterSettings.addSettingsUpdateConsumer(CLUSTER_MANAGER_BATCH_PENDING_TASKS_ENABLED_SETTING, this::setBatchPendingTasksEnabled);
+        clusterSettings.addSettingsUpdateConsumer(
+            CLUSTER_MANAGER_BATCH_PENDING_TASKS_BATCH_SIZE_SETTING,
+            this::setBatchPendingTasksBatchSize
+        );
+        clusterSettings.addSettingsUpdateConsumer(CLUSTER_MANAGER_BATCH_PENDING_TASKS_MAX_WAIT_SETTING, this::setBatchPendingTasksMaxWait);
+
         this.throttlingStats = new ClusterManagerThrottlingStats();
         this.clusterManagerTaskThrottler = new ClusterManagerTaskThrottler(
             settings,
@@ -162,6 +220,18 @@ public class ClusterManagerService extends AbstractLifecycleComponent {
         this.slowTaskLoggingThreshold = slowTaskLoggingThreshold;
     }
 
+    private void setBatchPendingTasksEnabled(boolean batchPendingTasksEnabled) {
+        this.batchPendingTasksEnabled = batchPendingTasksEnabled;
+    }
+
+    private void setBatchPendingTasksBatchSize(int batchPendingTasksBatchSize) {
+        this.batchPendingTasksBatchSize = batchPendingTasksBatchSize;
+    }
+
+    private void setBatchPendingTasksMaxWait(TimeValue batchPendingTasksMaxWait) {
+        this.batchPendingTasksMaxWaitMillis = batchPendingTasksMaxWait.millis();
+    }
+
     public synchronized void setClusterStatePublisher(ClusterStatePublisher publisher) {
         clusterStatePublisher = publisher;
     }
@@ -174,6 +244,11 @@ public class ClusterManagerService extends AbstractLifecycleComponent {
     protected synchronized void doStart() {
         Objects.requireNonNull(clusterStatePublisher, "please set a cluster state publisher before starting");
         Objects.requireNonNull(clusterStateSupplier, "please set a cluster state supplier before starting");
+        if (threadPoolExecutor != null && (threadPoolExecutor.isTerminated() == false || shutdownCleanupComplete == false)) {
+            throw new IllegalStateException(
+                "cannot restart cluster-manager service before its previous update thread and cleanup have completed"
+            );
+        }
         threadPoolExecutor = createThreadPoolExecutor();
         taskBatcher = new Batcher(logger, threadPoolExecutor, clusterManagerTaskThrottler);
     }
@@ -239,7 +314,42 @@ public class ClusterManagerService extends AbstractLifecycleComponent {
 
     @Override
     protected synchronized void doStop() {
-        ThreadPool.terminate(threadPoolExecutor, 10, TimeUnit.SECONDS);
+        shutdownCleanupComplete = false;
+        final PrioritizedOpenSearchThreadPoolExecutor stoppingExecutor = threadPoolExecutor;
+        final boolean terminated = ThreadPool.terminate(stoppingExecutor, 10, TimeUnit.SECONDS);
+        if (terminated) {
+            failBufferedTasksOnStop();
+        } else {
+            // Do not clear a buffer that the update thread may still be using. A daemon waiter is only needed for this
+            // exceptional path; the node's shared executors may already be shutting down. Run callbacks after termination,
+            // not inside ThreadPoolExecutor.terminated(), where they could deadlock while its internal lock is held.
+            daemonThreadFactory(nodeName, CLUSTER_MANAGER_UPDATE_THREAD_NAME + "[shutdown]").newThread(() -> {
+                boolean interrupted = false;
+                try {
+                    while (stoppingExecutor.isTerminated() == false) {
+                        try {
+                            stoppingExecutor.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS);
+                        } catch (InterruptedException e) {
+                            interrupted = true;
+                        }
+                    }
+                    failBufferedTasksOnStop();
+                } finally {
+                    if (interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }).start();
+            logger.warn("cluster-manager update thread did not terminate in time; buffered publications will be failed on termination");
+        }
+    }
+
+    private void failBufferedTasksOnStop() {
+        try {
+            updateTaskBatchExec.failAndClear("cluster-manager service stopped before the batched publication completed");
+        } finally {
+            shutdownCleanupComplete = true;
+        }
     }
 
     @Override
@@ -249,6 +359,11 @@ public class ClusterManagerService extends AbstractLifecycleComponent {
      * The current cluster state exposed by the discovery layer. Package-visible for tests.
      */
     ClusterState state() {
+        // While batches are buffered for a merged publication, expose the latest (not yet published) intermediate
+        // state so that subsequently computed tasks are layered on top of it rather than on the last published state.
+        if (updateTaskBatchExec.getBatchedTaskCount() > 0) {
+            return updateTaskBatchExec.getLastClusterState();
+        }
         return clusterStateSupplier.get();
     }
 
@@ -293,6 +408,8 @@ public class ClusterManagerService extends AbstractLifecycleComponent {
 
         if (!previousClusterState.nodes().isLocalNodeElectedClusterManager() && taskInputs.runOnlyWhenClusterManager()) {
             logger.debug("failing [{}]: local node is no longer cluster-manager", summary);
+            // drop any buffered intermediate states so they cannot leak into the next term
+            updateTaskBatchExec.failAndClear("local node is no longer cluster-manager before the batched publication completed");
             taskInputs.onNoLongerClusterManager();
             return;
         }
@@ -315,7 +432,8 @@ public class ClusterManagerService extends AbstractLifecycleComponent {
             final TimeValue executionTime = getTimeSince(notificationStartTime);
             logExecutionTime(executionTime, "notify listeners on unchanged cluster state", summary);
         } else {
-            final ClusterState newClusterState = taskOutputs.newClusterState;
+            final ClusterState newClusterState = taskOutputs.getNewClusterState();
+            final ClusterState publishPreviousClusterState = taskOutputs.getPreviousClusterState();
             if (logger.isTraceEnabled()) {
                 logger.trace("cluster state updated, source [{}]\n{}", summary, newClusterState);
             } else {
@@ -323,7 +441,7 @@ public class ClusterManagerService extends AbstractLifecycleComponent {
             }
             final long publicationStartTime = threadPool.preciseRelativeTimeInNanos();
             try {
-                ClusterChangedEvent clusterChangedEvent = new ClusterChangedEvent(summary, newClusterState, previousClusterState);
+                ClusterChangedEvent clusterChangedEvent = new ClusterChangedEvent(summary, newClusterState, publishPreviousClusterState);
                 // new cluster state, notify all listeners
                 final DiscoveryNodes.Delta nodesDelta = clusterChangedEvent.nodesDelta();
                 if (nodesDelta.hasChanges() && logger.isInfoEnabled()) {
@@ -439,14 +557,28 @@ public class ClusterManagerService extends AbstractLifecycleComponent {
 
     private TaskOutputs calculateTaskOutputs(TaskInputs taskInputs, ClusterState previousClusterState, String taskSummary) {
         ClusterTasksResult<Object> clusterTasksResult = executeTasks(taskInputs, previousClusterState, taskSummary);
-        ClusterState newClusterState = patchVersions(previousClusterState, clusterTasksResult);
-        return new TaskOutputs(
-            taskInputs,
-            previousClusterState,
-            newClusterState,
-            getNonFailedTasks(taskInputs, clusterTasksResult),
-            clusterTasksResult.executionResults
-        );
+        // Buffer for a merged publication when batching is enabled, or when a previous batch is still buffered (so that
+        // a mid-flight disable of the setting still flushes what was already accumulated instead of dropping it).
+        if (batchPendingTasksEnabled || updateTaskBatchExec.getBatchedTaskCount() > 0) {
+            // Buffer the un-versioned resulting state; version patching happens once at flush time.
+            SimpleTaskOutputs taskOutputs = new SimpleTaskOutputs(
+                taskInputs,
+                previousClusterState,
+                clusterTasksResult.resultingState,
+                getNonFailedTasks(taskInputs, clusterTasksResult),
+                clusterTasksResult.executionResults
+            );
+            return updateTaskBatchExec.calculateTaskOutputs(clusterTasksResult, taskOutputs);
+        } else {
+            ClusterState newClusterState = patchVersions(previousClusterState, clusterTasksResult);
+            return new SimpleTaskOutputs(
+                taskInputs,
+                previousClusterState,
+                newClusterState,
+                getNonFailedTasks(taskInputs, clusterTasksResult),
+                clusterTasksResult.executionResults
+            );
+        }
     }
 
     private ClusterState patchVersions(ClusterState previousClusterState, ClusterTasksResult<?> executionResult) {
@@ -518,16 +650,49 @@ public class ClusterManagerService extends AbstractLifecycleComponent {
     }
 
     /**
-     * Output created by executing a set of tasks provided as TaskInputs
+     * Output created by executing a set of tasks provided as TaskInputs.
+     *
+     * <p>Historically this was a single concrete class. To support merging the publications of several consecutive
+     * task batches into one (see {@link UpdateTaskBatchExec}), it is now an interface with three implementations:
+     * <ul>
+     *   <li>{@link SimpleTaskOutputs}: the original per-batch behavior (also used when batching is disabled);</li>
+     *   <li>{@link DummyTaskOutputs}: returned while a batch is being buffered, so {@code runTasks} skips publication;</li>
+     *   <li>{@link BatchedTaskOutputs}: aggregates several buffered batches for a single publication.</li>
+     * </ul>
      */
-    class TaskOutputs {
+    interface TaskOutputs {
+
+        void publishingFailed(FailedToCommitClusterStateException t);
+
+        void processedDifferentClusterState(ClusterState previousClusterState, ClusterState newClusterState);
+
+        void clusterStatePublished(ClusterChangedEvent clusterChangedEvent);
+
+        Discovery.AckListener createAckListener(ThreadPool threadPool, ClusterState newClusterState);
+
+        boolean clusterStateUnchanged();
+
+        void notifyFailedTasks();
+
+        void notifySuccessfulTasksOnUnchangedClusterState();
+
+        ClusterState getPreviousClusterState();
+
+        ClusterState getNewClusterState();
+    }
+
+    /**
+     * The original, single-batch task outputs. When batching is disabled this is used directly; when batching is
+     * enabled it is buffered inside {@link UpdateTaskBatchExec} and later aggregated by {@link BatchedTaskOutputs}.
+     */
+    class SimpleTaskOutputs implements TaskOutputs {
         final TaskInputs taskInputs;
         final ClusterState previousClusterState;
         final ClusterState newClusterState;
         final List<Batcher.UpdateTask> nonFailedTasks;
         final Map<Object, ClusterStateTaskExecutor.TaskResult> executionResults;
 
-        TaskOutputs(
+        SimpleTaskOutputs(
             TaskInputs taskInputs,
             ClusterState previousClusterState,
             ClusterState newClusterState,
@@ -541,19 +706,31 @@ public class ClusterManagerService extends AbstractLifecycleComponent {
             this.executionResults = executionResults;
         }
 
-        void publishingFailed(FailedToCommitClusterStateException t) {
+        /**
+         * Returns a copy of these outputs with a different resulting cluster state. Used at flush time to replace the
+         * un-versioned intermediate state with the version-patched final state.
+         */
+        SimpleTaskOutputs withNewClusterState(ClusterState patchedState) {
+            return new SimpleTaskOutputs(taskInputs, previousClusterState, patchedState, nonFailedTasks, executionResults);
+        }
+
+        @Override
+        public void publishingFailed(FailedToCommitClusterStateException t) {
             nonFailedTasks.forEach(task -> task.listener.onFailure(task.source(), t));
         }
 
-        void processedDifferentClusterState(ClusterState previousClusterState, ClusterState newClusterState) {
+        @Override
+        public void processedDifferentClusterState(ClusterState previousClusterState, ClusterState newClusterState) {
             nonFailedTasks.forEach(task -> task.listener.clusterStateProcessed(task.source(), previousClusterState, newClusterState));
         }
 
-        void clusterStatePublished(ClusterChangedEvent clusterChangedEvent) {
+        @Override
+        public void clusterStatePublished(ClusterChangedEvent clusterChangedEvent) {
             taskInputs.executor.clusterStatePublished(clusterChangedEvent);
         }
 
-        Discovery.AckListener createAckListener(ThreadPool threadPool, ClusterState newClusterState) {
+        @Override
+        public Discovery.AckListener createAckListener(ThreadPool threadPool, ClusterState newClusterState) {
             return new DelegatingAckListener(
                 nonFailedTasks.stream()
                     .filter(task -> task.listener instanceof AckedClusterStateTaskListener)
@@ -569,11 +746,13 @@ public class ClusterManagerService extends AbstractLifecycleComponent {
             );
         }
 
-        boolean clusterStateUnchanged() {
+        @Override
+        public boolean clusterStateUnchanged() {
             return previousClusterState == newClusterState;
         }
 
-        void notifyFailedTasks() {
+        @Override
+        public void notifyFailedTasks() {
             // fail all tasks that have failed
             for (Batcher.UpdateTask updateTask : taskInputs.updateTasks) {
                 assert executionResults.containsKey(updateTask.task) : "missing " + updateTask;
@@ -584,7 +763,8 @@ public class ClusterManagerService extends AbstractLifecycleComponent {
             }
         }
 
-        void notifySuccessfulTasksOnUnchangedClusterState() {
+        @Override
+        public void notifySuccessfulTasksOnUnchangedClusterState() {
             nonFailedTasks.forEach(task -> {
                 if (task.listener instanceof AckedClusterStateTaskListener) {
                     // no need to wait for ack if nothing changed, the update can be counted as acknowledged
@@ -592,6 +772,237 @@ public class ClusterManagerService extends AbstractLifecycleComponent {
                 }
                 task.listener.clusterStateProcessed(task.source(), newClusterState, newClusterState);
             });
+        }
+
+        @Override
+        public ClusterState getPreviousClusterState() {
+            return previousClusterState;
+        }
+
+        @Override
+        public ClusterState getNewClusterState() {
+            return newClusterState;
+        }
+    }
+
+    /**
+     * Placeholder outputs returned while a batch is being buffered for a later merged publication. It reports the
+     * cluster state as unchanged so {@code runTasks} skips publication, but it must still fail any tasks that failed
+     * during execution right away (their result is final regardless of publication), so {@link #notifyFailedTasks()}
+     * is forwarded to the buffered {@link SimpleTaskOutputs}. Successful tasks are notified later, when the buffer is
+     * flushed by {@link BatchedTaskOutputs}.
+     */
+    class DummyTaskOutputs implements TaskOutputs {
+        private final SimpleTaskOutputs delegate;
+
+        DummyTaskOutputs(SimpleTaskOutputs delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public void publishingFailed(FailedToCommitClusterStateException t) {}
+
+        @Override
+        public void processedDifferentClusterState(ClusterState previousClusterState, ClusterState newClusterState) {}
+
+        @Override
+        public void clusterStatePublished(ClusterChangedEvent clusterChangedEvent) {}
+
+        @Override
+        public Discovery.AckListener createAckListener(ThreadPool threadPool, ClusterState newClusterState) {
+            throw new UnsupportedOperationException("buffered task outputs are never published on their own");
+        }
+
+        @Override
+        public boolean clusterStateUnchanged() {
+            return true;
+        }
+
+        @Override
+        public void notifyFailedTasks() {
+            // failed tasks are final regardless of publication, so notify them immediately
+            delegate.notifyFailedTasks();
+        }
+
+        @Override
+        public void notifySuccessfulTasksOnUnchangedClusterState() {
+            // deliberately a no-op: successful tasks are notified when the buffered batches are flushed
+        }
+
+        @Override
+        public ClusterState getPreviousClusterState() {
+            return delegate.getPreviousClusterState();
+        }
+
+        @Override
+        public ClusterState getNewClusterState() {
+            return delegate.getNewClusterState();
+        }
+    }
+
+    /**
+     * Aggregates several buffered {@link SimpleTaskOutputs} into a single publication. The previous state is the
+     * earliest buffered batch's previous state (the last actually published state), and the new state is the final
+     * (version-patched) accumulated state. All buffered batches' successful-task listeners and ack listeners are
+     * combined so they are notified against the single merged publication.
+     */
+    class BatchedTaskOutputs implements TaskOutputs {
+        final List<SimpleTaskOutputs> taskOutputsList;
+        final ClusterState previousClusterState;
+        final ClusterState newClusterState;
+
+        BatchedTaskOutputs(List<SimpleTaskOutputs> taskOutputsList, ClusterState previousClusterState) {
+            assert taskOutputsList.isEmpty() == false;
+            this.taskOutputsList = taskOutputsList;
+            this.previousClusterState = previousClusterState;
+            this.newClusterState = taskOutputsList.get(taskOutputsList.size() - 1).newClusterState;
+        }
+
+        @Override
+        public void publishingFailed(FailedToCommitClusterStateException t) {
+            for (SimpleTaskOutputs taskOutputs : taskOutputsList) {
+                taskOutputs.publishingFailed(t);
+            }
+        }
+
+        @Override
+        public void processedDifferentClusterState(ClusterState previousClusterState, ClusterState newClusterState) {
+            for (SimpleTaskOutputs taskOutputs : taskOutputsList) {
+                taskOutputs.processedDifferentClusterState(previousClusterState, newClusterState);
+            }
+        }
+
+        @Override
+        public void clusterStatePublished(ClusterChangedEvent clusterChangedEvent) {
+            // notify each distinct executor exactly once
+            final Set<ClusterStateTaskExecutor<Object>> notified = Collections.newSetFromMap(new IdentityHashMap<>());
+            for (SimpleTaskOutputs taskOutputs : taskOutputsList) {
+                if (notified.add(taskOutputs.taskInputs.executor)) {
+                    taskOutputs.clusterStatePublished(clusterChangedEvent);
+                }
+            }
+        }
+
+        @Override
+        public Discovery.AckListener createAckListener(ThreadPool threadPool, ClusterState newClusterState) {
+            final List<Batcher.UpdateTask> nonFailedTasks = new ArrayList<>();
+            for (SimpleTaskOutputs taskOutputs : taskOutputsList) {
+                nonFailedTasks.addAll(taskOutputs.nonFailedTasks);
+            }
+            return new DelegatingAckListener(
+                nonFailedTasks.stream()
+                    .filter(task -> task.listener instanceof AckedClusterStateTaskListener)
+                    .map(
+                        task -> new AckCountDownListener(
+                            (AckedClusterStateTaskListener) task.listener,
+                            newClusterState.version(),
+                            newClusterState.nodes(),
+                            threadPool
+                        )
+                    )
+                    .collect(Collectors.toList())
+            );
+        }
+
+        @Override
+        public boolean clusterStateUnchanged() {
+            return previousClusterState == newClusterState;
+        }
+
+        @Override
+        public void notifyFailedTasks() {
+            // Earlier buffered batches were already notified when they were buffered (DummyTaskOutputs#notifyFailedTasks).
+            // The batch that triggered this flush is the last one and has not been notified yet, so notify it here.
+            taskOutputsList.get(taskOutputsList.size() - 1).notifyFailedTasks();
+        }
+
+        @Override
+        public void notifySuccessfulTasksOnUnchangedClusterState() {
+            for (SimpleTaskOutputs taskOutputs : taskOutputsList) {
+                taskOutputs.notifySuccessfulTasksOnUnchangedClusterState();
+            }
+        }
+
+        @Override
+        public ClusterState getPreviousClusterState() {
+            return previousClusterState;
+        }
+
+        @Override
+        public ClusterState getNewClusterState() {
+            return newClusterState;
+        }
+    }
+
+    /**
+     * Buffers the outputs of consecutive task batches and decides when to flush them as a single merged publication.
+     *
+     * <p>All methods run exclusively on the single master update thread (from {@code runTasks}), except shutdown cleanup
+     * after the executor has finished running tasks, so no synchronization is required. A merged publication is emitted
+     * when any of the following is true:
+     * <ul>
+     *   <li>the number of buffered batches reaches the configured batch size;</li>
+     *   <li>the task queue has drained (otherwise the buffer would only be flushed once another task arrives);</li>
+     *   <li>the oldest buffered batch has been waiting at least {@code max_wait} (time-based safety valve, disabled
+     *       when {@code max_wait} is zero).</li>
+     * </ul>
+     */
+    class UpdateTaskBatchExec {
+        private List<SimpleTaskOutputs> taskOutputsList = new ArrayList<>();
+        // Wall-clock time (ms) at which the current buffer's first batch was added; used for the max_wait trigger.
+        private long firstBatchedAtMillis;
+
+        int getBatchedTaskCount() {
+            return taskOutputsList.size();
+        }
+
+        ClusterState getEarliestClusterState() {
+            return taskOutputsList.isEmpty() ? null : taskOutputsList.get(0).previousClusterState;
+        }
+
+        ClusterState getLastClusterState() {
+            return taskOutputsList.isEmpty() ? null : taskOutputsList.get(taskOutputsList.size() - 1).newClusterState;
+        }
+
+        void clear() {
+            taskOutputsList = new ArrayList<>();
+            firstBatchedAtMillis = 0L;
+        }
+
+        void failAndClear(String reason) {
+            final List<SimpleTaskOutputs> failedOutputs = taskOutputsList;
+            // Detach the unpublished states before invoking callbacks, which may re-enter the service.
+            clear();
+            final IllegalStateException failure = new IllegalStateException(reason);
+            for (SimpleTaskOutputs taskOutputs : failedOutputs) {
+                for (Batcher.UpdateTask task : taskOutputs.nonFailedTasks) {
+                    task.listener.onFailure(task.source(), failure);
+                }
+            }
+        }
+
+        TaskOutputs calculateTaskOutputs(ClusterTasksResult<Object> clusterTasksResult, SimpleTaskOutputs taskOutputs) {
+            if (taskOutputsList.isEmpty()) {
+                firstBatchedAtMillis = threadPool.relativeTimeInMillis();
+            }
+            taskOutputsList.add(taskOutputs);
+            final long maxWaitMillis = batchPendingTasksMaxWaitMillis;
+            final boolean maxWaitExceeded = maxWaitMillis > 0 && threadPool.relativeTimeInMillis() - firstBatchedAtMillis >= maxWaitMillis;
+            if (taskOutputsList.size() >= batchPendingTasksBatchSize || taskBatcher.tasksPerBatchingKey.isEmpty() || maxWaitExceeded) {
+                // Emit the buffered batches now. Patch versions once, using the earliest buffered previous state as the
+                // baseline and the latest accumulated state as the result, so the published state advances the version
+                // numbers by exactly one.
+                final ClusterState earliest = getEarliestClusterState();
+                final ClusterState patched = patchVersions(earliest, clusterTasksResult);
+                final int last = taskOutputsList.size() - 1;
+                taskOutputsList.set(last, taskOutputsList.get(last).withNewClusterState(patched));
+                final BatchedTaskOutputs result = new BatchedTaskOutputs(taskOutputsList, earliest);
+                taskOutputsList = new ArrayList<>();
+                return result;
+            } else {
+                // Keep buffering; skip publication for now.
+                return new DummyTaskOutputs(taskOutputs);
+            }
         }
     }
 
