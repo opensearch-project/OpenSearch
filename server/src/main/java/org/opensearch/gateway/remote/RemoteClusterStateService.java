@@ -33,10 +33,12 @@ import org.opensearch.cluster.routing.StringKeyDiffProvider;
 import org.opensearch.cluster.routing.remote.RemoteRoutingTableService;
 import org.opensearch.cluster.routing.remote.RemoteRoutingTableServiceFactory;
 import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.CheckedSupplier;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.annotation.InternalApi;
 import org.opensearch.common.blobstore.BlobContainer;
 import org.opensearch.common.blobstore.BlobStore;
+import org.opensearch.common.remote.RemoteWriteableEntityBlobStore;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Setting.Property;
@@ -66,6 +68,7 @@ import org.opensearch.node.remotestore.RemoteStoreNodeAttribute;
 import org.opensearch.repositories.RepositoriesService;
 import org.opensearch.repositories.Repository;
 import org.opensearch.repositories.blobstore.BlobStoreRepository;
+import org.opensearch.threadpool.Scheduler.ScheduledCancellable;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.io.Closeable;
@@ -81,9 +84,12 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -125,6 +131,8 @@ import static org.opensearch.node.remotestore.RemoteStoreNodeAttribute.isRemoteS
 @InternalApi
 public class RemoteClusterStateService implements Closeable {
 
+    private static final int FULL_READ_ITEMS_PER_WORKER_RUN = 16;
+
     private static final Logger logger = LogManager.getLogger(RemoteClusterStateService.class);
 
     /**
@@ -157,7 +165,33 @@ public class RemoteClusterStateService implements Closeable {
         Property.Final
     );
 
+    public static final TimeValue REMOTE_STATE_FULL_DOWNLOAD_TIMEOUT_DEFAULT = TimeValue.timeValueMinutes(3);
     public static final TimeValue REMOTE_STATE_READ_TIMEOUT_DEFAULT = TimeValue.timeValueMillis(20000);
+
+    public static final Setting<TimeValue> REMOTE_STATE_FULL_DOWNLOAD_TIMEOUT_SETTING = Setting.timeSetting(
+        "cluster.remote_store.state.full_download.timeout",
+        REMOTE_STATE_FULL_DOWNLOAD_TIMEOUT_DEFAULT,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    public static final Setting<Integer> REMOTE_STATE_FULL_DOWNLOAD_MAX_CONCURRENT_SETTING = Setting.intSetting(
+        "cluster.remote_store.state.full_download.max_concurrent",
+        2,
+        1,
+        32,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    public static final Setting<Integer> REMOTE_STATE_FULL_READ_PARALLELISM_SETTING = Setting.intSetting(
+        "cluster.remote_store.state.full_read_parallelism",
+        32,
+        1,
+        1024,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
 
     public static final Setting<TimeValue> REMOTE_STATE_READ_TIMEOUT_SETTING = Setting.timeSetting(
         "cluster.remote_store.state.read_timeout",
@@ -219,6 +253,11 @@ public class RemoteClusterStateService implements Closeable {
         }
     }
 
+    private volatile TimeValue remoteStateFullDownloadTimeout;
+    private volatile int remoteStateFullReadParallelism;
+    private volatile int remoteStateFullDownloadMaxConcurrent;
+    private final AtomicInteger remoteStateFullDownloadsInFlight = new AtomicInteger();
+    private final ThreadLocal<FullDownloadContext> fullDownloadContext = new ThreadLocal<>();
     private TimeValue remoteStateReadTimeout;
     private final String nodeId;
     private final Supplier<RepositoriesService> repositoriesService;
@@ -283,6 +322,15 @@ public class RemoteClusterStateService implements Closeable {
         clusterSettings = clusterService.getClusterSettings();
         this.slowWriteLoggingThreshold = clusterSettings.get(SLOW_WRITE_LOGGING_THRESHOLD);
         clusterSettings.addSettingsUpdateConsumer(SLOW_WRITE_LOGGING_THRESHOLD, this::setSlowWriteLoggingThreshold);
+        this.remoteStateFullDownloadTimeout = clusterSettings.get(REMOTE_STATE_FULL_DOWNLOAD_TIMEOUT_SETTING);
+        clusterSettings.addSettingsUpdateConsumer(REMOTE_STATE_FULL_DOWNLOAD_TIMEOUT_SETTING, this::setRemoteStateFullDownloadTimeout);
+        this.remoteStateFullDownloadMaxConcurrent = clusterSettings.get(REMOTE_STATE_FULL_DOWNLOAD_MAX_CONCURRENT_SETTING);
+        clusterSettings.addSettingsUpdateConsumer(
+            REMOTE_STATE_FULL_DOWNLOAD_MAX_CONCURRENT_SETTING,
+            this::setRemoteStateFullDownloadMaxConcurrent
+        );
+        this.remoteStateFullReadParallelism = clusterSettings.get(REMOTE_STATE_FULL_READ_PARALLELISM_SETTING);
+        clusterSettings.addSettingsUpdateConsumer(REMOTE_STATE_FULL_READ_PARALLELISM_SETTING, this::setRemoteStateFullReadParallelism);
         this.remoteStateReadTimeout = clusterSettings.get(REMOTE_STATE_READ_TIMEOUT_SETTING);
         clusterSettings.addSettingsUpdateConsumer(REMOTE_STATE_READ_TIMEOUT_SETTING, this::setRemoteStateReadTimeout);
         this.remoteClusterStateValidationMode = REMOTE_CLUSTER_STATE_CHECKSUM_VALIDATION_MODE_SETTING.get(settings);
@@ -1263,6 +1311,18 @@ public class RemoteClusterStateService implements Closeable {
         List<IndexRoutingTable> readIndexRoutingTableResults = Collections.synchronizedList(new ArrayList<>());
         AtomicReference<Diff<RoutingTable>> readIndexRoutingTableDiffResults = new AtomicReference<>();
         List<Exception> exceptionList = Collections.synchronizedList(new ArrayList<>(totalReadTasks));
+        AtomicBoolean readAborted = new AtomicBoolean();
+        FullDownloadContext downloadContext = fullDownloadContext.get();
+        if (downloadContext == null && RemoteWriteableEntityBlobStore.getCurrentReadContext() instanceof FullDownloadContext) {
+            downloadContext = (FullDownloadContext) RemoteWriteableEntityBlobStore.getCurrentReadContext();
+        }
+        final FullDownloadContext currentDownloadContext = downloadContext;
+        FullStateReadCoordinator fullStateReadCoordinator = new FullStateReadCoordinator(
+            latch,
+            exceptionList,
+            readAborted,
+            currentDownloadContext
+        );
 
         if (manifest.getOpensearchVersion() != Version.CURRENT) {
             logger.info(
@@ -1278,40 +1338,26 @@ public class RemoteClusterStateService implements Closeable {
         }, ex -> {
             logger.error("Failed to read cluster state from remote", ex);
             exceptionList.add(ex);
+            fullStateReadCoordinator.abort();
         }), latch);
 
-        for (UploadedIndexMetadata indexMetadata : indicesToRead) {
-            remoteIndexMetadataManager.readAsync(
-                indexMetadata.getIndexName(),
-                new RemoteIndexMetadata(
-                    RemoteClusterStateUtils.getFormattedIndexFileName(indexMetadata.getUploadedFilename()),
-                    clusterUUID,
-                    blobStoreRepository.getCompressor(),
-                    blobStoreRepository.getNamedXContentRegistry()
-                ),
-                listener
-            );
-        }
+        fullStateReadCoordinator.addBatch(indicesToRead, indexMetadata -> {
+            final IndexMetadata metadata = remoteIndexMetadataManager.getIndexMetadata(indexMetadata, clusterUUID);
+            logger.debug(() -> new ParameterizedMessage("Successfully read index metadata for index {}", metadata.getIndex()));
+            readResults.add(new RemoteReadResult(metadata, RemoteIndexMetadata.INDEX, indexMetadata.getIndexName()));
+        });
 
-        LatchedActionListener<IndexRoutingTable> routingTableLatchedActionListener = new LatchedActionListener<>(
-            ActionListener.wrap(response -> {
-                logger.debug(() -> new ParameterizedMessage("Successfully read index-routing for index {}", response.getIndex().getName()));
-                readIndexRoutingTableResults.add(response);
-            }, ex -> {
-                logger.error(() -> new ParameterizedMessage("Failed to read index-routing from remote"), ex);
-                exceptionList.add(ex);
-            }),
-            latch
-        );
-
-        for (UploadedIndexMetadata indexRouting : indicesRoutingToRead) {
-            remoteRoutingTableService.getAsyncIndexRoutingReadAction(
+        fullStateReadCoordinator.addBatch(indicesRoutingToRead, indexRouting -> {
+            final IndexRoutingTable indexRoutingTable = remoteRoutingTableService.getIndexRoutingTable(
                 clusterUUID,
                 indexRouting.getUploadedFilename(),
-                routingTableLatchedActionListener,
                 manifest.getOpensearchVersion()
             );
-        }
+            logger.debug(
+                () -> new ParameterizedMessage("Successfully read index-routing for index {}", indexRoutingTable.getIndex().getName())
+            );
+            readIndexRoutingTableResults.add(indexRoutingTable);
+        });
 
         LatchedActionListener<Diff<RoutingTable>> routingTableDiffLatchedActionListener = new LatchedActionListener<>(
             ActionListener.wrap(response -> {
@@ -1320,154 +1366,176 @@ public class RemoteClusterStateService implements Closeable {
             }, ex -> {
                 logger.error("Failed to read routing table diff from remote", ex);
                 exceptionList.add(ex);
+                fullStateReadCoordinator.abort();
             }),
             latch
         );
 
-        if (readIndexRoutingTableDiff) {
-            remoteRoutingTableService.getAsyncIndexRoutingTableDiffReadAction(
-                clusterUUID,
-                manifest.getDiffManifest().getIndicesRoutingDiffPath(),
-                routingTableDiffLatchedActionListener,
-                manifest.getOpensearchVersion()
-            );
-        }
-
-        for (Map.Entry<String, UploadedMetadataAttribute> entry : customToRead.entrySet()) {
-            remoteGlobalMetadataManager.readAsync(
-                entry.getValue().getAttributeName(),
-                new RemoteCustomMetadata(
-                    entry.getValue().getUploadedFilename(),
-                    entry.getKey(),
+        try {
+            if (readIndexRoutingTableDiff) {
+                remoteRoutingTableService.getAsyncIndexRoutingTableDiffReadAction(
                     clusterUUID,
-                    blobStoreRepository.getCompressor(),
-                    namedWriteableRegistry,
+                    manifest.getDiffManifest().getIndicesRoutingDiffPath(),
+                    routingTableDiffLatchedActionListener,
                     manifest.getOpensearchVersion()
-                ),
-                listener
-            );
-        }
+                );
+            }
 
-        if (readCoordinationMetadata) {
-            remoteGlobalMetadataManager.readAsync(
-                COORDINATION_METADATA,
-                new RemoteCoordinationMetadata(
-                    manifest.getCoordinationMetadata().getUploadedFilename(),
-                    clusterUUID,
-                    blobStoreRepository.getCompressor(),
-                    blobStoreRepository.getNamedXContentRegistry()
-                ),
-                listener
-            );
-        }
-
-        if (readSettingsMetadata) {
-            remoteGlobalMetadataManager.readAsync(
-                SETTING_METADATA,
-                new RemotePersistentSettingsMetadata(
-                    manifest.getSettingsMetadata().getUploadedFilename(),
-                    clusterUUID,
-                    blobStoreRepository.getCompressor(),
-                    blobStoreRepository.getNamedXContentRegistry()
-                ),
-                listener
-            );
-        }
-
-        if (readTransientSettingsMetadata) {
-            remoteGlobalMetadataManager.readAsync(
-                TRANSIENT_SETTING_METADATA,
-                new RemoteTransientSettingsMetadata(
-                    manifest.getTransientSettingsMetadata().getUploadedFilename(),
-                    clusterUUID,
-                    blobStoreRepository.getCompressor(),
-                    blobStoreRepository.getNamedXContentRegistry()
-                ),
-                listener
-            );
-        }
-
-        if (readTemplatesMetadata) {
-            remoteGlobalMetadataManager.readAsync(
-                TEMPLATES_METADATA,
-                new RemoteTemplatesMetadata(
-                    manifest.getTemplatesMetadata().getUploadedFilename(),
-                    clusterUUID,
-                    blobStoreRepository.getCompressor(),
-                    blobStoreRepository.getNamedXContentRegistry()
-                ),
-                listener
-            );
-        }
-
-        if (readDiscoveryNodes) {
-            remoteClusterStateAttributesManager.readAsync(
-                DISCOVERY_NODES,
-                new RemoteDiscoveryNodes(
-                    manifest.getDiscoveryNodesMetadata().getUploadedFilename(),
-                    clusterUUID,
-                    blobStoreRepository.getCompressor(),
-                    manifest.getOpensearchVersion()
-                ),
-                listener
-            );
-        }
-
-        if (readClusterBlocks) {
-            remoteClusterStateAttributesManager.readAsync(
-                CLUSTER_BLOCKS,
-                new RemoteClusterBlocks(
-                    manifest.getClusterBlocksMetadata().getUploadedFilename(),
-                    clusterUUID,
-                    blobStoreRepository.getCompressor(),
-                    manifest.getOpensearchVersion()
-                ),
-                listener
-            );
-        }
-
-        if (readHashesOfConsistentSettings) {
-            remoteGlobalMetadataManager.readAsync(
-                HASHES_OF_CONSISTENT_SETTINGS,
-                new RemoteHashesOfConsistentSettings(
-                    manifest.getHashesOfConsistentSettings().getUploadedFilename(),
-                    clusterUUID,
-                    blobStoreRepository.getCompressor(),
-                    manifest.getOpensearchVersion()
-                ),
-                listener
-            );
-        }
-
-        for (Map.Entry<String, UploadedMetadataAttribute> entry : clusterStateCustomToRead.entrySet()) {
-            remoteClusterStateAttributesManager.readAsync(
-                // pass component name as cluster-state-custom--<custom_name>, so that we can interpret it later
-                String.join(CUSTOM_DELIMITER, CLUSTER_STATE_CUSTOM, entry.getKey()),
-                new RemoteClusterStateCustoms(
-                    entry.getValue().getUploadedFilename(),
+            for (Map.Entry<String, UploadedMetadataAttribute> entry : customToRead.entrySet()) {
+                remoteGlobalMetadataManager.readAsync(
                     entry.getValue().getAttributeName(),
-                    clusterUUID,
-                    blobStoreRepository.getCompressor(),
-                    namedWriteableRegistry,
-                    manifest.getOpensearchVersion()
-                ),
-                listener
-            );
+                    new RemoteCustomMetadata(
+                        entry.getValue().getUploadedFilename(),
+                        entry.getKey(),
+                        clusterUUID,
+                        blobStoreRepository.getCompressor(),
+                        namedWriteableRegistry,
+                        manifest.getOpensearchVersion()
+                    ),
+                    listener
+                );
+            }
+
+            if (readCoordinationMetadata) {
+                remoteGlobalMetadataManager.readAsync(
+                    COORDINATION_METADATA,
+                    new RemoteCoordinationMetadata(
+                        manifest.getCoordinationMetadata().getUploadedFilename(),
+                        clusterUUID,
+                        blobStoreRepository.getCompressor(),
+                        blobStoreRepository.getNamedXContentRegistry()
+                    ),
+                    listener
+                );
+            }
+
+            if (readSettingsMetadata) {
+                remoteGlobalMetadataManager.readAsync(
+                    SETTING_METADATA,
+                    new RemotePersistentSettingsMetadata(
+                        manifest.getSettingsMetadata().getUploadedFilename(),
+                        clusterUUID,
+                        blobStoreRepository.getCompressor(),
+                        blobStoreRepository.getNamedXContentRegistry()
+                    ),
+                    listener
+                );
+            }
+
+            if (readTransientSettingsMetadata) {
+                remoteGlobalMetadataManager.readAsync(
+                    TRANSIENT_SETTING_METADATA,
+                    new RemoteTransientSettingsMetadata(
+                        manifest.getTransientSettingsMetadata().getUploadedFilename(),
+                        clusterUUID,
+                        blobStoreRepository.getCompressor(),
+                        blobStoreRepository.getNamedXContentRegistry()
+                    ),
+                    listener
+                );
+            }
+
+            if (readTemplatesMetadata) {
+                remoteGlobalMetadataManager.readAsync(
+                    TEMPLATES_METADATA,
+                    new RemoteTemplatesMetadata(
+                        manifest.getTemplatesMetadata().getUploadedFilename(),
+                        clusterUUID,
+                        blobStoreRepository.getCompressor(),
+                        blobStoreRepository.getNamedXContentRegistry()
+                    ),
+                    listener
+                );
+            }
+
+            if (readDiscoveryNodes) {
+                remoteClusterStateAttributesManager.readAsync(
+                    DISCOVERY_NODES,
+                    new RemoteDiscoveryNodes(
+                        manifest.getDiscoveryNodesMetadata().getUploadedFilename(),
+                        clusterUUID,
+                        blobStoreRepository.getCompressor(),
+                        manifest.getOpensearchVersion()
+                    ),
+                    listener
+                );
+            }
+
+            if (readClusterBlocks) {
+                remoteClusterStateAttributesManager.readAsync(
+                    CLUSTER_BLOCKS,
+                    new RemoteClusterBlocks(
+                        manifest.getClusterBlocksMetadata().getUploadedFilename(),
+                        clusterUUID,
+                        blobStoreRepository.getCompressor(),
+                        manifest.getOpensearchVersion()
+                    ),
+                    listener
+                );
+            }
+
+            if (readHashesOfConsistentSettings) {
+                remoteGlobalMetadataManager.readAsync(
+                    HASHES_OF_CONSISTENT_SETTINGS,
+                    new RemoteHashesOfConsistentSettings(
+                        manifest.getHashesOfConsistentSettings().getUploadedFilename(),
+                        clusterUUID,
+                        blobStoreRepository.getCompressor(),
+                        manifest.getOpensearchVersion()
+                    ),
+                    listener
+                );
+            }
+
+            for (Map.Entry<String, UploadedMetadataAttribute> entry : clusterStateCustomToRead.entrySet()) {
+                remoteClusterStateAttributesManager.readAsync(
+                    // pass component name as cluster-state-custom--<custom_name>, so that we can interpret it later
+                    String.join(CUSTOM_DELIMITER, CLUSTER_STATE_CUSTOM, entry.getKey()),
+                    new RemoteClusterStateCustoms(
+                        entry.getValue().getUploadedFilename(),
+                        entry.getValue().getAttributeName(),
+                        clusterUUID,
+                        blobStoreRepository.getCompressor(),
+                        namedWriteableRegistry,
+                        manifest.getOpensearchVersion()
+                    ),
+                    listener
+                );
+            }
+
+            fullStateReadCoordinator.start();
+        } catch (RuntimeException e) {
+            fullStateReadCoordinator.abort();
+            if (currentDownloadContext != null && currentDownloadContext.isCancelled() == false) {
+                currentDownloadContext.cancel(new RemoteStateTransferException("Failed to submit remote cluster-state reads", e));
+            }
+            throw e;
         }
 
         try {
-            if (latch.await(this.remoteStateReadTimeout.getMillis(), TimeUnit.MILLISECONDS) == false) {
+            final TimeValue readTimeout = getCurrentRemoteStateReadTimeout();
+            final long waitMillis = currentDownloadContext == null ? readTimeout.getMillis() : currentDownloadContext.remainingMillis();
+            if (latch.await(waitMillis, TimeUnit.MILLISECONDS) == false) {
                 RemoteStateTransferException exception = new RemoteStateTransferException(
-                    "Timed out waiting to read cluster state from remote within timeout " + this.remoteStateReadTimeout
+                    "Timed out waiting to read cluster state from remote within timeout " + readTimeout
                 );
                 exceptionList.forEach(exception::addSuppressed);
+                if (currentDownloadContext != null) {
+                    currentDownloadContext.cancel(exception);
+                }
+                fullStateReadCoordinator.abort();
                 throw exception;
             }
         } catch (InterruptedException e) {
             exceptionList.forEach(e::addSuppressed);
             RemoteStateTransferException ex = new RemoteStateTransferException(
-                "Interrupted while waiting to read cluster state from metadata"
+                "Interrupted while waiting to read cluster state from metadata",
+                e
             );
+            if (currentDownloadContext != null) {
+                currentDownloadContext.cancel(ex);
+            }
+            fullStateReadCoordinator.abort();
             Thread.currentThread().interrupt();
             throw ex;
         }
@@ -1476,6 +1544,10 @@ public class RemoteClusterStateService implements Closeable {
             RemoteStateTransferException exception = new RemoteStateTransferException("Exception during reading cluster state from remote");
             exceptionList.forEach(exception::addSuppressed);
             throw exception;
+        }
+
+        if (currentDownloadContext != null) {
+            currentDownloadContext.ensureActive();
         }
 
         final ClusterState.Builder clusterStateBuilder = ClusterState.builder(previousState);
@@ -1550,7 +1622,412 @@ public class RemoteClusterStateService implements Closeable {
             .routingTable(newRoutingTable)
             .version(manifest.getStateVersion())
             .stateUUID(manifest.getStateUUID());
-        return clusterStateBuilder.build();
+        final ClusterState clusterState = clusterStateBuilder.build();
+        if (currentDownloadContext != null) {
+            currentDownloadContext.ensureActive();
+        }
+        return clusterState;
+    }
+
+    /** Shares one bounded worker set between index metadata and index routing reads. */
+    private final class FullStateReadCoordinator {
+        private final Object stateLock = new Object();
+        private final CountDownLatch latch;
+        private final List<Exception> exceptionList;
+        private final AtomicBoolean readAborted;
+        private final FullDownloadContext downloadContext;
+        private final List<CooperativeReadBatch<?>> batches = new ArrayList<>(2);
+        private final AtomicInteger nextBatch = new AtomicInteger();
+        private int totalItems;
+
+        FullStateReadCoordinator(
+            CountDownLatch latch,
+            List<Exception> exceptionList,
+            AtomicBoolean readAborted,
+            @Nullable FullDownloadContext downloadContext
+        ) {
+            this.latch = latch;
+            this.exceptionList = exceptionList;
+            this.readAborted = readAborted;
+            this.downloadContext = downloadContext;
+            if (downloadContext != null) {
+                downloadContext.addCancellationListener(this::abort);
+            }
+        }
+
+        <T> void addBatch(List<T> items, CheckedRemoteRead<T> readAction) {
+            if (items.isEmpty() == false) {
+                batches.add(new CooperativeReadBatch<>(items, readAction));
+                totalItems += items.size();
+            }
+        }
+
+        void start() {
+            synchronized (stateLock) {
+                if (readAborted.get()) {
+                    countDownUnclaimedReads();
+                    return;
+                }
+                final int workerCount = Math.min(totalItems, remoteStateFullReadParallelism);
+                for (int i = 0; i < workerCount; i++) {
+                    CooperativeReadWorker worker = new CooperativeReadWorker();
+                    if (submitRemoteStateReadWorker(worker) == false) {
+                        failOnRejectedWorker();
+                        return;
+                    }
+                }
+            }
+        }
+
+        void abort() {
+            final boolean cancelContext;
+            synchronized (stateLock) {
+                cancelContext = readAborted.compareAndSet(false, true);
+                countDownAllReads();
+            }
+            if (cancelContext && downloadContext != null && downloadContext.isCancelled() == false) {
+                downloadContext.cancel(new RemoteStateTransferException("Remote cluster-state full download was aborted"));
+            }
+        }
+
+        private void failOnRejectedWorker() {
+            if (readAborted.compareAndSet(false, true)) {
+                exceptionList.add(new RejectedExecutionException("remote_state_read rejected bounded full-state read worker"));
+            }
+            cancelDownloadAfterFailure("remote_state_read rejected a bounded full-state read worker", null);
+            countDownAllReads();
+        }
+
+        private void failRead(Exception ex) {
+            synchronized (stateLock) {
+                if (readAborted.compareAndSet(false, true)) {
+                    logger.error("Failed to read high-cardinality cluster state component from remote", ex);
+                    exceptionList.add(ex);
+                }
+                cancelDownloadAfterFailure("Failed to read a high-cardinality cluster state component", ex);
+                countDownAllReads();
+            }
+        }
+
+        private void cancelDownloadAfterFailure(String message, @Nullable Exception cause) {
+            if (downloadContext != null && downloadContext.isCancelled() == false) {
+                downloadContext.cancel(
+                    cause == null ? new RemoteStateTransferException(message) : new RemoteStateTransferException(message, cause)
+                );
+            }
+        }
+
+        private boolean readNext() {
+            final int batchCount = batches.size();
+            if (batchCount == 0) {
+                return false;
+            }
+            final int firstBatch = Math.floorMod(nextBatch.getAndIncrement(), batchCount);
+            for (int offset = 0; offset < batchCount; offset++) {
+                if (batches.get((firstBatch + offset) % batchCount).readNext()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private boolean hasUnclaimedReads() {
+            for (CooperativeReadBatch<?> batch : batches) {
+                if (batch.hasUnclaimedReads()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void countDownUnclaimedReads() {
+            for (CooperativeReadBatch<?> batch : batches) {
+                batch.countDownUnclaimedReads();
+            }
+        }
+
+        private void countDownAllReads() {
+            countDownUnclaimedReads();
+            while (latch.getCount() > 0) {
+                latch.countDown();
+            }
+        }
+
+        private final class CooperativeReadWorker implements Runnable {
+            @Override
+            public void run() {
+                int processed = 0;
+                while (processed < FULL_READ_ITEMS_PER_WORKER_RUN && readAborted.get() == false && readNext()) {
+                    processed++;
+                }
+
+                if (readAborted.get()) {
+                    abort();
+                } else if (processed == FULL_READ_ITEMS_PER_WORKER_RUN && hasUnclaimedReads()) {
+                    synchronized (stateLock) {
+                        if (readAborted.get() == false && hasUnclaimedReads() && submitRemoteStateReadWorker(this) == false) {
+                            failOnRejectedWorker();
+                        }
+                    }
+                }
+            }
+        }
+
+        private final class CooperativeReadBatch<T> {
+            private final List<T> items;
+            private final CheckedRemoteRead<T> readAction;
+            private final AtomicInteger nextIndex = new AtomicInteger();
+
+            CooperativeReadBatch(List<T> items, CheckedRemoteRead<T> readAction) {
+                this.items = items;
+                this.readAction = readAction;
+            }
+
+            boolean readNext() {
+                final int index = claimNextIndex();
+                if (index < 0) {
+                    return false;
+                }
+                try {
+                    RemoteWriteableEntityBlobStore.withReadContext(downloadContext, () -> {
+                        readAction.read(items.get(index));
+                        return null;
+                    });
+                } catch (Exception ex) {
+                    failRead(ex);
+                } finally {
+                    latch.countDown();
+                }
+                return true;
+            }
+
+            boolean hasUnclaimedReads() {
+                return nextIndex.get() < items.size();
+            }
+
+            void countDownUnclaimedReads() {
+                final int firstUnclaimed = Math.min(nextIndex.getAndSet(items.size()), items.size());
+                for (int i = firstUnclaimed; i < items.size(); i++) {
+                    latch.countDown();
+                }
+            }
+
+            private int claimNextIndex() {
+                while (true) {
+                    final int current = nextIndex.get();
+                    if (current >= items.size()) {
+                        return -1;
+                    }
+                    if (nextIndex.compareAndSet(current, current + 1)) {
+                        return current;
+                    }
+                }
+            }
+        }
+    }
+
+    @FunctionalInterface
+    private interface CheckedRemoteRead<T> {
+        void read(T item) throws Exception;
+    }
+
+    // package private for testing rejection behavior
+    boolean submitRemoteStateReadWorker(Runnable worker) {
+        try {
+            threadpool.executor(ThreadPool.Names.REMOTE_STATE_READ).execute(worker);
+            return true;
+        } catch (RejectedExecutionException e) {
+            logger.warn("remote_state_read rejected bounded full-state read worker", e);
+            return false;
+        }
+    }
+
+    private <T, E extends Exception> T withFullDownloadContext(FullDownloadContext context, CheckedSupplier<T, E> read) throws E {
+        final FullDownloadContext previousContext = fullDownloadContext.get();
+        fullDownloadContext.set(context);
+        try {
+            context.ensureActive();
+            return RemoteWriteableEntityBlobStore.withReadContext(context, read);
+        } finally {
+            if (previousContext == null) {
+                fullDownloadContext.remove();
+            } else {
+                fullDownloadContext.set(previousContext);
+            }
+        }
+    }
+
+    // Package-private for timeout-selection tests.
+    TimeValue getCurrentRemoteStateReadTimeout() {
+        return fullDownloadContext.get() == null ? remoteStateReadTimeout : remoteStateFullDownloadTimeout;
+    }
+
+    /** Creates one absolute deadline and cancellation scope for a remote full-state download. */
+    public FullDownloadContext newFullDownloadContext() {
+        final FullDownloadContext context = new FullDownloadContext(remoteStateFullDownloadTimeout);
+        try {
+            context.setDeadlineTask(
+                threadpool.schedule(context::timeout, remoteStateFullDownloadTimeout, ThreadPool.Names.REMOTE_STATE_DOWNLOAD)
+            );
+        } catch (RuntimeException e) {
+            context.cancel(new RemoteStateTransferException("Failed to schedule the remote full-download deadline", e));
+            throw e;
+        }
+        return context;
+    }
+
+    /** Request-scoped cancellation for all reads contributing to one full cluster-state reconstruction. */
+    public static final class FullDownloadContext implements RemoteWriteableEntityBlobStore.RemoteReadContext {
+        private final long deadlineNanos;
+        private final TimeValue timeout;
+        private final Object lifecycleMutex = new Object();
+        private final AtomicReference<RemoteStateTransferException> cancellation = new AtomicReference<>();
+        private final AtomicReference<ScheduledCancellable> deadlineTask = new AtomicReference<>();
+        private final Set<Thread> readThreads = ConcurrentHashMap.newKeySet();
+        private final Set<Closeable> resources = ConcurrentHashMap.newKeySet();
+        private final CopyOnWriteArrayList<Runnable> cancellationListeners = new CopyOnWriteArrayList<>();
+
+        public FullDownloadContext(TimeValue timeout) {
+            this.timeout = timeout;
+            this.deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout.millis());
+        }
+
+        private void setDeadlineTask(ScheduledCancellable scheduledTask) {
+            if (deadlineTask.compareAndSet(null, scheduledTask) == false) {
+                scheduledTask.cancel();
+                throw new IllegalStateException("full-download deadline was already scheduled");
+            }
+            if (cancellation.get() != null) {
+                scheduledTask.cancel();
+            }
+        }
+
+        private void timeout() {
+            cancel(new RemoteStateTransferException("Remote cluster-state full download exceeded timeout " + timeout));
+        }
+
+        public void addCancellationListener(Runnable listener) {
+            final AtomicBoolean invoked = new AtomicBoolean();
+            final Runnable runOnce = () -> {
+                if (invoked.compareAndSet(false, true)) {
+                    listener.run();
+                }
+            };
+            cancellationListeners.add(runOnce);
+            if (cancellation.get() != null && cancellationListeners.remove(runOnce)) {
+                runOnce.run();
+            }
+        }
+
+        public void cancel(RemoteStateTransferException exception) {
+            synchronized (lifecycleMutex) {
+                if (cancellation.compareAndSet(null, exception) == false) {
+                    return;
+                }
+            }
+            final ScheduledCancellable scheduledTask = deadlineTask.get();
+            if (scheduledTask != null) {
+                scheduledTask.cancel();
+            }
+            for (Runnable listener : cancellationListeners) {
+                try {
+                    listener.run();
+                } catch (Exception listenerException) {
+                    exception.addSuppressed(listenerException);
+                }
+            }
+            cancellationListeners.clear();
+            for (Thread readThread : readThreads) {
+                if (readThread != Thread.currentThread()) {
+                    readThread.interrupt();
+                }
+            }
+            for (Closeable resource : resources) {
+                try {
+                    resource.close();
+                } catch (Exception closeException) {
+                    exception.addSuppressed(closeException);
+                }
+            }
+        }
+
+        public boolean isCancelled() {
+            return cancellation.get() != null;
+        }
+
+        public RemoteStateTransferException getCancellationException() {
+            return cancellation.get();
+        }
+
+        public <T> T executeIfActive(Supplier<T> operation) {
+            synchronized (lifecycleMutex) {
+                ensureActive();
+                return operation.get();
+            }
+        }
+
+        @Override
+        public void ensureActive() {
+            RemoteStateTransferException exception = cancellation.get();
+            if (exception == null && System.nanoTime() - deadlineNanos >= 0) {
+                timeout();
+                exception = cancellation.get();
+            }
+            if (exception != null) {
+                throw exception;
+            }
+        }
+
+        public long remainingMillis() {
+            ensureActive();
+            final long remainingNanos = Math.max(1L, deadlineNanos - System.nanoTime());
+            return Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos - 1L) + 1L);
+        }
+
+        @Override
+        public void registerReadThread(Thread thread) {
+            readThreads.add(thread);
+            try {
+                ensureActive();
+            } catch (RuntimeException e) {
+                readThreads.remove(thread);
+                throw e;
+            }
+        }
+
+        @Override
+        public void unregisterReadThread(Thread thread) {
+            readThreads.remove(thread);
+        }
+
+        @Override
+        public void registerResource(Closeable resource) {
+            resources.add(resource);
+            try {
+                ensureActive();
+            } catch (RuntimeException e) {
+                resources.remove(resource);
+                try {
+                    resource.close();
+                } catch (Exception closeException) {
+                    e.addSuppressed(closeException);
+                }
+                throw e;
+            }
+        }
+
+        @Override
+        public void unregisterResource(Closeable resource) {
+            resources.remove(resource);
+        }
+
+        public void finish() {
+            final ScheduledCancellable scheduledTask = deadlineTask.getAndSet(null);
+            if (scheduledTask != null) {
+                scheduledTask.cancel();
+            }
+            cancellationListeners.clear();
+        }
     }
 
     public ClusterState getClusterStateForManifest(
@@ -1559,6 +2036,36 @@ public class RemoteClusterStateService implements Closeable {
         String localNodeId,
         boolean includeEphemeral
     ) throws IOException {
+        final FullDownloadContext context = newFullDownloadContext();
+        try {
+            return getClusterStateForManifest(clusterName, manifest, localNodeId, includeEphemeral, context);
+        } finally {
+            context.finish();
+        }
+    }
+
+    /** Reconstructs a full state under a caller-owned publication deadline. */
+    public ClusterState getClusterStateForManifest(
+        String clusterName,
+        ClusterMetadataManifest manifest,
+        String localNodeId,
+        boolean includeEphemeral,
+        FullDownloadContext context
+    ) throws IOException {
+        return withFullDownloadContext(
+            Objects.requireNonNull(context),
+            () -> getClusterStateForManifestInternal(clusterName, manifest, localNodeId, includeEphemeral, context)
+        );
+    }
+
+    private ClusterState getClusterStateForManifestInternal(
+        String clusterName,
+        ClusterMetadataManifest manifest,
+        String localNodeId,
+        boolean includeEphemeral,
+        FullDownloadContext context
+    ) throws IOException {
+        boolean fullDownloadSlotAcquired = false;
         try {
             ClusterState stateFromCache = remoteClusterStateCache.getState(clusterName, manifest);
             if (stateFromCache != null) {
@@ -1569,8 +2076,11 @@ public class RemoteClusterStateService implements Closeable {
                         manifest.getStateVersion()
                     )
                 );
+                context.ensureActive();
                 return stateFromCache;
             }
+            acquireFullDownloadSlot();
+            fullDownloadSlotAcquired = true;
             logger.info(
                 () -> new ParameterizedMessage(
                     "Cluster state not found in cache for term {} and version {}",
@@ -1632,6 +2142,7 @@ public class RemoteClusterStateService implements Closeable {
                 mb.indices(state.metadata().indices());
                 clusterState = ClusterState.builder(state).metadata(mb).build();
             }
+            context.ensureActive();
             final long durationMillis = TimeValue.nsecToMSec(relativeTimeNanosSupplier.getAsLong() - startTimeNanos);
             remoteStateStats.stateFullDownloadSucceeded();
             remoteStateStats.stateFullDownloadTook(durationMillis);
@@ -1644,6 +2155,10 @@ public class RemoteClusterStateService implements Closeable {
             logger.error("Failure in downloading full cluster state. ", e);
             remoteStateStats.stateFullDownloadFailed();
             throw e;
+        } finally {
+            if (fullDownloadSlotAcquired) {
+                releaseFullDownloadSlot();
+            }
         }
     }
 
@@ -1962,6 +2477,40 @@ public class RemoteClusterStateService implements Closeable {
         return this.isPublicationEnabled.get();
     }
 
+    public void setRemoteStateFullDownloadTimeout(TimeValue remoteStateFullDownloadTimeout) {
+        this.remoteStateFullDownloadTimeout = remoteStateFullDownloadTimeout;
+    }
+
+    public void setRemoteStateFullDownloadMaxConcurrent(int remoteStateFullDownloadMaxConcurrent) {
+        this.remoteStateFullDownloadMaxConcurrent = remoteStateFullDownloadMaxConcurrent;
+    }
+
+    public void setRemoteStateFullReadParallelism(int remoteStateFullReadParallelism) {
+        this.remoteStateFullReadParallelism = remoteStateFullReadParallelism;
+    }
+
+    private void acquireFullDownloadSlot() {
+        while (true) {
+            final int inFlight = remoteStateFullDownloadsInFlight.get();
+            if (inFlight >= remoteStateFullDownloadMaxConcurrent) {
+                throw new RemoteStateTransferException(
+                    "Rejected remote cluster-state full download because ["
+                        + inFlight
+                        + "] downloads are already in progress and the configured limit is ["
+                        + remoteStateFullDownloadMaxConcurrent
+                        + "]"
+                );
+            }
+            if (remoteStateFullDownloadsInFlight.compareAndSet(inFlight, inFlight + 1)) {
+                return;
+            }
+        }
+    }
+
+    private void releaseFullDownloadSlot() {
+        remoteStateFullDownloadsInFlight.decrementAndGet();
+    }
+
     public void setRemoteStateReadTimeout(TimeValue remoteStateReadTimeout) {
         this.remoteStateReadTimeout = remoteStateReadTimeout;
     }
@@ -2103,6 +2652,10 @@ public class RemoteClusterStateService implements Closeable {
 
     void setRemoteClusterStateAttributesManager(RemoteClusterStateAttributesManager remoteClusterStateAttributeManager) {
         this.remoteClusterStateAttributesManager = remoteClusterStateAttributeManager;
+    }
+
+    void setRemoteRoutingTableService(RemoteRoutingTableService remoteRoutingTableService) {
+        this.remoteRoutingTableService = remoteRoutingTableService;
     }
 
     public void writeMetadataFailed() {
