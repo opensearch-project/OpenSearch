@@ -11,8 +11,12 @@ package org.opensearch.cluster.routing.allocation.allocator;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.IntroSorter;
+import org.opensearch.cluster.ClusterInfo;
+import org.opensearch.cluster.DiskUsage;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.Metadata;
+import org.opensearch.cluster.routing.IndexRoutingTable;
+import org.opensearch.cluster.routing.IndexShardRoutingTable;
 import org.opensearch.cluster.routing.RecoverySource;
 import org.opensearch.cluster.routing.RoutingNode;
 import org.opensearch.cluster.routing.RoutingNodes;
@@ -67,17 +71,20 @@ public class LocalShardsBalancer extends ShardsBalancer {
 
     private final boolean ignoreThrottleInRestore;
     private final BalancedShardsAllocator.WeightFunction weight;
+    private final boolean trackDiskUsage;
 
     private final float threshold;
     private final Metadata metadata;
 
     private final float avgPrimaryShardsPerNode;
     private final int balanceNodeCount;
+    private final long eligibleTotalDiskCapacityInBytes;
     private final BalancedShardsAllocator.NodeSorter sorter;
     private final Set<RoutingNode> inEligibleTargetNode;
     private final Supplier<Boolean> timedOutFunc;
     private final Set<String> clusterExcludedNodeIds;
     private int totalShardCount = 0;
+    private long totalDiskUsageInBytes = 0L;
 
     public LocalShardsBalancer(
         Logger logger,
@@ -94,6 +101,7 @@ public class LocalShardsBalancer extends ShardsBalancer {
         this.logger = logger;
         this.allocation = allocation;
         this.weight = weight;
+        this.trackDiskUsage = weight.diskUsageBalance() > 0.0f;
         this.threshold = threshold;
         this.routingNodes = allocation.routingNodes();
         this.metadata = allocation.metadata();
@@ -121,6 +129,7 @@ public class LocalShardsBalancer extends ShardsBalancer {
         }
         this.clusterExcludedNodeIds = Collections.unmodifiableSet(excludedNodeIds);
         this.balanceNodeCount = balanceNodeCount;
+        this.eligibleTotalDiskCapacityInBytes = computeEligibleDiskCapacity();
         avgPrimaryShardsPerNode = ((float) primaryShardCount) / this.balanceNodeCount;
         nodes = Collections.unmodifiableMap(buildModelFromAssigned());
         sorter = newNodeSorter();
@@ -130,6 +139,67 @@ public class LocalShardsBalancer extends ShardsBalancer {
         this.shardMovementStrategy = shardMovementStrategy;
         this.ignoreThrottleInRestore = ignoreThrottleInRestore;
         this.timedOutFunc = timedOutFunc;
+    }
+
+    private long computeEligibleDiskCapacity() {
+        if (trackDiskUsage == false) {
+            return 0L;
+        }
+        final boolean allExcluded = clusterExcludedNodeIds.size() == routingNodes.size();
+        long totalCapacity = 0L;
+        for (RoutingNode rn : routingNodes) {
+            if (allExcluded == false && clusterExcludedNodeIds.contains(rn.nodeId())) {
+                continue;
+            }
+            final long nodeTotal = resolveNodeTotalDiskBytes(rn.nodeId());
+            if (nodeTotal <= 0L) {
+                return 0L;
+            }
+            totalCapacity += nodeTotal;
+        }
+        return totalCapacity;
+    }
+
+    private long resolveNodeTotalDiskBytes(String nodeId) {
+        final ClusterInfo clusterInfo = allocation.clusterInfo();
+        if (clusterInfo == null) {
+            return 0L;
+        }
+        final DiskUsage usage = clusterInfo.getNodeMostAvailableDiskUsages().get(nodeId);
+        if (usage != null && usage.getTotalBytes() > 0L) {
+            return usage.getTotalBytes();
+        }
+        return Math.max(0L, clusterInfo.getAvgTotalBytes());
+    }
+
+    private long shardSizeInBytes(ShardRouting shard) {
+        if (trackDiskUsage == false || allocation.clusterInfo() == null) {
+            return 0L;
+        }
+        long size = DiskThresholdDecider.getExpectedShardSize(
+            shard,
+            0L,
+            allocation.clusterInfo(),
+            allocation.snapshotShardSizeInfo(),
+            allocation.metadata(),
+            allocation.routingTable()
+        );
+        if (size <= 0L && shard.primary() == false) {
+            size = primaryShardSizeInBytes(shard);
+        }
+        return Math.max(0L, size);
+    }
+
+    private long primaryShardSizeInBytes(ShardRouting shard) {
+        final IndexRoutingTable indexTable = allocation.routingTable().index(shard.index());
+        if (indexTable == null) {
+            return 0L;
+        }
+        final IndexShardRoutingTable shardTable = indexTable.shard(shard.id());
+        if (shardTable == null || shardTable.primaryShard() == null) {
+            return 0L;
+        }
+        return allocation.clusterInfo().getShardSize(shardTable.primaryShard(), 0L);
     }
 
     /**
@@ -163,6 +233,29 @@ public class LocalShardsBalancer extends ShardsBalancer {
     @Override
     public float avgShardsPerNode() {
         return ((float) totalShardCount) / balanceNodeCount;
+    }
+
+    @Override
+    public double targetDiskUsageInBytes(BalancedShardsAllocator.ModelNode node) {
+        if (trackDiskUsage == false || totalDiskUsageInBytes <= 0L) {
+            return 0.0;
+        }
+        final long nodeCapacity = resolveNodeTotalDiskBytes(node.getNodeId());
+        if (eligibleTotalDiskCapacityInBytes > 0L && nodeCapacity > 0L) {
+            return ((double) totalDiskUsageInBytes) * ((double) nodeCapacity / (double) eligibleTotalDiskCapacityInBytes);
+        }
+        return ((double) totalDiskUsageInBytes) / balanceNodeCount;
+    }
+
+    @Override
+    public double avgShardSizeInBytes() {
+        if (trackDiskUsage == false || totalShardCount <= 0) {
+            return 0.0;
+        }
+        if (totalDiskUsageInBytes <= 0L) {
+            return 0.0;
+        }
+        return (double) totalDiskUsageInBytes / totalShardCount;
     }
 
     /**
@@ -290,9 +383,9 @@ public class LocalShardsBalancer extends ShardsBalancer {
                 boolean deltaAboveThreshold = lessThan(currentDelta, threshold) == false;
                 // calculate the delta of the weights of the two nodes if we were to add the shard to the
                 // node in question and move it away from the node that currently holds it.
-                // hence we add 2.0f to the weight delta
-                float proposedDelta = 2.0f + nodeWeight - currentWeight;
-                boolean betterWeightWithShardAdded = proposedDelta < currentDelta;
+                final float moveWeightDelta = trackDiskUsage ? weight.relocationWeightDelta(this, shardSizeInBytes(shard)) : 1.0f;
+                float proposedDelta = 2.0f * moveWeightDelta + nodeWeight - currentWeight;
+                boolean betterWeightWithShardAdded = moveWeightDelta > 0.0f && proposedDelta < currentDelta;
 
                 rebalanceConditionsMet = deltaAboveThreshold && betterWeightWithShardAdded;
                 // if the simulated weight delta with the shard moved away is better than the weight delta
@@ -459,7 +552,7 @@ public class LocalShardsBalancer extends ShardsBalancer {
                             delta
                         );
                     }
-                    if (delta <= 1.0f) {
+                    if (trackDiskUsage == false && delta <= 1.0f) {
                         /*
                          * prevent relocations that only swap the weights of the two nodes. a relocation must bring us closer to the
                          * balance if we only achieve the same delta the relocation is useless
@@ -473,7 +566,7 @@ public class LocalShardsBalancer extends ShardsBalancer {
                             maxNode.getNodeId(),
                             minNode.getNodeId()
                         );
-                    } else if (tryRelocateShard(minNode, maxNode, index)) {
+                    } else if (tryRelocateShard(minNode, maxNode, index, delta)) {
                         /*
                          * TODO we could be a bit smarter here, we don't need to fully sort necessarily
                          * we could just find the place to insert linearly but the win might be minor
@@ -679,16 +772,19 @@ public class LocalShardsBalancer extends ShardsBalancer {
             if (moveDecision.isDecisionTaken() && moveDecision.forceMove()) {
                 final BalancedShardsAllocator.ModelNode sourceNode = nodes.get(shardRouting.currentNodeId());
                 final BalancedShardsAllocator.ModelNode targetNode = nodes.get(moveDecision.getTargetNode().getId());
-                sourceNode.removeShard(shardRouting);
+                final long modelShardSize = shardSizeInBytes(shardRouting);
+                sourceNode.removeShard(shardRouting, modelShardSize);
                 --totalShardCount;
+                totalDiskUsageInBytes -= modelShardSize;
                 Tuple<ShardRouting, ShardRouting> relocatingShards = routingNodes.relocateShard(
                     shardRouting,
                     targetNode.getNodeId(),
                     allocation.clusterInfo().getShardSize(shardRouting, ShardRouting.UNAVAILABLE_EXPECTED_SHARD_SIZE),
                     allocation.changes()
                 );
-                targetNode.addShard(relocatingShards.v2());
+                targetNode.addShard(relocatingShards.v2(), modelShardSize);
                 ++totalShardCount;
+                totalDiskUsageInBytes += modelShardSize;
                 if (logger.isTraceEnabled()) {
                     logger.trace("Moved shard [{}] to node [{}]", shardRouting, targetNode.getRoutingNode());
                 }
@@ -805,19 +901,33 @@ public class LocalShardsBalancer extends ShardsBalancer {
             nodes.put(rn.nodeId(), node);
             for (ShardRouting shard : rn) {
                 assert rn.nodeId().equals(shard.currentNodeId());
-                /* we skip relocating shards here since we expect an initializing shard with the same id coming in */
-                if ((RoutingPool.LOCAL_ONLY.equals(RoutingPool.getShardPool(shard, allocation))
-                    || (FeatureFlags.isEnabled(FeatureFlags.WRITABLE_WARM_INDEX_EXPERIMENTAL_FLAG) && isPartialShard(shard, allocation)))
-                    && shard.state() != RELOCATING) {
-                    node.addShard(shard);
-                    ++totalShardCount;
-                    if (logger.isTraceEnabled()) {
-                        logger.trace("Assigned shard [{}] to node [{}]", shard, node.getNodeId());
-                    }
+                if (isModelEligibleAssignedShard(shard)) {
+                    addAssignedShardToNode(node, shard);
                 }
             }
         }
         return nodes;
+    }
+
+    private boolean isModelEligibleAssignedShard(ShardRouting shard) {
+        /* we skip relocating shards here since we expect an initializing shard with the same id coming in */
+        if (shard.state() == RELOCATING) {
+            return false;
+        }
+        if (RoutingPool.LOCAL_ONLY.equals(RoutingPool.getShardPool(shard, allocation))) {
+            return true;
+        }
+        return FeatureFlags.isEnabled(FeatureFlags.WRITABLE_WARM_INDEX_EXPERIMENTAL_FLAG) && isPartialShard(shard, allocation);
+    }
+
+    private void addAssignedShardToNode(BalancedShardsAllocator.ModelNode node, ShardRouting shard) {
+        final long modelShardSize = shardSizeInBytes(shard);
+        node.addShard(shard, modelShardSize);
+        ++totalShardCount;
+        totalDiskUsageInBytes += modelShardSize;
+        if (logger.isTraceEnabled()) {
+            logger.trace("Assigned shard [{}] to node [{}]", shard, node.getNodeId());
+        }
     }
 
     /**
@@ -926,9 +1036,11 @@ public class LocalShardsBalancer extends ShardsBalancer {
                         allocation.metadata(),
                         allocation.routingTable()
                     );
+                    final long modelShardSize = shardSizeInBytes(shard);
                     shard = routingNodes.initializeShard(shard, minNode.getNodeId(), null, shardSize, allocation.changes());
-                    minNode.addShard(shard);
+                    minNode.addShard(shard, modelShardSize);
                     ++totalShardCount;
+                    totalDiskUsageInBytes += modelShardSize;
                     if (!shard.primary()) {
                         // copy over the same replica shards to the secondary array so they will get allocated
                         // in a subsequent iteration, allowing replicas of other shards to be allocated first
@@ -957,8 +1069,10 @@ public class LocalShardsBalancer extends ShardsBalancer {
                             allocation.metadata(),
                             allocation.routingTable()
                         );
-                        minNode.addShard(shard.initialize(minNode.getNodeId(), null, shardSize));
+                        final long modelShardSize = shardSizeInBytes(shard);
+                        minNode.addShard(shard.initialize(minNode.getNodeId(), null, shardSize), modelShardSize);
                         ++totalShardCount;
+                        totalDiskUsageInBytes += modelShardSize;
                     } else {
                         if (logger.isTraceEnabled()) {
                             logger.trace("No Node found to assign shard [{}]", shard);
@@ -1095,22 +1209,22 @@ public class LocalShardsBalancer extends ShardsBalancer {
      * balance model. Iff this method returns a <code>true</code> the relocation has already been executed on the
      * simulation model as well as on the cluster.
      */
-    private boolean tryRelocateShard(BalancedShardsAllocator.ModelNode minNode, BalancedShardsAllocator.ModelNode maxNode, String idx) {
+    private boolean tryRelocateShard(
+        BalancedShardsAllocator.ModelNode minNode,
+        BalancedShardsAllocator.ModelNode maxNode,
+        String idx,
+        float delta
+    ) {
         final BalancedShardsAllocator.ModelIndex index = maxNode.getIndex(idx);
         if (index != null) {
             logger.trace("Try relocating shard of [{}] from [{}] to [{}]", idx, maxNode.getNodeId(), minNode.getNodeId());
-            Stream<ShardRouting> routingStream = StreamSupport.stream(index.spliterator(), false)
-                .filter(ShardRouting::started) // cannot rebalance unassigned, initializing or relocating shards anyway
-                .filter(maxNode::containsShard) // check shards which are present on heaviest node
-                .sorted(BY_DESCENDING_SHARD_ID); // check in descending order of shard id so that the decision is deterministic
-
-            // If primary balance is preferred then prioritize moving primaries first
-            if (preferPrimaryBalance == true) {
-                routingStream = routingStream.sorted(PRIMARY_FIRST);
-            }
-            final Iterable<ShardRouting> shardRoutings = routingStream::iterator;
+            final Iterable<ShardRouting> shardRoutings = orderRelocationCandidates(minNode, maxNode, index)::iterator;
             final AllocationDeciders deciders = allocation.deciders();
             for (ShardRouting shard : shardRoutings) {
+                final long modelShardSize = shardSizeInBytes(shard);
+                if (shouldRelocateForBalance(delta, modelShardSize) == false) {
+                    continue;
+                }
                 final Decision rebalanceDecision = deciders.canRebalance(shard, allocation);
                 if (rebalanceDecision.type() == Decision.Type.NO) {
                     continue;
@@ -1133,28 +1247,64 @@ public class LocalShardsBalancer extends ShardsBalancer {
                     continue;
                 }
                 final Decision decision = new Decision.Multi().add(allocationDecision).add(rebalanceDecision);
-                maxNode.removeShard(shard);
+                maxNode.removeShard(shard, modelShardSize);
                 --totalShardCount;
+                totalDiskUsageInBytes -= modelShardSize;
                 long shardSize = allocation.clusterInfo().getShardSize(shard, ShardRouting.UNAVAILABLE_EXPECTED_SHARD_SIZE);
 
                 if (decision.type() == Decision.Type.YES) {
                     /* only allocate on the cluster if we are not throttled */
                     logger.debug("Relocate [{}] from [{}] to [{}]", shard, maxNode.getNodeId(), minNode.getNodeId());
-                    minNode.addShard(routingNodes.relocateShard(shard, minNode.getNodeId(), shardSize, allocation.changes()).v1());
+                    minNode.addShard(
+                        routingNodes.relocateShard(shard, minNode.getNodeId(), shardSize, allocation.changes()).v1(),
+                        modelShardSize
+                    );
                     ++totalShardCount;
+                    totalDiskUsageInBytes += modelShardSize;
                     return true;
                 } else {
                     /* allocate on the model even if throttled */
                     logger.debug("Simulate relocation of [{}] from [{}] to [{}]", shard, maxNode.getNodeId(), minNode.getNodeId());
                     assert decision.type() == Decision.Type.THROTTLE;
-                    minNode.addShard(shard.relocate(minNode.getNodeId(), shardSize));
+                    minNode.addShard(shard.relocate(minNode.getNodeId(), shardSize), modelShardSize);
                     ++totalShardCount;
+                    totalDiskUsageInBytes += modelShardSize;
                     return false;
                 }
             }
         }
         logger.trace("No shards of [{}] can relocate from [{}] to [{}]", idx, maxNode.getNodeId(), minNode.getNodeId());
         return false;
+    }
+
+    private Stream<ShardRouting> orderRelocationCandidates(
+        BalancedShardsAllocator.ModelNode minNode,
+        BalancedShardsAllocator.ModelNode maxNode,
+        BalancedShardsAllocator.ModelIndex index
+    ) {
+        Comparator<ShardRouting> shardOrder = BY_DESCENDING_SHARD_ID;
+        if (trackDiskUsage && diskExcessBytes(maxNode) > diskExcessBytes(minNode)) {
+            shardOrder = Comparator.comparingLong(this::shardSizeInBytes).reversed().thenComparing(BY_DESCENDING_SHARD_ID);
+        }
+        if (preferPrimaryBalance) {
+            shardOrder = PRIMARY_FIRST.thenComparing(shardOrder);
+        }
+        return StreamSupport.stream(index.spliterator(), false)
+            .filter(ShardRouting::started)
+            .filter(maxNode::containsShard)
+            .sorted(shardOrder);
+    }
+
+    private double diskExcessBytes(BalancedShardsAllocator.ModelNode node) {
+        return node.diskUsageInBytes() - targetDiskUsageInBytes(node);
+    }
+
+    private boolean shouldRelocateForBalance(float delta, long shardSize) {
+        if (trackDiskUsage == false) {
+            return true;
+        }
+        final float moveWeightDelta = weight.relocationWeightDelta(this, shardSize);
+        return moveWeightDelta > 0.0f && delta > moveWeightDelta;
     }
 
 }
