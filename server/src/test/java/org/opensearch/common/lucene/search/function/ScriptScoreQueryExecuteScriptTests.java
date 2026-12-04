@@ -16,7 +16,6 @@ import org.opensearch.test.OpenSearchTestCase;
 
 import java.util.Collections;
 
-
 /**
  * Unit tests for {@link ScriptScoreQuery#executeScript}. A script engine such as Painless wraps every exception thrown
  * while a script runs in a {@link ScriptException}. The helper must unwrap a wrapped search timeout or task

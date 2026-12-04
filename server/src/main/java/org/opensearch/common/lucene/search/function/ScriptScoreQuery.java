@@ -90,6 +90,7 @@ public class ScriptScoreQuery extends Query {
             throw e;
         }
     }
+
     private final Query subQuery;
     private final Script script;
     private final ScoreScript.LeafFactory scriptBuilder;

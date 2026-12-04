@@ -15,6 +15,8 @@ import org.apache.lucene.document.KnnFloatVectorField;
 import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.ByteVectorValues;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.FilterDirectoryReader;
+import org.apache.lucene.index.FilterLeafReader;
 import org.apache.lucene.index.FloatVectorValues;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
@@ -22,11 +24,15 @@ import org.apache.lucene.index.KnnVectorValues;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.search.VectorScorer;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -190,5 +196,196 @@ public class VectorValuesCancellationTests extends OpenSearchTestCase {
         assertNull(leaf.getFloatVectorValues("no_such_field"));
         assertNull(leaf.getByteVectorValues("no_such_field"));
         assertNull(leaf.getBinaryDocValues("no_such_field"));
+    }
+
+    public void testFloatVectorWrapperDelegatesRescorerPrefetchAndAcceptOrds() throws IOException {
+        List<String> calls = new ArrayList<>();
+        FloatVectorValues values = wrapRecording(calls).getFloatVectorValues(FLOAT_FIELD);
+        assertTrue(values instanceof ExitableDirectoryReader.ExitableFloatVectorValues);
+        // rescorer() must reach the codec's own rescorer; Lucene's default would fall back to scorer()
+        assertSame(RecordingFloatVectorValues.RESCORER, values.rescorer(new float[DIM]));
+        values.prefetch(new int[] { 0, 1 }, 2);
+        assertSame(RecordingFloatVectorValues.ACCEPT_ORDS, values.getAcceptOrds(null));
+        assertEquals(RecordingFloatVectorValues.BYTE_LENGTH, values.getVectorByteLength());
+        assertEquals(List.of("rescorer", "prefetch", "getAcceptOrds", "getVectorByteLength"), calls);
+    }
+
+    public void testByteVectorWrapperDelegatesRescorerPrefetchAndAcceptOrds() throws IOException {
+        List<String> calls = new ArrayList<>();
+        ByteVectorValues values = wrapRecording(calls).getByteVectorValues(BYTE_FIELD);
+        assertTrue(values instanceof ExitableDirectoryReader.ExitableByteVectorValues);
+        assertSame(RecordingByteVectorValues.RESCORER, values.rescorer(new byte[DIM]));
+        values.prefetch(new int[] { 0, 1 }, 2);
+        assertSame(RecordingByteVectorValues.ACCEPT_ORDS, values.getAcceptOrds(null));
+        assertEquals(RecordingByteVectorValues.BYTE_LENGTH, values.getVectorByteLength());
+        assertEquals(List.of("rescorer", "prefetch", "getAcceptOrds", "getVectorByteLength"), calls);
+    }
+
+    /** Wraps the test reader so its vector values record delegated calls, then wraps that in an exitable reader. */
+    private LeafReader wrapRecording(List<String> calls) throws IOException {
+        DirectoryReader recording = new FilterDirectoryReader(reader, new FilterDirectoryReader.SubReaderWrapper() {
+            @Override
+            public LeafReader wrap(LeafReader leaf) {
+                return new FilterLeafReader(leaf) {
+                    @Override
+                    public FloatVectorValues getFloatVectorValues(String field) throws IOException {
+                        return new RecordingFloatVectorValues(in.getFloatVectorValues(field), calls);
+                    }
+
+                    @Override
+                    public ByteVectorValues getByteVectorValues(String field) throws IOException {
+                        return new RecordingByteVectorValues(in.getByteVectorValues(field), calls);
+                    }
+
+                    @Override
+                    public CacheHelper getCoreCacheHelper() {
+                        return in.getCoreCacheHelper();
+                    }
+
+                    @Override
+                    public CacheHelper getReaderCacheHelper() {
+                        return in.getReaderCacheHelper();
+                    }
+                };
+            }
+        }) {
+            @Override
+            protected DirectoryReader doWrapDirectoryReader(DirectoryReader in) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public CacheHelper getReaderCacheHelper() {
+                return in.getReaderCacheHelper();
+            }
+        };
+        ExitableDirectoryReader exitable = new ExitableDirectoryReader(recording, new CountingCancellation(true, Integer.MAX_VALUE));
+        return exitable.leaves().get(0).reader();
+    }
+
+    private static final class RecordingFloatVectorValues extends FloatVectorValues {
+        static final VectorScorer RESCORER = new StubVectorScorer();
+        static final Bits ACCEPT_ORDS = new Bits.MatchNoBits(0);
+        static final int BYTE_LENGTH = 12345;
+
+        private final FloatVectorValues in;
+        private final List<String> calls;
+
+        RecordingFloatVectorValues(FloatVectorValues in, List<String> calls) {
+            this.in = in;
+            this.calls = calls;
+        }
+
+        @Override
+        public float[] vectorValue(int ord) throws IOException {
+            return in.vectorValue(ord);
+        }
+
+        @Override
+        public int dimension() {
+            return in.dimension();
+        }
+
+        @Override
+        public int size() {
+            return in.size();
+        }
+
+        @Override
+        public FloatVectorValues copy() throws IOException {
+            return new RecordingFloatVectorValues(in.copy(), calls);
+        }
+
+        @Override
+        public VectorScorer rescorer(float[] target) {
+            calls.add("rescorer");
+            return RESCORER;
+        }
+
+        @Override
+        public void prefetch(int[] ords, int numOrds) {
+            calls.add("prefetch");
+        }
+
+        @Override
+        public Bits getAcceptOrds(Bits acceptDocs) {
+            calls.add("getAcceptOrds");
+            return ACCEPT_ORDS;
+        }
+
+        @Override
+        public int getVectorByteLength() {
+            calls.add("getVectorByteLength");
+            return BYTE_LENGTH;
+        }
+    }
+
+    private static final class RecordingByteVectorValues extends ByteVectorValues {
+        static final VectorScorer RESCORER = new StubVectorScorer();
+        static final Bits ACCEPT_ORDS = new Bits.MatchNoBits(0);
+        static final int BYTE_LENGTH = 54321;
+
+        private final ByteVectorValues in;
+        private final List<String> calls;
+
+        RecordingByteVectorValues(ByteVectorValues in, List<String> calls) {
+            this.in = in;
+            this.calls = calls;
+        }
+
+        @Override
+        public byte[] vectorValue(int ord) throws IOException {
+            return in.vectorValue(ord);
+        }
+
+        @Override
+        public int dimension() {
+            return in.dimension();
+        }
+
+        @Override
+        public int size() {
+            return in.size();
+        }
+
+        @Override
+        public ByteVectorValues copy() throws IOException {
+            return new RecordingByteVectorValues(in.copy(), calls);
+        }
+
+        @Override
+        public VectorScorer rescorer(byte[] target) {
+            calls.add("rescorer");
+            return RESCORER;
+        }
+
+        @Override
+        public void prefetch(int[] ords, int numOrds) {
+            calls.add("prefetch");
+        }
+
+        @Override
+        public Bits getAcceptOrds(Bits acceptDocs) {
+            calls.add("getAcceptOrds");
+            return ACCEPT_ORDS;
+        }
+
+        @Override
+        public int getVectorByteLength() {
+            calls.add("getVectorByteLength");
+            return BYTE_LENGTH;
+        }
+    }
+
+    private static final class StubVectorScorer implements VectorScorer {
+        @Override
+        public float score() {
+            return 0;
+        }
+
+        @Override
+        public DocIdSetIterator iterator() {
+            return DocIdSetIterator.empty();
+        }
     }
 }

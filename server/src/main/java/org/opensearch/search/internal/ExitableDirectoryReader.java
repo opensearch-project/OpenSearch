@@ -52,6 +52,7 @@ import org.apache.lucene.search.DocAndFloatFeatureBuffer;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.VectorScorer;
 import org.apache.lucene.search.suggest.document.CompletionTerms;
+import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IntsRef;
@@ -151,9 +152,7 @@ class ExitableDirectoryReader extends FilterDirectoryReader {
             if (floatVectorValues == null) {
                 return null;
             }
-            return queryCancellation.isEnabled()
-                ? new ExitableFloatVectorValues(floatVectorValues, queryCancellation)
-                : floatVectorValues;
+            return queryCancellation.isEnabled() ? new ExitableFloatVectorValues(floatVectorValues, queryCancellation) : floatVectorValues;
         }
 
         @Override
@@ -671,6 +670,27 @@ class ExitableDirectoryReader extends FilterDirectoryReader {
         }
 
         @Override
+        public VectorScorer rescorer(float[] target) throws IOException {
+            // The default rescorer() falls back to scorer(), which would drop a codec's full-precision rescorer
+            return in.rescorer(target);
+        }
+
+        @Override
+        public void prefetch(int[] ords, int numOrds) throws IOException {
+            in.prefetch(ords, numOrds);
+        }
+
+        @Override
+        public Bits getAcceptOrds(Bits acceptDocs) {
+            return in.getAcceptOrds(acceptDocs);
+        }
+
+        @Override
+        public int getVectorByteLength() {
+            return in.getVectorByteLength();
+        }
+
+        @Override
         public DocIndexIterator iterator() {
             return new ExitableDocIndexIterator(in.iterator(), checkpoint);
         }
@@ -727,6 +747,27 @@ class ExitableDirectoryReader extends FilterDirectoryReader {
         @Override
         public VectorScorer scorer(byte[] query) throws IOException {
             return in.scorer(query);
+        }
+
+        @Override
+        public VectorScorer rescorer(byte[] target) throws IOException {
+            // The default rescorer() falls back to scorer(), which would drop a codec's full-precision rescorer
+            return in.rescorer(target);
+        }
+
+        @Override
+        public void prefetch(int[] ords, int numOrds) throws IOException {
+            in.prefetch(ords, numOrds);
+        }
+
+        @Override
+        public Bits getAcceptOrds(Bits acceptDocs) {
+            return in.getAcceptOrds(acceptDocs);
+        }
+
+        @Override
+        public int getVectorByteLength() {
+            return in.getVectorByteLength();
         }
 
         @Override
