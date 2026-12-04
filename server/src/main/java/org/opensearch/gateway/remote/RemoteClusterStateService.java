@@ -72,6 +72,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -84,7 +85,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -158,10 +161,28 @@ public class RemoteClusterStateService implements Closeable {
     );
 
     public static final TimeValue REMOTE_STATE_READ_TIMEOUT_DEFAULT = TimeValue.timeValueMillis(20000);
+    public static final TimeValue REMOTE_STATE_HIGH_CARDINALITY_UPLOAD_TIMEOUT_DEFAULT = TimeValue.timeValueMinutes(3);
+    private static final int HIGH_CARDINALITY_UPLOAD_ITEM_THRESHOLD = 1000;
 
     public static final Setting<TimeValue> REMOTE_STATE_READ_TIMEOUT_SETTING = Setting.timeSetting(
         "cluster.remote_store.state.read_timeout",
         REMOTE_STATE_READ_TIMEOUT_DEFAULT,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    public static final Setting<TimeValue> REMOTE_STATE_HIGH_CARDINALITY_UPLOAD_TIMEOUT_SETTING = Setting.timeSetting(
+        "cluster.remote_store.state.high_cardinality_upload.timeout",
+        REMOTE_STATE_HIGH_CARDINALITY_UPLOAD_TIMEOUT_DEFAULT,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    public static final Setting<Integer> REMOTE_STATE_UPLOAD_PARALLELISM_SETTING = Setting.intSetting(
+        "cluster.remote_store.state.upload_parallelism",
+        32,
+        1,
+        1024,
         Setting.Property.Dynamic,
         Setting.Property.NodeScope
     );
@@ -220,6 +241,8 @@ public class RemoteClusterStateService implements Closeable {
     }
 
     private TimeValue remoteStateReadTimeout;
+    private volatile TimeValue remoteStateHighCardinalityUploadTimeout;
+    private volatile int remoteStateUploadParallelism;
     private final String nodeId;
     private final Supplier<RepositoriesService> repositoriesService;
     private final Settings settings;
@@ -285,6 +308,13 @@ public class RemoteClusterStateService implements Closeable {
         clusterSettings.addSettingsUpdateConsumer(SLOW_WRITE_LOGGING_THRESHOLD, this::setSlowWriteLoggingThreshold);
         this.remoteStateReadTimeout = clusterSettings.get(REMOTE_STATE_READ_TIMEOUT_SETTING);
         clusterSettings.addSettingsUpdateConsumer(REMOTE_STATE_READ_TIMEOUT_SETTING, this::setRemoteStateReadTimeout);
+        this.remoteStateHighCardinalityUploadTimeout = clusterSettings.get(REMOTE_STATE_HIGH_CARDINALITY_UPLOAD_TIMEOUT_SETTING);
+        clusterSettings.addSettingsUpdateConsumer(
+            REMOTE_STATE_HIGH_CARDINALITY_UPLOAD_TIMEOUT_SETTING,
+            this::setRemoteStateHighCardinalityUploadTimeout
+        );
+        this.remoteStateUploadParallelism = clusterSettings.get(REMOTE_STATE_UPLOAD_PARALLELISM_SETTING);
+        clusterSettings.addSettingsUpdateConsumer(REMOTE_STATE_UPLOAD_PARALLELISM_SETTING, this::setRemoteStateUploadParallelism);
         this.remoteClusterStateValidationMode = REMOTE_CLUSTER_STATE_CHECKSUM_VALIDATION_MODE_SETTING.get(settings);
         clusterSettings.addSettingsUpdateConsumer(REMOTE_CLUSTER_STATE_CHECKSUM_VALIDATION_MODE_SETTING, this::setChecksumValidationMode);
 
@@ -649,13 +679,21 @@ public class RemoteClusterStateService implements Closeable {
                     || !routingTableDiff.provideDiff().getDeletes().isEmpty()
                     || !routingTableDiff.provideDiff().getUpserts().isEmpty())) ? 1 : 0);
         CountDownLatch latch = new CountDownLatch(totalUploadTasks);
-        List<String> uploadTasks = Collections.synchronizedList(new ArrayList<>(totalUploadTasks));
+        UploadTaskTracker uploadTasks = new UploadTaskTracker();
         Map<String, ClusterMetadataManifest.UploadedMetadata> results = new ConcurrentHashMap<>(totalUploadTasks);
         List<Exception> exceptionList = Collections.synchronizedList(new ArrayList<>(totalUploadTasks));
+        final int highCardinalityUploadCount = indexToUpload.size() + indicesRoutingToUpload.size();
+        final TimeValue uploadTimeout = highCardinalityUploadCount >= HIGH_CARDINALITY_UPLOAD_ITEM_THRESHOLD
+            ? remoteStateHighCardinalityUploadTimeout
+            : remoteGlobalMetadataManager.getGlobalMetadataUploadTimeout();
+        final long uploadDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(uploadTimeout.millis());
+        final AtomicReference<BoundedMetadataUploadCoordinator> uploadCoordinatorReference = new AtomicReference<>();
 
         LatchedActionListener<ClusterMetadataManifest.UploadedMetadata> listener = new LatchedActionListener<>(
             ActionListener.wrap((ClusterMetadataManifest.UploadedMetadata uploadedMetadata) -> {
-                logger.trace(String.format(Locale.ROOT, "Metadata component %s uploaded successfully.", uploadedMetadata.getComponent()));
+                logger.trace(
+                    () -> new ParameterizedMessage("Metadata component {} uploaded successfully.", uploadedMetadata.getComponent())
+                );
                 results.put(uploadedMetadata.getComponent(), uploadedMetadata);
             }, ex -> {
                 logger.error(
@@ -663,9 +701,21 @@ public class RemoteClusterStateService implements Closeable {
                     ex
                 );
                 exceptionList.add(ex);
+                BoundedMetadataUploadCoordinator uploadCoordinator = uploadCoordinatorReference.get();
+                if (uploadCoordinator != null) {
+                    uploadCoordinator.abort();
+                }
             }),
             latch
         );
+        BoundedMetadataUploadCoordinator uploadCoordinator = new BoundedMetadataUploadCoordinator(
+            listener,
+            uploadTasks,
+            latch,
+            uploadDeadlineNanos,
+            exceptionList
+        );
+        uploadCoordinatorReference.set(uploadCoordinator);
 
         if (uploadSettingsMetadata) {
             uploadTasks.add(SETTING_METADATA);
@@ -778,22 +828,7 @@ public class RemoteClusterStateService implements Closeable {
                 listener
             );
         });
-        indexToUpload.forEach(indexMetadata -> {
-            uploadTasks.add(indexMetadata.getIndex().getName());
-            remoteIndexMetadataManager.writeAsync(
-                indexMetadata.getIndex().getName(),
-                new RemoteIndexMetadata(
-                    indexMetadata,
-                    clusterState.metadata().clusterUUID(),
-                    blobStoreRepository.getCompressor(),
-                    blobStoreRepository.getNamedXContentRegistry(),
-                    remoteIndexMetadataManager.getPathTypeSetting(),
-                    remoteIndexMetadataManager.getPathHashAlgoSetting(),
-                    remotePathPrefix
-                ),
-                listener
-            );
-        });
+        addIndexMetadataUploads(clusterState, indexToUpload, uploadCoordinator);
 
         clusterStateCustomToUpload.forEach((key, value) -> {
             uploadTasks.add(key);
@@ -810,16 +845,7 @@ public class RemoteClusterStateService implements Closeable {
                 listener
             );
         });
-        indicesRoutingToUpload.forEach(indexRoutingTable -> {
-            uploadTasks.add(INDEX_ROUTING_METADATA_PREFIX + indexRoutingTable.getIndex().getName());
-            remoteRoutingTableService.getAsyncIndexRoutingWriteAction(
-                clusterState.metadata().clusterUUID(),
-                clusterState.term(),
-                clusterState.version(),
-                indexRoutingTable,
-                listener
-            );
-        });
+        addIndexRoutingTableUploads(clusterState, indicesRoutingToUpload, uploadCoordinator);
         if (routingTableDiff != null
             && routingTableDiff.provideDiff() != null
             && (!routingTableDiff.provideDiff().getDiffs().isEmpty()
@@ -834,44 +860,23 @@ public class RemoteClusterStateService implements Closeable {
                 listener
             );
         }
-        invokeIndexMetadataUploadListeners(indexToUpload, prevIndexMetadataByName, latch, exceptionList);
+        uploadCoordinator.start();
+        invokeIndexMetadataUploadListeners(indexToUpload, prevIndexMetadataByName, latch, exceptionList, uploadCoordinator);
 
         try {
-            if (latch.await(remoteGlobalMetadataManager.getGlobalMetadataUploadTimeout().millis(), TimeUnit.MILLISECONDS) == false) {
-                // TODO: We should add metrics where transfer is timing out. [Issue: #10687]
-                RemoteStateTransferException ex = new RemoteStateTransferException(
-                    String.format(
-                        Locale.ROOT,
-                        "Timed out waiting for transfer of following metadata to complete - %s",
-                        String.join(", ", uploadTasks)
-                    )
-                );
-                exceptionList.forEach(ex::addSuppressed);
-                throw ex;
-            }
-        } catch (InterruptedException ex) {
-            exceptionList.forEach(ex::addSuppressed);
-            RemoteStateTransferException exception = new RemoteStateTransferException(
-                String.format(Locale.ROOT, "Timed out waiting for transfer of metadata to complete - %s", String.join(", ", uploadTasks)),
-                ex
-            );
-            Thread.currentThread().interrupt();
-            throw exception;
+            awaitUploadCompletion(latch, uploadDeadlineNanos, "all metadata components", exceptionList, uploadTasks);
+        } catch (RuntimeException e) {
+            uploadCoordinator.abort();
+            throw e;
         }
-        if (!exceptionList.isEmpty()) {
-            RemoteStateTransferException exception = new RemoteStateTransferException(
-                String.format(Locale.ROOT, "Exception during transfer of following metadata to Remote - %s", String.join(", ", uploadTasks))
-            );
-            exceptionList.forEach(exception::addSuppressed);
-            throw exception;
-        }
+        throwIfUploadFailed(exceptionList, uploadTasks);
         if (results.size() != uploadTasks.size()) {
             throw new RemoteStateTransferException(
                 String.format(
                     Locale.ROOT,
                     "Some metadata components were not uploaded successfully. Objects to be uploaded: %s, uploaded objects: %s",
-                    String.join(", ", uploadTasks),
-                    String.join(", ", results.keySet())
+                    uploadTasks.summary(),
+                    summarizeComponents(results.keySet())
                 )
             );
         }
@@ -915,8 +920,315 @@ public class RemoteClusterStateService implements Closeable {
                 throw new IllegalStateException("Unknown metadata component name " + name);
             }
         });
-        logger.trace("response {}", response.uploadedIndicesRoutingMetadata.toString());
+        logger.trace(
+            () -> new ParameterizedMessage(
+                "Uploaded metadata response contains [{}] index metadata and [{}] index routing entries",
+                response.uploadedIndexMetadata.size(),
+                response.uploadedIndicesRoutingMetadata.size()
+            )
+        );
         return response;
+    }
+
+    private void addIndexMetadataUploads(
+        ClusterState clusterState,
+        List<IndexMetadata> indicesToUpload,
+        BoundedMetadataUploadCoordinator uploadCoordinator
+    ) {
+        uploadCoordinator.addBatch(
+            indicesToUpload,
+            indexMetadata -> indexMetadata.getIndex().getName(),
+            (indexMetadata, itemListener) -> remoteIndexMetadataManager.writeAsync(
+                indexMetadata.getIndex().getName(),
+                new RemoteIndexMetadata(
+                    indexMetadata,
+                    clusterState.metadata().clusterUUID(),
+                    blobStoreRepository.getCompressor(),
+                    blobStoreRepository.getNamedXContentRegistry(),
+                    remoteIndexMetadataManager.getPathTypeSetting(),
+                    remoteIndexMetadataManager.getPathHashAlgoSetting(),
+                    remotePathPrefix
+                ),
+                itemListener
+            )
+        );
+    }
+
+    private void addIndexRoutingTableUploads(
+        ClusterState clusterState,
+        List<IndexRoutingTable> indicesRoutingToUpload,
+        BoundedMetadataUploadCoordinator uploadCoordinator
+    ) {
+        uploadCoordinator.addBatch(
+            indicesRoutingToUpload,
+            indexRoutingTable -> INDEX_ROUTING_METADATA_PREFIX + indexRoutingTable.getIndex().getName(),
+            (indexRoutingTable, itemListener) -> remoteRoutingTableService.getAsyncIndexRoutingWriteAction(
+                clusterState.metadata().clusterUUID(),
+                clusterState.term(),
+                clusterState.version(),
+                indexRoutingTable,
+                itemListener
+            )
+        );
+    }
+
+    /**
+     * Keeps only the configured number of index-metadata and routing uploads in flight. Completion schedules the next
+     * item immediately, avoiding the slowest request in one fixed batch from stalling every subsequent batch.
+     */
+    private final class BoundedMetadataUploadCoordinator {
+        private final LatchedActionListener<ClusterMetadataManifest.UploadedMetadata> listener;
+        private final UploadTaskTracker uploadTasks;
+        private final CountDownLatch latch;
+        private final List<MetadataUploadBatch<?>> batches = new ArrayList<>(2);
+        private final Object batchesMutex = new Object();
+        private final long uploadDeadlineNanos;
+        private final List<Exception> exceptionList;
+        private final AtomicBoolean aborted = new AtomicBoolean();
+        private final AtomicBoolean deadlineExceeded = new AtomicBoolean();
+        private final AtomicInteger nextBatch = new AtomicInteger();
+        private final AtomicInteger inFlight = new AtomicInteger();
+        private final AtomicInteger draining = new AtomicInteger();
+
+        BoundedMetadataUploadCoordinator(
+            LatchedActionListener<ClusterMetadataManifest.UploadedMetadata> listener,
+            UploadTaskTracker uploadTasks,
+            CountDownLatch latch,
+            long uploadDeadlineNanos,
+            List<Exception> exceptionList
+        ) {
+            this.listener = listener;
+            this.uploadTasks = uploadTasks;
+            this.latch = latch;
+            this.uploadDeadlineNanos = uploadDeadlineNanos;
+            this.exceptionList = exceptionList;
+        }
+
+        <T> void addBatch(
+            List<T> items,
+            Function<T, ?> taskName,
+            BiConsumer<T, LatchedActionListener<ClusterMetadataManifest.UploadedMetadata>> writeAction
+        ) {
+            if (items.isEmpty() == false) {
+                final MetadataUploadBatch<T> batch = new MetadataUploadBatch<>(items, taskName, writeAction);
+                synchronized (batchesMutex) {
+                    batches.add(batch);
+                    if (aborted.get()) {
+                        batch.countDownUnclaimedUploads();
+                    }
+                }
+            }
+        }
+
+        void start() {
+            if (abortIfDeadlineExceeded() == false) {
+                scheduleAvailableUploads();
+            }
+        }
+
+        void abort() {
+            if (aborted.compareAndSet(false, true)) {
+                countDownUnclaimedUploads();
+            }
+        }
+
+        private void onUploadComplete() {
+            inFlight.decrementAndGet();
+            scheduleAvailableUploads();
+        }
+
+        private void scheduleAvailableUploads() {
+            if (draining.getAndIncrement() != 0) {
+                return;
+            }
+            do {
+                while (aborted.get() == false
+                    && abortIfDeadlineExceeded() == false
+                    && inFlight.get() < remoteStateUploadParallelism
+                    && submitNextUpload()) {
+                    // Keep the configured sliding window full while work remains.
+                }
+            } while (draining.decrementAndGet() != 0);
+        }
+
+        private boolean abortIfDeadlineExceeded() {
+            if (System.nanoTime() - uploadDeadlineNanos < 0) {
+                return false;
+            }
+            if (deadlineExceeded.compareAndSet(false, true)) {
+                exceptionList.add(
+                    new RemoteStateTransferException("Timed out while admitting metadata uploads; submitted " + uploadTasks.summary())
+                );
+                abort();
+            }
+            return true;
+        }
+
+        private boolean submitNextUpload() {
+            final int batchCount = batches.size();
+            if (batchCount == 0) {
+                return false;
+            }
+            final int firstBatch = Math.floorMod(nextBatch.getAndIncrement(), batchCount);
+            for (int offset = 0; offset < batchCount; offset++) {
+                final MetadataUploadBatch<?> batch = batches.get((firstBatch + offset) % batchCount);
+                if (batch.submitNext()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void countDownUnclaimedUploads() {
+            synchronized (batchesMutex) {
+                for (MetadataUploadBatch<?> batch : batches) {
+                    batch.countDownUnclaimedUploads();
+                }
+            }
+        }
+
+        private final class MetadataUploadBatch<T> {
+            private final List<T> items;
+            private final Function<T, ?> taskName;
+            private final BiConsumer<T, LatchedActionListener<ClusterMetadataManifest.UploadedMetadata>> writeAction;
+            private final AtomicInteger nextIndex = new AtomicInteger();
+
+            MetadataUploadBatch(
+                List<T> items,
+                Function<T, ?> taskName,
+                BiConsumer<T, LatchedActionListener<ClusterMetadataManifest.UploadedMetadata>> writeAction
+            ) {
+                this.items = items;
+                this.taskName = taskName;
+                this.writeAction = writeAction;
+            }
+
+            boolean submitNext() {
+                final int index = claimNextIndex();
+                if (index < 0) {
+                    return false;
+                }
+                final T item = items.get(index);
+                uploadTasks.add(taskName.apply(item).toString());
+                inFlight.incrementAndGet();
+                final LatchedActionListener<ClusterMetadataManifest.UploadedMetadata> itemListener = new LatchedActionListener<>(
+                    ActionListener.wrap(response -> {
+                        listener.onResponse(response);
+                        onUploadComplete();
+                    }, ex -> {
+                        abort();
+                        listener.onFailure(ex);
+                        onUploadComplete();
+                    }),
+                    new CountDownLatch(1)
+                );
+                try {
+                    writeAction.accept(item, itemListener);
+                } catch (Exception e) {
+                    itemListener.onFailure(e);
+                }
+                return true;
+            }
+
+            void countDownUnclaimedUploads() {
+                final int firstUnclaimed = Math.min(nextIndex.getAndSet(items.size()), items.size());
+                for (int i = firstUnclaimed; i < items.size(); i++) {
+                    latch.countDown();
+                }
+            }
+
+            private int claimNextIndex() {
+                while (true) {
+                    final int current = nextIndex.get();
+                    if (current >= items.size()) {
+                        return -1;
+                    }
+                    if (nextIndex.compareAndSet(current, current + 1)) {
+                        return current;
+                    }
+                }
+            }
+        }
+    }
+
+    private static void awaitUploadCompletion(
+        CountDownLatch latch,
+        long uploadDeadlineNanos,
+        String description,
+        List<Exception> exceptionList,
+        UploadTaskTracker uploadTasks
+    ) {
+        final long remainingNanos = uploadDeadlineNanos - System.nanoTime();
+        try {
+            if (remainingNanos <= 0 || latch.await(remainingNanos, TimeUnit.NANOSECONDS) == false) {
+                final RemoteStateTransferException exception = new RemoteStateTransferException(
+                    "Timed out waiting for transfer of following metadata to complete - "
+                        + description
+                        + "; submitted "
+                        + uploadTasks.summary()
+                );
+                snapshotExceptions(exceptionList).forEach(exception::addSuppressed);
+                throw exception;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            final RemoteStateTransferException exception = new RemoteStateTransferException(
+                "Interrupted while waiting for transfer of " + description + "; submitted " + uploadTasks.summary(),
+                e
+            );
+            snapshotExceptions(exceptionList).forEach(exception::addSuppressed);
+            throw exception;
+        }
+    }
+
+    private static void throwIfUploadFailed(List<Exception> exceptionList, UploadTaskTracker uploadTasks) {
+        final List<Exception> exceptions = snapshotExceptions(exceptionList);
+        if (exceptions.isEmpty()) {
+            return;
+        }
+        final RemoteStateTransferException exception = new RemoteStateTransferException(
+            "Exception during transfer of metadata to remote; submitted " + uploadTasks.summary()
+        );
+        exceptions.forEach(exception::addSuppressed);
+        throw exception;
+    }
+
+    private static List<Exception> snapshotExceptions(List<Exception> exceptionList) {
+        synchronized (exceptionList) {
+            return new ArrayList<>(exceptionList);
+        }
+    }
+
+    private static String summarizeComponents(Collection<String> components) {
+        return new UploadTaskTracker(components).summary();
+    }
+
+    private static class UploadTaskTracker {
+        private static final int MAX_SAMPLED_TASKS = 20;
+
+        private int count;
+        private final List<String> samples = new ArrayList<>(MAX_SAMPLED_TASKS);
+
+        UploadTaskTracker() {}
+
+        UploadTaskTracker(Collection<String> tasks) {
+            tasks.forEach(this::add);
+        }
+
+        synchronized void add(String task) {
+            count++;
+            if (samples.size() < MAX_SAMPLED_TASKS) {
+                samples.add(task);
+            }
+        }
+
+        synchronized int size() {
+            return count;
+        }
+
+        synchronized String summary() {
+            return String.format(Locale.ROOT, "[%d] components, sample=%s", count, new ArrayList<>(samples));
+        }
     }
 
     /**
@@ -926,15 +1238,24 @@ public class RemoteClusterStateService implements Closeable {
         List<IndexMetadata> updatedIndexMetadataList,
         Map<String, IndexMetadata> prevIndexMetadataByName,
         CountDownLatch latch,
-        List<Exception> exceptionList
+        List<Exception> exceptionList,
+        BoundedMetadataUploadCoordinator uploadCoordinator
     ) {
         for (IndexMetadataUploadListener listener : indexMetadataUploadListeners) {
             String listenerName = listener.getClass().getSimpleName();
-            listener.onUpload(
+            ActionListener<Void> listenerActionListener = getIndexMetadataUploadActionListener(
                 updatedIndexMetadataList,
                 prevIndexMetadataByName,
-                getIndexMetadataUploadActionListener(updatedIndexMetadataList, prevIndexMetadataByName, latch, exceptionList, listenerName)
+                latch,
+                exceptionList,
+                listenerName,
+                uploadCoordinator::abort
             );
+            try {
+                listener.onUpload(updatedIndexMetadataList, prevIndexMetadataByName, listenerActionListener);
+            } catch (Exception e) {
+                listenerActionListener.onFailure(e);
+            }
         }
 
     }
@@ -944,7 +1265,8 @@ public class RemoteClusterStateService implements Closeable {
         Map<String, IndexMetadata> prevIndexMetadataByName,
         CountDownLatch latch,
         List<Exception> exceptionList,
-        String listenerName
+        String listenerName,
+        Runnable abortUploads
     ) {
         long startTime = System.nanoTime();
         return new LatchedActionListener<>(
@@ -970,6 +1292,7 @@ public class RemoteClusterStateService implements Closeable {
                         ex
                     );
                     exceptionList.add(ex);
+                    abortUploads.run();
                 }
             ),
             latch
@@ -1964,6 +2287,14 @@ public class RemoteClusterStateService implements Closeable {
 
     public void setRemoteStateReadTimeout(TimeValue remoteStateReadTimeout) {
         this.remoteStateReadTimeout = remoteStateReadTimeout;
+    }
+
+    public void setRemoteStateHighCardinalityUploadTimeout(TimeValue remoteStateHighCardinalityUploadTimeout) {
+        this.remoteStateHighCardinalityUploadTimeout = remoteStateHighCardinalityUploadTimeout;
+    }
+
+    public void setRemoteStateUploadParallelism(int remoteStateUploadParallelism) {
+        this.remoteStateUploadParallelism = remoteStateUploadParallelism;
     }
 
     Set<String> getAllClusterUUIDs(String clusterName) throws IOException {
