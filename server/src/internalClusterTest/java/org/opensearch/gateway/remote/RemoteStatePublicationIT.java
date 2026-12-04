@@ -183,12 +183,14 @@ public class RemoteStatePublicationIT extends RemoteStoreBaseIntegTestCase {
         }
         ensureGreen(indices);
         ClusterState before = getClusterState();
-        String restarted = internalCluster().getDataNodeNames().iterator().next();
+        String primaryNodeId = before.routingTable().index(indices[0]).shard(0).primaryShard().currentNodeId();
+        String restarted = before.nodes().get(primaryNodeId).getName();
+        // Measure the entire node restart, membership stabilization and return to green.
         long start = System.nanoTime();
         internalCluster().restartNode(restarted);
         ensureStableCluster(5);
         ensureGreen(indices);
-        long recoveryMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        long restartToGreenMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
 
         // Require a new acknowledged publication and read the marker back through the repository.
         String marker = "after-restart";
@@ -205,14 +207,14 @@ public class RemoteStatePublicationIT extends RemoteStoreBaseIntegTestCase {
         }
         logger.info(
             "rcs_restart_sample {\"indices\":{},\"primaries_per_index\":{},\"replicas_per_primary\":1,\"term_before\":{},"
-                + "\"term_after\":{},\"version_before\":{},\"version_after\":{},\"recovery_ms\":{}}",
+                + "\"term_after\":{},\"version_before\":{},\"version_after\":{},\"restart_to_green_ms\":{}}",
             indexCount,
             primaries,
             before.term(),
             after.term(),
             before.version(),
             after.version(),
-            recoveryMillis
+            restartToGreenMillis
         );
     }
 
