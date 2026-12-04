@@ -232,6 +232,7 @@ public class ClusterStateHealthTests extends OpenSearchTestCase {
         assertClusterHealth(clusterStateHealth, counter, SHARDS);
         clusterStateHealth = new ClusterStateHealth(clusterState, concreteIndices, ClusterHealthRequest.Level.CLUSTER);
         assertClusterHealth(clusterStateHealth, counter, CLUSTER);
+        assertEquals(new ClusterStateHealth(clusterState, CLUSTER).getStatus(), ClusterStateHealth.computeHealthStatus(clusterState));
         clusterStateHealth = new ClusterStateHealth(clusterState, concreteIndices, INDICES);
         assertClusterHealth(clusterStateHealth, counter, INDICES);
         clusterStateHealth = new ClusterStateHealth(clusterState, concreteIndices, SHARDS);
@@ -246,6 +247,7 @@ public class ClusterStateHealthTests extends OpenSearchTestCase {
             // make sure cluster health is always YELLOW, up until the last state where it should be GREEN
             final ClusterState clusterState = clusterStates.get(i);
             final ClusterStateHealth health = new ClusterStateHealth(clusterState, indices);
+            assertEquals(health.getStatus(), ClusterStateHealth.computeHealthStatus(clusterState));
             if (i < clusterStates.size() - 1) {
                 assertThat(health.getStatus(), equalTo(ClusterHealthStatus.YELLOW));
             } else {
@@ -263,6 +265,7 @@ public class ClusterStateHealthTests extends OpenSearchTestCase {
             // failed allocations that should make the cluster health RED
             final ClusterState clusterState = clusterStates.get(i);
             final ClusterStateHealth health = new ClusterStateHealth(clusterState, indices);
+            assertEquals(health.getStatus(), ClusterStateHealth.computeHealthStatus(clusterState));
             if (i < clusterStates.size() - 1) {
                 assertThat(health.getStatus(), equalTo(ClusterHealthStatus.YELLOW));
             } else {
@@ -279,6 +282,7 @@ public class ClusterStateHealthTests extends OpenSearchTestCase {
             // make sure cluster health is YELLOW up until the final cluster state, when it turns GREEN
             final ClusterState clusterState = clusterStates.get(i);
             final ClusterStateHealth health = new ClusterStateHealth(clusterState, indices);
+            assertEquals(health.getStatus(), ClusterStateHealth.computeHealthStatus(clusterState));
             if (i < clusterStates.size() - 1) {
                 assertThat(health.getStatus(), equalTo(ClusterHealthStatus.YELLOW));
             } else {
@@ -296,6 +300,7 @@ public class ClusterStateHealthTests extends OpenSearchTestCase {
             // failed allocations that should make the cluster health RED
             final ClusterState clusterState = clusterStates.get(i);
             final ClusterStateHealth health = new ClusterStateHealth(clusterState, indices);
+            assertEquals(health.getStatus(), ClusterStateHealth.computeHealthStatus(clusterState));
             if (i < clusterStates.size() - 1) {
                 assertThat(health.getStatus(), equalTo(ClusterHealthStatus.YELLOW));
             } else {
@@ -313,6 +318,7 @@ public class ClusterStateHealthTests extends OpenSearchTestCase {
             // then move to YELLOW, and the last state should be GREEN when all shards have been started
             final ClusterState clusterState = clusterStates.get(i);
             final ClusterStateHealth health = new ClusterStateHealth(clusterState, indices);
+            assertEquals(health.getStatus(), ClusterStateHealth.computeHealthStatus(clusterState));
             if (i < clusterStates.size() - 1) {
                 // if the inactive primaries are due solely to recovery (not failed allocation or previously being allocated),
                 // then cluster health is YELLOW, otherwise RED
@@ -332,6 +338,7 @@ public class ClusterStateHealthTests extends OpenSearchTestCase {
         final String[] indices = new String[] { indexName };
         for (final ClusterState clusterState : simulateClusterRecoveryStates(indexName, true, true)) {
             final ClusterStateHealth health = new ClusterStateHealth(clusterState, indices);
+            assertEquals(health.getStatus(), ClusterStateHealth.computeHealthStatus(clusterState));
             // if the inactive primaries are due solely to recovery (not failed allocation or previously being allocated)
             // then cluster health is YELLOW, otherwise RED
             if (primaryInactiveDueToRecovery(indexName, clusterState)) {
