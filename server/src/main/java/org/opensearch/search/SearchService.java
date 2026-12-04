@@ -125,6 +125,9 @@ import org.opensearch.search.fetch.subphase.FetchDocValuesContext;
 import org.opensearch.search.fetch.subphase.FetchFieldsContext;
 import org.opensearch.search.fetch.subphase.ScriptFieldsContext.ScriptField;
 import org.opensearch.search.fetch.subphase.highlight.HighlightBuilder;
+import org.opensearch.search.indexaware.IndexAwareContext;
+import org.opensearch.search.indexaware.IndexAwareSearchRequestProcessor;
+import org.opensearch.search.indexaware.IndexMappingSourceCache;
 import org.opensearch.search.internal.AliasFilter;
 import org.opensearch.search.internal.InternalScrollSearchRequest;
 import org.opensearch.search.internal.LegacyReaderContext;
@@ -527,6 +530,10 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
 
     private final List<SearchPlugin.ProfileMetricsProvider> pluginProfilers;
 
+    private final List<IndexAwareSearchRequestProcessor> indexAwareSearchRequestProcessors;
+
+    private final IndexMappingSourceCache indexMappingSourceCache;
+
     public SearchService(
         ClusterService clusterService,
         IndicesService indicesService,
@@ -541,7 +548,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         TaskResourceTrackingService taskResourceTrackingService,
         Collection<ConcurrentSearchRequestDecider.Factory> concurrentSearchDeciderFactories,
         List<SearchPlugin.ProfileMetricsProvider> pluginProfilers,
-        WorkloadGroupService workloadGroupService
+        WorkloadGroupService workloadGroupService,
+        List<IndexAwareSearchRequestProcessor> indexAwareSearchRequestProcessors
     ) {
         Settings settings = clusterService.getSettings();
         this.threadPool = threadPool;
@@ -616,9 +624,37 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
 
         this.pluginProfilers = pluginProfilers;
 
+        this.indexAwareSearchRequestProcessors = indexAwareSearchRequestProcessors;
+        this.indexMappingSourceCache = new IndexMappingSourceCache(settings);
+        if (indexAwareSearchRequestProcessors.isEmpty() == false) {
+            // The mapping cache keeps one entry per index it has been asked about, until its size bound evicts
+            // it. Drop the entry of a deleted index right away rather than leave it to the bound.
+            clusterService.addListener(event -> {
+                for (Index deleted : event.indicesDeleted()) {
+                    indexMappingSourceCache.remove(deleted);
+                }
+            });
+        }
+
         // Initialize QueryRewriterRegistry with cluster settings so TermsMergingRewriter
         // can register its settings update consumer
         QueryRewriterRegistry.INSTANCE.initialize(settings, clusterService.getClusterSettings());
+    }
+
+    /**
+     * The {@link IndexAwareSearchRequestProcessor}s registered by installed plugins, in registration
+     * order. A search therefore finds out with one call whether there is anything to run.
+     */
+    public List<IndexAwareSearchRequestProcessor> getIndexAwareSearchRequestProcessors() {
+        return indexAwareSearchRequestProcessors;
+    }
+
+    /**
+     * The node's cache of parsed index field mappings, which backs
+     * {@link IndexAwareContext#getFieldMappings} for every search this node coordinates.
+     */
+    public IndexMappingSourceCache getIndexMappingSourceCache() {
+        return indexMappingSourceCache;
     }
 
     private void validateKeepAlives(TimeValue defaultKeepAlive, TimeValue maxKeepAlive) {
@@ -1803,6 +1839,14 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             final CollapseContext collapseContext = source.collapse().build(queryShardContext);
             context.collapse(collapseContext);
         }
+        // Set before the intra-segment search decision: each partition would pre-compute the whole segment
+        if (context.getStarTreeIndexEnabled() && StarTreeQueryHelper.isStarTreeSupported(context)) {
+            StarTreeQueryContext starTreeQueryContext = new StarTreeQueryContext(context, source.query());
+            boolean consolidated = starTreeQueryContext.consolidateAllFilters(context);
+            if (consolidated) {
+                queryShardContext.setStarTreeQueryContext(starTreeQueryContext);
+            }
+        }
         context.evaluateRequestShouldUseConcurrentSearch();
         context.evaluateRequestShouldUseIntraSegmentSearch();
         if (source.profile()) {
@@ -1811,14 +1855,6 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 .toList();
             Profilers profilers = new Profilers(context.searcher(), context.shouldUseConcurrentSearch(), pluginProfileMetricsSupplier);
             context.setProfilers(profilers);
-        }
-
-        if (context.getStarTreeIndexEnabled() && StarTreeQueryHelper.isStarTreeSupported(context)) {
-            StarTreeQueryContext starTreeQueryContext = new StarTreeQueryContext(context, source.query());
-            boolean consolidated = starTreeQueryContext.consolidateAllFilters(context);
-            if (consolidated) {
-                queryShardContext.setStarTreeQueryContext(starTreeQueryContext);
-            }
         }
     }
 
