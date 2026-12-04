@@ -25,6 +25,7 @@ import java.io.IOException;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.IntStream;
 
 /**
  * Dimension filters bound to a segment must match exactly the documents the regular aggregation path matches:
@@ -163,5 +164,90 @@ public class StarTreeDimensionFilterIT extends OpenSearchIntegTestCase {
         assertCount(QueryBuilders.termsQuery("u", "5", "9223372036854775809"), 3 + 5);
         assertCount(QueryBuilders.termsQuery("u", "7", "18446744073709551615"), 4 + 6);
         assertCount(QueryBuilders.termsQuery("u", "5", "7", "9223372036854775809", "18446744073709551615"), 3 + 4 + 5 + 6);
+    }
+
+    /** A clause that matches nothing next to another on the same dimension matches nothing, as on the regular path. */
+    public void testClauseThatMatchesNothingNextToAnotherMatchesTheRegularPath() throws Exception {
+        createStarTreeIndex();
+        BulkRequestBuilder bulk = client().prepareBulk(INDEX);
+        for (int i = 0; i < 60; i++) {
+            bulk.add(client().prepareIndex(INDEX).setSource("u", 1, "d1", BOOL_TERMS[i % 3], "n", i % 4, "m1", 1));
+        }
+        assertFalse(bulk.get().hasFailures());
+        refresh(INDEX);
+
+        assertEquals(
+            0,
+            count(
+                QueryBuilders.boolQuery()
+                    .filter(QueryBuilders.termQuery("n", 1))
+                    .filter(QueryBuilders.rangeQuery("n").gt(Integer.MAX_VALUE))
+            )
+        );
+    }
+
+    private static final String[] BOOL_TERMS = { "a", "b", "c" };
+
+    /** A numeric range beyond the field type's bounds matches nothing, on a dimension matched entry by entry below the leaves. */
+    public void testNumericRangeBeyondTheFieldTypeMatchesNothing() throws Exception {
+        createStarTreeIndex();
+        BulkRequestBuilder bulk = client().prepareBulk(INDEX);
+        for (int i = 0; i < 20; i++) {
+            // One combination of the dimensions: the first-level node is a leaf, so "n" is matched entry by entry
+            bulk.add(client().prepareIndex(INDEX).setSource("u", 1, "d1", "a", "n", 5, "m1", 1));
+        }
+        assertFalse(bulk.get().hasFailures());
+        refresh(INDEX);
+
+        assertCount(QueryBuilders.rangeQuery("n").gt(Integer.MAX_VALUE), 0);
+        assertCount(QueryBuilders.rangeQuery("n").lt(Integer.MIN_VALUE), 0);
+        assertCount(QueryBuilders.rangeQuery("n").gte(5), 20);
+    }
+
+    /**
+     * A clause that matches nothing, OR'd with another clause on the same dimension, leaves that clause's documents, in
+     * either order, when the dimension is matched entry by entry below the leaves.
+     */
+    public void testMatchNothingClauseOrWithAnotherClauseOfTheDimension() throws Exception {
+        createStarTreeIndex();
+        BulkRequestBuilder bulk = client().prepareBulk(INDEX);
+        for (int i = 0; i < 20; i++) {
+            // The documents of testNumericRangeBeyondTheFieldTypeMatchesNothing: "n" is matched entry by entry
+            bulk.add(client().prepareIndex(INDEX).setSource("u", 1, "d1", "a", "n", 5, "m1", 1));
+        }
+        assertFalse(bulk.get().hasFailures());
+        refresh(INDEX);
+
+        QueryBuilder nothing = QueryBuilders.rangeQuery("n").gt(Integer.MAX_VALUE);
+        QueryBuilder five = QueryBuilders.termQuery("n", 5);
+        assertCount(QueryBuilders.boolQuery().should(nothing).should(five), 20);
+        assertCount(QueryBuilders.boolQuery().filter(QueryBuilders.boolQuery().should(nothing).should(five)), 20);
+        assertCount(QueryBuilders.boolQuery().should(five).should(nothing), 20);
+    }
+
+    /**
+     * The star-tree answers a filter alone, and a must_not next to it sends the request to the regular path, which
+     * excludes the must_not's documents.
+     */
+    public void testMustNotNextToAFilterMatchesTheRegularPath() throws Exception {
+        createStarTreeIndex();
+        BulkRequestBuilder bulk = client().prepareBulk(INDEX);
+        for (int i = 0; i < 60; i++) {
+            bulk.add(client().prepareIndex(INDEX).setSource("u", 1, "d1", BOOL_TERMS[i % 3], "n", i % 4, "m1", 1));
+        }
+        assertFalse(bulk.get().hasFailures());
+        refresh(INDEX);
+
+        long before = starTreeQueries();
+        long matching = IntStream.range(0, 60).filter(i -> i % 3 == 0).count();
+        assertEquals(matching, count(QueryBuilders.boolQuery().filter(QueryBuilders.termQuery("d1", "a"))));
+        assertEquals("the star-tree answers the filter alone", before + 1, starTreeQueries());
+
+        long notExcluded = IntStream.range(0, 60).filter(i -> i % 3 == 0 && i % 4 != 0).count();
+        assertEquals(
+            notExcluded,
+            count(QueryBuilders.boolQuery().filter(QueryBuilders.termQuery("d1", "a")).mustNot(QueryBuilders.termQuery("n", 0)))
+        );
+        assertEquals("a must_not sends the request to the regular path", before + 1, starTreeQueries());
     }
 }

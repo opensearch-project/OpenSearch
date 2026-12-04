@@ -265,6 +265,81 @@ public class FetchPhaseTests extends OpenSearchTestCase {
         assertArrayEquals(new String[] { "field2" }, fieldsVisitor.codecExcludes());
     }
 
+    public void testCodecSourceExcludesRemovesTopLevelFetchFields() {
+        // The fields API reads values from the loaded _source, so a top-level fetch field must be dropped
+        // from the codec excludes even with no inner hits, using the same wildcard and path-prefix overlap
+        // as inner-hit includes.
+        //
+        // excludes | fetchField | -> codecExcludes
+        // vec,secret | vec | -> [secret] exact field name
+        // vec,secret | v* | -> [secret] wildcard field pattern
+        // obj.vec,secret | obj | -> [secret] field "obj" is an ancestor of exclude "obj.vec"
+        // obj,secret | obj.vec | -> [secret] exclude "obj" is an ancestor of field "obj.vec"
+        // vec | title | -> [vec] no overlap, exclude kept
+        assertTopLevelFetchFieldCodecExcludes(new String[] { "vec", "secret" }, "vec", new String[] { "secret" });
+        assertTopLevelFetchFieldCodecExcludes(new String[] { "vec", "secret" }, "v*", new String[] { "secret" });
+        assertTopLevelFetchFieldCodecExcludes(new String[] { "obj.vec", "secret" }, "obj", new String[] { "secret" });
+        assertTopLevelFetchFieldCodecExcludes(new String[] { "obj", "secret" }, "obj.vec", new String[] { "secret" });
+        assertTopLevelFetchFieldCodecExcludes(new String[] { "vec" }, "title", new String[] { "vec" });
+    }
+
+    /**
+     * Builds a search context without inner hits whose root source has {@code excludes} and whose top-level
+     * fetch fields request {@code fetchField}, then asserts the resulting codec excludes. The returned
+     * _source excludes are asserted to be the unmodified root request values.
+     */
+    private void assertTopLevelFetchFieldCodecExcludes(String[] excludes, String fetchField, String[] expectedCodecExcludes) {
+        FetchPhase fetchPhase = new FetchPhase(new ArrayList<>());
+        SearchContext context = mock(SearchContext.class);
+        when(context.hasScriptFields()).thenReturn(false);
+        when(context.storedFieldsContext()).thenReturn(null);
+
+        FetchSourceContext rootSource = new FetchSourceContext(true, null, excludes);
+        when(context.hasFetchSourceContext()).thenReturn(true);
+        when(context.fetchSourceContext()).thenReturn(rootSource);
+        when(context.sourceRequested()).thenReturn(true);
+        when(context.fetchFieldsContext()).thenReturn(new FetchFieldsContext(List.of(new FieldAndFormat(fetchField, null))));
+        when(context.innerHits()).thenReturn(new InnerHitsContext());
+
+        FieldsVisitor fieldsVisitor = fetchPhase.createStoredFieldsVisitor(context, null);
+
+        // Requested excludes must not be mutated.
+        assertArrayEquals(excludes, fieldsVisitor.excludes());
+        assertArrayEquals(expectedCodecExcludes, fieldsVisitor.codecExcludes());
+    }
+
+    public void testCodecSourceExcludesCombinesTopLevelFetchFieldsAndInnerHits() {
+        // Fields requested by the top-level fields API and by an inner hit are both kept at the codec
+        // level; an exclude requested by neither still applies.
+        FetchPhase fetchPhase = new FetchPhase(new ArrayList<>());
+        SearchContext context = mock(SearchContext.class);
+        when(context.hasScriptFields()).thenReturn(false);
+        when(context.storedFieldsContext()).thenReturn(null);
+
+        String[] excludes = new String[] { "vec", "field1", "field2" };
+        FetchSourceContext rootSource = new FetchSourceContext(true, null, excludes);
+        when(context.hasFetchSourceContext()).thenReturn(true);
+        when(context.fetchSourceContext()).thenReturn(rootSource);
+        when(context.sourceRequested()).thenReturn(true);
+        when(context.fetchFieldsContext()).thenReturn(new FetchFieldsContext(List.of(new FieldAndFormat("vec", null))));
+
+        InnerHitsContext.InnerHitSubContext innerHit = mock(InnerHitsContext.InnerHitSubContext.class);
+        when(innerHit.fetchSourceContext()).thenReturn(new FetchSourceContext(true, new String[] { "field1" }, null));
+        when(innerHit.fetchFieldsContext()).thenReturn(null);
+        when(innerHit.innerHits()).thenReturn(null);
+
+        InnerHitsContext innerHitsContext = new InnerHitsContext();
+        innerHitsContext.getInnerHits().put("inner", innerHit);
+        when(context.innerHits()).thenReturn(innerHitsContext);
+
+        FieldsVisitor fieldsVisitor = fetchPhase.createStoredFieldsVisitor(context, null);
+
+        // Requested excludes must not be mutated.
+        assertArrayEquals(excludes, fieldsVisitor.excludes());
+        // "vec" is a top-level fetch field and "field1" an inner-hit include; "field2" is not requested anywhere.
+        assertArrayEquals(new String[] { "field2" }, fieldsVisitor.codecExcludes());
+    }
+
     public void testTaskCancellationDuringFetch() {
         FetchPhase fetchPhase = new FetchPhase(Collections.emptyList());
 
