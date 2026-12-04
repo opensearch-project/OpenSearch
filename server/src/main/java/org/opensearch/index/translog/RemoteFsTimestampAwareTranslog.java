@@ -604,6 +604,14 @@ public class RemoteFsTimestampAwareTranslog extends RemoteFsTranslog {
                 public void onResponse(List<BlobMetadata> blobMetadata) {
                     List<String> metadataFiles = blobMetadata.stream().map(BlobMetadata::name).collect(Collectors.toList());
 
+                    // Both deletions below are asynchronous; the cleanup is complete only once both have finished.
+                    CountDown remaining = new CountDown(2);
+                    Runnable onDeletionDone = () -> {
+                        if (remaining.countDown()) {
+                            completion.run();
+                        }
+                    };
+                    boolean metadataDeletionScheduled = false;
                     try {
                         if (metadataFiles.isEmpty()) {
                             staticLogger.debug("No stale translog metadata files found");
@@ -639,16 +647,9 @@ public class RemoteFsTimestampAwareTranslog extends RemoteFsTranslog {
                                 + metadataFilesNotToBeDeleted
                         );
 
-                        // Both deletions below are asynchronous; the cleanup is complete only once both have finished.
-                        CountDown remaining = new CountDown(2);
-                        Runnable onDeletionDone = () -> {
-                            if (remaining.countDown()) {
-                                completion.run();
-                            }
-                        };
-
                         // Delete stale metadata files
                         translogTransferManager.deleteMetadataFilesAsync(metadataFilesToBeDeleted, onDeletionDone);
+                        metadataDeletionScheduled = true;
 
                         // Delete stale primary terms
                         deleteStaleRemotePrimaryTerms(
@@ -661,10 +662,14 @@ public class RemoteFsTimestampAwareTranslog extends RemoteFsTranslog {
                         );
                     } catch (Exception e) {
                         staticLogger.error("Exception while cleaning up metadata and primary terms", e);
-                        // If the metadata deletion was already scheduled this completes early, while that deletion may
-                        // still be in flight. That only happens after an unexpected exception and is harmless: deletes
-                        // are idempotent, so a cleanup that overlaps with it does no damage.
-                        completion.run();
+                        if (metadataDeletionScheduled) {
+                            // The primary-term leg failed before it could take its callback. Count that leg as finished
+                            // so that completion is reported once the outstanding metadata deletion has finished, not
+                            // before.
+                            onDeletionDone.run();
+                        } else {
+                            completion.run();
+                        }
                     }
                 }
 

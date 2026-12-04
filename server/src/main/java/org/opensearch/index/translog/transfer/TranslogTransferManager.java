@@ -776,11 +776,21 @@ public class TranslogTransferManager {
                     return;
                 }
                 CountDown remaining = new CountDown(primaryTermsToDelete.size());
-                primaryTermsToDelete.forEach(term -> deletePrimaryTermAsync(term, () -> {
+                Runnable onTermDone = () -> {
                     if (remaining.countDown()) {
                         completion.run();
                     }
-                }));
+                };
+                for (long term : primaryTermsToDelete) {
+                    try {
+                        deletePrimaryTermAsync(term, onTermDone);
+                    } catch (Exception e) {
+                        // The submission was rejected, so its listener will never fire. Count it as finished, otherwise
+                        // completion would never be reported even after the accepted deletions have finished.
+                        logger.error(new ParameterizedMessage("Failed to schedule deletion of primary term {}", term), e);
+                        onTermDone.run();
+                    }
+                }
             }
 
             @Override
@@ -851,6 +861,16 @@ public class TranslogTransferManager {
     }
 
     private void delete(BlobPath path, Runnable onCompletion) {
+        try {
+            deleteAsync(path, onCompletion);
+        } catch (Exception e) {
+            // Rejected before it could be scheduled, so the listener will never fire; count it as finished.
+            logger.error(new ParameterizedMessage("Failed to schedule cleanup of translog at path={}", path), e);
+            onCompletion.run();
+        }
+    }
+
+    private void deleteAsync(BlobPath path, Runnable onCompletion) {
         // cleans up all the translog contents in async fashion for the given path
         transferService.deleteAsync(ThreadPool.Names.REMOTE_PURGE, path, new ActionListener<>() {
             @Override

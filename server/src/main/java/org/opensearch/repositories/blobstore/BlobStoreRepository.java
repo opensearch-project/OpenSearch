@@ -185,6 +185,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -2400,7 +2401,8 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                         // A non-force cleanup recomputes the unreferenced blobs when it runs, so a second copy
                         // queued behind the first does no extra work. Every snapshot deletion re-submits this for
                         // each deleted index the snapshot still references; without coalescing the remote_purge
-                        // queue (and the heap it holds) grows without bound on high-churn clusters.
+                        // queue (and the heap it holds) grows without bound on high-churn clusters. A deletion that
+                        // arrives while the task is already running gets a single follow-up pass instead.
                         final boolean coalesce = forceClean == false && remoteStoreSettings.isSnapshotCleanupCoalesceEnabled();
                         final String indexUUID = prevIndexMetadata.getIndexUUID();
                         for (int shardId = 0; shardId < prevIndexMetadata.getNumberOfShards(); shardId++) {
@@ -2461,7 +2463,11 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
         final String indexUUID = prevIndexMetadata.getIndexUUID();
         final RemoteStoreShardCleanupTask.Kind kind = RemoteStoreShardCleanupTask.Kind.SEGMENT;
         if (coalesce && RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, kind) == false) {
-            logger.debug("Skipping remote segment cleanup for shard {}: an identical task is already queued or running", shard);
+            logger.debug(
+                "Skipping remote segment cleanup for shard {}: an identical task is already queued or running "
+                    + "(if running, a follow-up pass has been requested)",
+                shard
+            );
             return;
         }
         boolean submitted = false;
@@ -2475,8 +2481,10 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                 forceClean,
                 prevIndexMetadata    // carries DFA flag through factory -> DataFormatAwareRemoteDirectory
             );
-            threadPool.executor(ThreadPool.Names.REMOTE_PURGE)
-                .execute(forceClean ? cleanup : new RemoteStoreShardCleanupTask(cleanup, indexUUID, shard, kind, coalesce));
+            final ExecutorService executor = threadPool.executor(ThreadPool.Names.REMOTE_PURGE);
+            executor.execute(
+                forceClean ? cleanup : new RemoteStoreShardCleanupTask(cleanup, indexUUID, shard, kind, coalesce ? executor : null)
+            );
             submitted = true;
         } finally {
             // Invariant: a reserved slot is released by exactly one party. If execute() accepted the task, the task
@@ -2544,7 +2552,11 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
         final String indexUUID = prevIndexMetadata.getIndexUUID();
         final RemoteStoreShardCleanupTask.Kind kind = RemoteStoreShardCleanupTask.Kind.TRANSLOG;
         if (coalesce && RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shardId, kind) == false) {
-            logger.debug("Skipping remote translog cleanup for shard {}: an identical task is already queued or running", shardId);
+            logger.debug(
+                "Skipping remote translog cleanup for shard {}: an identical task is already queued or running "
+                    + "(if running, a follow-up pass has been requested)",
+                shardId
+            );
             return;
         }
         boolean submitted = false;
@@ -2573,12 +2585,12 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                     onCompletion.run();
                 }
             };
-            threadPool.executor(ThreadPool.Names.REMOTE_PURGE)
-                .execute(
-                    forceClean
-                        ? () -> cleanup.accept(() -> {})
-                        : new RemoteStoreShardCleanupTask(cleanup, indexUUID, shardId, kind, coalesce)
-                );
+            final ExecutorService executor = threadPool.executor(ThreadPool.Names.REMOTE_PURGE);
+            executor.execute(
+                forceClean
+                    ? () -> cleanup.accept(() -> {})
+                    : new RemoteStoreShardCleanupTask(cleanup, indexUUID, shardId, kind, coalesce ? executor : null)
+            );
             submitted = true;
         } finally {
             // Invariant: a reserved slot is released by exactly one party. If execute() accepted the task, the task

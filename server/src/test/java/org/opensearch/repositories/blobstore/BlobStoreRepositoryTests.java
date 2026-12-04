@@ -51,6 +51,7 @@ import org.opensearch.common.util.concurrent.OpenSearchExecutors;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.unit.ByteSizeUnit;
 import org.opensearch.core.compress.Compressor;
+import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
@@ -92,6 +93,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -368,6 +370,9 @@ public class BlobStoreRepositoryTests extends BlobStoreRepositoryHelperTests {
         return String.join("/", indexUUID, shardId);
     }
 
+    /** Executor for slot-owning tasks in tests that never request a follow-up pass. */
+    private static final Executor DIRECT = Runnable::run;
+
     public void testRemoteStoreShardCleanupTask() {
         AtomicBoolean executed1 = new AtomicBoolean(false);
         Runnable task1 = () -> executed1.set(true);
@@ -386,7 +391,7 @@ public class BlobStoreRepositoryTests extends BlobStoreRepositoryHelperTests {
                 testIndexUUID,
                 shardId,
                 segment,
-                false
+                null
             );
             remoteStoreShardCleanupTask.run();
             assertTrue(executed1.get());
@@ -394,7 +399,7 @@ public class BlobStoreRepositoryTests extends BlobStoreRepositoryHelperTests {
             // Scenario 2: ongoing = true => currentTask skipped.
             executed1.set(false);
             RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.add(getShardIdentifier(testIndexUUID, "0"));
-            remoteStoreShardCleanupTask = new RemoteStoreShardCleanupTask(task1, testIndexUUID, shardId, segment, false);
+            remoteStoreShardCleanupTask = new RemoteStoreShardCleanupTask(task1, testIndexUUID, shardId, segment, null);
             remoteStoreShardCleanupTask.run();
             assertFalse(executed1.get());
         } finally {
@@ -419,15 +424,19 @@ public class BlobStoreRepositoryTests extends BlobStoreRepositoryHelperTests {
             assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard1, segment));
             assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard1, translog));
 
-            // The slot is held while the owning task runs and released only when it finishes.
+            // The slot is held while the owning task runs and released only when it finishes. (The state is read
+            // directly: calling tryMarkPending while the task runs would request a follow-up pass, which is covered by
+            // testDeletionDuringRunningTaskSchedulesExactlyOneFollowUp.)
+            String key0 = getShardIdentifier(indexUUID, "0");
             AtomicBoolean executed = new AtomicBoolean(false);
             new RemoteStoreShardCleanupTask(() -> {
                 executed.set(true);
-                assertFalse(
+                assertEquals(
                     "slot must stay held while the task runs",
-                    RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard0, segment)
+                    RemoteStoreShardCleanupTask.SlotState.RUNNING,
+                    RemoteStoreShardCleanupTask.pendingRemoteDirectoryCleanups.get(key0)
                 );
-            }, indexUUID, shard0, segment, true).run();
+            }, indexUUID, shard0, segment, DIRECT).run();
             assertTrue(executed.get());
             assertTrue("slot is free once the task has finished", RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard0, segment));
 
@@ -450,9 +459,9 @@ public class BlobStoreRepositoryTests extends BlobStoreRepositoryHelperTests {
         RemoteStoreShardCleanupTask.Kind segment = RemoteStoreShardCleanupTask.Kind.SEGMENT;
         try {
             // A is queued with coalescing disabled: no reservation. Coalescing is then enabled and B reserves.
-            RemoteStoreShardCleanupTask a = new RemoteStoreShardCleanupTask(() -> {}, indexUUID, shard, segment, false);
+            RemoteStoreShardCleanupTask a = new RemoteStoreShardCleanupTask(() -> {}, indexUUID, shard, segment, null);
             assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, segment));
-            RemoteStoreShardCleanupTask b = new RemoteStoreShardCleanupTask(() -> {}, indexUUID, shard, segment, true);
+            RemoteStoreShardCleanupTask b = new RemoteStoreShardCleanupTask(() -> {}, indexUUID, shard, segment, DIRECT);
 
             // A runs to completion first: B's slot is untouched, so no duplicate of B can be queued.
             a.run();
@@ -482,7 +491,7 @@ public class BlobStoreRepositoryTests extends BlobStoreRepositoryHelperTests {
             assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, segment));
 
             AtomicBoolean executed = new AtomicBoolean(false);
-            new RemoteStoreShardCleanupTask(() -> executed.set(true), indexUUID, shard, segment, true).run();
+            new RemoteStoreShardCleanupTask(() -> executed.set(true), indexUUID, shard, segment, DIRECT).run();
             assertFalse("skipped because a sibling is running", executed.get());
             assertTrue("the skipped owner released its slot", RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, segment));
             assertTrue("the running sibling is unaffected", RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.contains(key));
@@ -504,11 +513,15 @@ public class BlobStoreRepositoryTests extends BlobStoreRepositoryHelperTests {
         try {
             assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, translog));
             AtomicReference<Runnable> completion = new AtomicReference<>();
-            new RemoteStoreShardCleanupTask(completion::set, indexUUID, shard, translog, true).run();
+            new RemoteStoreShardCleanupTask(completion::set, indexUUID, shard, translog, DIRECT).run();
 
             assertNotNull("the task received a completion callback", completion.get());
             assertTrue("still ongoing after run() returned", RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.contains(key));
-            assertFalse("slot still held after run() returned", RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, translog));
+            assertEquals(
+                "slot still held after run() returned",
+                RemoteStoreShardCleanupTask.SlotState.RUNNING,
+                RemoteStoreShardCleanupTask.pendingRemoteDirectoryCleanups.get(key)
+            );
 
             completion.get().run();
             assertFalse(RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.contains(key));
@@ -516,7 +529,7 @@ public class BlobStoreRepositoryTests extends BlobStoreRepositoryHelperTests {
 
             // A second invocation of the callback is harmless.
             completion.get().run();
-            assertTrue(RemoteStoreShardCleanupTask.pendingRemoteDirectoryCleanups.contains(key));
+            assertTrue(RemoteStoreShardCleanupTask.pendingRemoteDirectoryCleanups.containsKey(key));
         } finally {
             RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.clear();
             RemoteStoreShardCleanupTask.pendingRemoteDirectoryCleanups.clear();
@@ -536,10 +549,80 @@ public class BlobStoreRepositoryTests extends BlobStoreRepositoryHelperTests {
             assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, translog));
             RemoteStoreShardCleanupTask task = new RemoteStoreShardCleanupTask((Consumer<Runnable>) onCompletion -> {
                 throw new IllegalStateException("boom");
-            }, indexUUID, shard, translog, true);
+            }, indexUUID, shard, translog, DIRECT);
             expectThrows(IllegalStateException.class, task::run);
             assertFalse(RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.contains(key));
             assertTrue("slot released although the task threw", RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, translog));
+        } finally {
+            RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.clear();
+            RemoteStoreShardCleanupTask.pendingRemoteDirectoryCleanups.clear();
+        }
+    }
+
+    /**
+     * A deletion coalesced while the owning task is <em>running</em> requests exactly one follow-up pass, which the
+     * task submits to its executor on completion. Deletions coalesced while the task is merely queued, and several
+     * deletions during one run, do not add more passes.
+     */
+    public void testDeletionDuringRunningTaskSchedulesExactlyOneFollowUp() {
+        String indexUUID = "rerun-idx-uuid";
+        ShardId shard = new ShardId(new Index("rerun-idx", indexUUID), 0);
+        RemoteStoreShardCleanupTask.Kind segment = RemoteStoreShardCleanupTask.Kind.SEGMENT;
+        List<Runnable> resubmitted = new ArrayList<>();
+        try {
+            assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, segment));
+            // Coalesced while queued: nothing to request, the task has not read anything yet.
+            assertFalse(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, segment));
+
+            AtomicReference<Runnable> completion = new AtomicReference<>();
+            RemoteStoreShardCleanupTask task = new RemoteStoreShardCleanupTask(
+                completion::set,
+                indexUUID,
+                shard,
+                segment,
+                resubmitted::add
+            );
+            task.run();
+            // Coalesced while running, twice: one follow-up is requested.
+            assertFalse(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, segment));
+            assertFalse(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, segment));
+            assertTrue(resubmitted.isEmpty());
+
+            completion.get().run();
+            assertEquals("exactly one follow-up pass", 1, resubmitted.size());
+            assertSame(task, resubmitted.get(0));
+            assertFalse("the follow-up holds the slot while queued", RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, segment));
+
+            // The follow-up runs with no further deletions: it releases the slot and submits nothing more.
+            completion.set(null);
+            resubmitted.clear();
+            task.run();
+            completion.get().run();
+            assertTrue(resubmitted.isEmpty());
+            assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, segment));
+        } finally {
+            RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.clear();
+            RemoteStoreShardCleanupTask.pendingRemoteDirectoryCleanups.clear();
+        }
+    }
+
+    /** If the follow-up pass cannot be submitted, the slot is released so the next deletion can submit normally. */
+    public void testFollowUpSubmissionFailureReleasesSlot() {
+        String indexUUID = "rerun-fail-idx-uuid";
+        ShardId shard = new ShardId(new Index("rerun-fail-idx", indexUUID), 0);
+        RemoteStoreShardCleanupTask.Kind segment = RemoteStoreShardCleanupTask.Kind.SEGMENT;
+        try {
+            assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, segment));
+            AtomicReference<Runnable> completion = new AtomicReference<>();
+            new RemoteStoreShardCleanupTask(completion::set, indexUUID, shard, segment, r -> {
+                throw new OpenSearchRejectedExecutionException("shutting down", true);
+            }).run();
+            assertFalse(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, segment));
+            completion.get().run();
+            assertTrue(
+                "slot released after the follow-up was rejected",
+                RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, segment)
+            );
         } finally {
             RemoteStoreShardCleanupTask.ongoingRemoteDirectoryCleanups.clear();
             RemoteStoreShardCleanupTask.pendingRemoteDirectoryCleanups.clear();
@@ -558,7 +641,7 @@ public class BlobStoreRepositoryTests extends BlobStoreRepositoryHelperTests {
                 indexUUID,
                 shard,
                 RemoteStoreShardCleanupTask.Kind.TRANSLOG,
-                false
+                null
             ).run();
             assertTrue(translogExecuted.get());
 
@@ -569,7 +652,7 @@ public class BlobStoreRepositoryTests extends BlobStoreRepositoryHelperTests {
                 indexUUID,
                 shard,
                 RemoteStoreShardCleanupTask.Kind.SEGMENT,
-                false
+                null
             ).run();
             assertFalse(segmentExecuted.get());
         } finally {

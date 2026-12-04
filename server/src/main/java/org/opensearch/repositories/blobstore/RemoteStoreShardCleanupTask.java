@@ -10,13 +10,18 @@ package org.opensearch.repositories.blobstore;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.logging.log4j.message.ParameterizedMessage;
+import org.opensearch.common.Nullable;
 import org.opensearch.common.util.concurrent.RunOnce;
 import org.opensearch.core.index.shard.ShardId;
 
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.Executor;
 import java.util.function.Consumer;
 
+import static org.opensearch.common.util.concurrent.ConcurrentCollections.newConcurrentMap;
 import static org.opensearch.common.util.concurrent.ConcurrentCollections.newConcurrentSet;
 
 /**
@@ -27,21 +32,24 @@ import static org.opensearch.common.util.concurrent.ConcurrentCollections.newCon
  *   <li>at most one task <em>runs</em> at a time ({@link #ongoingRemoteDirectoryCleanups}), which is the
  *   original behaviour;</li>
  *   <li>at most one task is <em>queued or running</em> at a time ({@link #pendingRemoteDirectoryCleanups}), for
- *   callers that reserve a slot with {@link #tryMarkPending} before submitting and construct the task with
- *   {@code ownsPendingSlot} set.</li>
+ *   callers that reserve the slot with {@link #tryMarkPending} before submitting and construct the task with the
+ *   executor it is submitted to.</li>
  * </ul>
  * The second guarantee matters for snapshot deletion. Every deletion of a snapshot that references an
  * already-deleted index re-submits cleanup for each of its shards. The cleanup recomputes which blobs are
- * unreferenced when it runs, so a queued duplicate does no additional work and only holds queue and heap.
+ * unreferenced when it runs, so a duplicate queued behind a task that has not started yet does no additional work
+ * and only holds queue and heap. A duplicate that arrives while the task is already <em>running</em> may carry
+ * releases the running task has already decided about; in that case {@link #tryMarkPending} requests a single
+ * follow-up pass, which the running task submits when it completes. Any number of such arrivals collapse into one
+ * follow-up.
  * <p>
  * A task is <em>complete</em> when all of its work has finished, including work it fans out to other threads
  * (see the {@link Consumer} constructor). Both marks are released on completion, not when {@link #run()} returns.
- * The pending slot is released only by the task that reserved it; a task that did not reserve it (coalescing was
- * off when it was queued, or it was submitted through the three-argument constructor) never touches it. A task that
- * owns a slot but is skipped because a sibling is already running releases its slot immediately: that sibling cannot
- * own the slot, so nobody else would. Blobs released while a task was mid-flight are reclaimed by the cleanup that
- * the next snapshot deletion submits. Callers that need a cleanup to run exactly once, such as force clean when an
- * index leaves its last snapshot, must not use this wrapper.
+ * The slot is released only by the task that reserved it; a task that did not (coalescing was off when it was
+ * queued, or it was submitted through the three-argument constructor) never touches it. A task that owns a slot but
+ * is skipped because a sibling is already running releases its slot immediately: that sibling cannot own the slot,
+ * so nobody else would. Callers that need a cleanup to run exactly once, such as force clean when an index leaves
+ * its last snapshot, must not use this wrapper.
  */
 public class RemoteStoreShardCleanupTask implements Runnable {
 
@@ -54,25 +62,39 @@ public class RemoteStoreShardCleanupTask implements Runnable {
         TRANSLOG
     }
 
+    /** Lifecycle of the slot a shard and kind may hold. Every transition is a single atomic map operation. */
+    enum SlotState {
+        /** A task owns the slot and has not started yet. It will observe every deletion submitted before it runs. */
+        QUEUED,
+        /** The owning task is running. */
+        RUNNING,
+        /** The owning task is running and a deletion was coalesced meanwhile; it runs once more when it completes. */
+        RERUN_REQUESTED
+    }
+
     private final Consumer<Runnable> task;
     private final String shardIdentifier;
-    private final boolean ownsPendingSlot;
+    /** Executor the task was submitted to, for the follow-up pass. {@code null} if the task owns no slot. */
+    @Nullable
+    private final Executor executor;
     final static Set<String> ongoingRemoteDirectoryCleanups = newConcurrentSet();
-    final static Set<String> pendingRemoteDirectoryCleanups = newConcurrentSet();
+    final static ConcurrentMap<String, SlotState> pendingRemoteDirectoryCleanups = newConcurrentMap();
     private static final Logger staticLogger = LogManager.getLogger(RemoteStoreShardCleanupTask.class);
 
     public RemoteStoreShardCleanupTask(Runnable task, String indexUUID, ShardId shardId) {
-        this(task, indexUUID, shardId, Kind.SEGMENT, false);
+        this(task, indexUUID, shardId, Kind.SEGMENT, null);
     }
 
     /**
      * Wraps a task whose work is complete when {@code task.run()} returns.
      *
-     * @param ownsPendingSlot {@code true} if the caller reserved the pending slot for this key with
-     *                        {@link #tryMarkPending} and this task is the one that must release it.
+     * @param executor the executor the task is submitted to, if the caller reserved the slot for this key with
+     *                 {@link #tryMarkPending}: this task then owns the slot, releases it on completion and uses the
+     *                 executor to run the follow-up pass if one was requested. {@code null} if the caller did not
+     *                 reserve a slot.
      */
-    public RemoteStoreShardCleanupTask(Runnable task, String indexUUID, ShardId shardId, Kind kind, boolean ownsPendingSlot) {
-        this(asyncAdapter(task), indexUUID, shardId, kind, ownsPendingSlot);
+    public RemoteStoreShardCleanupTask(Runnable task, String indexUUID, ShardId shardId, Kind kind, @Nullable Executor executor) {
+        this(asyncAdapter(task), indexUUID, shardId, kind, executor);
     }
 
     /**
@@ -80,12 +102,12 @@ public class RemoteStoreShardCleanupTask implements Runnable {
      * exactly once after all of that work has finished or failed. If {@code task.accept} itself throws, the wrapper
      * treats the task as complete.
      *
-     * @param ownsPendingSlot see {@link #RemoteStoreShardCleanupTask(Runnable, String, ShardId, Kind, boolean)}
+     * @param executor see {@link #RemoteStoreShardCleanupTask(Runnable, String, ShardId, Kind, Executor)}
      */
-    public RemoteStoreShardCleanupTask(Consumer<Runnable> task, String indexUUID, ShardId shardId, Kind kind, boolean ownsPendingSlot) {
+    public RemoteStoreShardCleanupTask(Consumer<Runnable> task, String indexUUID, ShardId shardId, Kind kind, @Nullable Executor executor) {
         this.task = task;
         this.shardIdentifier = indexShardIdentifier(indexUUID, shardId, kind);
-        this.ownsPendingSlot = ownsPendingSlot;
+        this.executor = executor;
     }
 
     private static Consumer<Runnable> asyncAdapter(Runnable task) {
@@ -105,15 +127,34 @@ public class RemoteStoreShardCleanupTask implements Runnable {
     }
 
     /**
-     * Reserves the single slot for the given shard and kind. The slot is held until the task constructed with
-     * {@code ownsPendingSlot} for it completes (see {@link #run()}), or until {@link #clearPending} if the caller
-     * fails to submit.
+     * Reserves the slot for the given shard and kind. The slot is held until the task constructed with the executor
+     * for it completes (see {@link #run()}), or until {@link #clearPending} if the caller fails to submit.
+     * <p>
+     * If the slot is held by a task that is already running, a single follow-up pass is requested instead: the
+     * running task may have already read the state this caller's deletion changed, so it runs once more when it
+     * completes. If the slot is held by a task that has not started yet, nothing is requested: that task will observe
+     * the deletion when it runs.
      *
      * @return {@code true} if the caller should submit the task; {@code false} if an identical task is already
      *         queued or running and this one should be skipped.
      */
     public static boolean tryMarkPending(String indexUUID, ShardId shardId, Kind kind) {
-        return pendingRemoteDirectoryCleanups.add(indexShardIdentifier(indexUUID, shardId, kind));
+        final String key = indexShardIdentifier(indexUUID, shardId, kind);
+        while (true) {
+            SlotState state = pendingRemoteDirectoryCleanups.putIfAbsent(key, SlotState.QUEUED);
+            if (state == null) {
+                return true;
+            }
+            if (state != SlotState.RUNNING) {
+                // QUEUED: the task has not started and will observe this deletion. RERUN_REQUESTED: a follow-up
+                // pass is already requested and will observe it.
+                return false;
+            }
+            if (pendingRemoteDirectoryCleanups.replace(key, SlotState.RUNNING, SlotState.RERUN_REQUESTED)) {
+                return false;
+            }
+            // The running task completed (or a sibling caller changed the state) between the two operations; retry.
+        }
     }
 
     /**
@@ -129,10 +170,8 @@ public class RemoteStoreShardCleanupTask implements Runnable {
         return shardIdentifier;
     }
 
-    private void releasePendingSlotIfOwned() {
-        if (ownsPendingSlot) {
-            pendingRemoteDirectoryCleanups.remove(shardIdentifier);
-        }
+    private boolean ownsSlot() {
+        return executor != null;
     }
 
     @Override
@@ -144,13 +183,16 @@ public class RemoteStoreShardCleanupTask implements Runnable {
             // The running sibling did not reserve this slot (an owner holds its slot until it completes, so a second
             // owner could not have been queued behind it) and will never release it. Release it here so that the
             // next snapshot deletion can queue a cleanup that runs after the sibling.
-            releasePendingSlotIfOwned();
+            if (ownsSlot()) {
+                pendingRemoteDirectoryCleanups.remove(shardIdentifier);
+            }
             return;
         }
-        final Runnable onCompletion = new RunOnce(() -> {
-            ongoingRemoteDirectoryCleanups.remove(shardIdentifier);
-            releasePendingSlotIfOwned();
-        });
+        if (ownsSlot()) {
+            // From now on a coalesced duplicate requests a follow-up pass instead of relying on this run.
+            pendingRemoteDirectoryCleanups.replace(shardIdentifier, SlotState.QUEUED, SlotState.RUNNING);
+        }
+        final Runnable onCompletion = new RunOnce(this::complete);
         boolean handedOff = false;
         try {
             task.accept(onCompletion);
@@ -160,6 +202,39 @@ public class RemoteStoreShardCleanupTask implements Runnable {
                 // The task threw before it could take ownership of the callback; nothing else will complete it.
                 onCompletion.run();
             }
+        }
+    }
+
+    private void complete() {
+        ongoingRemoteDirectoryCleanups.remove(shardIdentifier);
+        if (ownsSlot() == false) {
+            return;
+        }
+        while (true) {
+            if (pendingRemoteDirectoryCleanups.remove(shardIdentifier, SlotState.RUNNING)) {
+                return;
+            }
+            if (pendingRemoteDirectoryCleanups.replace(shardIdentifier, SlotState.RERUN_REQUESTED, SlotState.QUEUED)) {
+                resubmit();
+                return;
+            }
+            if (pendingRemoteDirectoryCleanups.containsKey(shardIdentifier) == false) {
+                // Released by someone else (clearPending); nothing to do.
+                return;
+            }
+            // A caller moved RUNNING to RERUN_REQUESTED between the two operations; retry.
+        }
+    }
+
+    private void resubmit() {
+        try {
+            executor.execute(this);
+        } catch (Exception e) {
+            staticLogger.warn(
+                new ParameterizedMessage("Failed to submit follow-up cleanup for shard {}; releasing its slot", shardIdentifier),
+                e
+            );
+            pendingRemoteDirectoryCleanups.remove(shardIdentifier);
         }
     }
 }

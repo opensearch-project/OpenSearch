@@ -26,6 +26,7 @@ import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.index.remote.RemoteStoreUtils;
 import org.opensearch.index.remote.RemoteTranslogTransferTracker;
 import org.opensearch.index.seqno.SequenceNumbers;
@@ -998,6 +999,53 @@ public class RemoteFsTimestampAwareTranslogTests extends RemoteFsTranslogTests {
         RemoteFsTimestampAwareTranslog.cleanupOfDeletedIndex(manager, false, completions::incrementAndGet);
         listListener.get().onFailure(new IOException("listing failed"));
         assertEquals(1, completions.get());
+    }
+
+    /**
+     * If the primary-term leg fails after the metadata deletion was already scheduled, completion must wait for that
+     * outstanding deletion and then fire exactly once; it must not fire early from the catch block.
+     */
+    public void testCleanupOfDeletedIndexWaitsForOutstandingMetadataDeleteWhenPrimaryTermLegFails() throws IOException {
+        long currentTimeInMillis = System.currentTimeMillis();
+        String md1Timestamp = RemoteStoreUtils.invertLong(currentTimeInMillis - 200000);
+        String md2Timestamp = RemoteStoreUtils.invertLong(currentTimeInMillis - 300000);
+        String md3Timestamp = RemoteStoreUtils.invertLong(currentTimeInMillis - 600000);
+        when(blobContainer.listBlobs()).thenReturn(Map.of());
+        updatePinnedTimstampTask.run();
+
+        List<BlobMetadata> listing = Stream.of(
+            "metadata__9223372036438563903__9223372036854775795__" + md2Timestamp + "__node1__9223372036854775803__4__1",
+            "metadata__9223372036438563903__9223372036854775800__" + md1Timestamp + "__node1__9223372036854775106__4__1",
+            "metadata__9223372036438563903__9223372036854775790__" + md3Timestamp + "__node1__9223372036854775701__4__1"
+        ).map(name -> (BlobMetadata) new PlainBlobMetadata(name, 1)).collect(Collectors.toList());
+
+        TranslogTransferManager manager = mock(TranslogTransferManager.class);
+        when(manager.listPrimaryTermsInRemote()).thenReturn(Set.of(1L, 2L));
+        AtomicReference<ActionListener<List<BlobMetadata>>> listListener = new AtomicReference<>();
+        doAnswer(invocation -> {
+            listListener.set(invocation.getArgument(0));
+            return null;
+        }).when(manager).listTranslogMetadataFilesAsync(any());
+        AtomicReference<Runnable> onMetadataDeleted = new AtomicReference<>();
+        doAnswer(invocation -> {
+            onMetadataDeleted.set(invocation.getArgument(1));
+            return null;
+        }).when(manager).deleteMetadataFilesAsync(any(), any());
+        // The primary-term deletion cannot even be scheduled.
+        doAnswer(invocation -> { throw new OpenSearchRejectedExecutionException("remote_purge is shutting down", true); }).when(manager)
+            .deletePrimaryTermsAsync(anyLong(), any());
+
+        AtomicInteger completions = new AtomicInteger();
+        RemoteFsTimestampAwareTranslog.cleanupOfDeletedIndex(manager, false, completions::incrementAndGet);
+        listListener.get().onResponse(listing);
+        verify(manager).deleteMetadataFilesAsync(any(), any());
+        assertNotNull("the metadata deletion was scheduled before the primary-term leg failed", onMetadataDeleted.get());
+        assertEquals("must not complete while the metadata deletion is outstanding", 0, completions.get());
+
+        onMetadataDeleted.get().run();
+        assertEquals(1, completions.get());
+        onMetadataDeleted.get().run();
+        assertEquals("completion is reported once", 1, completions.get());
     }
 
     public void testIsGenerationPinned() {

@@ -290,6 +290,46 @@ public class BlobStoreRepositoryRemoteStoreCleanupTests extends OpenSearchTestCa
     }
 
     /**
+     * A snapshot deletion that arrives while a shard's cleanup is already running (its listing is queued, so it may
+     * have read state the deletion changed) causes exactly one follow-up cleanup for that shard once the running one
+     * completes. Several such deletions collapse into that single follow-up, and the follow-up itself schedules
+     * nothing more.
+     */
+    public void testDeletionDuringRunningCleanupSchedulesOneFollowUpPass() throws Exception {
+        IndexId indexId = new IndexId("deleted-idx", UUIDs.randomBase64UUID());
+        String indexUUID = UUIDs.randomBase64UUID();
+        SnapshotId snap1 = new SnapshotId("snap-1", UUIDs.randomBase64UUID());
+        SnapshotId snap2 = new SnapshotId("snap-2", UUIDs.randomBase64UUID());
+        RepositoryData repoData = repoDataWithRemoteStoreIndex(indexId, indexUUID, snap1, snap2);
+        RemoteSegmentStoreDirectoryFactory factory = segmentDirectoryFactory();
+
+        repository.cleanRemoteStoreDirectoryIfNeeded(Collections.singletonList(snap1), indexId.getId(), repoData, factory, false);
+        List<Runnable> topLevel = new ArrayList<>(submittedToRemotePurge);
+        submittedToRemotePurge.clear();
+        // Start only the translog tasks: each hands its listing to the pool and is now "running" until it completes.
+        topLevel.stream().filter(r -> ((RemoteStoreShardCleanupTask) r).getShardIdentifier().endsWith("/translog")).forEach(Runnable::run);
+        assertEquals(0, wrappedTasksQueued(RemoteStoreShardCleanupTask.Kind.TRANSLOG));
+
+        // Two deletions arrive while they run: nothing is queued now ...
+        repository.cleanRemoteStoreDirectoryIfNeeded(Collections.singletonList(snap2), indexId.getId(), repoData, factory, false);
+        repository.cleanRemoteStoreDirectoryIfNeeded(Collections.singletonList(snap2), indexId.getId(), repoData, factory, false);
+        assertEquals(0, wrappedTasksQueued(RemoteStoreShardCleanupTask.Kind.TRANSLOG));
+        // (segment tasks were never started here, so their slots are still simply queued: no new segment tasks either)
+        assertEquals(0, wrappedTasksQueued(RemoteStoreShardCleanupTask.Kind.SEGMENT));
+
+        // ... but when the running translog cleanups complete, exactly one follow-up per shard is submitted.
+        drainNonWrappedTasks();
+        assertEquals(SHARDS, wrappedTasksQueued(RemoteStoreShardCleanupTask.Kind.TRANSLOG));
+
+        // The follow-up runs to completion with no further deletions and releases the slot.
+        runQueuedTasksToCompletion();
+        for (int i = 0; i < SHARDS; i++) {
+            ShardId shard = new ShardId(new Index(indexId.getName(), indexUUID), i);
+            assertTrue(RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, RemoteStoreShardCleanupTask.Kind.TRANSLOG));
+        }
+    }
+
+    /**
      * Coalescing is turned on while tasks queued without it are still waiting. The older tasks own no slot and must
      * not release the slot of the newer, coalesced task when they finish; the newer task releases it itself.
      */
@@ -354,6 +394,24 @@ public class BlobStoreRepositoryRemoteStoreCleanupTests extends OpenSearchTestCa
             .applySettings(
                 Settings.builder().put(RemoteStoreSettings.CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_COALESCE_ENABLED.getKey(), enabled).build()
             );
+    }
+
+    /**
+     * Runs the work that cleanup tasks fanned out to the pool (listings, deletes), repeatedly, without running any
+     * {@link RemoteStoreShardCleanupTask} that gets submitted meanwhile. Leaves only wrapped tasks in the recorded list.
+     */
+    private void drainNonWrappedTasks() {
+        while (submittedToRemotePurge.stream().anyMatch(r -> (r instanceof RemoteStoreShardCleanupTask) == false)) {
+            List<Runnable> wave = new ArrayList<>(submittedToRemotePurge);
+            submittedToRemotePurge.clear();
+            for (Runnable r : wave) {
+                if (r instanceof RemoteStoreShardCleanupTask) {
+                    submittedToRemotePurge.add(r);
+                } else {
+                    r.run();
+                }
+            }
+        }
     }
 
     /**
