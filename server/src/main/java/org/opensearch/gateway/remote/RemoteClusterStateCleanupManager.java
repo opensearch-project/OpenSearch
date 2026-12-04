@@ -220,15 +220,86 @@ public class RemoteClusterStateCleanupManager implements Closeable {
         }
     }
 
+    // Scoped to a single cleanup run and its cluster UUID.
+    static final class RetainedReferences {
+        private List<String> manifestNames = List.of();
+        private Set<String> files = Set.of();
+    }
+
+    private Set<String> retainedFiles(
+        String clusterName,
+        String clusterUUID,
+        List<BlobMetadata> activeManifestBlobMetadata,
+        RetainedReferences retained
+    ) {
+        List<String> names = activeManifestBlobMetadata.stream().map(BlobMetadata::name).toList();
+        if (names.equals(retained.manifestNames)) {
+            return retained.files;
+        }
+        Set<String> filesToKeep = new HashSet<>();
+        activeManifestBlobMetadata.forEach(blobMetadata -> {
+            ClusterMetadataManifest clusterMetadataManifest = remoteManifestManager.fetchRemoteClusterMetadataManifest(
+                clusterName,
+                clusterUUID,
+                blobMetadata.name()
+            );
+            clusterMetadataManifest.getIndices()
+                .forEach(
+                    uploadedIndexMetadata -> filesToKeep.add(
+                        RemoteClusterStateUtils.getFormattedIndexFileName(uploadedIndexMetadata.getUploadedFilename())
+                    )
+                );
+            if (clusterMetadataManifest.getCodecVersion() == ClusterMetadataManifest.CODEC_V1) {
+                filesToKeep.add(clusterMetadataManifest.getGlobalMetadataFileName());
+            } else if (clusterMetadataManifest.getCodecVersion() >= ClusterMetadataManifest.CODEC_V2) {
+                filesToKeep.add(clusterMetadataManifest.getCoordinationMetadata().getUploadedFilename());
+                filesToKeep.add(clusterMetadataManifest.getSettingsMetadata().getUploadedFilename());
+                filesToKeep.add(clusterMetadataManifest.getTemplatesMetadata().getUploadedFilename());
+                clusterMetadataManifest.getCustomMetadataMap()
+                    .values()
+                    .forEach(attribute -> filesToKeep.add(attribute.getUploadedFilename()));
+            }
+            if (clusterMetadataManifest.getTransientSettingsMetadata() != null) {
+                filesToKeep.add(clusterMetadataManifest.getTransientSettingsMetadata().getUploadedFilename());
+            }
+            if (clusterMetadataManifest.getHashesOfConsistentSettings() != null) {
+                filesToKeep.add(clusterMetadataManifest.getHashesOfConsistentSettings().getUploadedFilename());
+            }
+            if (clusterMetadataManifest.getDiscoveryNodesMetadata() != null) {
+                filesToKeep.add(clusterMetadataManifest.getDiscoveryNodesMetadata().getUploadedFilename());
+            }
+            if (clusterMetadataManifest.getClusterBlocksMetadata() != null) {
+                filesToKeep.add(clusterMetadataManifest.getClusterBlocksMetadata().getUploadedFilename());
+            }
+            if (clusterMetadataManifest.getClusterStateCustomMap() != null) {
+                clusterMetadataManifest.getClusterStateCustomMap()
+                    .values()
+                    .forEach(attribute -> filesToKeep.add(attribute.getUploadedFilename()));
+            }
+            if (clusterMetadataManifest.getIndicesRouting() != null) {
+                clusterMetadataManifest.getIndicesRouting()
+                    .forEach(uploadedIndicesRouting -> filesToKeep.add(uploadedIndicesRouting.getUploadedFilename()));
+            }
+            if (clusterMetadataManifest.getDiffManifest() != null
+                && clusterMetadataManifest.getDiffManifest().getIndicesRoutingDiffPath() != null) {
+                filesToKeep.add(clusterMetadataManifest.getDiffManifest().getIndicesRoutingDiffPath());
+            }
+        });
+        retained.manifestNames = names;
+        retained.files = filesToKeep;
+        return filesToKeep;
+    }
+
     // visible for testing
     void deleteClusterMetadata(
         String clusterName,
         String clusterUUID,
         List<BlobMetadata> activeManifestBlobMetadata,
-        List<BlobMetadata> staleManifestBlobMetadata
+        List<BlobMetadata> staleManifestBlobMetadata,
+        RetainedReferences retained
     ) throws IOException {
         try {
-            Set<String> filesToKeep = new HashSet<>();
+            Set<String> filesToKeep = retainedFiles(clusterName, clusterUUID, activeManifestBlobMetadata, retained);
             Set<String> staleManifestPaths = new HashSet<>();
             Set<String> staleIndexMetadataPaths = new HashSet<>();
             Set<String> staleGlobalMetadataPaths = new HashSet<>();
@@ -236,56 +307,6 @@ public class RemoteClusterStateCleanupManager implements Closeable {
             Set<String> staleIndexRoutingPaths = new HashSet<>();
             Set<String> staleIndexRoutingDiffPaths = new HashSet<>();
 
-            // todo: Avoid repetitive fetch of manifestsToRetain across batches if they were fetched earlier and are the same
-            // (for example the first 10 if not new manifests are uploaded in between)
-            activeManifestBlobMetadata.forEach(blobMetadata -> {
-                ClusterMetadataManifest clusterMetadataManifest = remoteManifestManager.fetchRemoteClusterMetadataManifest(
-                    clusterName,
-                    clusterUUID,
-                    blobMetadata.name()
-                );
-                clusterMetadataManifest.getIndices()
-                    .forEach(
-                        uploadedIndexMetadata -> filesToKeep.add(
-                            RemoteClusterStateUtils.getFormattedIndexFileName(uploadedIndexMetadata.getUploadedFilename())
-                        )
-                    );
-                if (clusterMetadataManifest.getCodecVersion() == ClusterMetadataManifest.CODEC_V1) {
-                    filesToKeep.add(clusterMetadataManifest.getGlobalMetadataFileName());
-                } else if (clusterMetadataManifest.getCodecVersion() >= ClusterMetadataManifest.CODEC_V2) {
-                    filesToKeep.add(clusterMetadataManifest.getCoordinationMetadata().getUploadedFilename());
-                    filesToKeep.add(clusterMetadataManifest.getSettingsMetadata().getUploadedFilename());
-                    filesToKeep.add(clusterMetadataManifest.getTemplatesMetadata().getUploadedFilename());
-                    clusterMetadataManifest.getCustomMetadataMap()
-                        .values()
-                        .forEach(attribute -> filesToKeep.add(attribute.getUploadedFilename()));
-                }
-                if (clusterMetadataManifest.getTransientSettingsMetadata() != null) {
-                    filesToKeep.add(clusterMetadataManifest.getTransientSettingsMetadata().getUploadedFilename());
-                }
-                if (clusterMetadataManifest.getHashesOfConsistentSettings() != null) {
-                    filesToKeep.add(clusterMetadataManifest.getHashesOfConsistentSettings().getUploadedFilename());
-                }
-                if (clusterMetadataManifest.getDiscoveryNodesMetadata() != null) {
-                    filesToKeep.add(clusterMetadataManifest.getDiscoveryNodesMetadata().getUploadedFilename());
-                }
-                if (clusterMetadataManifest.getClusterBlocksMetadata() != null) {
-                    filesToKeep.add(clusterMetadataManifest.getClusterBlocksMetadata().getUploadedFilename());
-                }
-                if (clusterMetadataManifest.getClusterStateCustomMap() != null) {
-                    clusterMetadataManifest.getClusterStateCustomMap()
-                        .values()
-                        .forEach(attribute -> filesToKeep.add(attribute.getUploadedFilename()));
-                }
-                if (clusterMetadataManifest.getIndicesRouting() != null) {
-                    clusterMetadataManifest.getIndicesRouting()
-                        .forEach(uploadedIndicesRouting -> filesToKeep.add(uploadedIndicesRouting.getUploadedFilename()));
-                }
-                if (clusterMetadataManifest.getDiffManifest() != null
-                    && clusterMetadataManifest.getDiffManifest().getIndicesRoutingDiffPath() != null) {
-                    filesToKeep.add(clusterMetadataManifest.getDiffManifest().getIndicesRoutingDiffPath());
-                }
-            });
             staleManifestBlobMetadata.forEach(blobMetadata -> {
                 ClusterMetadataManifest clusterMetadataManifest = remoteManifestManager.fetchRemoteClusterMetadataManifest(
                     clusterName,
@@ -465,33 +486,47 @@ public class RemoteClusterStateCleanupManager implements Closeable {
         threadpool.executor(ThreadPool.Names.REMOTE_PURGE).execute(() -> {
             try {
                 int batchesProcessed = 0;
+                boolean exhausted = false;
+                RetainedReferences retained = new RetainedReferences();
 
                 while (batchesProcessed < cleanupMaxBatches) {
                     batchesProcessed++;
 
-                    // todo: To avoid repetitive fetch, we should use a paginated listener for each response page and act upon it
+                    // Re-list after a full batch so a concurrent publication can change the retained set.
+                    int batchSize = cleanupBatchSize;
                     List<BlobMetadata> batchManifests = getBlobStoreTransferService().listAllInSortedOrder(
                         remoteManifestManager.getManifestFolderPath(clusterName, clusterUUID),
                         MANIFEST,
-                        cleanupBatchSize
+                        batchSize
                     );
 
                     if (Objects.nonNull(batchManifests) && batchManifests.size() > manifestsToRetain) {
                         List<BlobMetadata> manifestsToDeletes = batchManifests.subList(manifestsToRetain, batchManifests.size());
                         logger.debug("[Batch {}] Deleting [{}] stale manifests", batchesProcessed, manifestsToDeletes.size());
 
-                        deleteClusterMetadata(clusterName, clusterUUID, batchManifests.subList(0, manifestsToRetain), manifestsToDeletes);
+                        deleteClusterMetadata(
+                            clusterName,
+                            clusterUUID,
+                            batchManifests.subList(0, manifestsToRetain),
+                            manifestsToDeletes,
+                            retained
+                        );
+                        if (batchManifests.size() < batchSize) {
+                            exhausted = true;
+                            break;
+                        }
                     } else {
                         logger.debug(
                             "Number of manifests [{}] are less than or equal to manifests to retain [{}]. Skipping deletion",
-                            batchManifests.size(),
+                            batchManifests == null ? 0 : batchManifests.size(),
                             manifestsToRetain
                         );
+                        exhausted = true;
                         break;
                     }
                 }
 
-                if (batchesProcessed == cleanupMaxBatches) {
+                if (exhausted == false) {
                     logger.warn("Exhausted batch limit for deleting entities. Attempted [{}] batches", batchesProcessed);
                 } else {
                     // Update version only after successful completion

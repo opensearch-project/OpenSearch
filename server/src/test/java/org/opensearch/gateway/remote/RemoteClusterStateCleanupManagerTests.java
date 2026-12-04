@@ -299,7 +299,13 @@ public class RemoteClusterStateCleanupManagerTests extends OpenSearchTestCase {
         }).when(container).deleteBlobsAsyncIgnoringIfNotExists(any(), any());
 
         remoteClusterStateCleanupManager.start();
-        remoteClusterStateCleanupManager.deleteClusterMetadata(clusterName, clusterUUID, activeBlobs, inactiveBlobs);
+        remoteClusterStateCleanupManager.deleteClusterMetadata(
+            clusterName,
+            clusterUUID,
+            activeBlobs,
+            inactiveBlobs,
+            new RemoteClusterStateCleanupManager.RetainedReferences()
+        );
         verify(container).deleteBlobsAsyncIgnoringIfNotExists(
             eq(
                 List.of(
@@ -397,7 +403,13 @@ public class RemoteClusterStateCleanupManagerTests extends OpenSearchTestCase {
             remoteRoutingTableService
         );
         remoteClusterStateCleanupManager.start();
-        remoteClusterStateCleanupManager.deleteClusterMetadata(clusterName, clusterUUID, activeBlobs, inactiveBlobs);
+        remoteClusterStateCleanupManager.deleteClusterMetadata(
+            clusterName,
+            clusterUUID,
+            activeBlobs,
+            inactiveBlobs,
+            new RemoteClusterStateCleanupManager.RetainedReferences()
+        );
         verify(remoteRoutingTableService).deleteStaleIndexRoutingDiffPaths(List.of("index1RoutingDiffPath"));
     }
 
@@ -467,7 +479,13 @@ public class RemoteClusterStateCleanupManagerTests extends OpenSearchTestCase {
             remoteRoutingTableService
         );
         remoteClusterStateCleanupManager.start();
-        remoteClusterStateCleanupManager.deleteClusterMetadata(clusterName, clusterUUID, activeBlobs, inactiveBlobs);
+        remoteClusterStateCleanupManager.deleteClusterMetadata(
+            clusterName,
+            clusterUUID,
+            activeBlobs,
+            inactiveBlobs,
+            new RemoteClusterStateCleanupManager.RetainedReferences()
+        );
         verify(remoteRoutingTableService).deleteStaleIndexRoutingPaths(List.of(index1Metadata.getUploadedFilename()));
     }
 
@@ -613,7 +631,13 @@ public class RemoteClusterStateCleanupManagerTests extends OpenSearchTestCase {
         );
         doNothing().when(remoteRoutingTableService).deleteStaleIndexRoutingPaths(any());
 
-        remoteClusterStateCleanupManager.deleteClusterMetadata(clusterName, clusterUUID, activeBlobs, inactiveBlobs);
+        remoteClusterStateCleanupManager.deleteClusterMetadata(
+            clusterName,
+            clusterUUID,
+            activeBlobs,
+            inactiveBlobs,
+            new RemoteClusterStateCleanupManager.RetainedReferences()
+        );
         assertBusy(() -> {
             // wait for stats to get updated
             assertNotNull(remoteClusterStateCleanupManager.getStats());
@@ -637,7 +661,13 @@ public class RemoteClusterStateCleanupManagerTests extends OpenSearchTestCase {
 
         assertThrows(
             IOException.class,
-            () -> remoteClusterStateCleanupManager.deleteClusterMetadata(clusterName, clusterUUID, activeBlobs, inactiveBlobs)
+            () -> remoteClusterStateCleanupManager.deleteClusterMetadata(
+                clusterName,
+                clusterUUID,
+                activeBlobs,
+                inactiveBlobs,
+                new RemoteClusterStateCleanupManager.RetainedReferences()
+            )
         );
 
         assertBusy(() -> {
@@ -712,7 +742,13 @@ public class RemoteClusterStateCleanupManagerTests extends OpenSearchTestCase {
         );
         doNothing().when(remoteRoutingTableService).deleteStaleIndexRoutingDiffPaths(any());
 
-        remoteClusterStateCleanupManager.deleteClusterMetadata(clusterName, clusterUUID, activeBlobs, inactiveBlobs);
+        remoteClusterStateCleanupManager.deleteClusterMetadata(
+            clusterName,
+            clusterUUID,
+            activeBlobs,
+            inactiveBlobs,
+            new RemoteClusterStateCleanupManager.RetainedReferences()
+        );
         assertBusy(() -> {
             // wait for stats to get updated
             assertNotNull(remoteClusterStateCleanupManager.getStats());
@@ -736,7 +772,13 @@ public class RemoteClusterStateCleanupManagerTests extends OpenSearchTestCase {
 
         assertThrows(
             IOException.class,
-            () -> remoteClusterStateCleanupManager.deleteClusterMetadata(clusterName, clusterUUID, activeBlobs, inactiveBlobs)
+            () -> remoteClusterStateCleanupManager.deleteClusterMetadata(
+                clusterName,
+                clusterUUID,
+                activeBlobs,
+                inactiveBlobs,
+                new RemoteClusterStateCleanupManager.RetainedReferences()
+            )
         );
 
         assertBusy(() -> {
@@ -926,6 +968,21 @@ public class RemoteClusterStateCleanupManagerTests extends OpenSearchTestCase {
         assertEquals(newMaxBatches, clusterSettings.get(REMOTE_CLUSTER_STATE_CLEANUP_MAX_BATCHES_SETTING).intValue());
     }
 
+    public void testRetainedReferencesFollowChangesInTheManifestList() throws IOException {
+        remoteClusterStateCleanupManager.start();
+        var retained = new RemoteClusterStateCleanupManager.RetainedReferences();
+        ClusterMetadataManifest manifest = mock(ClusterMetadataManifest.class);
+        when(remoteManifestManager.fetchRemoteClusterMetadataManifest(anyString(), anyString(), anyString())).thenReturn(manifest);
+        var first = List.<BlobMetadata>of(new PlainBlobMetadata("first", 4L));
+        var same = List.<BlobMetadata>of(new PlainBlobMetadata("first", 4L));
+        var next = List.<BlobMetadata>of(new PlainBlobMetadata("second", 4L));
+        for (var active : List.of(first, same, next)) {
+            remoteClusterStateCleanupManager.deleteClusterMetadata("cluster", "uuid", active, List.of(), retained);
+        }
+        verify(remoteManifestManager).fetchRemoteClusterMetadataManifest("cluster", "uuid", "first");
+        verify(remoteManifestManager).fetchRemoteClusterMetadataManifest("cluster", "uuid", "second");
+    }
+
     public void testBatchedDeletionWithSingleBatch() throws Exception {
         String clusterName = "test-cluster";
         String clusterUUID = "test-uuid";
@@ -951,7 +1008,7 @@ public class RemoteClusterStateCleanupManagerTests extends OpenSearchTestCase {
         doAnswer(invocation -> {
             latch.countDown();
             return null;
-        }).when(cleanUpManager).deleteClusterMetadata(anyString(), anyString(), any(), any());
+        }).when(cleanUpManager).deleteClusterMetadata(anyString(), anyString(), any(), any(), any());
 
         doAnswer(invocation -> mockTransferService).when(cleanUpManager).getBlobStoreTransferService();
 
@@ -964,8 +1021,11 @@ public class RemoteClusterStateCleanupManagerTests extends OpenSearchTestCase {
             eq(clusterName),
             eq(clusterUUID),
             eq(manifests.subList(0, manifestsToRetain)),
-            eq(manifests.subList(manifestsToRetain, manifests.size()))
+            eq(manifests.subList(manifestsToRetain, manifests.size())),
+            any()
         );
+        assertBusy(() -> assertEquals(10L, cleanUpManager.getLastCleanupAttemptStateVersion()));
+        verify(mockTransferService, times(1)).listAllInSortedOrder(any(), eq(MANIFEST), anyInt());
     }
 
     public void testBatchedDeletionWithMultipleBatches() throws Exception {
@@ -1004,7 +1064,7 @@ public class RemoteClusterStateCleanupManagerTests extends OpenSearchTestCase {
         doAnswer(invocation -> {
             latch.countDown();
             return null;
-        }).when(cleanUpManager).deleteClusterMetadata(anyString(), anyString(), any(), any());
+        }).when(cleanUpManager).deleteClusterMetadata(anyString(), anyString(), any(), any(), any());
 
         doAnswer(invocation -> mockTransferService).when(cleanUpManager).getBlobStoreTransferService();
 
@@ -1017,19 +1077,22 @@ public class RemoteClusterStateCleanupManagerTests extends OpenSearchTestCase {
             eq(clusterName),
             eq(clusterUUID),
             eq(batch1.subList(0, manifestsToRetain)),
-            eq(batch1.subList(manifestsToRetain, batch1.size()))
+            eq(batch1.subList(manifestsToRetain, batch1.size())),
+            any()
         );
         verify(cleanUpManager, times(1)).deleteClusterMetadata(
             eq(clusterName),
             eq(clusterUUID),
             eq(batch2.subList(0, manifestsToRetain)),
-            eq(batch2.subList(manifestsToRetain, batch2.size()))
+            eq(batch2.subList(manifestsToRetain, batch2.size())),
+            any()
         );
         verify(cleanUpManager, times(1)).deleteClusterMetadata(
             eq(clusterName),
             eq(clusterUUID),
             eq(batch3.subList(0, manifestsToRetain)),
-            eq(batch3.subList(manifestsToRetain, batch3.size()))
+            eq(batch3.subList(manifestsToRetain, batch3.size())),
+            any()
         );
     }
 
@@ -1055,7 +1118,7 @@ public class RemoteClusterStateCleanupManagerTests extends OpenSearchTestCase {
         doAnswer(invocation -> {
             fail("deleteClusterMetadata should not be called when manifests < retained");
             return null;
-        }).when(cleanUpManager).deleteClusterMetadata(anyString(), anyString(), any(), any());
+        }).when(cleanUpManager).deleteClusterMetadata(anyString(), anyString(), any(), any(), any());
 
         doAnswer(invocation -> mockTransferService).when(cleanUpManager).getBlobStoreTransferService();
 
@@ -1071,7 +1134,7 @@ public class RemoteClusterStateCleanupManagerTests extends OpenSearchTestCase {
 
         assertTrue(completionLatch.await(5, TimeUnit.SECONDS));
 
-        verify(cleanUpManager, times(0)).deleteClusterMetadata(anyString(), anyString(), any(), any());
+        verify(cleanUpManager, times(0)).deleteClusterMetadata(anyString(), anyString(), any(), any(), any());
     }
 
     public void testBatchedDeletionExhaustsMaxBatches() throws Exception {
@@ -1105,7 +1168,7 @@ public class RemoteClusterStateCleanupManagerTests extends OpenSearchTestCase {
         doAnswer(invocation -> {
             latch.countDown();
             return null;
-        }).when(cleanUpManager).deleteClusterMetadata(anyString(), anyString(), any(), any());
+        }).when(cleanUpManager).deleteClusterMetadata(anyString(), anyString(), any(), any(), any());
 
         doAnswer(invocation -> mockTransferService).when(cleanUpManager).getBlobStoreTransferService();
 
@@ -1118,7 +1181,8 @@ public class RemoteClusterStateCleanupManagerTests extends OpenSearchTestCase {
             eq(clusterName),
             eq(clusterUUID),
             eq(batch.subList(0, manifestsToRetain)),
-            eq(batch.subList(manifestsToRetain, batch.size()))
+            eq(batch.subList(manifestsToRetain, batch.size())),
+            any()
         );
     }
 
@@ -1158,7 +1222,7 @@ public class RemoteClusterStateCleanupManagerTests extends OpenSearchTestCase {
         doAnswer(invocation -> {
             latch.countDown();
             return null;
-        }).when(cleanUpManager).deleteClusterMetadata(anyString(), anyString(), any(), any());
+        }).when(cleanUpManager).deleteClusterMetadata(anyString(), anyString(), any(), any(), any());
 
         cleanUpManager.start();
         cleanUpManager.deleteStaleClusterMetadata(clusterName, clusterUUID, manifestsToRetain, 20);
@@ -1169,14 +1233,16 @@ public class RemoteClusterStateCleanupManagerTests extends OpenSearchTestCase {
             eq(clusterName),
             eq(clusterUUID),
             eq(batch1.subList(0, manifestsToRetain)),
-            eq(batch1.subList(manifestsToRetain, batch1.size()))
+            eq(batch1.subList(manifestsToRetain, batch1.size())),
+            any()
         );
 
         verify(cleanUpManager, times(1)).deleteClusterMetadata(
             anyString(),
             anyString(),
             eq(batch2.subList(0, manifestsToRetain)),
-            eq(batch2.subList(manifestsToRetain, batch2.size()))
+            eq(batch2.subList(manifestsToRetain, batch2.size())),
+            any()
         );
     }
 
@@ -1185,7 +1251,7 @@ public class RemoteClusterStateCleanupManagerTests extends OpenSearchTestCase {
         when(clusterState.version()).thenReturn(20L);
 
         RemoteClusterStateCleanupManager spyManager = spy(remoteClusterStateCleanupManager);
-        doThrow(new IOException("Test failure")).when(spyManager).deleteClusterMetadata(any(), any(), any(), any());
+        doThrow(new IOException("Test failure")).when(spyManager).deleteClusterMetadata(any(), any(), any(), any(), any());
 
         assertEquals(0L, spyManager.getLastCleanupAttemptStateVersion());
         spyManager.cleanUpStaleFiles();
@@ -1218,7 +1284,7 @@ public class RemoteClusterStateCleanupManagerTests extends OpenSearchTestCase {
             assertEquals(0L, spyManager.getLastCleanupAttemptStateVersion());
             latch.countDown();
             return null;
-        }).when(spyManager).deleteClusterMetadata(any(), any(), any(), any());
+        }).when(spyManager).deleteClusterMetadata(any(), any(), any(), any(), any());
 
         assertEquals(0L, spyManager.getLastCleanupAttemptStateVersion());
         spyManager.start();
