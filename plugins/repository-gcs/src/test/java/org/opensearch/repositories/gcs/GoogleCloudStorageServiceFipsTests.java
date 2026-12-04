@@ -71,7 +71,7 @@ public class GoogleCloudStorageServiceFipsTests extends GoogleCloudStorageServic
         final var service = new GoogleCloudStorageService();
         final var statsCollector = new GoogleCloudStorageOperationsStats("bucket");
 
-        { // Scenario 1: No truststore configuration -> auto-create FIPS truststore
+        { // Scenario 1: No truststore configuration -> bundled BCFKS copy of the Google trust store
             final var secureSettings = new MockSecureSettings();
             final var settings = Settings.builder().setSecureSettings(secureSettings).build();
             service.refreshAndClearCache(GoogleCloudStorageClientSettings.load(settings));
