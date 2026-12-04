@@ -8,6 +8,8 @@
 
 package org.opensearch.action.fieldcaps;
 
+import org.opensearch.action.NoShardAvailableActionException;
+import org.opensearch.action.support.ActiveShardCount;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.common.xcontent.XContentFactory;
@@ -31,6 +33,66 @@ public class TransportFieldCapabilitiesIndexActionTests extends OpenSearchSingle
     @Override
     protected Collection<Class<? extends Plugin>> getPlugins() {
         return pluginList(InternalSettingsPlugin.class, MockDataFormatPlugin.class, MockCommitterEnginePlugin.class);
+    }
+
+    public void testDynamicPropertiesOnEmptyUnmappedIndex() {
+        assertAcked(client().admin().indices().prepareCreate("empty"));
+        FieldCapabilitiesResponse response = client().fieldCaps(new FieldCapabilitiesRequest().indices("empty").fields("*")).actionGet();
+        assertArrayEquals(new String[] { "empty" }, response.getIndices());
+        assertEquals(
+            response,
+            client().fieldCaps(new FieldCapabilitiesRequest().indices("empty").fields("*").includeDynamicProperties(true)).actionGet()
+        );
+    }
+
+    public void testDynamicPropertiesUseExternalRefreshVisibility() {
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareCreate("dynamic-fields")
+                .setSettings(Settings.builder().put("index.refresh_interval", -1).put("index.number_of_replicas", 0))
+                .setMapping("{\"dynamic_properties\":{\"*_i\":{\"type\":\"long\"}}}")
+        );
+        client().prepareIndex("dynamic-fields").setSource("count_i", 42).get();
+
+        FieldCapabilitiesRequest request = new FieldCapabilitiesRequest().indices("dynamic-fields")
+            .fields("*")
+            .includeDynamicProperties(true);
+        assertFalse(client().fieldCaps(request).actionGet().get().containsKey("count_i"));
+
+        client().admin().indices().prepareRefresh("dynamic-fields").get();
+        FieldCapabilitiesResponse refreshed = client().fieldCaps(request).actionGet();
+        assertEquals("long", refreshed.getField("count_i").get("long").getType());
+        assertFalse(
+            client().fieldCaps(new FieldCapabilitiesRequest().indices("dynamic-fields").fields("*"))
+                .actionGet()
+                .get()
+                .containsKey("count_i")
+        );
+    }
+
+    public void testDynamicPropertiesFailWhenShardIsUnavailable() {
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareCreate("unavailable")
+                .setWaitForActiveShards(ActiveShardCount.NONE)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.number_of_shards", 1)
+                        .put("index.number_of_replicas", 0)
+                        .put("index.routing.allocation.include._name", "nonexistent-node")
+                )
+        );
+        assertEquals(
+            0,
+            client().fieldCaps(new FieldCapabilitiesRequest().indices("unavailable").fields("*")).actionGet().getIndices().length
+        );
+        expectThrows(
+            NoShardAvailableActionException.class,
+            () -> client().fieldCaps(new FieldCapabilitiesRequest().indices("unavailable").fields("*").includeDynamicProperties(true))
+                .actionGet()
+        );
     }
 
     // With disable_objects=true, {"attributes": {"foo": {"bar": "baz"}}} is flattened into the leaf
@@ -204,6 +266,12 @@ public class TransportFieldCapabilitiesIndexActionTests extends OpenSearchSingle
         assertTrue(
             "doc-values-only field must be searchable on a pluggable index",
             pluggableResponse.get().get("num").get("long").isSearchable()
+        );
+        assertEquals(
+            pluggableResponse.getField("num"),
+            client().fieldCaps(new FieldCapabilitiesRequest().indices("pluggable").fields("*").includeDynamicProperties(true))
+                .actionGet()
+                .getField("num")
         );
 
         // Normal index: same mapping, no pluggable setting. The field stays non-searchable.
