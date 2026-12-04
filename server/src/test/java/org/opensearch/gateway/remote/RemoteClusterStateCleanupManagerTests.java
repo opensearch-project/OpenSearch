@@ -49,6 +49,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -744,6 +746,26 @@ public class RemoteClusterStateCleanupManagerTests extends OpenSearchTestCase {
             assertNotNull(remoteClusterStateCleanupManager.getStats());
             assertEquals(1, remoteClusterStateCleanupManager.getStats().getIndicesRoutingDiffFileCleanupAttemptFailedCount());
         });
+    }
+
+    public void testRejectedSubmissionReleasesCleanupGuard() {
+        ThreadPool pool = mock(ThreadPool.class);
+        ExecutorService executor = mock(ExecutorService.class);
+        when(pool.executor(ThreadPool.Names.REMOTE_PURGE)).thenReturn(executor);
+        when(remoteClusterStateService.getThreadpool()).thenReturn(pool);
+        RemoteClusterStateCleanupManager manager = new RemoteClusterStateCleanupManager(
+            remoteClusterStateService,
+            clusterService,
+            remoteRoutingTableService
+        );
+        doThrow(new RejectedExecutionException()).doNothing().when(executor).execute(any(Runnable.class));
+
+        expectThrows(RejectedExecutionException.class, () -> manager.deleteStaleClusterMetadata("cluster", "uuid", RETAINED_MANIFESTS, 20));
+        assertFalse(manager.isDeleteStaleMetadataRunning().get());
+        assertEquals(0L, manager.getLastCleanupAttemptStateVersion());
+
+        manager.deleteStaleClusterMetadata("cluster", "uuid", RETAINED_MANIFESTS, 20);
+        verify(executor, times(2)).execute(any(Runnable.class));
     }
 
     public void testSingleConcurrentExecutionOfStaleManifestCleanup() throws Exception {
