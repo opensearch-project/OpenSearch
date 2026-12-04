@@ -661,6 +661,16 @@ public class ActionModule extends AbstractModule {
         return actions;
     }
 
+    /**
+     * Returns custom namespaces explicitly declared by plugins at bootstrap.
+     * These prefixes describe naming conventions, not authorization or resource ownership.
+     */
+    public Set<String> getPluginActionPrefixes() {
+        return actionPlugins.stream()
+            .flatMap(plugin -> plugin.getTransportActionPrefixes().stream())
+            .collect(Collectors.toUnmodifiableSet());
+    }
+
     static Map<String, ActionHandler<?, ?>> setupActions(List<ActionPlugin> actionPlugins) {
         // Subclass NamedRegistry for easy registration
         class ActionRegistry extends NamedRegistry<ActionHandler<?, ?>> {

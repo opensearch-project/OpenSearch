@@ -72,6 +72,8 @@ import java.util.function.Supplier;
 
 import static java.util.Collections.emptyList;
 import static java.util.Collections.singletonList;
+import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasEntry;
 import static org.hamcrest.Matchers.startsWith;
 import static org.mockito.Mockito.mock;
@@ -270,6 +272,65 @@ public class ActionModuleTests extends OpenSearchTestCase {
                 })
             );
             assertThat(e.getMessage(), startsWith("Cannot replace existing handler for [/_dummy] for method: GET"));
+        } finally {
+            threadPool.shutdown();
+        }
+    }
+
+    public void testGetPluginActionPrefixesIncludesExplicitDeclarationsWithoutActions() throws IOException {
+        ActionPlugin plugin = new ActionPlugin() {
+            @Override
+            public Set<String> getTransportActionPrefixes() {
+                return Set.of("report_definition:", "report_instance:");
+            }
+        };
+        assertThat(getPluginActionPrefixes(plugin), containsInAnyOrder("report_definition:", "report_instance:"));
+    }
+
+    public void testGetPluginActionPrefixesDoesNotInferFromActionNames() throws IOException {
+        class FakeRequest extends ActionRequest {
+            @Override
+            public ActionRequestValidationException validate() {
+                return null;
+            }
+        }
+        class FakeTransportAction extends TransportAction<FakeRequest, ActionResponse> {
+            protected FakeTransportAction(String actionName, ActionFilters actionFilters, TaskManager taskManager) {
+                super(actionName, actionFilters, taskManager);
+            }
+
+            @Override
+            protected void doExecute(Task task, FakeRequest request, ActionListener<ActionResponse> listener) {}
+        }
+        ActionPlugin plugin = new ActionPlugin() {
+            @Override
+            public List<ActionHandler<? extends ActionRequest, ? extends ActionResponse>> getActions() {
+                return singletonList(new ActionHandler<>(new ActionType<>("report_instance:get", null), FakeTransportAction.class));
+            }
+        };
+        assertThat(getPluginActionPrefixes(plugin), empty());
+    }
+
+    private Set<String> getPluginActionPrefixes(ActionPlugin plugin) throws IOException {
+        SettingsModule settings = new SettingsModule(Settings.EMPTY);
+        ThreadPool threadPool = new TestThreadPool(getTestName());
+        try {
+            ActionModule actionModule = new ActionModule(
+                settings.getSettings(),
+                new IndexNameExpressionResolver(threadPool.getThreadContext()),
+                settings.getIndexScopedSettings(),
+                settings.getClusterSettings(),
+                settings.getSettingsFilter(),
+                threadPool,
+                singletonList(plugin),
+                null,
+                null,
+                new UsageService(),
+                null,
+                new IdentityService(Settings.EMPTY, mock(ThreadPool.class), new ArrayList<>()),
+                new ExtensionsManager(Set.of(), new IdentityService(Settings.EMPTY, mock(ThreadPool.class), List.of()))
+            );
+            return actionModule.getPluginActionPrefixes();
         } finally {
             threadPool.shutdown();
         }
