@@ -43,6 +43,7 @@ import org.opensearch.cluster.coordination.CoordinationMetadata;
 import org.opensearch.cluster.coordination.CoordinationMetadata.VotingConfigExclusion;
 import org.opensearch.cluster.coordination.CoordinationState;
 import org.opensearch.cluster.coordination.CoordinationState.PersistedState;
+import org.opensearch.cluster.coordination.CoordinationStateRejectedException;
 import org.opensearch.cluster.coordination.PersistedStateRegistry;
 import org.opensearch.cluster.coordination.PersistedStateRegistry.PersistedStateType;
 import org.opensearch.cluster.metadata.IndexMetadata;
@@ -771,8 +772,9 @@ public class GatewayMetaStatePersistedStateTests extends OpenSearchTestCase {
         assertThat(remotePersistedState.getCurrentTerm(), equalTo(0L));
 
         final long clusterTerm = randomNonNegativeLong();
+        final long firstStateVersion = randomLongBetween(0L, Long.MAX_VALUE - 1);
         final ClusterState clusterState = createClusterState(
-            randomNonNegativeLong(),
+            firstStateVersion,
             Metadata.builder().coordinationMetadata(CoordinationMetadata.builder().term(clusterTerm).build()).build(),
             true
         );
@@ -784,7 +786,7 @@ public class GatewayMetaStatePersistedStateTests extends OpenSearchTestCase {
         assertThat(remotePersistedState.getCurrentTerm(), equalTo(clusterTerm));
 
         final ClusterState secondClusterState = createClusterState(
-            randomNonNegativeLong(),
+            randomLongBetween(firstStateVersion + 1L, Long.MAX_VALUE),
             Metadata.builder().coordinationMetadata(CoordinationMetadata.builder().term(clusterTerm).build()).build(),
             true
         );
@@ -828,7 +830,7 @@ public class GatewayMetaStatePersistedStateTests extends OpenSearchTestCase {
         CoordinationState.PersistedState remotePersistedState = new RemotePersistedState(remoteClusterStateService, previousClusterUUID);
 
         ClusterState clusterState1 = createClusterStateWithNodes(
-            randomNonNegativeLong(),
+            1L,
             Metadata.builder().coordinationMetadata(CoordinationMetadata.builder().term(1L).build()).build()
         );
         remotePersistedState.setLastAcceptedState(clusterState1);
@@ -836,7 +838,7 @@ public class GatewayMetaStatePersistedStateTests extends OpenSearchTestCase {
         Mockito.verify(remoteClusterStateService).writeFullMetadata(clusterState1, previousClusterUUID);
 
         ClusterState clusterState2 = createClusterState(
-            randomNonNegativeLong(),
+            2L,
             Metadata.builder().coordinationMetadata(CoordinationMetadata.builder().term(1L).build()).build(),
             true
         );
@@ -852,7 +854,7 @@ public class GatewayMetaStatePersistedStateTests extends OpenSearchTestCase {
         Mockito.verify(remoteClusterStateService).writeFullMetadata(clusterState2, previousClusterUUID);
 
         ClusterState clusterState3 = createClusterState(
-            randomNonNegativeLong(),
+            3L,
             Metadata.builder().coordinationMetadata(CoordinationMetadata.builder().term(1L).build()).build(),
             true
         );
@@ -878,8 +880,9 @@ public class GatewayMetaStatePersistedStateTests extends OpenSearchTestCase {
         assertEquals(0, remotePersistedState.getCurrentTerm());
 
         final long clusterTerm = randomNonNegativeLong();
+        final long firstStateVersion = randomLongBetween(0L, Long.MAX_VALUE - 1);
         final ClusterState clusterState = createClusterState(
-            randomNonNegativeLong(),
+            firstStateVersion,
             Metadata.builder()
                 .coordinationMetadata(CoordinationMetadata.builder().term(clusterTerm).build())
                 .clusterUUIDCommitted(true)
@@ -896,7 +899,7 @@ public class GatewayMetaStatePersistedStateTests extends OpenSearchTestCase {
         assertEquals(manifest, remotePersistedState.getLastAcceptedManifest());
 
         final ClusterState secondClusterState = createClusterState(
-            randomNonNegativeLong(),
+            randomLongBetween(firstStateVersion + 1L, Long.MAX_VALUE),
             Metadata.builder()
                 .coordinationMetadata(CoordinationMetadata.builder().term(clusterTerm).build())
                 .clusterUUIDCommitted(false)
@@ -926,6 +929,36 @@ public class GatewayMetaStatePersistedStateTests extends OpenSearchTestCase {
         remotePersistedState.markLastAcceptedStateAsCommitted();
         assertTrue(remotePersistedState.getLastAcceptedState().metadata().clusterUUIDCommitted());
         assertTrue(remotePersistedState.getLastAcceptedManifest().isCommitted());
+    }
+
+    public void testRemotePersistedStateRejectsStalePublicationAndCommit() throws IOException {
+        final RemoteClusterStateService remoteClusterStateService = Mockito.mock(RemoteClusterStateService.class);
+        final RemotePersistedState remotePersistedState = new RemotePersistedState(remoteClusterStateService, ClusterState.UNKNOWN_UUID);
+        final Metadata metadata = Metadata.builder().coordinationMetadata(CoordinationMetadata.builder().term(1L).build()).build();
+        final ClusterState firstState = createClusterState(1L, metadata, true);
+        final ClusterState secondState = createClusterState(2L, metadata, true);
+        final ClusterMetadataManifest secondManifest = ClusterMetadataManifest.builder().clusterTerm(1L).stateVersion(2L).build();
+
+        remotePersistedState.setLastAcceptedStateAndManifest(secondState, secondManifest);
+
+        expectThrows(
+            CoordinationStateRejectedException.class,
+            () -> remotePersistedState.setLastAcceptedStateAndManifest(
+                firstState,
+                ClusterMetadataManifest.builder().clusterTerm(1L).stateVersion(1L).build()
+            )
+        );
+        expectThrows(CoordinationStateRejectedException.class, () -> remotePersistedState.markLastAcceptedStateAsCommitted(firstState));
+        Mockito.verify(remoteClusterStateService, Mockito.never())
+            .markLastStateAsCommitted(Mockito.any(), Mockito.any(), Mockito.anyBoolean());
+
+        final ClusterState conflictingState = ClusterState.builder(secondState).stateUUID(randomAlphaOfLength(22)).build();
+        expectThrows(
+            CoordinationStateRejectedException.class,
+            () -> remotePersistedState.setLastAcceptedStateAndManifest(conflictingState, secondManifest)
+        );
+        assertSame(secondState, remotePersistedState.getLastAcceptedState());
+        assertSame(secondManifest, remotePersistedState.getLastAcceptedManifest());
     }
 
     public void testRemotePersistedStateNotCommitted() throws IOException {

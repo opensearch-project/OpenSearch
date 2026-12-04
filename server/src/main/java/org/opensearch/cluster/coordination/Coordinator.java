@@ -35,6 +35,7 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.message.ParameterizedMessage;
+import org.apache.lucene.index.CorruptIndexException;
 import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterManagerMetrics;
 import org.opensearch.cluster.ClusterName;
@@ -60,6 +61,7 @@ import org.opensearch.cluster.service.ClusterApplier.ClusterApplyListener;
 import org.opensearch.cluster.service.ClusterManagerService;
 import org.opensearch.cluster.service.ClusterStateStats;
 import org.opensearch.common.Booleans;
+import org.opensearch.common.CheckedRunnable;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.Priority;
 import org.opensearch.common.SetOnce;
@@ -87,6 +89,7 @@ import org.opensearch.discovery.PeerFinder;
 import org.opensearch.discovery.SeedHostsProvider;
 import org.opensearch.discovery.SeedHostsResolver;
 import org.opensearch.gateway.remote.RemoteClusterStateService;
+import org.opensearch.gateway.remote.RemoteStateTransferException;
 import org.opensearch.monitor.NodeHealthService;
 import org.opensearch.monitor.StatusInfo;
 import org.opensearch.node.remotestore.RemoteStoreNodeService;
@@ -96,15 +99,25 @@ import org.opensearch.threadpool.ThreadPool.Names;
 import org.opensearch.transport.TransportService;
 
 import java.io.IOException;
+import java.io.InvalidClassException;
+import java.io.NotSerializableException;
+import java.io.StreamCorruptedException;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.NoSuchFileException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -152,6 +165,82 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
         Setting.Property.Dynamic
     );
 
+    public static final Setting<TimeValue> REMOTE_STATE_PRE_PUBLISH_TIMEOUT_SETTING = Setting.timeSetting(
+        "cluster.remote_store.state.pre_publish.timeout",
+        TimeValue.timeValueMinutes(5),
+        TimeValue.timeValueMillis(1),
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    public static final Setting<TimeValue> REMOTE_STATE_PRE_COMMIT_TIMEOUT_SETTING = Setting.timeSetting(
+        "cluster.remote_store.state.pre_commit.timeout",
+        TimeValue.timeValueMinutes(1),
+        TimeValue.timeValueMillis(1),
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    private static final long REMOTE_STATE_RETRY_INITIAL_DELAY_MILLIS = TimeValue.timeValueSeconds(1).millis();
+    private static final long REMOTE_STATE_RETRY_MAX_DELAY_MILLIS = TimeValue.timeValueSeconds(30).millis();
+
+    static boolean isRetryableRemoteStateFailure(Exception failure) {
+        boolean remoteStateTransferFailure = false;
+        final Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        final List<Throwable> failures = new ArrayList<>();
+        failures.add(failure);
+
+        for (int i = 0; i < failures.size(); i++) {
+            final Throwable currentFailure = failures.get(i);
+            if (currentFailure == null || visited.add(currentFailure) == false) {
+                continue;
+            }
+            if (currentFailure instanceof RemoteStateTransferException) {
+                remoteStateTransferFailure = true;
+            }
+            if (isPermanentRemoteStateFailure(currentFailure)) {
+                return false;
+            }
+            failures.add(currentFailure.getCause());
+            Collections.addAll(failures, currentFailure.getSuppressed());
+        }
+        return remoteStateTransferFailure;
+    }
+
+    private static boolean isPermanentRemoteStateFailure(Throwable failure) {
+        if (failure instanceof NoSuchFileException
+            || failure instanceof AccessDeniedException
+            || failure instanceof CorruptIndexException
+            || failure instanceof NotSerializableException
+            || failure instanceof InvalidClassException
+            || failure instanceof StreamCorruptedException
+            || failure instanceof CoordinationStateRejectedException
+            || failure instanceof IllegalArgumentException
+            || failure instanceof IllegalStateException
+            || failure instanceof UnsupportedOperationException
+            || failure instanceof SecurityException
+            || failure instanceof InterruptedException
+            || failure instanceof RejectedExecutionException) {
+            return true;
+        }
+
+        final String message = failure.getMessage();
+        if (message == null) {
+            return false;
+        }
+        final String normalizedMessage = message.toLowerCase(Locale.ROOT);
+        return normalizedMessage.contains("status_not_found")
+            || normalizedMessage.contains("not found")
+            || normalizedMessage.contains("permission denied")
+            || normalizedMessage.contains("unauthor")
+            || normalizedMessage.contains("forbidden")
+            || normalizedMessage.contains("checksum")
+            || normalizedMessage.contains("serializ")
+            || normalizedMessage.contains("unsupported")
+            || normalizedMessage.contains("invalid")
+            || normalizedMessage.contains("corrupt");
+    }
+
     private final Settings settings;
     private final boolean singleNodeDiscovery;
     private volatile boolean localNodeCommissioned;
@@ -172,6 +261,8 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
     private final Random random;
     private final ElectionSchedulerFactory electionSchedulerFactory;
     private final SeedHostsResolver configuredHostsResolver;
+    private volatile TimeValue remoteStatePrePublishTimeout;
+    private volatile TimeValue remoteStatePreCommitTimeout;
     private TimeValue publishTimeout;
     private final TimeValue publishInfoTimeout;
     private final PublicationTransportHandler publicationHandler;
@@ -257,6 +348,16 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
         this.joinAccumulator = new InitialJoinAccumulator();
         this.publishTimeout = PUBLISH_TIMEOUT_SETTING.get(settings);
         clusterSettings.addSettingsUpdateConsumer(PUBLISH_TIMEOUT_SETTING, this::setPublishTimeout);
+        this.remoteStatePrePublishTimeout = REMOTE_STATE_PRE_PUBLISH_TIMEOUT_SETTING.get(settings);
+        clusterSettings.addSettingsUpdateConsumer(
+            REMOTE_STATE_PRE_PUBLISH_TIMEOUT_SETTING,
+            value -> this.remoteStatePrePublishTimeout = value
+        );
+        this.remoteStatePreCommitTimeout = REMOTE_STATE_PRE_COMMIT_TIMEOUT_SETTING.get(settings);
+        clusterSettings.addSettingsUpdateConsumer(
+            REMOTE_STATE_PRE_COMMIT_TIMEOUT_SETTING,
+            value -> this.remoteStatePreCommitTimeout = value
+        );
         this.publishInfoTimeout = PUBLISH_INFO_TIMEOUT_SETTING.get(settings);
         this.clusterManagerMetrics = clusterManagerMetrics;
         this.random = random;
@@ -1352,6 +1453,7 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
         ActionListener<Void> publishListener,
         ClusterStatePublisher.AckListener ackListener
     ) {
+        CoordinatorPublication publication = null;
         try {
             synchronized (mutex) {
                 if (mode != Mode.LEADER || getCurrentTerm() != clusterChangedEvent.state().term()) {
@@ -1402,7 +1504,7 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
                 logger.debug("initialized PublicationContext using class: {}", publicationContext.getClass().toString());
 
                 final PublishRequest publishRequest = coordinationState.get().handleClientValue(clusterState);
-                final CoordinatorPublication publication = new CoordinatorPublication(
+                publication = new CoordinatorPublication(
                     publishRequest,
                     publicationContext,
                     new ListenableFuture<>(),
@@ -1418,12 +1520,28 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
                 leaderChecker.setCurrentNodes(publishNodes);
                 followersChecker.setCurrentNodes(publishNodes);
                 lagDetector.setTrackedNodes(publishNodes);
-                coordinationState.get().handlePrePublish(clusterState);
-                publication.start(followersChecker.getFaultyNodes());
+                if (remoteClusterStateService == null) {
+                    coordinationState.get().handlePrePublish(clusterState);
+                    publication.start(followersChecker.getFaultyNodes());
+                } else {
+                    final CoordinatorPublication currentCoordinatorPublication = publication;
+                    publication.startRemoteStateStage(
+                        RemoteStateStage.PRE_PUBLISH,
+                        remoteStatePrePublishTimeout,
+                        () -> coordinationState.get().handlePrePublish(clusterState),
+                        () -> currentCoordinatorPublication.start(followersChecker.getFaultyNodes())
+                    );
+                }
             }
         } catch (Exception e) {
             logger.debug(() -> new ParameterizedMessage("[{}] publishing failed", clusterChangedEvent.source()), e);
-            publishListener.onFailure(new FailedToCommitClusterStateException("publishing failed", e));
+            synchronized (mutex) {
+                if (publication != null && currentPublication.isPresent() && currentPublication.get() == publication) {
+                    publication.cancel("publication setup failed", e);
+                } else {
+                    publishListener.onFailure(new FailedToCommitClusterStateException("publishing failed", e));
+                }
+            }
         }
     }
 
@@ -1640,6 +1758,17 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
         }
     }
 
+    enum RemoteStateStage {
+        PRE_PUBLISH("pre-publish"),
+        PRE_COMMIT("pre-commit");
+
+        private final String description;
+
+        RemoteStateStage(String description) {
+            this.description = description;
+        }
+    }
+
     /**
      * The coordinator publication.
      *
@@ -1653,9 +1782,16 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
         private final ActionListener<Void> publishListener;
         private final PublicationTransportHandler.PublicationContext publicationContext;
 
-        @Nullable // if using single-node discovery
-        private final Scheduler.ScheduledCancellable timeoutHandler;
-        private final Scheduler.Cancellable infoTimeoutHandler;
+        private final AtomicLong publicationTimerGeneration = new AtomicLong();
+        private long remoteStateStageGeneration;
+
+        @Nullable // if using single-node discovery or before transport publication starts
+        private volatile Scheduler.ScheduledCancellable timeoutHandler;
+        @Nullable
+        private volatile Scheduler.Cancellable infoTimeoutHandler;
+        @Nullable
+        private RemoteStateStageExecution activeRemoteStateStage;
+        private boolean publicationStarted;
 
         // We may not have accepted our own state before receiving a join from another node, causing its join to be rejected (we cannot
         // safely accept a join whose last-accepted term/version is ahead of ours), so store them up and process them at the end.
@@ -1699,11 +1835,219 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
             this.localNodeAckEvent = localNodeAckEvent;
             this.ackListener = ackListener;
             this.publishListener = publishListener;
-            this.timeoutHandler = singleNodeDiscovery ? null : transportService.getThreadPool().schedule(new Runnable() {
+        }
+
+        @Override
+        public void start(Set<DiscoveryNode> faultyNodes) {
+            assert Thread.holdsLock(mutex) : "Coordinator mutex not held";
+            assert publicationStarted == false : this;
+            publicationStarted = true;
+            schedulePublicationTimeoutHandlers();
+            super.start(faultyNodes);
+        }
+
+        @Override
+        public void cancel(String reason, Exception cause) {
+            assert Thread.holdsLock(mutex) : "Coordinator mutex not held";
+            cancelActiveRemoteStateStage();
+            cancelTimeoutHandlers();
+            super.cancel(reason, cause);
+        }
+
+        void startRemoteStateStage(
+            RemoteStateStage stage,
+            TimeValue timeout,
+            CheckedRunnable<? extends Exception> action,
+            Runnable onSuccess
+        ) {
+            assert Thread.holdsLock(mutex) : "Coordinator mutex not held";
+            assert activeRemoteStateStage == null : activeRemoteStateStage;
+
+            final long generation = ++remoteStateStageGeneration;
+            final RemoteStateStageExecution execution = new RemoteStateStageExecution(
+                stage,
+                generation,
+                System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeout.millis()),
+                timeout,
+                action,
+                onSuccess
+            );
+            activeRemoteStateStage = execution;
+            try {
+                execution.deadlineHandler = transportService.getThreadPool()
+                    .schedule(() -> onRemoteStateStageDeadline(execution), timeout, Names.GENERIC);
+                transportService.getThreadPool().executor(Names.GENERIC).execute(() -> runRemoteStateStageAttempt(execution));
+            } catch (Exception e) {
+                failRemoteStateStage(execution, e);
+            }
+        }
+
+        private void runRemoteStateStageAttempt(RemoteStateStageExecution execution) {
+            synchronized (mutex) {
+                if (isCurrentRemoteStateStage(execution) == false) {
+                    return;
+                }
+                execution.attempts++;
+            }
+
+            try {
+                execution.action.run();
+            } catch (Exception e) {
+                if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                synchronized (mutex) {
+                    handleRemoteStateStageFailure(execution, e);
+                }
+                return;
+            }
+
+            synchronized (mutex) {
+                if (isCurrentRemoteStateStage(execution)) {
+                    completeRemoteStateStage(execution);
+                }
+            }
+        }
+
+        private void handleRemoteStateStageFailure(RemoteStateStageExecution execution, Exception failure) {
+            assert Thread.holdsLock(mutex) : "Coordinator mutex not held";
+            if (isCurrentRemoteStateStage(execution) == false) {
+                return;
+            }
+            execution.lastFailure = failure;
+            if (isRetryableRemoteStateFailure(failure) == false) {
+                failRemoteStateStage(execution, failure);
+                return;
+            }
+
+            final long remainingNanos = execution.deadlineNanos - System.nanoTime();
+            if (remainingNanos <= 0) {
+                failRemoteStateStage(execution, newRemoteStateStageTimeout(execution));
+                return;
+            }
+
+            final long retryDelayMillis = Math.min(
+                execution.nextRetryDelayMillis,
+                Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos))
+            );
+            if (execution.attempts == 1 || execution.attempts % 10 == 0) {
+                logger.warn(
+                    () -> new ParameterizedMessage(
+                        "remote {} failed for term [{}], version [{}], state UUID [{}] on attempt [{}]; retrying in [{}ms]",
+                        execution.stage.description,
+                        publishRequest.getAcceptedState().term(),
+                        publishRequest.getAcceptedState().version(),
+                        publishRequest.getAcceptedState().stateUUID(),
+                        execution.attempts,
+                        retryDelayMillis
+                    ),
+                    failure
+                );
+            }
+            execution.nextRetryDelayMillis = Math.min(REMOTE_STATE_RETRY_MAX_DELAY_MILLIS, execution.nextRetryDelayMillis * 2L);
+            try {
+                execution.retryHandler = transportService.getThreadPool()
+                    .schedule(() -> runRemoteStateStageAttempt(execution), TimeValue.timeValueMillis(retryDelayMillis), Names.GENERIC);
+            } catch (Exception e) {
+                failRemoteStateStage(execution, e);
+            }
+        }
+
+        private void onRemoteStateStageDeadline(RemoteStateStageExecution execution) {
+            synchronized (mutex) {
+                if (isCurrentRemoteStateStage(execution)) {
+                    failRemoteStateStage(execution, newRemoteStateStageTimeout(execution));
+                }
+            }
+        }
+
+        private RemoteStateTransferException newRemoteStateStageTimeout(RemoteStateStageExecution execution) {
+            final String message = "remote "
+                + execution.stage.description
+                + " exceeded total timeout ["
+                + execution.timeout
+                + "] after ["
+                + execution.attempts
+                + "] attempts";
+            return execution.lastFailure == null
+                ? new RemoteStateTransferException(message)
+                : new RemoteStateTransferException(message, execution.lastFailure);
+        }
+
+        private void completeRemoteStateStage(RemoteStateStageExecution execution) {
+            assert Thread.holdsLock(mutex) : "Coordinator mutex not held";
+            if (isCurrentRemoteStateStage(execution) == false) {
+                return;
+            }
+            clearRemoteStateStage(execution);
+            try {
+                execution.onSuccess.run();
+            } catch (Exception e) {
+                cancel("remote " + execution.stage.description + " completion failed", e);
+            }
+        }
+
+        private void failRemoteStateStage(RemoteStateStageExecution execution, Exception failure) {
+            assert Thread.holdsLock(mutex) : "Coordinator mutex not held";
+            if (isCurrentRemoteStateStage(execution) == false) {
+                return;
+            }
+            logger.warn(
+                "remote {} failed permanently for term [{}], version [{}], state UUID [{}] after [{}] attempts",
+                execution.stage.description,
+                publishRequest.getAcceptedState().term(),
+                publishRequest.getAcceptedState().version(),
+                publishRequest.getAcceptedState().stateUUID(),
+                execution.attempts,
+                failure
+            );
+            clearRemoteStateStage(execution);
+            cancel("remote " + execution.stage.description + " failed", failure);
+        }
+
+        private boolean isCurrentRemoteStateStage(RemoteStateStageExecution execution) {
+            assert Thread.holdsLock(mutex) : "Coordinator mutex not held";
+            return currentPublication.isPresent()
+                && currentPublication.get() == this
+                && isActiveForCurrentLeader()
+                && activeRemoteStateStage == execution
+                && execution.generation == remoteStateStageGeneration;
+        }
+
+        private void clearRemoteStateStage(RemoteStateStageExecution execution) {
+            assert Thread.holdsLock(mutex) : "Coordinator mutex not held";
+            if (execution.deadlineHandler != null) {
+                execution.deadlineHandler.cancel();
+            }
+            if (execution.retryHandler != null) {
+                execution.retryHandler.cancel();
+            }
+            if (activeRemoteStateStage == execution) {
+                activeRemoteStateStage = null;
+            }
+        }
+
+        private void cancelActiveRemoteStateStage() {
+            assert Thread.holdsLock(mutex) : "Coordinator mutex not held";
+            remoteStateStageGeneration++;
+            if (activeRemoteStateStage != null) {
+                clearRemoteStateStage(activeRemoteStateStage);
+            }
+        }
+
+        private void schedulePublicationTimeoutHandlers() {
+            assert Thread.holdsLock(mutex) : "Coordinator mutex not held";
+            final long timerGeneration = publicationTimerGeneration.incrementAndGet();
+
+            timeoutHandler = singleNodeDiscovery ? null : transportService.getThreadPool().schedule(new Runnable() {
                 @Override
                 public void run() {
                     synchronized (mutex) {
-                        cancel("timed out after " + publishTimeout);
+                        if (publicationTimerGeneration.get() == timerGeneration
+                            && currentPublication.isPresent()
+                            && currentPublication.get() == CoordinatorPublication.this) {
+                            cancel("timed out after " + publishTimeout);
+                        }
                     }
                 }
 
@@ -1713,11 +2057,15 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
                 }
             }, publishTimeout, Names.GENERIC);
 
-            this.infoTimeoutHandler = transportService.getThreadPool().schedule(new Runnable() {
+            infoTimeoutHandler = transportService.getThreadPool().schedule(new Runnable() {
                 @Override
                 public void run() {
                     synchronized (mutex) {
-                        logIncompleteNodes(Level.INFO);
+                        if (publicationTimerGeneration.get() == timerGeneration
+                            && currentPublication.isPresent()
+                            && currentPublication.get() == CoordinatorPublication.this) {
+                            logIncompleteNodes(Level.INFO);
+                        }
                     }
                 }
 
@@ -1726,6 +2074,56 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
                     return "scheduled timeout for reporting on " + CoordinatorPublication.this;
                 }
             }, publishInfoTimeout, Names.GENERIC);
+        }
+
+        private void pausePublicationTimeoutHandlers() {
+            assert Thread.holdsLock(mutex) : "Coordinator mutex not held";
+            publicationTimerGeneration.incrementAndGet();
+
+            final Scheduler.Cancellable currentTimeoutHandler = timeoutHandler;
+            timeoutHandler = null;
+            if (currentTimeoutHandler != null) {
+                currentTimeoutHandler.cancel();
+            }
+
+            final Scheduler.Cancellable currentInfoTimeoutHandler = infoTimeoutHandler;
+            infoTimeoutHandler = null;
+            if (currentInfoTimeoutHandler != null) {
+                currentInfoTimeoutHandler.cancel();
+            }
+        }
+
+        private final class RemoteStateStageExecution {
+            private final RemoteStateStage stage;
+            private final long generation;
+            private final long deadlineNanos;
+            private final TimeValue timeout;
+            private final CheckedRunnable<? extends Exception> action;
+            private final Runnable onSuccess;
+            private long nextRetryDelayMillis = REMOTE_STATE_RETRY_INITIAL_DELAY_MILLIS;
+            private int attempts;
+            @Nullable
+            private Exception lastFailure;
+            @Nullable
+            private Scheduler.Cancellable deadlineHandler;
+            @Nullable
+            private Scheduler.Cancellable retryHandler;
+
+            private RemoteStateStageExecution(
+                RemoteStateStage stage,
+                long generation,
+                long deadlineNanos,
+                TimeValue timeout,
+                CheckedRunnable<? extends Exception> action,
+                Runnable onSuccess
+            ) {
+                this.stage = stage;
+                this.generation = generation;
+                this.deadlineNanos = deadlineNanos;
+                this.timeout = timeout;
+                this.action = action;
+                this.onSuccess = onSuccess;
+            }
         }
 
         private void removePublicationAndPossiblyBecomeCandidate(String reason) {
@@ -1749,6 +2147,11 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
         @Override
         protected void onCompletion(boolean committed) {
             assert Thread.holdsLock(mutex) : "Coordinator mutex not held";
+
+            if (committed == false) {
+                cancelActiveRemoteStateStage();
+                cancelTimeoutHandlers();
+            }
 
             localNodeAckEvent.addListener(new ActionListener<Void>() {
                 @Override
@@ -1848,10 +2251,19 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
         }
 
         private void cancelTimeoutHandlers() {
-            if (timeoutHandler != null) {
-                timeoutHandler.cancel();
+            publicationTimerGeneration.incrementAndGet();
+
+            final Scheduler.Cancellable currentTimeoutHandler = timeoutHandler;
+            timeoutHandler = null;
+            if (currentTimeoutHandler != null) {
+                currentTimeoutHandler.cancel();
             }
-            infoTimeoutHandler.cancel();
+
+            final Scheduler.Cancellable currentInfoTimeoutHandler = infoTimeoutHandler;
+            infoTimeoutHandler = null;
+            if (currentInfoTimeoutHandler != null) {
+                currentInfoTimeoutHandler.cancel();
+            }
         }
 
         private void handleAssociatedJoin(Join join) {
@@ -1872,6 +2284,28 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
             assert Thread.holdsLock(mutex) : "Coordinator mutex not held";
             assert getCurrentTerm() >= publishResponse.getTerm();
             return coordinationState.get().handlePublishResponse(sourceNode, publishResponse);
+        }
+
+        @Override
+        protected void onPublishQuorum(ApplyCommitRequest applyCommit, ActionListener<ApplyCommitRequest> listener) {
+            assert Thread.holdsLock(mutex) : "Coordinator mutex not held";
+            if (remoteClusterStateService == null) {
+                listener.onResponse(applyCommit);
+                return;
+            }
+
+            // The voting quorum has accepted the state, but ApplyCommit must not be sent until its remote manifest is durable.
+            // Give this barrier its own bounded deadline so a large manifest cannot consume the transport publication timeout.
+            pausePublicationTimeoutHandlers();
+            startRemoteStateStage(
+                RemoteStateStage.PRE_COMMIT,
+                remoteStatePreCommitTimeout,
+                () -> coordinationState.get().handlePreCommit(publishRequest.getAcceptedState()),
+                () -> {
+                    schedulePublicationTimeoutHandlers();
+                    listener.onResponse(applyCommit);
+                }
+            );
         }
 
         @Override
