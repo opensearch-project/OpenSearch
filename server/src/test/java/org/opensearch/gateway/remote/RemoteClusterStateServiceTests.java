@@ -24,6 +24,7 @@ import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.metadata.TemplatesMetadata;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodes;
+import org.opensearch.cluster.routing.IndexRoutingTable;
 import org.opensearch.cluster.routing.RoutingTable;
 import org.opensearch.cluster.routing.StringKeyDiffProvider;
 import org.opensearch.cluster.routing.remote.InternalRemoteRoutingTableService;
@@ -45,6 +46,7 @@ import org.opensearch.common.network.NetworkModule;
 import org.opensearch.common.remote.AbstractClusterMetadataWriteableBlobEntity;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.common.bytes.BytesReference;
@@ -94,6 +96,10 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -669,6 +675,167 @@ public class RemoteClusterStateServiceTests extends OpenSearchTestCase {
             )
         );
         assertTrue(exception.getMessage().startsWith("Some metadata components were not uploaded successfully"));
+    }
+
+    public void testWriteMetadataInParallelBoundsIndexMetadataUploads() throws Exception {
+        final int uploadParallelism = 2;
+        final int indexCount = 12;
+        clusterSettings.applySettings(
+            Settings.builder().put(RemoteClusterStateService.REMOTE_STATE_UPLOAD_PARALLELISM_SETTING.getKey(), uploadParallelism).build()
+        );
+
+        final ClusterState clusterState = generateClusterStateWithOneIndex().nodes(nodesWithLocalNodeClusterManager()).build();
+        final List<IndexMetadata> indexMetadata = buildIndexMetadataList(indexCount);
+        final Map<String, IndexMetadata> indexMetadataByName = indexMetadata.stream()
+            .collect(Collectors.toMap(metadata -> metadata.getIndex().getName(), Function.identity()));
+        final AtomicInteger submittedIndexWrites = new AtomicInteger();
+        final AtomicInteger activeIndexWrites = new AtomicInteger();
+        final AtomicInteger maxActiveIndexWrites = new AtomicInteger();
+        final CountDownLatch firstBatchStarted = new CountDownLatch(uploadParallelism);
+        final CountDownLatch releaseFirstBatch = new CountDownLatch(1);
+        final AtomicReference<RemoteClusterStateUtils.UploadedMetadataResults> uploadResult = new AtomicReference<>();
+        final AtomicReference<Exception> uploadFailure = new AtomicReference<>();
+
+        final RemoteIndexMetadataManager mockedIndexMetadataManager = mock(RemoteIndexMetadataManager.class);
+        final RemoteGlobalMetadataManager mockedGlobalMetadataManager = mock(RemoteGlobalMetadataManager.class);
+        when(mockedGlobalMetadataManager.getGlobalMetadataUploadTimeout()).thenReturn(TimeValue.timeValueSeconds(5));
+        doAnswer(invocation -> {
+            final String indexName = invocation.getArgument(0);
+            final ActionListener<ClusterMetadataManifest.UploadedMetadata> listener = invocation.getArgument(2);
+            final int writeNumber = submittedIndexWrites.incrementAndGet();
+            new Thread(() -> {
+                final int activeWrites = activeIndexWrites.incrementAndGet();
+                maxActiveIndexWrites.accumulateAndGet(activeWrites, Math::max);
+                try {
+                    if (writeNumber <= uploadParallelism) {
+                        firstBatchStarted.countDown();
+                        if (releaseFirstBatch.await(5, TimeUnit.SECONDS) == false) {
+                            listener.onFailure(new RuntimeException("timed out waiting to release the first upload batch"));
+                            return;
+                        }
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    listener.onFailure(e);
+                    return;
+                } finally {
+                    activeIndexWrites.decrementAndGet();
+                }
+                listener.onResponse(
+                    new UploadedIndexMetadata(
+                        indexName,
+                        indexMetadataByName.get(indexName).getIndexUUID(),
+                        "index-metadata-file__" + indexName
+                    )
+                );
+            }).start();
+            return null;
+        }).when(mockedIndexMetadataManager).writeAsync(anyString(), any(), any());
+
+        remoteClusterStateService.start();
+        remoteClusterStateService.setRemoteIndexMetadataManager(mockedIndexMetadataManager);
+        remoteClusterStateService.setRemoteGlobalMetadataManager(mockedGlobalMetadataManager);
+        final Thread uploadThread = new Thread(() -> {
+            try {
+                uploadResult.set(writeOnlyIndexAndRoutingMetadata(clusterState, indexMetadata, emptyList()));
+            } catch (Exception e) {
+                uploadFailure.set(e);
+            }
+        });
+
+        try {
+            uploadThread.start();
+            assertTrue(firstBatchStarted.await(5, TimeUnit.SECONDS));
+            assertEquals(uploadParallelism, submittedIndexWrites.get());
+        } finally {
+            releaseFirstBatch.countDown();
+            uploadThread.join(TimeUnit.SECONDS.toMillis(5));
+        }
+
+        assertFalse(uploadThread.isAlive());
+        assertNull(uploadFailure.get());
+        assertNotNull(uploadResult.get());
+        assertEquals(indexCount, uploadResult.get().uploadedIndexMetadata.size());
+        assertEquals(indexCount, submittedIndexWrites.get());
+        assertTrue(maxActiveIndexWrites.get() > 0);
+        assertTrue(maxActiveIndexWrites.get() <= uploadParallelism);
+    }
+
+    public void testWriteMetadataInParallelStopsAfterFailedIndexMetadataUpload() throws IOException {
+        final int uploadParallelism = 2;
+        clusterSettings.applySettings(
+            Settings.builder().put(RemoteClusterStateService.REMOTE_STATE_UPLOAD_PARALLELISM_SETTING.getKey(), uploadParallelism).build()
+        );
+
+        final ClusterState clusterState = generateClusterStateWithOneIndex().nodes(nodesWithLocalNodeClusterManager()).build();
+        final List<IndexMetadata> indexMetadata = buildIndexMetadataList(8);
+        final AtomicInteger submittedIndexWrites = new AtomicInteger();
+        final RemoteIndexMetadataManager mockedIndexMetadataManager = mock(RemoteIndexMetadataManager.class);
+        final RemoteGlobalMetadataManager mockedGlobalMetadataManager = mock(RemoteGlobalMetadataManager.class);
+        when(mockedGlobalMetadataManager.getGlobalMetadataUploadTimeout()).thenReturn(TimeValue.timeValueSeconds(5));
+        doAnswer(invocation -> {
+            final String indexName = invocation.getArgument(0);
+            final ActionListener<ClusterMetadataManifest.UploadedMetadata> listener = invocation.getArgument(2);
+            if (submittedIndexWrites.incrementAndGet() == 1) {
+                listener.onFailure(new RuntimeException("index metadata upload failed"));
+            } else {
+                listener.onResponse(new UploadedIndexMetadata(indexName, "index-uuid-" + indexName, "index-metadata-file__" + indexName));
+            }
+            return null;
+        }).when(mockedIndexMetadataManager).writeAsync(anyString(), any(), any());
+
+        remoteClusterStateService.start();
+        remoteClusterStateService.setRemoteIndexMetadataManager(mockedIndexMetadataManager);
+        remoteClusterStateService.setRemoteGlobalMetadataManager(mockedGlobalMetadataManager);
+
+        expectThrows(RemoteStateTransferException.class, () -> writeOnlyIndexAndRoutingMetadata(clusterState, indexMetadata, emptyList()));
+        assertTrue(submittedIndexWrites.get() >= 1);
+        assertTrue(submittedIndexWrites.get() <= uploadParallelism);
+    }
+
+    public void testWriteMetadataInParallelStopsUnclaimedUploadsAfterGlobalMetadataFailure() throws IOException {
+        clusterSettings.applySettings(
+            Settings.builder().put(RemoteClusterStateService.REMOTE_STATE_UPLOAD_PARALLELISM_SETTING.getKey(), 2).build()
+        );
+
+        final ClusterState clusterState = generateClusterStateWithOneIndex().nodes(nodesWithLocalNodeClusterManager()).build();
+        final List<IndexMetadata> indexMetadata = buildIndexMetadataList(8);
+        final RemoteGlobalMetadataManager mockedGlobalMetadataManager = mock(RemoteGlobalMetadataManager.class);
+        when(mockedGlobalMetadataManager.getGlobalMetadataUploadTimeout()).thenReturn(TimeValue.timeValueSeconds(5));
+        doAnswer(invocation -> {
+            final ActionListener<ClusterMetadataManifest.UploadedMetadata> listener = invocation.getArgument(2);
+            listener.onFailure(new IOException("simulated global metadata upload failure"));
+            return null;
+        }).when(mockedGlobalMetadataManager).writeAsync(anyString(), any(), any());
+        final RemoteIndexMetadataManager mockedIndexMetadataManager = mock(RemoteIndexMetadataManager.class);
+
+        remoteClusterStateService.start();
+        remoteClusterStateService.setRemoteGlobalMetadataManager(mockedGlobalMetadataManager);
+        remoteClusterStateService.setRemoteIndexMetadataManager(mockedIndexMetadataManager);
+
+        final long startNanos = System.nanoTime();
+        expectThrows(
+            RemoteStateTransferException.class,
+            () -> remoteClusterStateService.writeMetadataInParallel(
+                clusterState,
+                indexMetadata,
+                emptyMap(),
+                emptyMap(),
+                false,
+                true,
+                false,
+                false,
+                false,
+                false,
+                emptyMap(),
+                false,
+                emptyList(),
+                null
+            )
+        );
+
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos) < 1000L);
+        verify(mockedIndexMetadataManager, times(0)).writeAsync(anyString(), any(), any());
     }
 
     public void testWriteIncrementalMetadataSuccess() throws IOException {
@@ -4388,6 +4555,48 @@ public class RemoteClusterStateServiceTests extends OpenSearchTestCase {
     public static DiscoveryNodes nodesWithLocalNodeClusterManager() {
         final DiscoveryNode localNode = new DiscoveryNode("cluster-manager-id", buildNewFakeTransportAddress(), Version.CURRENT);
         return DiscoveryNodes.builder().clusterManagerNodeId("cluster-manager-id").localNodeId("cluster-manager-id").add(localNode).build();
+    }
+
+    private static IndexMetadata buildIndexMetadata(String indexName, String indexUUID) {
+        return IndexMetadata.builder(indexName)
+            .settings(
+                Settings.builder()
+                    .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
+                    .put(IndexMetadata.SETTING_INDEX_UUID, indexUUID)
+                    .build()
+            )
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .build();
+    }
+
+    private static List<IndexMetadata> buildIndexMetadataList(int indexCount) {
+        return IntStream.range(0, indexCount)
+            .mapToObj(i -> buildIndexMetadata("test-index-" + i, "test-index-uuid-" + i))
+            .collect(toList());
+    }
+
+    private RemoteClusterStateUtils.UploadedMetadataResults writeOnlyIndexAndRoutingMetadata(
+        ClusterState clusterState,
+        List<IndexMetadata> indexMetadata,
+        List<IndexRoutingTable> routingTables
+    ) throws IOException {
+        return remoteClusterStateService.writeMetadataInParallel(
+            clusterState,
+            indexMetadata,
+            emptyMap(),
+            emptyMap(),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            emptyMap(),
+            false,
+            routingTables,
+            null
+        );
     }
 
     private class BlobNameMatcher implements ArgumentMatcher<AbstractClusterMetadataWriteableBlobEntity> {

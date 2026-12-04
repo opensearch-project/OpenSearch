@@ -128,6 +128,7 @@ public class ThreadPool implements ReportingService<ThreadPoolInfo>, Scheduler {
         /** Thread pool name for remote downloads in tiered storage. */
         public static final String REMOTE_DOWNLOAD = "remote_download";
         public static final String REMOTE_STATE_READ = "remote_state_read";
+        public static final String REMOTE_STATE_WRITE = "remote_state_write";
         public static final String INDEX_SEARCHER = "index_searcher";
         public static final String REMOTE_STATE_CHECKSUM = "remote_state_checksum";
     }
@@ -210,6 +211,7 @@ public class ThreadPool implements ReportingService<ThreadPoolInfo>, Scheduler {
         map.put(Names.REMOTE_REFRESH_RETRY, ThreadPoolType.SCALING);
         map.put(Names.REMOTE_RECOVERY, ThreadPoolType.SCALING);
         map.put(Names.REMOTE_DOWNLOAD, ThreadPoolType.SCALING);
+        map.put(Names.REMOTE_STATE_WRITE, ThreadPoolType.FIXED);
         map.put(Names.REMOTE_STATE_READ, ThreadPoolType.FIXED);
         map.put(Names.INDEX_SEARCHER, ThreadPoolType.RESIZABLE);
         map.put(Names.REMOTE_STATE_CHECKSUM, ThreadPoolType.FIXED);
@@ -344,6 +346,10 @@ public class ThreadPool implements ReportingService<ThreadPoolInfo>, Scheduler {
         builders.put(
             Names.REMOTE_STATE_READ,
             new FixedExecutorBuilder(settings, Names.REMOTE_STATE_READ, boundedBy(4 * allocatedProcessors, 4, 32), 120000)
+        );
+        builders.put(
+            Names.REMOTE_STATE_WRITE,
+            new FixedExecutorBuilder(settings, Names.REMOTE_STATE_WRITE, boundedBy(4 * allocatedProcessors, 4, 32), 64)
         );
         builders.put(
             Names.INDEX_SEARCHER,
