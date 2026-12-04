@@ -17,11 +17,13 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
@@ -39,6 +41,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.startsWith;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
@@ -401,8 +404,8 @@ public class JavaSecurityFileTests extends LaunchersTestCase {
         assertThat("the config directory failure must be kept", e.getSuppressed().length, equalTo(1));
     }
 
-    @SuppressForbidden(reason = "captures System#out, where main prints the path for opensearch-env")
-    public void testMainPrintsOnlyThePathOfTheGeneratedFile() throws IOException {
+    @SuppressForbidden(reason = "captures System#out, where main prints the location for opensearch-env")
+    public void testMainPrintsOnlyTheLocationOfTheGeneratedFile() throws IOException {
         assumeFalse(
             "OPENSEARCH_JAVA_OPTS of the test JVM sets java.security.properties",
             JavaSecurityFile.isConfiguredByUser(System.getenv("OPENSEARCH_JAVA_OPTS"))
@@ -417,11 +420,23 @@ public class JavaSecurityFileTests extends LaunchersTestCase {
             System.setOut(originalOut);
         }
 
-        // opensearch-env reads the path from standard output, so nothing else may be printed there
+        // opensearch-env reads the location from standard output, so nothing else may be printed there
         assertThat(
             out.toString(StandardCharsets.UTF_8),
-            equalTo(config.resolve(JavaSecurityFile.CONFIG_FILE_NAME) + System.lineSeparator())
+            equalTo(config.resolve(JavaSecurityFile.CONFIG_FILE_NAME).toUri() + System.lineSeparator())
         );
+    }
+
+    public void testLocationOfAPathWithSpacesHasNoWhitespaceAndNamesTheSameFile() throws IOException {
+        final Path directory = Files.createDirectory(newTempDir().resolve("open search config"));
+        final Path file = Files.writeString(directory.resolve(JavaSecurityFile.CONFIG_FILE_NAME), "security.provider.1=SUN\n");
+
+        final String location = JavaSecurityFile.location(file);
+
+        // OPENSEARCH_JAVA_OPTS is split at whitespace, so a space would cut the option in two
+        assertFalse(location, location.chars().anyMatch(Character::isWhitespace));
+        assertThat(location, startsWith("file:"));
+        assertThat(Files.readString(Paths.get(URI.create(location))), equalTo("security.provider.1=SUN\n"));
     }
 
     public void testGenerateWritesNothingWhenTheUserConfiguresTheFile() throws IOException {

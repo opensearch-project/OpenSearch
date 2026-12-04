@@ -103,12 +103,13 @@ rem check the Java version
 
 rem Generate the java.security file for the JDK selected above. It replaces the JDK's own file (note the "=="), so the
 rem provider list is exactly the one declared: fips_java.security in FIPS mode, otherwise the JDK's providers followed by
-rem BouncyCastle FIPS. Prints nothing when OPENSEARCH_JAVA_OPTS already sets java.security.properties.
+rem BouncyCastle FIPS. Prints nothing when OPENSEARCH_JAVA_OPTS already sets java.security.properties. Otherwise it prints the
+rem file: URI of the file, which has no spaces even when the path does, because OPENSEARCH_JAVA_OPTS is split at whitespace.
 set "JAVA_SECURITY_FILE="
 for /F "usebackq delims=" %%a in (`CALL "%JAVA%" -cp "!OPENSEARCH_CLASSPATH!" "org.opensearch.tools.launchers.JavaSecurityFile" "!OPENSEARCH_PATH_CONF!" "!JAVA_SECURITY_MODE!" ^|^| echo java_security_file_failed`) do set "JAVA_SECURITY_FILE=%%a"
 if "!JAVA_SECURITY_FILE!" == "java_security_file_failed" (
   exit /b 1
 )
 if defined JAVA_SECURITY_FILE (
-  set "OPENSEARCH_JAVA_OPTS=-Djava.security.properties==""!JAVA_SECURITY_FILE!"" %OPENSEARCH_JAVA_OPTS%"
+  set "OPENSEARCH_JAVA_OPTS=-Djava.security.properties==!JAVA_SECURITY_FILE! %OPENSEARCH_JAVA_OPTS%"
 )

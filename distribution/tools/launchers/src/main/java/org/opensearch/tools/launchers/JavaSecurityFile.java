@@ -76,7 +76,7 @@ final class JavaSecurityFile {
     private JavaSecurityFile() {}
 
     /**
-     * The main entry point. Prints the path of the generated file, or nothing when the user configures
+     * The main entry point. Prints the {@link #location} of the generated file, or nothing when the user configures
      * {@code java.security.properties} through {@code OPENSEARCH_JAVA_OPTS}.
      *
      * @param args the config directory, and the mode ({@value #FIPS_MODE} or {@value #DEFAULT_MODE})
@@ -90,7 +90,16 @@ final class JavaSecurityFile {
             System.getProperty("java.home"),
             System.getProperty("java.io.tmpdir")
         );
-        file.ifPresent(path -> Launchers.outPrintln(path.toString()));
+        file.ifPresent(path -> Launchers.outPrintln(location(path)));
+    }
+
+    /**
+     * Returns the value for {@code -Djava.security.properties==}: the {@code file:} URI of {@code file}, which the JDK accepts in
+     * place of a path. The scripts pass the option in {@code OPENSEARCH_JAVA_OPTS}, which is split at whitespace, so the value must
+     * not contain any. The URI encodes a space in the path as {@code %20}.
+     */
+    static String location(final Path file) {
+        return file.toUri().toString();
     }
 
     /**
