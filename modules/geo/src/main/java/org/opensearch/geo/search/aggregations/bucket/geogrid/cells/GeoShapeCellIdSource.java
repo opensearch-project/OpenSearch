@@ -12,6 +12,7 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SortedNumericDocValues;
 import org.opensearch.common.geo.GeoBoundingBox;
 import org.opensearch.common.geo.GeoShapeDocValue;
+import org.opensearch.geometry.Rectangle;
 import org.opensearch.index.fielddata.GeoShapeValue;
 import org.opensearch.index.fielddata.SortedBinaryDocValues;
 import org.opensearch.index.fielddata.SortedNumericDoubleValues;
@@ -102,6 +103,7 @@ public class GeoShapeCellIdSource extends ValuesSource.Numeric {
      */
     @FunctionalInterface
     public interface GeoShapeLongEncoder {
-        List<Long> encode(final GeoShapeDocValue geoShapeDocValue, final int precision);
+        /** Bounds must not cross the antimeridian; {@code null} means no bounds. */
+        List<Long> encode(final GeoShapeDocValue geoShapeDocValue, final int precision, final Rectangle bounds);
     }
 }
