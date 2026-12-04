@@ -6,7 +6,7 @@
  * compatible open source license.
  */
 
-package org.opensearch.search.aggregations.metrics;
+package org.opensearch.search.aggregations.analytics.stringstats;
 
 import org.opensearch.core.ParseField;
 import org.opensearch.core.common.io.stream.StreamInput;
@@ -66,6 +66,8 @@ public class StringStatsAggregationBuilder extends LeafOnly<ValuesSource.Bytes, 
 
     /**
      * Registers the aggregators that compute this aggregation for each supported values source type.
+     *
+     * @param builder the registry to register the aggregators with
      */
     public static void registerAggregators(ValuesSourceRegistry.Builder builder) {
         StringStatsAggregatorFactory.registerAggregators(builder);
@@ -75,6 +77,8 @@ public class StringStatsAggregationBuilder extends LeafOnly<ValuesSource.Bytes, 
 
     /**
      * Creates a string_stats aggregation with the given name.
+     *
+     * @param name the name of the aggregation
      */
     public StringStatsAggregationBuilder(String name) {
         super(name);
@@ -82,6 +86,8 @@ public class StringStatsAggregationBuilder extends LeafOnly<ValuesSource.Bytes, 
 
     /**
      * Read from a stream.
+     *
+     * @param in the stream to read from
      */
     public StringStatsAggregationBuilder(StreamInput in) throws IOException {
         super(in);
@@ -90,6 +96,10 @@ public class StringStatsAggregationBuilder extends LeafOnly<ValuesSource.Bytes, 
 
     /**
      * Creates a copy of the given aggregation with other sub-aggregations and metadata.
+     *
+     * @param clone the aggregation to copy
+     * @param factoriesBuilder the sub-aggregations of the copy
+     * @param metadata the metadata of the copy
      */
     protected StringStatsAggregationBuilder(
         StringStatsAggregationBuilder clone,
@@ -110,6 +120,9 @@ public class StringStatsAggregationBuilder extends LeafOnly<ValuesSource.Bytes, 
     /**
      * Sets whether the response has the relative frequency of every character, which makes it as large as the number of distinct
      * characters of the values.
+     *
+     * @param showDistribution whether to add the relative frequency of every character to the response
+     * @return this builder
      */
     public StringStatsAggregationBuilder showDistribution(boolean showDistribution) {
         this.showDistribution = showDistribution;

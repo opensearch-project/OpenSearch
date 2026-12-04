@@ -6,7 +6,7 @@
  * compatible open source license.
  */
 
-package org.opensearch.search.aggregations.metrics;
+package org.opensearch.search.aggregations.analytics.stringstats;
 
 import org.opensearch.Version;
 import org.opensearch.common.CheckedConsumer;
@@ -16,8 +16,12 @@ import org.opensearch.common.xcontent.json.JsonXContent;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.common.io.stream.StreamOutput;
+import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.core.xcontent.XContentParser;
+import org.opensearch.plugins.SearchPlugin;
 import org.opensearch.search.aggregations.ParsedAggregation;
+import org.opensearch.search.aggregations.analytics.AnalyticsAggregationModulePlugin;
+import org.opensearch.search.aggregations.analytics.spi.AnalyticsNamedXContentProvider;
 import org.opensearch.test.InternalAggregationTestCase;
 
 import java.io.IOException;
@@ -38,6 +42,18 @@ public class InternalStringStatsTests extends InternalAggregationTestCase<Intern
     private static final double LOG_2 = Math.log(2);
 
     private static final String[] DRAFT_EXAMPLE = { "google.com", "x7k2qz9vh3.net", "mail.google.com" };
+
+    @Override
+    protected SearchPlugin registerPlugin() {
+        return new AnalyticsAggregationModulePlugin();
+    }
+
+    @Override
+    protected List<NamedXContentRegistry.Entry> getNamedXContents() {
+        List<NamedXContentRegistry.Entry> namedXContents = new ArrayList<>(getDefaultNamedXContents());
+        namedXContents.addAll(new AnalyticsNamedXContentProvider().getNamedXContentParsers());
+        return namedXContents;
+    }
 
     /**
      * Builds the result of the given values the slow and obvious way, with the JDK's code point iteration, so that the tests do not

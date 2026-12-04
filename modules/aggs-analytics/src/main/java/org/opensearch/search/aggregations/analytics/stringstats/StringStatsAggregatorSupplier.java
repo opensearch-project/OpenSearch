@@ -6,7 +6,7 @@
  * compatible open source license.
  */
 
-package org.opensearch.search.aggregations.metrics;
+package org.opensearch.search.aggregations.analytics.stringstats;
 
 import org.opensearch.search.aggregations.Aggregator;
 import org.opensearch.search.aggregations.support.ValuesSource;
@@ -24,6 +24,15 @@ public interface StringStatsAggregatorSupplier {
 
     /**
      * Builds the aggregator that computes the string statistics of the given values source.
+     *
+     * @param name the name of the aggregation
+     * @param valuesSource the values to compute the statistics of
+     * @param showDistribution whether the result has the relative frequency of every character
+     * @param context the search context
+     * @param parent the parent aggregator, or {@code null} at the top level
+     * @param metadata the metadata of the aggregation
+     * @return the aggregator
+     * @throws IOException if the aggregator cannot be created
      */
     Aggregator build(
         String name,

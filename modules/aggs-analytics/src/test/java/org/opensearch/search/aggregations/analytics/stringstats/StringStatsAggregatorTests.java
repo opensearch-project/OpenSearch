@@ -6,7 +6,7 @@
  * compatible open source license.
  */
 
-package org.opensearch.search.aggregations.metrics;
+package org.opensearch.search.aggregations.analytics.stringstats;
 
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.SortedSetDocValuesField;
@@ -31,6 +31,7 @@ import org.opensearch.index.mapper.HllFieldMapper;
 import org.opensearch.index.mapper.KeywordFieldMapper;
 import org.opensearch.index.mapper.MappedFieldType;
 import org.opensearch.index.mapper.NumberFieldMapper;
+import org.opensearch.plugins.SearchPlugin;
 import org.opensearch.script.MockScriptEngine;
 import org.opensearch.script.Script;
 import org.opensearch.script.ScriptEngine;
@@ -43,10 +44,11 @@ import org.opensearch.search.aggregations.Aggregator;
 import org.opensearch.search.aggregations.AggregatorTestCase;
 import org.opensearch.search.aggregations.BucketOrder;
 import org.opensearch.search.aggregations.MultiBucketConsumerService.MultiBucketConsumer;
+import org.opensearch.search.aggregations.analytics.AnalyticsAggregationInspectionHelper;
+import org.opensearch.search.aggregations.analytics.AnalyticsAggregationModulePlugin;
 import org.opensearch.search.aggregations.bucket.terms.StringTerms;
 import org.opensearch.search.aggregations.bucket.terms.Terms;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
-import org.opensearch.search.aggregations.support.AggregationInspectionHelper;
 import org.opensearch.search.aggregations.support.CoreValuesSourceType;
 import org.opensearch.search.aggregations.support.ValuesSourceType;
 import org.opensearch.search.internal.SearchContext;
@@ -74,6 +76,11 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 public class StringStatsAggregatorTests extends AggregatorTestCase {
+
+    @Override
+    protected List<SearchPlugin> getSearchPlugins() {
+        return List.of(new AnalyticsAggregationModulePlugin());
+    }
 
     private static final String FIELD = "str";
     private static final String GROUP = "group";
@@ -118,7 +125,7 @@ public class StringStatsAggregatorTests extends AggregatorTestCase {
 
     public void testNoDocs() throws IOException {
         testAggregation(stringStats(), new MatchAllDocsQuery(), writer -> {}, stats -> {
-            assertFalse(AggregationInspectionHelper.hasValue(stats));
+            assertFalse(AnalyticsAggregationInspectionHelper.hasValue(stats));
             assertEmpty(stats);
         });
     }
@@ -137,7 +144,7 @@ public class StringStatsAggregatorTests extends AggregatorTestCase {
             writer.addDocument(Collections.singleton(new SortedSetDocValuesField("other", new BytesRef("abc"))));
             writer.addDocument(Collections.singleton(new SortedSetDocValuesField("other", new BytesRef("de"))));
         }, stats -> {
-            assertFalse(AggregationInspectionHelper.hasValue(stats));
+            assertFalse(AnalyticsAggregationInspectionHelper.hasValue(stats));
             assertEmpty(stats);
         });
     }
@@ -148,7 +155,7 @@ public class StringStatsAggregatorTests extends AggregatorTestCase {
                 writer.addDocument(doc(value));
             }
         }, stats -> {
-            assertTrue(AggregationInspectionHelper.hasValue(stats));
+            assertTrue(AnalyticsAggregationInspectionHelper.hasValue(stats));
             assertEquals(3, stats.getCount());
             assertEquals(10.0, stats.getMinLength(), 0d);
             assertEquals(15.0, stats.getMaxLength(), 0d);
@@ -236,7 +243,7 @@ public class StringStatsAggregatorTests extends AggregatorTestCase {
             writer.addDocument(doc(""));
             writer.addDocument(doc(""));
         }, stats -> {
-            assertTrue(AggregationInspectionHelper.hasValue(stats));
+            assertTrue(AnalyticsAggregationInspectionHelper.hasValue(stats));
             assertEquals(2, stats.getCount());
             assertEquals(0.0, stats.getAvgLength(), 0d);
             assertEquals(0.0, stats.getEntropy(), 0d);
@@ -278,7 +285,7 @@ public class StringStatsAggregatorTests extends AggregatorTestCase {
             writer.addDocument(docInGroup("keep", "abc"));
             writer.addDocument(docInGroup("keep", "de"));
         }, stats -> {
-            assertFalse(AggregationInspectionHelper.hasValue(stats));
+            assertFalse(AnalyticsAggregationInspectionHelper.hasValue(stats));
             assertEmpty(stats);
         });
     }
@@ -288,7 +295,7 @@ public class StringStatsAggregatorTests extends AggregatorTestCase {
             writer.addDocument(doc("abc"));
             writer.addDocument(doc("de"));
         }, stats -> {
-            assertFalse(AggregationInspectionHelper.hasValue(stats));
+            assertFalse(AnalyticsAggregationInspectionHelper.hasValue(stats));
             assertEmpty(stats);
         });
     }
@@ -316,7 +323,7 @@ public class StringStatsAggregatorTests extends AggregatorTestCase {
             },
             stats -> {
                 // all three documents have no value of that field, so each counts as the value that stands in for it
-                assertTrue(AggregationInspectionHelper.hasValue(stats));
+                assertTrue(AnalyticsAggregationInspectionHelper.hasValue(stats));
                 assertEquals(3, stats.getCount());
                 assertEquals(3.0, stats.getMinLength(), 0d);
                 assertEquals(3.0, stats.getMaxLength(), 0d);
@@ -464,7 +471,7 @@ public class StringStatsAggregatorTests extends AggregatorTestCase {
                 for (String metric : List.of("min_length", "max_length", "avg_length", "entropy")) {
                     assertTrue(Double.isNaN(aggregator.metric(metric, 17)));
                 }
-                assertFalse(AggregationInspectionHelper.hasValue((InternalStringStats) aggregator.buildAggregation(17)));
+                assertFalse(AnalyticsAggregationInspectionHelper.hasValue((InternalStringStats) aggregator.buildAggregation(17)));
 
                 // ordering is only possible by a known metric
                 assertNotNull(aggregator.bucketComparator("entropy", SortOrder.ASC));

@@ -6,7 +6,7 @@
  * compatible open source license.
  */
 
-package org.opensearch.search.aggregations.metrics;
+package org.opensearch.search.aggregations.analytics.stringstats;
 
 import org.opensearch.Version;
 import org.opensearch.common.io.stream.BytesStreamOutput;
@@ -15,19 +15,28 @@ import org.opensearch.common.xcontent.json.JsonXContent;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.xcontent.XContentParseException;
 import org.opensearch.core.xcontent.XContentParser;
+import org.opensearch.plugins.Plugin;
 import org.opensearch.search.aggregations.AggregationBuilder;
-import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.AggregatorFactories;
 import org.opensearch.search.aggregations.BaseAggregationTestCase;
+import org.opensearch.search.aggregations.analytics.AnalyticsAggregationModulePlugin;
 import org.opensearch.search.aggregations.support.CoreValuesSourceType;
+import org.opensearch.test.TestGeoShapeFieldMapperPlugin;
 
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
 
 public class StringStatsTests extends BaseAggregationTestCase<StringStatsAggregationBuilder> {
+
+    @Override
+    protected Collection<Class<? extends Plugin>> getPlugins() {
+        return Arrays.asList(AnalyticsAggregationModulePlugin.class, TestGeoShapeFieldMapperPlugin.class);
+    }
 
     @Override
     protected StringStatsAggregationBuilder createTestAggregatorBuilder() {
@@ -46,14 +55,6 @@ public class StringStatsTests extends BaseAggregationTestCase<StringStatsAggrega
         assertEquals("string_stats", StringStatsAggregationBuilder.NAME);
         assertEquals("string_stats", new StringStatsAggregationBuilder("s").getType());
         assertEquals("string_stats", new StringStatsAggregationBuilder("s").getWriteableName());
-    }
-
-    public void testFactoryMethodOfAggregationBuilders() {
-        final StringStatsAggregationBuilder builder = AggregationBuilders.stringStats("shape");
-
-        assertEquals("shape", builder.getName());
-        assertFalse(builder.showDistribution());
-        assertEquals(new StringStatsAggregationBuilder("shape"), builder);
     }
 
     public void testDistributionIsOffByDefault() {

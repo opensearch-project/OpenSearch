@@ -6,7 +6,7 @@
  * compatible open source license.
  */
 
-package org.opensearch.search.aggregations.metrics;
+package org.opensearch.search.aggregations.analytics.stringstats;
 
 import org.opensearch.core.ParseField;
 import org.opensearch.core.xcontent.ObjectParser;
@@ -14,7 +14,7 @@ import org.opensearch.core.xcontent.ObjectParser.ValueType;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.core.xcontent.XContentParser;
 import org.opensearch.search.aggregations.ParsedAggregation;
-import org.opensearch.search.aggregations.metrics.InternalStringStats.Metrics;
+import org.opensearch.search.aggregations.analytics.stringstats.InternalStringStats.Metrics;
 
 import java.io.IOException;
 import java.util.Collections;
@@ -77,6 +77,10 @@ public class ParsedStringStats extends ParsedAggregation implements StringStats 
 
     /**
      * Parses the body of a string_stats aggregation.
+     *
+     * @param parser the parser positioned at the body of the aggregation
+     * @param name the name of the aggregation
+     * @return the parsed aggregation
      */
     public static ParsedStringStats fromXContent(XContentParser parser, String name) {
         ParsedStringStats parsedStringStats = PARSER.apply(parser, null);

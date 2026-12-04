@@ -6,7 +6,7 @@
  * compatible open source license.
  */
 
-package org.opensearch.search.aggregations.metrics;
+package org.opensearch.search.aggregations.analytics.stringstats;
 
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
@@ -21,6 +21,7 @@ import org.opensearch.script.MockScriptPlugin;
 import org.opensearch.script.Script;
 import org.opensearch.script.ScriptType;
 import org.opensearch.search.aggregations.BucketOrder;
+import org.opensearch.search.aggregations.analytics.AnalyticsAggregationModulePlugin;
 import org.opensearch.search.aggregations.bucket.histogram.Histogram;
 import org.opensearch.search.aggregations.bucket.terms.Terms;
 import org.opensearch.search.aggregations.pipeline.BucketMetricValue;
@@ -44,7 +45,6 @@ import static org.opensearch.search.SearchService.CLUSTER_CONCURRENT_SEGMENT_SEA
 import static org.opensearch.search.SearchService.CONCURRENT_SEGMENT_SEARCH_MODE_ALL;
 import static org.opensearch.search.SearchService.CONCURRENT_SEGMENT_SEARCH_MODE_NONE;
 import static org.opensearch.search.aggregations.AggregationBuilders.histogram;
-import static org.opensearch.search.aggregations.AggregationBuilders.stringStats;
 import static org.opensearch.search.aggregations.AggregationBuilders.terms;
 import static org.opensearch.search.aggregations.PipelineAggregatorBuilders.bucketSelector;
 import static org.opensearch.search.aggregations.PipelineAggregatorBuilders.maxBucket;
@@ -92,11 +92,11 @@ public class StringStatsIT extends ParameterizedStaticSettingsOpenSearchIntegTes
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
-        return Collections.singleton(EntropyScriptPlugin.class);
+        return Arrays.asList(AnalyticsAggregationModulePlugin.class, EntropyScriptPlugin.class);
     }
 
     /**
-     * Painless is not available to the tests of the server, so the script of the bucket selector is a mock script.
+     * Painless is not available to the tests of this module, so the script of the bucket selector is a mock script.
      */
     public static class EntropyScriptPlugin extends MockScriptPlugin {
 
@@ -562,5 +562,9 @@ public class StringStatsIT extends ParameterizedStaticSettingsOpenSearchIntegTes
             default:
                 return shape.getEntropy();
         }
+    }
+
+    private static StringStatsAggregationBuilder stringStats(String name) {
+        return new StringStatsAggregationBuilder(name);
     }
 }

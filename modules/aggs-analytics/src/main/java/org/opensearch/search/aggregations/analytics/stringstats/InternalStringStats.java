@@ -6,13 +6,14 @@
  * compatible open source license.
  */
 
-package org.opensearch.search.aggregations.metrics;
+package org.opensearch.search.aggregations.analytics.stringstats;
 
 import org.opensearch.Version;
 import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.common.io.stream.StreamOutput;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.search.aggregations.InternalAggregation;
+import org.opensearch.search.aggregations.metrics.InternalNumericMetricsAggregation;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -186,6 +187,8 @@ public class InternalStringStats extends InternalNumericMetricsAggregation.Multi
 
     /**
      * Read from a stream.
+     *
+     * @param in the stream to read from
      */
     public InternalStringStats(StreamInput in) throws IOException {
         super(in);
