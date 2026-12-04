@@ -32,12 +32,16 @@
 
 package org.opensearch.index.mapper;
 
+import org.opensearch.common.regex.Regex;
 import org.opensearch.test.OpenSearchTestCase;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Set;
 
 import static java.util.Collections.emptyList;
@@ -90,6 +94,88 @@ public class FieldTypeLookupTests extends OpenSearchTestCase {
 
         assertTrue(names.contains("bar"));
         assertTrue(names.contains("barometer"));
+    }
+
+    public void testSimpleMatchToFullNameWithPrefixPattern() {
+        List<FieldMapper> fieldMappers = Arrays.asList(
+            new MockFieldMapper("fo"),
+            new MockFieldMapper("foo"),
+            new MockFieldMapper("foo.bar"),
+            new MockFieldMapper("foo.bar.baz"),
+            new MockFieldMapper("foo/bar")
+        );
+        FieldAliasMapper alias = new FieldAliasMapper("foo.alias", "foo.alias", "foo");
+
+        FieldTypeLookup lookup = new FieldTypeLookup(fieldMappers, singletonList(alias));
+
+        assertEquals(Set.of("foo.alias", "foo.bar", "foo.bar.baz"), lookup.simpleMatchToFullName("foo.*"));
+        assertEquals(Set.of("foo", "foo.alias", "foo.bar", "foo.bar.baz", "foo/bar"), lookup.simpleMatchToFullName("foo*"));
+        assertEquals(Set.of("fo", "foo", "foo.alias", "foo.bar", "foo.bar.baz", "foo/bar"), lookup.simpleMatchToFullName("*"));
+        assertEquals(Set.of(), lookup.simpleMatchToFullName("bar*"));
+        assertEquals(Set.of("foo.bar", "foo.bar.baz", "foo/bar"), lookup.simpleMatchToFullName("foo*bar*"));
+        assertEquals(Set.of(), lookup.simpleMatchToFullName(null));
+    }
+
+    public void testSimpleMatchToFullNameMatchesFullScan() {
+        Mapper.BuilderContext context = new Mapper.BuilderContext(MockFieldMapper.DEFAULT_SETTINGS, new ContentPath());
+        List<FieldMapper> fieldMappers = new ArrayList<>();
+        for (int i = randomIntBetween(0, 50); i > 0; i--) {
+            fieldMappers.add(new MockFieldMapper(randomFieldName()));
+        }
+        fieldMappers.add(new FlatObjectFieldMapper.Builder(randomFieldName()).build(context));
+        List<FieldAliasMapper> aliasMappers = new ArrayList<>();
+        for (int i = randomIntBetween(0, 10); i > 0; i--) {
+            String aliasName = randomFieldName();
+            aliasMappers.add(new FieldAliasMapper(aliasName, aliasName, randomFieldName()));
+        }
+
+        FieldTypeLookup lookup = new FieldTypeLookup(fieldMappers, aliasMappers);
+
+        for (int i = 0; i < 100; i++) {
+            String pattern = randomPattern();
+            assertEquals(pattern, fullScan(lookup, aliasMappers, pattern), lookup.simpleMatchToFullName(pattern));
+        }
+    }
+
+    private static String randomFieldName() {
+        StringBuilder name = new StringBuilder();
+        for (int i = randomIntBetween(1, 4); i > 0; i--) {
+            name.append(randomFrom('a', 'b', '.', Character.MAX_VALUE));
+        }
+        return name.toString();
+    }
+
+    private static String randomPattern() {
+        switch (randomIntBetween(0, 4)) {
+            case 0:
+                return "*";
+            case 1:
+                return randomFieldName();
+            case 2:
+                return "*" + randomFieldName();
+            case 3:
+                return randomFieldName() + "*" + randomFieldName();
+            default:
+                return randomFieldName() + "*";
+        }
+    }
+
+    /**
+     * Reference implementation that matches the pattern against every field and alias name.
+     */
+    private static Set<String> fullScan(FieldTypeLookup lookup, Collection<FieldAliasMapper> aliasMappers, String pattern) {
+        Set<String> fields = new HashSet<>();
+        for (MappedFieldType fieldType : lookup) {
+            if (Regex.simpleMatch(pattern, fieldType.name())) {
+                fields.add(fieldType.name());
+            }
+        }
+        for (FieldAliasMapper aliasMapper : aliasMappers) {
+            if (Regex.simpleMatch(pattern, aliasMapper.name())) {
+                fields.add(aliasMapper.name());
+            }
+        }
+        return fields;
     }
 
     public void testSourcePathWithMultiFields() {
