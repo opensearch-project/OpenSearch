@@ -69,6 +69,7 @@ import org.opensearch.cluster.routing.allocation.AwarenessReplicaBalance;
 import org.opensearch.cluster.routing.allocation.DiskThresholdSettings;
 import org.opensearch.cluster.routing.allocation.ExistingShardsAllocator;
 import org.opensearch.cluster.routing.allocation.FileCacheThresholdSettings;
+import org.opensearch.cluster.routing.allocation.ResourceUsageAllocationSettings;
 import org.opensearch.cluster.routing.allocation.allocator.BalancedShardsAllocator;
 import org.opensearch.cluster.routing.allocation.decider.AwarenessAllocationDecider;
 import org.opensearch.cluster.routing.allocation.decider.ClusterRebalanceAllocationDecider;
@@ -380,6 +381,12 @@ public final class ClusterSettings extends AbstractScopedSettings {
                 DiskThresholdSettings.INDEX_READ_BLOCK_AUTO_RELEASE_EXCLUDE_PATTERNS,
                 DiskThresholdSettings.CLUSTER_ROUTING_ALLOCATION_INCLUDE_RELOCATIONS_SETTING,
                 DiskThresholdSettings.CLUSTER_ROUTING_ALLOCATION_REROUTE_INTERVAL_SETTING,
+                ResourceUsageAllocationSettings.CLUSTER_ROUTING_ALLOCATION_RESOURCE_CPU_ENABLED_SETTING,
+                ResourceUsageAllocationSettings.CLUSTER_ROUTING_ALLOCATION_RESOURCE_CPU_THROTTLE_THRESHOLD_SETTING,
+                ResourceUsageAllocationSettings.CLUSTER_ROUTING_ALLOCATION_RESOURCE_CPU_STATS_MAX_AGE_SETTING,
+                ResourceUsageAllocationSettings.CLUSTER_ROUTING_ALLOCATION_RESOURCE_JVM_ENABLED_SETTING,
+                ResourceUsageAllocationSettings.CLUSTER_ROUTING_ALLOCATION_RESOURCE_JVM_THROTTLE_THRESHOLD_SETTING,
+                ResourceUsageAllocationSettings.CLUSTER_ROUTING_ALLOCATION_RESOURCE_JVM_STATS_MAX_AGE_SETTING,
                 FileCacheThresholdSettings.CLUSTER_FILECACHE_ACTIVEUSAGE_THRESHOLD_ENABLED_SETTING,
                 FileCacheThresholdSettings.CLUSTER_FILECACHE_ACTIVEUSAGE_INDEXING_THRESHOLD_SETTING,
                 FileCacheThresholdSettings.CLUSTER_FILECACHE_ACTIVEUSAGE_SEARCH_THRESHOLD_SETTING,
