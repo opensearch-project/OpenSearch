@@ -982,6 +982,7 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
 
     @Override
     protected void doClose() throws IOException {
+        joinHelper.close();
         final CoordinationState coordinationState = this.coordinationState.get();
         if (coordinationState != null) {
             // This looks like a race that might leak an unclosed CoordinationState if it's created while execution is here, but this method
