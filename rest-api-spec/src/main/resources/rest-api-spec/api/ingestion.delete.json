@@ -1,0 +1,51 @@
+{
+  "ingestion.delete":{
+    "documentation":{
+      "url":"https://opensearch.org/docs/latest/api-reference/document-apis/pull-based-ingestion/",
+      "description":"Writes the deletion of one document to the stream of a write-enabled pull-based index."
+    },
+    "stability":"experimental",
+    "url":{
+      "paths":[
+        {
+          "path":"/{index}/ingestion/_doc/{id}",
+          "methods":[
+            "DELETE"
+          ],
+          "parts":{
+            "id":{
+              "type":"string",
+              "description":"The document ID"
+            },
+            "index":{
+              "type":"string",
+              "description":"The pull-based index to write to, or an alias with a write index"
+            }
+          }
+        }
+      ]
+    },
+    "params":{
+      "routing":{
+        "type":"string",
+        "description":"Specific routing value"
+      },
+      "version":{
+        "type":"number",
+        "description":"Explicit version number for concurrency control"
+      },
+      "version_type":{
+        "type":"enum",
+        "options":[
+          "internal",
+          "external"
+        ],
+        "description":"Specific version type"
+      },
+      "timeout":{
+        "type":"time",
+        "description":"How long to wait for the stream to acknowledge the write"
+      }
+    }
+  }
+}
