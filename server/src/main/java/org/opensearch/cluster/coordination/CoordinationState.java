@@ -507,7 +507,6 @@ public class CoordinationState {
                 publishResponse.getVersion(),
                 publishResponse.getTerm()
             );
-            handlePreCommit();
             return Optional.of(new ApplyCommitRequest(localNode, publishResponse.getTerm(), publishResponse.getVersion()));
         }
 
@@ -591,10 +590,24 @@ public class CoordinationState {
      * This method should be called just before sending the ApplyCommitRequest to all cluster nodes.
      */
     public void handlePreCommit() {
-        // Publishing the committed state to remote store before sending apply commit to other nodes.
+        // Preserve the legacy direct-call contract for recovery and tests whose local and remote persisted states may be advanced
+        // independently. The publication path uses the identity-checked overload below.
         if (isRemoteStateEnabled) {
             assert persistedStateRegistry.getPersistedState(PersistedStateType.REMOTE) != null : "Remote state has not been initialized";
             persistedStateRegistry.getPersistedState(PersistedStateType.REMOTE).markLastAcceptedStateAsCommitted();
+        }
+    }
+
+    /**
+     * Persists the commit marker for the expected publication before ApplyCommit is sent.
+     *
+     * @param expectedState exact cluster state whose remote manifest is being committed
+     */
+    public void handlePreCommit(ClusterState expectedState) {
+        // Publishing the committed state to remote store before sending apply commit to other nodes.
+        if (isRemoteStateEnabled) {
+            assert persistedStateRegistry.getPersistedState(PersistedStateType.REMOTE) != null : "Remote state has not been initialized";
+            persistedStateRegistry.getPersistedState(PersistedStateType.REMOTE).markLastAcceptedStateAsCommitted(expectedState);
         }
     }
 
@@ -621,13 +634,14 @@ public class CoordinationState {
 
     private void updateRemotePersistedStateOnPublishRequest(PublishRequest publishRequest) {
         if (publishRequest instanceof RemoteStatePublishRequest) {
-            persistedStateRegistry.getPersistedState(PersistedStateType.REMOTE).setLastAcceptedState(publishRequest.getAcceptedState());
             persistedStateRegistry.getPersistedState(PersistedStateType.REMOTE)
-                .setLastAcceptedManifest(((RemoteStatePublishRequest) publishRequest).getAcceptedManifest());
+                .setLastAcceptedStateAndManifest(
+                    publishRequest.getAcceptedState(),
+                    ((RemoteStatePublishRequest) publishRequest).getAcceptedManifest()
+                );
         } else {
             // We will end up here if PublishRequest was sent not using Remote Store even with remote persisted state on this node
-            persistedStateRegistry.getPersistedState(PersistedStateType.REMOTE).setLastAcceptedState(null);
-            persistedStateRegistry.getPersistedState(PersistedStateType.REMOTE).setLastAcceptedManifest(null);
+            persistedStateRegistry.getPersistedState(PersistedStateType.REMOTE).setLastAcceptedStateAndManifest(null, null);
         }
     }
 
@@ -695,6 +709,14 @@ public class CoordinationState {
         default void setLastAcceptedManifest(ClusterMetadataManifest manifest) {}
 
         /**
+         * Atomically updates the accepted state and its manifest where the persistence implementation needs cross-field consistency.
+         */
+        default void setLastAcceptedStateAndManifest(ClusterState clusterState, ClusterMetadataManifest manifest) {
+            setLastAcceptedState(clusterState);
+            setLastAcceptedManifest(manifest);
+        }
+
+        /**
          * Marks the last accepted cluster state as committed.
          * After a successful call to this method, {@link #getLastAcceptedState()} should return the last cluster state that was set,
          * with the last committed configuration now corresponding to the last accepted configuration, and the cluster uuid, if set,
@@ -725,6 +747,29 @@ public class CoordinationState {
             if (metadataBuilder != null) {
                 setLastAcceptedState(ClusterState.builder(lastAcceptedState).metadata(metadataBuilder).build());
             }
+        }
+
+        /**
+         * Marks an exact accepted state as committed. Persistence implementations that perform asynchronous remote I/O should override
+         * this method and make the identity check atomic with the commit operation.
+         */
+        default void markLastAcceptedStateAsCommitted(ClusterState expectedState) {
+            final ClusterState lastAcceptedState = getLastAcceptedState();
+            if (lastAcceptedState == null
+                || lastAcceptedState.term() != expectedState.term()
+                || lastAcceptedState.version() != expectedState.version()
+                || lastAcceptedState.stateUUID().equals(expectedState.stateUUID()) == false) {
+                throw new CoordinationStateRejectedException(
+                    "cannot commit stale cluster state [term="
+                        + expectedState.term()
+                        + ", version="
+                        + expectedState.version()
+                        + ", stateUUID="
+                        + expectedState.stateUUID()
+                        + "]"
+                );
+            }
+            markLastAcceptedStateAsCommitted();
         }
 
         default Metadata.Builder commitVotingConfiguration(ClusterState lastAcceptedState) {
