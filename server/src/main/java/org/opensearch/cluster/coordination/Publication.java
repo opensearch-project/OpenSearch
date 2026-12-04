@@ -68,6 +68,7 @@ public abstract class Publication {
     private final long startTime;
 
     private Optional<ApplyCommitRequest> applyCommitRequest; // set when state is committed
+    private boolean commitInProgress; // set while an asynchronous durability barrier is running
     private boolean isCompleted; // set when publication is completed
     private boolean cancelled; // set when publication is cancelled
 
@@ -77,6 +78,7 @@ public abstract class Publication {
         this.currentTimeSupplier = currentTimeSupplier;
         startTime = currentTimeSupplier.getAsLong();
         applyCommitRequest = Optional.empty();
+        commitInProgress = false;
         publicationTargets = new ArrayList<>(publishRequest.getAcceptedState().getNodes().getNodes().size());
         publishRequest.getAcceptedState()
             .getNodes()
@@ -95,6 +97,16 @@ public abstract class Publication {
     }
 
     public void cancel(String reason) {
+        cancel(reason, null);
+    }
+
+    /**
+     * Cancel this publication and preserve the failure that caused the cancellation.
+     *
+     * @param reason a concise cancellation reason
+     * @param cause the underlying failure, or {@code null} if there is none
+     */
+    public void cancel(String reason, Exception cause) {
         if (isCompleted) {
             return;
         }
@@ -104,7 +116,9 @@ public abstract class Publication {
         if (applyCommitRequest.isPresent() == false) {
             logger.debug("cancel: [{}] cancelled before committing (reason: {})", this, reason);
             // fail all current publications
-            final Exception e = new OpenSearchException("publication cancelled before committing: " + reason);
+            final Exception e = cause == null
+                ? new OpenSearchException("publication cancelled before committing: " + reason)
+                : new OpenSearchException("publication cancelled before committing: " + reason, cause);
             publicationTargets.stream().filter(PublicationTarget::isActive).forEach(pt -> pt.setFailed(e));
         }
         onPossibleCompletion();
@@ -204,6 +218,14 @@ public abstract class Publication {
 
     protected abstract Optional<ApplyCommitRequest> handlePublishResponse(DiscoveryNode sourceNode, PublishResponse publishResponse);
 
+    /**
+     * Runs after a publish quorum has accepted the state and before ApplyCommit is sent. Implementations may use this hook for an
+     * asynchronous durability barrier. The default implementation preserves the ordinary publication flow.
+     */
+    protected void onPublishQuorum(ApplyCommitRequest applyCommit, ActionListener<ApplyCommitRequest> listener) {
+        listener.onResponse(applyCommit);
+    }
+
     protected abstract void onJoin(Join join);
 
     protected abstract void onMissingJoin(DiscoveryNode discoveryNode);
@@ -293,15 +315,31 @@ public abstract class Publication {
             logger.trace("handlePublishResponse: handling [{}] from [{}])", publishResponse, discoveryNode);
             if (applyCommitRequest.isPresent()) {
                 sendApplyCommit();
+            } else if (commitInProgress) {
+                logger.trace("handlePublishResponse: durability commit already in progress for [{}]", discoveryNode);
             } else {
                 try {
                     Publication.this.handlePublishResponse(discoveryNode, publishResponse).ifPresent(applyCommit -> {
                         assert applyCommitRequest.isPresent() == false;
-                        applyCommitRequest = Optional.of(applyCommit);
-                        ackListener.onCommit(TimeValue.timeValueMillis(currentTimeSupplier.getAsLong() - startTime));
-                        publicationTargets.stream()
-                            .filter(PublicationTarget::isWaitingForQuorum)
-                            .forEach(PublicationTarget::sendApplyCommit);
+                        assert commitInProgress == false;
+                        commitInProgress = true;
+                        Publication.this.onPublishQuorum(applyCommit, ActionListener.wrap(confirmedApplyCommit -> {
+                            if (isCompleted) {
+                                return;
+                            }
+                            commitInProgress = false;
+                            applyCommitRequest = Optional.of(confirmedApplyCommit);
+                            ackListener.onCommit(TimeValue.timeValueMillis(currentTimeSupplier.getAsLong() - startTime));
+                            publicationTargets.stream()
+                                .filter(PublicationTarget::isWaitingForQuorum)
+                                .forEach(PublicationTarget::sendApplyCommit);
+                        }, e -> {
+                            if (isCompleted) {
+                                return;
+                            }
+                            commitInProgress = false;
+                            Publication.this.cancel("durability commit failed", e);
+                        }));
                     });
                 } catch (Exception e) {
                     setFailed(e);
