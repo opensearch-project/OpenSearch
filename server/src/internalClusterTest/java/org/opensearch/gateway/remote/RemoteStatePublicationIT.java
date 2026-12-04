@@ -67,6 +67,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -167,6 +168,52 @@ public class RemoteStatePublicationIT extends RemoteStoreBaseIntegTestCase {
         plugins.add(InterceptingTransportService.TestPlugin.class);
         plugins.add(StreamSearchIntegrationTests.MockStreamTransportPlugin.class);
         return plugins;
+    }
+
+    public void testRemotePublicationConvergesAfterDataNodeRestart() throws Exception {
+        int indexCount = Integer.getInteger("tests.rcs.restart.indices", 3);
+        int primaries = Integer.getInteger("tests.rcs.restart.primaries", 1);
+        assertTrue("index and primary counts must be positive", indexCount > 0 && primaries > 0);
+        prepareCluster(3, 2, Settings.EMPTY);
+        String[] indices = new String[indexCount];
+        for (int i = 0; i < indexCount; i++) {
+            indices[i] = "restart-" + i;
+            createIndex(indices[i], remoteStoreIndexSettings(1, primaries));
+            client().prepareIndex(indices[i]).setId("marker").setSource("ordinal", i).get();
+        }
+        ensureGreen(indices);
+        ClusterState before = getClusterState();
+        String restarted = internalCluster().getDataNodeNames().iterator().next();
+        long start = System.nanoTime();
+        internalCluster().restartNode(restarted);
+        ensureStableCluster(5);
+        ensureGreen(indices);
+        long recoveryMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+
+        // Require a new acknowledged publication and read the marker back through the repository.
+        String marker = "after-restart";
+        assertAcked(client(restarted).admin().indices().prepareAliases().addAlias(indices[0], marker));
+        ClusterState after = getClusterState();
+        assertEquals(before.metadata().clusterUUID(), after.metadata().clusterUUID());
+        assertTrue(after.version() > before.version());
+        ClusterState restored = internalCluster().getClusterManagerNodeInstance(RemoteClusterStateService.class)
+            .getLatestClusterState(after.getClusterName().value(), after.metadata().clusterUUID(), true);
+        assertTrue(restored.metadata().index(indices[0]).getAliases().containsKey(marker));
+        for (String index : indices) {
+            assertEquals(before.metadata().index(index).getIndexUUID(), restored.metadata().index(index).getIndexUUID());
+            assertTrue(client(restarted).prepareGet(index, "marker").get().isExists());
+        }
+        logger.info(
+            "rcs_restart_sample {\"indices\":{},\"primaries_per_index\":{},\"replicas_per_primary\":1,\"term_before\":{},"
+                + "\"term_after\":{},\"version_before\":{},\"version_after\":{},\"recovery_ms\":{}}",
+            indexCount,
+            primaries,
+            before.term(),
+            after.term(),
+            before.version(),
+            after.version(),
+            recoveryMillis
+        );
     }
 
     @LockFeatureFlag(STREAM_TRANSPORT)
