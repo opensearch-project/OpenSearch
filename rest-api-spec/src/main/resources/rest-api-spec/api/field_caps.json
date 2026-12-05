@@ -58,6 +58,11 @@
         "type":"boolean",
         "default":false,
         "description":"Indicates whether unmapped fields should be included in the response."
+      },
+      "include_dynamic_properties":{
+        "type":"boolean",
+        "default":false,
+        "description":"Includes concrete dynamic_properties fields found in refreshed shard readers. Field discovery is index-wide and does not restrict names to documents matching index_filter or alias filters."
       }
     },
     "body":{
