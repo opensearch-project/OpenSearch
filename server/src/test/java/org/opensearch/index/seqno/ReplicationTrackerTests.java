@@ -745,6 +745,80 @@ public class ReplicationTrackerTests extends ReplicationTrackerTestCase {
         assertThat(tracker.getGlobalCheckpoint(), equalTo((long) nextActiveLocalCheckpoint));
     }
 
+    public void testPrimaryModeListenerNotifiedOnActivatePrimaryMode() {
+        final AllocationId active = AllocationId.newInitializing();
+        final AllocationId initializing = AllocationId.newInitializing();
+        final ReplicationTracker tracker = newTracker(active);
+        final AtomicBoolean listenerNotified = new AtomicBoolean(false);
+        tracker.addPrimaryModeListener(() -> listenerNotified.set(true));
+        tracker.updateFromClusterManager(
+            randomNonNegativeLong(),
+            Collections.singleton(active.getId()),
+            routingTable(Collections.singleton(initializing), active)
+        );
+        assertFalse(listenerNotified.get());
+        tracker.activatePrimaryMode(NO_OPS_PERFORMED);
+        assertTrue(listenerNotified.get());
+    }
+
+    public void testPrimaryModeListenerNotifiedOnActivateWithPrimaryContext() throws IOException {
+        final IndexSettings indexSettings = IndexSettingsModule.newIndexSettings("test", Settings.EMPTY);
+        final ShardId shardId = new ShardId("test", "_na_", 0);
+
+        FakeClusterState clusterState = initialState();
+        final AllocationId aId = clusterState.routingTable.primaryShard().allocationId();
+        final LongConsumer onUpdate = updatedGlobalCheckpoint -> {};
+        final long primaryTerm = randomNonNegativeLong();
+        final long globalCheckpoint = UNASSIGNED_SEQ_NO;
+        final BiConsumer<RetentionLeases, ActionListener<ReplicationResponse>> onNewRetentionLease = (leases, listener) -> {};
+        ReplicationTracker oldPrimary = new ReplicationTracker(
+            shardId,
+            aId.getId(),
+            indexSettings,
+            primaryTerm,
+            globalCheckpoint,
+            onUpdate,
+            () -> 0L,
+            onNewRetentionLease,
+            OPS_BASED_RECOVERY_ALWAYS_REASONABLE,
+            NON_REMOTE_DISCOVERY_NODE
+        );
+        ReplicationTracker newPrimary = new ReplicationTracker(
+            shardId,
+            aId.getRelocationId(),
+            indexSettings,
+            primaryTerm,
+            globalCheckpoint,
+            onUpdate,
+            () -> 0L,
+            onNewRetentionLease,
+            OPS_BASED_RECOVERY_ALWAYS_REASONABLE,
+            NON_REMOTE_DISCOVERY_NODE
+        );
+
+        final AtomicBoolean listenerNotified = new AtomicBoolean(false);
+        newPrimary.addPrimaryModeListener(() -> listenerNotified.set(true));
+
+        clusterState.apply(oldPrimary);
+        clusterState.apply(newPrimary);
+
+        oldPrimary.activatePrimaryMode(randomIntBetween(Math.toIntExact(NO_OPS_PERFORMED), 10));
+        addPeerRecoveryRetentionLease(oldPrimary, newPrimary.shardAllocationId);
+        newPrimary.updateRetentionLeasesOnReplica(oldPrimary.getRetentionLeases());
+
+        markAsTrackingAndInSyncQuietly(
+            oldPrimary,
+            newPrimary.shardAllocationId,
+            Math.max(SequenceNumbers.NO_OPS_PERFORMED, oldPrimary.getGlobalCheckpoint() + randomInt(5))
+        );
+        oldPrimary.updateGlobalCheckpointForShard(newPrimary.shardAllocationId, oldPrimary.getGlobalCheckpoint());
+        ReplicationTracker.PrimaryContext primaryContext = oldPrimary.startRelocationHandoff(newPrimary.shardAllocationId);
+
+        assertFalse(listenerNotified.get());
+        newPrimary.activateWithPrimaryContext(primaryContext);
+        assertTrue(listenerNotified.get());
+    }
+
     public void testPrimaryContextHandoff() throws IOException {
         final IndexSettings indexSettings = IndexSettingsModule.newIndexSettings("test", Settings.EMPTY);
         final ShardId shardId = new ShardId("test", "_na_", 0);
