@@ -48,11 +48,13 @@ import org.apache.lucene.search.CollectorManager;
 import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.FieldExistsQuery;
+import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MultiCollector;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.ScoreDoc;
+import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.TermQuery;
@@ -63,6 +65,7 @@ import org.apache.lucene.search.TopFieldDocs;
 import org.apache.lucene.search.TopScoreDocCollectorManager;
 import org.apache.lucene.search.TotalHitCountCollector;
 import org.apache.lucene.search.TotalHits;
+import org.apache.lucene.search.Weight;
 import org.apache.lucene.search.grouping.CollapseTopFieldDocs;
 import org.apache.lucene.search.grouping.CollapsingTopDocsCollector;
 import org.opensearch.action.search.MaxScoreCollector;
@@ -807,8 +810,22 @@ public abstract class TopDocsCollectorContext extends QueryCollectorContext impl
             }
             return count;
         } else {
-            return -1;
+            return countWithWeight(reader, query);
         }
+    }
+
+    private static int countWithWeight(IndexReader reader, Query query) throws IOException {
+        final IndexSearcher searcher = new IndexSearcher(reader);
+        final Weight weight = searcher.createWeight(searcher.rewrite(query), ScoreMode.COMPLETE_NO_SCORES, 1f);
+        int count = 0;
+        for (LeafReaderContext context : reader.leaves()) {
+            final int leafCount = weight.count(context);
+            if (leafCount == -1) {
+                return -1;
+            }
+            count += leafCount;
+        }
+        return count;
     }
 
     /**
