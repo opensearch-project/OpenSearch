@@ -87,4 +87,19 @@ public abstract class ShardsBalancer {
         return Float.MAX_VALUE;
     }
 
+    /**
+     * Returns the target disk usage in bytes for the given node, proportional to its share of
+     * eligible cluster disk capacity (or an equal share when disk capacity is unavailable).
+     */
+    public double targetDiskUsageInBytes(BalancedShardsAllocator.ModelNode node) {
+        return 0.0;
+    }
+
+    /**
+     * Returns the average size in bytes per shard across the cluster.
+     */
+    public double avgShardSizeInBytes() {
+        return 0.0;
+    }
+
 }
