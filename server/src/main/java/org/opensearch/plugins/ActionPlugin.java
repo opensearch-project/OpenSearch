@@ -42,6 +42,7 @@ import org.opensearch.action.support.TransportAction;
 import org.opensearch.action.support.TransportActions;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.node.DiscoveryNodes;
+import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.IndexScopedSettings;
 import org.opensearch.common.settings.Settings;
@@ -82,6 +83,19 @@ public interface ActionPlugin {
      */
     default List<ActionHandler<? extends ActionRequest, ? extends ActionResponse>> getActions() {
         return Collections.emptyList();
+    }
+
+    /**
+     * Additional transport action namespaces accepted on this node for naming validation.
+     * Each prefix must use ASCII letters, digits, underscores, or hyphens, followed by a colon
+     * (for example, {@code report_instance:}). Built-in namespaces cannot be declared.
+     * A declaration does not register handlers, confer namespace ownership, or grant permissions.
+     *
+     * @return the custom prefixes declared by this plugin
+     */
+    @ExperimentalApi
+    default Set<String> getTransportActionPrefixes() {
+        return Set.of();
     }
 
     /**

@@ -79,6 +79,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.UnknownHostException;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -92,6 +93,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 /**
  * The main OpenSearch transport service
@@ -1187,12 +1189,38 @@ public class TransportService extends AbstractLifecycleComponent
         )
     );
 
+    private static final Pattern CUSTOM_ACTION_PREFIX = Pattern.compile("[a-zA-Z0-9_-]+:");
+    private volatile Set<String> additionalActionPrefixes = Set.of();
+
+    /**
+     * Registers additional valid action name prefixes before plugin handlers are constructed.
+     * Each namespace must include its trailing {@code :}. This affects naming validation only, not authorization.
+     */
+    public synchronized void registerAdditionalActionPrefixes(Collection<String> prefixes) {
+        Set<String> combined = new HashSet<>(additionalActionPrefixes);
+        for (String prefix : prefixes) {
+            if (prefix == null
+                || CUSTOM_ACTION_PREFIX.matcher(prefix).matches() == false
+                || VALID_ACTION_PREFIXES.stream().anyMatch(builtIn -> builtIn.startsWith(prefix))) {
+                throw new IllegalArgumentException("Action prefix [" + prefix + "] must be a non-built-in namespace followed by ':'");
+            }
+            combined.add(prefix);
+        }
+        additionalActionPrefixes = Set.copyOf(combined);
+    }
+
     protected void validateActionName(String actionName) {
         // TODO we should makes this a hard validation and throw an exception but we need a good way to add backwards layer
         // for it. Maybe start with a deprecation layer
-        if (isValidActionName(actionName) == false) {
-            logger.warn("invalid action name [" + actionName + "] must start with one of: " + TransportService.VALID_ACTION_PREFIXES);
+        Set<String> prefixes = additionalActionPrefixes;
+        if (isValidActionName(actionName) == false && matchesCustomActionPrefix(actionName, prefixes) == false) {
+            String extra = prefixes.isEmpty() ? "" : ", " + prefixes;
+            logger.warn("invalid action name [" + actionName + "] must start with one of: " + VALID_ACTION_PREFIXES + extra);
         }
+    }
+
+    private static boolean matchesCustomActionPrefix(String actionName, Set<String> prefixes) {
+        return prefixes.stream().anyMatch(prefix -> actionName.length() > prefix.length() && actionName.startsWith(prefix));
     }
 
     /**
