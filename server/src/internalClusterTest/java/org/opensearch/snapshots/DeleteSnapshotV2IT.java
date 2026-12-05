@@ -11,7 +11,9 @@ package org.opensearch.snapshots;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
 
+import org.opensearch.action.admin.cluster.node.stats.NodesStatsRequest;
 import org.opensearch.action.admin.cluster.snapshots.create.CreateSnapshotResponse;
+import org.opensearch.action.admin.cluster.snapshots.restore.RestoreSnapshotResponse;
 import org.opensearch.action.support.clustermanager.AcknowledgedResponse;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.settings.Settings;
@@ -27,9 +29,12 @@ import org.opensearch.remotestore.RemoteStoreBaseIntegTestCase;
 import org.opensearch.repositories.blobstore.BlobStoreRepository;
 import org.opensearch.repositories.fs.FsRepository;
 import org.opensearch.test.OpenSearchIntegTestCase;
+import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.threadpool.ThreadPoolStats;
 import org.opensearch.transport.client.Client;
 import org.junit.After;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
@@ -39,6 +44,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.opensearch.cluster.routing.UnassignedInfo.INDEX_DELAYED_NODE_LEFT_TIMEOUT_SETTING;
 import static org.opensearch.common.util.FeatureFlags.WRITABLE_WARM_INDEX_SETTING;
@@ -46,6 +52,7 @@ import static org.opensearch.index.IndexSettings.INDEX_REMOTE_TRANSLOG_KEEP_EXTR
 import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThan;
 import static org.awaitility.Awaitility.await;
 
 @ThreadLeakFilters(filters = CleanerDaemonThreadLeakFilter.class)
@@ -436,6 +443,111 @@ public class DeleteSnapshotV2IT extends AbstractSnapshotIntegTestCase {
         indexRandomDocs(remoteStoreEnabledIndexName, 5);
 
         assertBusy(() -> assertFalse(Files.exists(translogPath)), 30, TimeUnit.SECONDS);
+    }
+
+    /**
+     * Deleting one of two snapshots of a deleted index runs the remote directory cleanup without force clean. It must
+     * delete the metadata files that no remaining snapshot needs and keep everything the remaining snapshot needs.
+     * Live segment GC is off, so the shard leaves a backlog of metadata files behind for the cleanup to delete.
+     */
+    public void testRemoteStoreCleanupForDeletedIndexKeepsDataOfRemainingSnapshot() throws Exception {
+        disableRepoConsistencyCheck("Remote store repository is being used in the test");
+        final Path remoteStoreRepoPath = randomRepoPath();
+        final Settings settings = Settings.builder()
+            .put(remoteStoreClusterSettings(REMOTE_REPO_NAME, remoteStoreRepoPath))
+            .put(RemoteStoreSettings.CLUSTER_REMOTE_STORE_PINNED_TIMESTAMP_ENABLED.getKey(), true)
+            .put(RemoteStoreSettings.CLUSTER_REMOTE_STORE_PATH_TYPE_SETTING.getKey(), RemoteStoreEnums.PathType.FIXED.toString())
+            .put(RemoteStoreSettings.CLUSTER_REMOTE_INDEX_SEGMENT_METADATA_RETENTION_MAX_COUNT_SETTING.getKey(), -1)
+            .build();
+        final String clusterManagerName = internalCluster().startClusterManagerOnlyNode(settings);
+        internalCluster().startDataAndWarmNodes(1, settings);
+        final Client clusterManagerClient = internalCluster().clusterManagerClient();
+        ensureStableCluster(2);
+
+        internalCluster().getInstance(RemoteStorePinnedTimestampService.class, clusterManagerName)
+            .rescheduleAsyncUpdatePinnedTimestampTask(TimeValue.timeValueSeconds(1));
+
+        final String snapshotRepoName = "snapshot-repo-name";
+        createRepository(snapshotRepoName, "mock", snapshotRepoSettingsForShallowV2(randomRepoPath()));
+
+        final String indexName = "remote-index-1";
+        createIndex(
+            indexName,
+            Settings.builder().put(getRemoteStoreBackedIndexSettings()).put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0).build()
+        );
+        ensureGreen(indexName);
+        // Each round overwrites the earlier ids, adds new ones and flushes, so it uploads new segments and metadata files.
+        for (int round = 1; round <= 3; round++) {
+            indexRandomDocs(indexName, 5 * round);
+        }
+        keepPinnedTimestampSchedulerUpdated();
+        createSnapshot(snapshotRepoName, "snap1");
+        for (int round = 4; round <= 6; round++) {
+            indexRandomDocs(indexName, 5 * round);
+        }
+        final long docCount = getCountForIndex(indexName);
+        keepPinnedTimestampSchedulerUpdated();
+        createSnapshot(snapshotRepoName, "snap2");
+
+        final String indexUUID = client().admin()
+            .indices()
+            .prepareGetSettings(indexName)
+            .get()
+            .getSetting(indexName, IndexMetadata.SETTING_INDEX_UUID);
+        final Path metadataPath = Path.of(String.valueOf(remoteStoreRepoPath), indexUUID, "0", "segments", "metadata");
+        final long metadataFilesBefore = countFiles(metadataPath);
+        assertThat("live segment GC is off, so every flush leaves a metadata file", metadataFilesBefore, greaterThan(2L));
+
+        assertAcked(client().admin().indices().prepareDelete(indexName));
+        RemoteStoreSettings.setPinnedTimestampsLookbackInterval(TimeValue.ZERO);
+        keepPinnedTimestampSchedulerUpdated();
+        // snap2 still references the deleted index, so this delete starts the cleanup without force clean.
+        deleteSnapshot(clusterManagerClient, snapshotRepoName, "snap1");
+
+        assertBusy(() -> assertThat(countFiles(metadataPath), lessThan(metadataFilesBefore)), 60, TimeUnit.SECONDS);
+        // Wait for the cleanup to finish before restoring, so the restore cannot race with it.
+        assertBusy(() -> {
+            final ThreadPoolStats.Stats purge = remotePurgeStats(clusterManagerName);
+            assertEquals(0, purge.getActive());
+            assertEquals(0, purge.getQueue());
+        }, 60, TimeUnit.SECONDS);
+
+        final RestoreSnapshotResponse restoreResponse = client().admin()
+            .cluster()
+            .prepareRestoreSnapshot(snapshotRepoName, "snap2")
+            .setIndices(indexName)
+            .setWaitForCompletion(true)
+            .get();
+        assertEquals(0, restoreResponse.getRestoreInfo().failedShards());
+        ensureGreen(indexName);
+        assertDocCount(indexName, docCount);
+    }
+
+    /**
+     * Counts the files in a directory without reading their attributes, so files deleted while it lists do not fail it.
+     */
+    private static long countFiles(Path dir) throws IOException {
+        try (Stream<Path> files = Files.list(dir)) {
+            return files.count();
+        }
+    }
+
+    private ThreadPoolStats.Stats remotePurgeStats(String nodeName) {
+        final ThreadPoolStats stats = client().admin()
+            .cluster()
+            .prepareNodesStats(nodeName)
+            .clear()
+            .addMetric(NodesStatsRequest.Metric.THREAD_POOL.metricName())
+            .get()
+            .getNodes()
+            .get(0)
+            .getThreadPool();
+        for (ThreadPoolStats.Stats poolStats : stats) {
+            if (ThreadPool.Names.REMOTE_PURGE.equals(poolStats.getName())) {
+                return poolStats;
+            }
+        }
+        throw new AssertionError("no " + ThreadPool.Names.REMOTE_PURGE + " thread pool on " + nodeName);
     }
 
     private void createSnapshot(String repoName, String snapshotName) {

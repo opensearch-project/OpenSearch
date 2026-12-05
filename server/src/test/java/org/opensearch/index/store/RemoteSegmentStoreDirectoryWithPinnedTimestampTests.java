@@ -23,6 +23,7 @@ import org.opensearch.repositories.blobstore.BlobStoreRepository;
 import org.junit.Before;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -245,5 +246,24 @@ public class RemoteSegmentStoreDirectoryWithPinnedTimestampTests extends RemoteS
 
         // Verify metadata file was deleted
         verify(remoteMetadataDirectory).deleteFile(metadataFilename2);
+    }
+
+    /**
+     * With pinned timestamps on, the last fetch pins the newest metadata file older than it. The paged cleanup keeps
+     * that file on every page and deletes all others across pages, without an unbounded listing.
+     */
+    public void testDeleteStaleSegmentsInPages_keepsFilePinnedByLastFetch() throws Exception {
+        remoteSegmentStoreDirectory.init();
+        final List<String> remaining = stubPagedMetadataPrefix(7, Map.of());
+        final String newest = remaining.get(0);
+        when(mdLockManager.fetchLockedMetadataFiles(any())).thenReturn(Collections.emptySet());
+
+        remoteSegmentStoreDirectory.deleteStaleSegmentsInPages(3);
+
+        assertEquals(List.of(newest), remaining);
+        verify(remoteMetadataDirectory, Mockito.never()).listFilesByPrefixInLexicographicOrder(
+            RemoteSegmentStoreDirectory.MetadataFilenameUtils.METADATA_PREFIX,
+            Integer.MAX_VALUE
+        );
     }
 }

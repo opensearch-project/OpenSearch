@@ -156,6 +156,12 @@ public final class RemoteSegmentStoreDirectory extends FilterDirectory implement
 
     public static final int METADATA_FILES_TO_FETCH = 10;
 
+    /**
+     * Page size of the metadata listing in {@link #remoteDirectoryCleanup}. The cleanup lists and deletes one page at
+     * a time, so the heap it holds stays bounded however many metadata files the shard left behind.
+     */
+    static final int REMOTE_DIRECTORY_CLEANUP_LISTING_LIMIT = 5000;
+
     public RemoteSegmentStoreDirectory(
         RemoteDirectory remoteDataDirectory,
         RemoteDirectory remoteMetadataDirectory,
@@ -1189,30 +1195,58 @@ public final class RemoteSegmentStoreDirectory extends FilterDirectory implement
      * @throws IOException in case of I/O error while reading from / writing to remote segment store
      */
     public void deleteStaleSegments(int lastNMetadataFilesToKeep) throws IOException {
+        deleteStaleSegments(lastNMetadataFilesToKeep, Integer.MAX_VALUE, false);
+    }
+
+    /**
+     * Deletes all unlocked metadata files and their stale segments, one listing page at a time. Used by
+     * {@link #remoteDirectoryCleanup}, which keeps no metadata files. Stops after a page that was not truncated, or
+     * that deleted nothing (for example when every remaining file is locked).
+     *
+     * <p>Each truncated page keeps its oldest listed file. Segments shared with a locked file past the page are
+     * also in that file (assumption (2) of {@link #deleteStaleSegments(int)}), so they stay. A later page deletes it.
+     */
+    // Visible for testing
+    void deleteStaleSegmentsInPages(int listingLimit) throws IOException {
+        assert listingLimit > 1 : "listingLimit must leave room for the file kept on a truncated page";
+        int pages = 1;
+        while (deleteStaleSegments(0, listingLimit, true)) {
+            pages++;
+        }
+        logger.debug("Remote segment cleanup listed {} pages of up to {} metadata files", pages, listingLimit);
+    }
+
+    /**
+     * @param listingLimit          maximum number of metadata files to list, {@link Integer#MAX_VALUE} for all
+     * @param keepOldestIfTruncated keep the oldest listed metadata file when the listing is truncated
+     * @return true if the listing was truncated and this pass deleted at least one metadata file
+     */
+    private boolean deleteStaleSegments(int lastNMetadataFilesToKeep, int listingLimit, boolean keepOldestIfTruncated) throws IOException {
         if (lastNMetadataFilesToKeep == -1) {
             logger.info(
                 "Stale segment deletion is disabled if cluster.remote_store.index.segment_metadata.retention.max_count is set to -1"
             );
-            return;
+            return false;
         }
 
         List<String> sortedMetadataFileList = remoteMetadataDirectory.listFilesByPrefixInLexicographicOrder(
             MetadataFilenameUtils.METADATA_PREFIX,
-            Integer.MAX_VALUE
+            listingLimit
         );
+        final boolean listingTruncated = listingLimit != Integer.MAX_VALUE && sortedMetadataFileList.size() >= listingLimit;
         if (sortedMetadataFileList.size() <= lastNMetadataFilesToKeep) {
             logger.debug(
                 "Number of commits in remote segment store={}, lastNMetadataFilesToKeep={}",
                 sortedMetadataFileList.size(),
                 lastNMetadataFilesToKeep
             );
-            return;
+            return false;
         }
 
         // Check last fetch status of pinned timestamps. If stale, return.
         if (lastNMetadataFilesToKeep != 0 && RemoteStoreUtils.isPinnedTimestampStateStale()) {
             logger.warn("Skipping remote segment store garbage collection as last fetch of pinned timestamp is stale");
-            return;
+            return false;
         }
 
         Tuple<Long, Set<Long>> pinnedTimestampsState = RemoteStorePinnedTimestampService.getPinnedTimestamps();
@@ -1234,7 +1268,11 @@ public final class RemoteSegmentStoreDirectory extends FilterDirectory implement
             );
         } catch (Exception e) {
             logger.error("Exception while fetching segment metadata lock files, skipping deleteStaleSegments", e);
-            return;
+            return false;
+        }
+        if (keepOldestIfTruncated && listingTruncated) {
+            // A locked file past the page can share segments with this file; keep it until a later page.
+            allLockFiles.add(sortedMetadataFileList.get(sortedMetadataFileList.size() - 1));
         }
 
         List<String> metadataFilesEligibleToDelete = new ArrayList<>(
@@ -1251,7 +1289,7 @@ public final class RemoteSegmentStoreDirectory extends FilterDirectory implement
 
         if (metadataFilesEligibleToDelete.isEmpty()) {
             logger.debug("No metadata files are eligible to be deleted based on lastNMetadataFilesToKeep and age");
-            return;
+            return false;
         }
 
         List<String> metadataFilesToBeDeleted = metadataFilesEligibleToDelete.stream()
@@ -1281,6 +1319,7 @@ public final class RemoteSegmentStoreDirectory extends FilterDirectory implement
             );
         }
         Set<String> deletedSegmentFiles = new HashSet<>();
+        int deletedMetadataFiles = 0;
         for (String metadataFile : metadataFilesToBeDeleted) {
             Map<String, UploadedSegmentMetadata> staleSegmentFilesMetadataMap = readMetadataFile(metadataFile).getMetadata();
             Set<String> staleSegmentRemoteFilenames = staleSegmentFilesMetadataMap.values()
@@ -1319,9 +1358,11 @@ public final class RemoteSegmentStoreDirectory extends FilterDirectory implement
             if (deletionSuccessful.get()) {
                 logger.debug("Deleting stale metadata file {} from remote segment store", metadataFile);
                 remoteMetadataDirectory.deleteFile(metadataFile);
+                deletedMetadataFiles++;
             }
         }
         logger.debug("deletedSegmentFiles={}", deletedSegmentFiles);
+        return listingTruncated && deletedMetadataFiles > 0;
     }
 
     public void deleteStaleSegmentsAsync(int lastNMetadataFilesToKeep) {
@@ -1406,7 +1447,8 @@ public final class RemoteSegmentStoreDirectory extends FilterDirectory implement
             if (forceClean) {
                 remoteSegmentStoreDirectory.delete();
             } else {
-                remoteSegmentStoreDirectory.deleteStaleSegments(0);
+                // An unbounded listing of a large metadata backlog can exhaust the heap of the cluster manager.
+                remoteSegmentStoreDirectory.deleteStaleSegmentsInPages(REMOTE_DIRECTORY_CLEANUP_LISTING_LIMIT);
                 remoteSegmentStoreDirectory.deleteIfEmpty();
             }
         } catch (Exception e) {
