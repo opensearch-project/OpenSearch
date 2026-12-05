@@ -31,8 +31,6 @@
 
 package org.opensearch.repositories.gcs;
 
-import com.google.api.services.storage.StorageScopes;
-import com.google.auth.oauth2.ServiceAccountCredentials;
 import org.opensearch.common.settings.SecureSetting;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Settings;
@@ -40,7 +38,6 @@ import org.opensearch.common.settings.SettingsException;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.common.settings.SecureString;
-import org.opensearch.secure_sm.AccessController;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -49,7 +46,7 @@ import java.net.InetAddress;
 import java.net.Proxy;
 import java.net.URI;
 import java.net.UnknownHostException;
-import java.util.Collection;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Locale;
@@ -70,9 +67,8 @@ import static org.opensearch.common.settings.Setting.timeSetting;
  * @param proxySettings the GCS SDK Proxy settings.
  * @param truststoreSettings the GCS SDK Truststore settings.
  */
-public record GoogleCloudStorageClientSettings(ServiceAccountCredentials credential, String endpoint, String projectId,
-    TimeValue connectTimeout, TimeValue readTimeout, String applicationName, URI tokenUri, ProxySettings proxySettings,
-    TruststoreSettings truststoreSettings) {
+public record GoogleCloudStorageClientSettings(byte[] credential, String endpoint, String projectId, TimeValue connectTimeout,
+    TimeValue readTimeout, String applicationName, URI tokenUri, ProxySettings proxySettings, TruststoreSettings truststoreSettings) {
 
     private static final String PREFIX = "gcs.client.";
 
@@ -193,13 +189,6 @@ public record GoogleCloudStorageClientSettings(ServiceAccountCredentials credent
         key -> Setting.simpleString(key, Setting.Property.NodeScope)
     );
 
-    public String resolvedProjectId() {
-        if (Strings.hasLength(projectId)) {
-            return projectId();
-        }
-        return credential != null ? credential.getProjectId() : null;
-    }
-
     public static Map<String, GoogleCloudStorageClientSettings> load(final Settings settings) {
         final Map<String, GoogleCloudStorageClientSettings> clients = new HashMap<>();
         for (final String clientName : settings.getGroups(PREFIX).keySet()) {
@@ -231,27 +220,30 @@ public record GoogleCloudStorageClientSettings(ServiceAccountCredentials credent
         final Proxy.Type proxyType = getConfigValue(settings, clientName, PROXY_TYPE_SETTING);
         final String proxyHost = getConfigValue(settings, clientName, PROXY_HOST_SETTING);
         final int proxyPort = getConfigValue(settings, clientName, PROXY_PORT_SETTING);
-        final SecureString proxyUserName = getConfigValue(settings, clientName, PROXY_USERNAME_SETTING);
-        final SecureString proxyPassword = getConfigValue(settings, clientName, PROXY_PASSWORD_SETTING);
-        // Validate proxy settings
-        if (proxyType == Proxy.Type.DIRECT
-            && (proxyPort != 0 || Strings.hasText(proxyHost) || Strings.hasText(proxyUserName) || Strings.hasText(proxyPassword))) {
-            throw new SettingsException(
-                "Google Cloud Storage proxy port or host or username or password have been set but proxy type is not defined."
-            );
-        }
-        if (proxyType != Proxy.Type.DIRECT && (proxyPort == 0 || Strings.isEmpty(proxyHost))) {
-            throw new SettingsException("Google Cloud Storage proxy type has been set but proxy host or port is not defined.");
-        }
-        if (proxyType == Proxy.Type.DIRECT) {
-            return ProxySettings.NO_PROXY_SETTINGS;
-        }
+        try (
+            final SecureString proxyUserName = getConfigValue(settings, clientName, PROXY_USERNAME_SETTING);
+            final SecureString proxyPassword = getConfigValue(settings, clientName, PROXY_PASSWORD_SETTING)
+        ) {
+            // Validate proxy settings
+            if (proxyType == Proxy.Type.DIRECT
+                && (proxyPort != 0 || Strings.hasText(proxyHost) || Strings.hasText(proxyUserName) || Strings.hasText(proxyPassword))) {
+                throw new SettingsException(
+                    "Google Cloud Storage proxy port or host or username or password have been set but proxy type is not defined."
+                );
+            }
+            if (proxyType != Proxy.Type.DIRECT && (proxyPort == 0 || Strings.isEmpty(proxyHost))) {
+                throw new SettingsException("Google Cloud Storage proxy type has been set but proxy host or port is not defined.");
+            }
+            if (proxyType == Proxy.Type.DIRECT) {
+                return ProxySettings.NO_PROXY_SETTINGS;
+            }
 
-        try {
-            final InetAddress proxyHostAddress = InetAddress.getByName(proxyHost);
-            return new ProxySettings(proxyType, proxyHostAddress, proxyPort, proxyUserName.toString(), proxyPassword.toString());
-        } catch (final UnknownHostException e) {
-            throw new SettingsException("Google Cloud Storage proxy host is unknown.", e);
+            try {
+                final InetAddress proxyHostAddress = InetAddress.getByName(proxyHost);
+                return new ProxySettings(proxyType, proxyHostAddress, proxyPort, proxyUserName.toString(), proxyPassword.toString());
+            } catch (final UnknownHostException e) {
+                throw new SettingsException("Google Cloud Storage proxy host is unknown.", e);
+            }
         }
     }
 
@@ -282,7 +274,7 @@ public record GoogleCloudStorageClientSettings(ServiceAccountCredentials credent
             );
         }
 
-        return new TruststoreSettings(java.nio.file.Path.of(truststorePathString), truststoreType, password);
+        return new TruststoreSettings(Path.of(truststorePathString), truststoreType, password);
     }
 
     /**
@@ -294,25 +286,18 @@ public record GoogleCloudStorageClientSettings(ServiceAccountCredentials credent
      * @param clientName
      *            the client name
      *
-     * @return the {@link ServiceAccountCredentials} to use for the given client,
-     *         {@code null} if no service account is defined.
+     * @return  a byte array containing the bytes for the given client credentials file, or
+     *         {@code null} if no credentials file is defined.
      */
-    static ServiceAccountCredentials loadCredential(final Settings settings, final String clientName) {
+    static byte[] loadCredential(final Settings settings, final String clientName) {
         try {
             if (CREDENTIALS_FILE_SETTING.getConcreteSettingForNamespace(clientName).exists(settings) == false) {
                 // explicitly returning null here so that the default credential
                 // can be loaded later when creating the Storage client
                 return null;
             }
-            try (InputStream credStream = CREDENTIALS_FILE_SETTING.getConcreteSettingForNamespace(clientName).get(settings)) {
-                final Collection<String> scopes = Collections.singleton(StorageScopes.DEVSTORAGE_FULL_CONTROL);
-                return AccessController.doPrivilegedChecked(() -> {
-                    final ServiceAccountCredentials credentials = ServiceAccountCredentials.fromStream(credStream);
-                    if (credentials.createScopedRequired()) {
-                        return (ServiceAccountCredentials) credentials.createScoped(scopes);
-                    }
-                    return credentials;
-                });
+            try (final InputStream credStream = CREDENTIALS_FILE_SETTING.getConcreteSettingForNamespace(clientName).get(settings)) {
+                return credStream.readAllBytes();
             }
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
