@@ -27,6 +27,7 @@ import org.opensearch.http.CorsHandler;
 import org.opensearch.http.HttpServerTransport;
 import org.opensearch.http.HttpTransportSettings;
 import org.opensearch.http.NullDispatcher;
+import org.opensearch.http.reactor.netty4.MaxContentLengthTestUtils;
 import org.opensearch.http.reactor.netty4.ReactorHttpClient;
 import org.opensearch.http.reactor.netty4.ReactorNetty4HttpServerTransport;
 import org.opensearch.plugins.SecureHttpTransportSettingsProvider;
@@ -87,11 +88,13 @@ import io.netty.handler.codec.http2.Http2SecurityUtil;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.util.InsecureTrustManagerFactory;
 import io.netty.pkitesting.CertificateBuilder.Algorithm;
+import reactor.netty.http.HttpProtocol;
 
 import static org.opensearch.core.rest.RestStatus.OK;
 import static org.opensearch.http.HttpTransportSettings.SETTING_CORS_ALLOW_ORIGIN;
 import static org.opensearch.http.HttpTransportSettings.SETTING_CORS_ENABLED;
 import static org.opensearch.http.TestDispatcherBuilder.dispatcherBuilderWithDefaults;
+import static org.opensearch.http.reactor.netty4.MaxContentLengthTestUtils.gzip;
 import static org.opensearch.test.KeyStoreUtils.KEYSTORE_PASSWORD;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
@@ -189,21 +192,6 @@ public class SecureReactorNetty4HttpServerTransportTests extends OpenSearchTestC
     public void testExpectContinueHeader() throws InterruptedException {
         final Settings settings = createSettings();
         final int contentLength = randomIntBetween(1, HttpTransportSettings.SETTING_HTTP_MAX_CONTENT_LENGTH.get(settings).bytesAsInt());
-        runExpectHeaderTest(settings, HttpHeaderValues.CONTINUE.toString(), contentLength);
-    }
-
-    /**
-     * Test that {@link ReactorNetty4HttpServerTransport} responds to a
-     * 100-continue expectation with too large a content-length
-     * with a 413 status.
-     *
-     * @throws InterruptedException if the client communication with the server is interrupted
-     */
-    public void testExpectContinueHeaderContentLengthTooLong() throws InterruptedException {
-        final String key = HttpTransportSettings.SETTING_HTTP_MAX_CONTENT_LENGTH.getKey();
-        final int maxContentLength = randomIntBetween(1, 104857600);
-        final Settings settings = createBuilderWithPort().put(key, maxContentLength + "b").build();
-        final int contentLength = randomIntBetween(maxContentLength + 1, Integer.MAX_VALUE);
         runExpectHeaderTest(settings, HttpHeaderValues.CONTINUE.toString(), contentLength);
     }
 
@@ -553,6 +541,96 @@ public class SecureReactorNetty4HttpServerTransportTests extends OpenSearchTestC
         } finally {
             group.shutdownGracefully().await();
         }
+    }
+
+    /**
+     * Test that a request body larger than {@code http.max_content_length} is rejected with a 413 status
+     * and never reaches the dispatcher.
+     */
+    public void testRequestExceedingMaxContentLengthIsRejected() throws InterruptedException {
+        final int maxContentLength = randomIntBetween(1024, 64 * 1024);
+        final byte[] body = new byte[maxContentLength + randomIntBetween(1, 1024)];
+        Arrays.fill(body, (byte) 'a');
+        runMaxContentLengthTest(maxContentLength, body, false, false, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE, -1);
+    }
+
+    /**
+     * Test that a compressed request body that decompresses to more than {@code http.max_content_length}
+     * is rejected with a 413 status and never reaches the dispatcher: the limit applies to the decoded body.
+     */
+    public void testCompressedRequestExceedingMaxContentLengthIsRejected() throws Exception {
+        final int maxContentLength = randomIntBetween(1024, 64 * 1024);
+        final byte[] body = new byte[randomIntBetween(maxContentLength + 1, 64 * maxContentLength)];
+        Arrays.fill(body, (byte) 'a');
+        final byte[] compressed = gzip(body);
+        assertThat("the compressed body must be within the limit for this test", compressed.length < maxContentLength, is(true));
+        runMaxContentLengthTest(maxContentLength, compressed, true, false, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE, -1);
+    }
+
+    /**
+     * Test that a compressed request body that decompresses to no more than {@code http.max_content_length}
+     * is decompressed and dispatched.
+     */
+    public void testCompressedRequestWithinMaxContentLengthIsDispatched() throws Exception {
+        final int maxContentLength = randomIntBetween(1024, 64 * 1024);
+        final byte[] body = randomAlphaOfLength(randomIntBetween(1, maxContentLength)).getBytes(StandardCharsets.UTF_8);
+        runMaxContentLengthTest(maxContentLength, gzip(body), true, false, HttpResponseStatus.OK, body.length);
+    }
+
+    /**
+     * Test that a request body without a content length (sent in chunks) that is larger than {@code http.max_content_length}
+     * is rejected with a 413 status once the limit is exceeded and never reaches the dispatcher.
+     */
+    public void testRequestWithoutContentLengthExceedingMaxContentLengthIsRejected() throws InterruptedException {
+        final int maxContentLength = randomIntBetween(1024, 64 * 1024);
+        final byte[] body = new byte[maxContentLength + randomIntBetween(1, 1024)];
+        Arrays.fill(body, (byte) 'a');
+        runMaxContentLengthTest(maxContentLength, body, false, true, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE, -1);
+    }
+
+    /**
+     * Test that a request body without a content length (sent in chunks) that is no larger than
+     * {@code http.max_content_length} is dispatched.
+     */
+    public void testRequestWithoutContentLengthWithinMaxContentLengthIsDispatched() throws InterruptedException {
+        final int maxContentLength = randomIntBetween(1024, 64 * 1024);
+        final byte[] body = randomAlphaOfLength(randomIntBetween(1, maxContentLength)).getBytes(StandardCharsets.UTF_8);
+        runMaxContentLengthTest(maxContentLength, body, false, true, HttpResponseStatus.OK, body.length);
+    }
+
+    private void runMaxContentLengthTest(
+        int maxContentLength,
+        byte[] content,
+        boolean gzip,
+        boolean chunked,
+        HttpResponseStatus expectedStatus,
+        int expectedDispatchedContentLength
+    ) throws InterruptedException {
+        final Settings settings = createBuilderWithPort().put(
+            HttpTransportSettings.SETTING_HTTP_MAX_CONTENT_LENGTH.getKey(),
+            maxContentLength + "b"
+        ).build();
+        MaxContentLengthTestUtils.runMaxContentLengthTest(
+            dispatcher -> new ReactorNetty4HttpServerTransport(
+                settings,
+                networkService,
+                bigArrays,
+                threadPool,
+                xContentRegistry(),
+                dispatcher,
+                clusterSettings,
+                new SharedGroupFactory(settings),
+                secureHttpTransportSettingsProvider,
+                NoopTracer.INSTANCE
+            ),
+            new HttpProtocol[] { HttpProtocol.HTTP11, HttpProtocol.H2 },
+            protocol -> ReactorHttpClient.https(settings, protocol),
+            content,
+            gzip,
+            chunked,
+            expectedStatus,
+            expectedDispatchedContentLength
+        );
     }
 
     private Settings createSettings() {

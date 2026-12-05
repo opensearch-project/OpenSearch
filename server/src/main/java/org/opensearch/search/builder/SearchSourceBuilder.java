@@ -1222,6 +1222,38 @@ public final class SearchSourceBuilder implements Writeable, ToXContentObject, R
     }
 
     /**
+     * A copy of {@code source} safe for a caller that may call one of its additive setters ({@link #sort},
+     * {@link #indexBoost}, {@link #addRescorer}, {@link #fetchField}, {@link #docValueField},
+     * {@link #scriptField}, {@link #derivedField}, ...).
+     * <p>
+     * {@link #shallowCopy()} does not give that safety: it assigns every one of those methods' backing
+     * lists to the copy by reference, not by value, so appending to a list on the copy appends to
+     * {@code source}'s own list too -- a caller that meant to leave {@code source} untouched has in fact
+     * changed it. This method copies each such list instead, so the copy's own additions never reach
+     * {@code source}.
+     * <p>
+     * Like {@link #shallowCopy()}, it does not copy {@link #query()}, {@link #postFilter()},
+     * {@link #aggregations()} or {@link #slice()}: those stay the very instances {@code source} holds, so
+     * code that attached state to one of those builder instances before the search started still finds
+     * the same instance on the copy afterwards. A caller that replaces one of those wholesale (as
+     * opposed to mutating it in place) is unaffected either way, since replacing sets a new reference on
+     * the copy without touching {@code source}'s.
+     */
+    public static SearchSourceBuilder copyForRewrite(SearchSourceBuilder source) {
+        SearchSourceBuilder copy = source.shallowCopy();
+        copy.sorts = source.sorts == null ? null : new ArrayList<>(source.sorts);
+        copy.rescoreBuilders = source.rescoreBuilders == null ? null : new ArrayList<>(source.rescoreBuilders);
+        copy.indexBoosts = new ArrayList<>(source.indexBoosts);
+        copy.fetchFields = source.fetchFields == null ? null : new ArrayList<>(source.fetchFields);
+        copy.docValueFields = source.docValueFields == null ? null : new ArrayList<>(source.docValueFields);
+        copy.scriptFields = source.scriptFields == null ? null : new ArrayList<>(source.scriptFields);
+        copy.derivedFields = source.derivedFields == null ? null : new ArrayList<>(source.derivedFields);
+        copy.extBuilders = new ArrayList<>(source.extBuilders);
+        copy.stats = source.stats == null ? null : new ArrayList<>(source.stats);
+        return copy;
+    }
+
+    /**
      * Create a shallow copy of this source replaced {@link #queryBuilder}, {@link #postQueryBuilder}, and {@link #sliceBuilder}. Used by
      * {@link #rewrite(QueryRewriteContext)}}.
      */

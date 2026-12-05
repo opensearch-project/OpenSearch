@@ -83,9 +83,9 @@ public class StarTreeTraversalUtil {
             }
             if (isMatchAllFilterPresent) continue;
 
-            StarTreeValuesIterator valuesIterator = starTreeValues.getDimensionValuesIterator(
-                dimensionFilters.getFirst().getMatchingDimension()
-            );
+            // Read the values of the column itself: a filter that matches nothing, such as a numeric range beyond the field
+            // type's bounds, names no dimension, and may be the first of the column's filters
+            StarTreeValuesIterator valuesIterator = starTreeValues.getDimensionValuesIterator(remainingPredicateColumn);
             if (tempBitSet == null) {
                 tempBitSet = new FixedBitSet(bitSet.length());
             } else {
