@@ -10,6 +10,7 @@ package org.opensearch.index.fielddata.plain;
 
 import org.apache.lucene.index.IndexSorter;
 import org.apache.lucene.search.FieldComparator;
+import org.apache.lucene.search.FieldValueHitQueue;
 import org.apache.lucene.search.Pruning;
 import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.SortedSetSortField;
@@ -71,6 +72,15 @@ public class NonPruningSortedSetOrdinalsIndexFieldDataTests extends OpenSearchSi
         assertFalse(field.getOptimizeSortWithPoints());
         assertFalse(field.needsScores());
         assertTrue(field.getIndexSorter() instanceof IndexSorter);
+    }
+
+    public void testNonPruningSortFieldPreservesReverseForHitQueue() throws IOException {
+        IndexFieldData<?> fd = ifdService.getForField(stringMapper, "test", () -> { throw new UnsupportedOperationException(); });
+        SortField reverseField = ((NonPruningSortedSetOrdinalsIndexFieldData) fd).sortField(null, MultiValueMode.MAX, null, true);
+
+        assertTrue(reverseField.getReverse());
+        FieldValueHitQueue<FieldValueHitQueue.Entry> hitQueue = FieldValueHitQueue.create(new SortField[] { reverseField }, 1);
+        assertEquals(-1, hitQueue.getReverseMul()[0]);
     }
 
     public void testNonPruningSortedSetOrdinalsIndexFieldDataEquality() throws IOException {
