@@ -167,6 +167,18 @@ public class GeoShapeDocValue extends ShapeDocValue {
             return getMinX();
         }
 
+        public Rectangle toRectangle() {
+            return new Rectangle(getMinX(), getMaxX(), getMaxY(), getMinY());
+        }
+
+        public Rectangle intersect(Rectangle bounds) {
+            double west = Math.max(getMinX(), bounds.getMinX());
+            double east = Math.min(getMaxX(), bounds.getMaxX());
+            double south = Math.max(getMinY(), bounds.getMinY());
+            double north = Math.min(getMaxY(), bounds.getMaxY());
+            return west > east || south > north ? Rectangle.EMPTY : new Rectangle(west, east, north, south);
+        }
+
         @Override
         public String toString() {
             return "maxLatitude: "
