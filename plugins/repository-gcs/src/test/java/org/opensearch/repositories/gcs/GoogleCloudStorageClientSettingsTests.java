@@ -41,6 +41,8 @@ import org.opensearch.common.settings.SettingsException;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.test.OpenSearchTestCase;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
@@ -89,7 +91,7 @@ public class GoogleCloudStorageClientSettingsTests extends OpenSearchTestCase {
             assertNotNull(actualClientSettings);
             final GoogleCloudStorageClientSettings expectedClientSettings = expectedClientsSettings.get(clientName);
             assertNotNull(expectedClientSettings);
-            assertGoogleCredential(expectedClientSettings.credential(), actualClientSettings.credential());
+            assertGoogleCredential(readCredsFrom(expectedClientSettings.credential()), readCredsFrom(actualClientSettings.credential()));
             assertEquals(expectedClientSettings.endpoint(), actualClientSettings.endpoint());
             assertEquals(expectedClientSettings.projectId(), actualClientSettings.projectId());
             assertEquals(expectedClientSettings.connectTimeout(), actualClientSettings.connectTimeout());
@@ -108,25 +110,10 @@ public class GoogleCloudStorageClientSettingsTests extends OpenSearchTestCase {
         final Tuple<Map<String, GoogleCloudStorageClientSettings>, Settings> randomClient = randomClients(1, deprecationWarnings);
         final GoogleCloudStorageClientSettings expectedClientSettings = randomClient.v1().values().iterator().next();
         final String clientName = randomClient.v1().keySet().iterator().next();
-        assertGoogleCredential(expectedClientSettings.credential(), loadCredential(randomClient.v2(), clientName));
-    }
-
-    public void testProjectIdDefaultsToCredentials() throws Exception {
-        final String clientName = randomAlphaOfLength(5);
-        final Tuple<ServiceAccountCredentials, byte[]> credentials = randomCredential(clientName);
-        final ServiceAccountCredentials credential = credentials.v1();
-        final GoogleCloudStorageClientSettings googleCloudStorageClientSettings = new GoogleCloudStorageClientSettings(
-            credential,
-            ENDPOINT_SETTING.getDefault(Settings.EMPTY),
-            PROJECT_ID_SETTING.getDefault(Settings.EMPTY),
-            CONNECT_TIMEOUT_SETTING.getDefault(Settings.EMPTY),
-            READ_TIMEOUT_SETTING.getDefault(Settings.EMPTY),
-            APPLICATION_NAME_SETTING.getDefault(Settings.EMPTY),
-            new URI(""),
-            new ProxySettings(Proxy.Type.DIRECT, null, 0, null, null),
-            TruststoreSettings.NO_TRUSTSTORE_SETTINGS
+        assertGoogleCredential(
+            readCredsFrom(expectedClientSettings.credential()),
+            readCredsFrom(loadCredential(randomClient.v2(), clientName))
         );
-        assertEquals(credential.getProjectId(), googleCloudStorageClientSettings.resolvedProjectId());
     }
 
     public void testHttpProxySettings() throws Exception {
@@ -236,7 +223,7 @@ public class GoogleCloudStorageClientSettingsTests extends OpenSearchTestCase {
 
     private GoogleCloudStorageClientSettings proxyGoogleCloudStorageClientSettings(final ProxySettings proxySettings) throws Exception {
         final String clientName = randomAlphaOfLength(5);
-        final var serviceAccountCredentials = randomCredential(clientName).v1();
+        final var serviceAccountCredentials = randomCredential(clientName).v2();
         return new GoogleCloudStorageClientSettings(
             serviceAccountCredentials,
             ENDPOINT_SETTING.getDefault(Settings.EMPTY),
@@ -337,7 +324,7 @@ public class GoogleCloudStorageClientSettingsTests extends OpenSearchTestCase {
         }
 
         return new GoogleCloudStorageClientSettings(
-            credential,
+            credentials.v2(),
             endpoint,
             projectId,
             connectTimeout,
@@ -394,4 +381,9 @@ public class GoogleCloudStorageClientSettingsTests extends OpenSearchTestCase {
             assertNull(actual);
         }
     }
+
+    public static ServiceAccountCredentials readCredsFrom(final byte... bytes) throws IOException {
+        return ServiceAccountCredentials.fromStream(new ByteArrayInputStream(bytes));
+    }
+
 }

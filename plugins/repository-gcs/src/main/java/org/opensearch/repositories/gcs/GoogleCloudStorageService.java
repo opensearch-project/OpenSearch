@@ -37,6 +37,7 @@ import com.google.api.client.http.HttpRequestInitializer;
 import com.google.api.client.http.HttpTransport;
 import com.google.api.client.http.javanet.NetHttpTransport;
 import com.google.api.client.util.SecurityUtils;
+import com.google.api.services.storage.StorageScopes;
 import com.google.auth.oauth2.GoogleCredentials;
 import com.google.auth.oauth2.ServiceAccountCredentials;
 import com.google.cloud.ServiceOptions;
@@ -53,7 +54,9 @@ import org.opensearch.core.common.Strings;
 import org.opensearch.core.common.settings.SecureString;
 import org.opensearch.secure_sm.AccessController;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.Authenticator;
 import java.net.PasswordAuthentication;
 import java.net.Proxy;
@@ -63,6 +66,7 @@ import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.util.Enumeration;
 import java.util.Map;
+import java.util.Set;
 
 import static java.util.Collections.emptyMap;
 
@@ -261,9 +265,10 @@ public class GoogleCloudStorageService {
         if (Strings.hasLength(clientSettings.endpoint())) {
             storageOptionsBuilder.setHost(clientSettings.endpoint());
         }
-        if (Strings.hasLength(clientSettings.resolvedProjectId())) {
-            storageOptionsBuilder.setProjectId(clientSettings.resolvedProjectId());
-        }
+        // The Project ID must be set before credentials are applied. If it is null,
+        // the GCS client will use the default Project ID from the credentials
+        // or the GOOGLE_CLOUD_PROJECT environment variable.
+        storageOptionsBuilder.setProjectId(clientSettings.projectId());
         if (clientSettings.credential() == null) {
             logger.info("\"Application Default Credentials\" will be in use");
             final GoogleCredentials credentials = googleApplicationDefaultCredentials.get();
@@ -271,15 +276,29 @@ public class GoogleCloudStorageService {
                 storageOptionsBuilder.setCredentials(credentials);
             }
         } else {
-            ServiceAccountCredentials serviceAccountCredentials = clientSettings.credential();
-            // override token server URI
-            final URI tokenServerUri = clientSettings.tokenUri();
-            if (Strings.hasLength(tokenServerUri.toString())) {
-                // Rebuild the service account credentials in order to use a custom Token url.
-                // This is mostly used for testing purpose.
-                serviceAccountCredentials = serviceAccountCredentials.toBuilder().setTokenServerUri(tokenServerUri).build();
+            try {
+                final HttpTransport outh2HttpTransport = createHttpTransport(clientSettings);
+                ServiceAccountCredentials serviceAccountCredentials = AccessController.doPrivilegedChecked(() -> {
+                    final ServiceAccountCredentials credentials = ServiceAccountCredentials.fromStream(
+                        new ByteArrayInputStream(clientSettings.credential()),
+                        () -> outh2HttpTransport
+                    );
+                    if (credentials.createScopedRequired()) {
+                        return (ServiceAccountCredentials) credentials.createScoped(Set.of(StorageScopes.DEVSTORAGE_FULL_CONTROL));
+                    }
+                    return credentials;
+                });
+                // override token server URI
+                final URI tokenServerUri = clientSettings.tokenUri();
+                if (Strings.hasLength(tokenServerUri.toString())) {
+                    // Rebuild the service account credentials in order to use a custom Token url.
+                    // This is mostly used for testing purpose.
+                    serviceAccountCredentials = serviceAccountCredentials.toBuilder().setTokenServerUri(tokenServerUri).build();
+                }
+                storageOptionsBuilder.setCredentials(serviceAccountCredentials);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
             }
-            storageOptionsBuilder.setCredentials(serviceAccountCredentials);
         }
         return AccessController.doPrivileged(storageOptionsBuilder::build);
     }
