@@ -44,12 +44,12 @@ public final class IndexAwareContext {
     private static final int MAX_ALIAS_HOPS = 10;
 
     private final Map<String, IndexMetadata> targetIndices;
-    private final Function<IndexMetadata, Map<String, Object>> fieldMappingsLookup;
+    private final Function<IndexMetadata, IndexFieldMappings> fieldMappingsLookup;
     private final TaskId searchTaskId;
     private final boolean allowPartialSearchResults;
     private final String parentAction;
 
-    private IndexAwareContext(Builder builder, Function<IndexMetadata, Map<String, Object>> fieldMappingsLookup) {
+    private IndexAwareContext(Builder builder, Function<IndexMetadata, IndexFieldMappings> fieldMappingsLookup) {
         // A copy: the context is immutable, whatever its builder's caller does with the map later.
         this.targetIndices = Map.copyOf(builder.targetIndices);
         this.fieldMappingsLookup = fieldMappingsLookup;
@@ -99,18 +99,48 @@ public final class IndexAwareContext {
      * <p>
      * These are all of the index's fields, with no field-level-security reduction: see
      * {@link org.opensearch.plugins.FieldFilterProvider}.
+     * <p>
+     * <b>A key may contain dots.</b> Under
+     * <a href="https://docs.opensearch.org/latest/mappings/mapping-parameters/disable-objects/">{@code disable_objects}</a>
+     * a key is a literal field name rather than one segment of a path, so a caller walking this map must
+     * check {@link #isObjectsDisabled(String)} for the root, and each object field's own
+     * {@code disable_objects} entry below it, before reading a dotted key as a path. To resolve one field
+     * name, call {@link #getFieldMapping(String, String)}, which already accounts for this.
      *
      * @param indexName the name of one of {@link #getTargetIndices()}
      * @return the field mappings, or an empty map if {@code indexName} is not a target index or its mapping
      *         has no fields
      */
     public Map<String, Object> getFieldMappings(String indexName) {
+        return indexFieldMappings(indexName).fieldMappings();
+    }
+
+    /**
+     * Whether the index's mapping root sets
+     * <a href="https://docs.opensearch.org/latest/mappings/mapping-parameters/disable-objects/">{@code disable_objects}</a>
+     * to {@code true}, so that every key of {@link #getFieldMappings(String)} is a literal field name that
+     * may contain dots, and none of them is an object holding further fields.
+     * <p>
+     * The root's flag is the only one not visible in {@link #getFieldMappings(String)}: on an object or
+     * nested field, {@code disable_objects} is an entry of that field's own mapping. A processor only needs
+     * either when it walks the field mappings itself; {@link #getFieldMapping(String, String)} accounts for
+     * both.
+     *
+     * @param indexName the name of one of {@link #getTargetIndices()}
+     * @return {@code true} if the mapping root disables object fields; {@code false} if it does not, or if
+     *         {@code indexName} is not a target index
+     */
+    public boolean isObjectsDisabled(String indexName) {
+        return indexFieldMappings(indexName).objectsDisabled();
+    }
+
+    private IndexFieldMappings indexFieldMappings(String indexName) {
         final IndexMetadata metadata = targetIndices.get(indexName);
         if (metadata == null) {
-            return Collections.emptyMap();
+            return IndexFieldMappings.EMPTY;
         }
-        final Map<String, Object> fieldMappings = fieldMappingsLookup.apply(metadata);
-        return fieldMappings == null ? Collections.emptyMap() : fieldMappings;
+        final IndexFieldMappings fieldMappings = fieldMappingsLookup.apply(metadata);
+        return fieldMappings == null ? IndexFieldMappings.EMPTY : fieldMappings;
     }
 
     /**
@@ -118,6 +148,17 @@ public final class IndexAwareContext {
      * dotted path ({@code "user.name"}) walks into the {@code properties} of an object or nested field, or
      * the {@code fields} of a multi-field, and a field alias ({@code "type": "alias"}) is followed to the
      * field its {@code path} names.
+     * <p>
+     * Where
+     * <a href="https://docs.opensearch.org/latest/mappings/mapping-parameters/disable-objects/">{@code disable_objects}</a>
+     * is in force, on the mapping root or on an object field, a dotted name is not a path: the whole of it is
+     * one field's name. Both are resolved here, in either arrangement, so
+     * {@code getFieldMapping(index, "a.b.c")} finds the field whether the mapping holds an object {@code a}
+     * holding an object {@code b} holding {@code c}, a flat field literally named {@code a.b.c}, or an object
+     * {@code a} with {@code disable_objects} holding a flat field named {@code b.c}. Where a name could be
+     * read either way, the longest literal field name wins, as it does in the query path: with
+     * {@code disable_objects} and a field named {@code a.b.c}, {@code "a.b.c"} is that field and not the
+     * {@code c} multi-field of a field named {@code a.b}.
      * <p>
      * {@link #getFieldMappings(String)} has only the top-level entries of the mapping; this method is the
      * one to call with a field name a caller wrote in a query, which may be dotted or an alias.
@@ -135,24 +176,7 @@ public final class IndexAwareContext {
         if (aliasHops > MAX_ALIAS_HOPS) {
             return Collections.emptyMap();
         }
-        Map<String, Object> siblings = topLevelFields;
-        Map<String, Object> fieldMapping = null;
-        for (String segment : fieldName.split("\\.")) {
-            if (siblings == null) {
-                return Collections.emptyMap();
-            }
-            final Object next = siblings.get(segment);
-            if ((next instanceof Map<?, ?>) == false) {
-                return Collections.emptyMap();
-            }
-            @SuppressWarnings("unchecked")
-            final Map<String, Object> nextMapping = (Map<String, Object>) next;
-            fieldMapping = nextMapping;
-            // An object or nested field nests its sub-fields under "properties"; a multi-field (for
-            // example "title.keyword" on a text field) nests them under "fields".
-            final Object nested = nextMapping.get("properties");
-            siblings = nested instanceof Map<?, ?> ? asStringObjectMap(nested) : asStringObjectMap(nextMapping.get("fields"));
-        }
+        final Map<String, Object> fieldMapping = findField(topLevelFields, fieldName);
         if (fieldMapping == null) {
             return Collections.emptyMap();
         }
@@ -160,6 +184,45 @@ public final class IndexAwareContext {
             return resolveFieldMapping(topLevelFields, path, aliasHops + 1);
         }
         return fieldMapping;
+    }
+
+    /**
+     * Finds the field {@code path} names among {@code siblings}, the fields of one level of the mapping.
+     * <p>
+     * A key of {@code siblings} is one segment of a path, unless {@code disable_objects} made it a literal
+     * field name holding dots of its own, and the mapping does not say which at this level: the root's flag
+     * is not part of the field mappings at all, and an object's is in its own mapping rather than in its
+     * children's. So the longest key that is a prefix of {@code path} is taken first, and shorter ones only
+     * if the rest of the path does not resolve below it. That is what the query path does too, resolving a
+     * field name against a flat map of every field's full name: the longest literal name matches, and an
+     * ordinary object path only matches segment by segment because its keys hold no dots.
+     *
+     * @return the field's mapping, or {@code null} if {@code path} names no field below {@code siblings}
+     */
+    private static Map<String, Object> findField(Map<String, Object> siblings, String path) {
+        if (siblings == null || siblings.isEmpty() || path.isEmpty()) {
+            return null;
+        }
+        for (int end = path.length(); end > 0; end = path.lastIndexOf('.', end - 1)) {
+            final Map<String, Object> candidate = asStringObjectMap(siblings.get(path.substring(0, end)));
+            if (candidate == null) {
+                continue;
+            }
+            if (end == path.length()) {
+                return candidate;
+            }
+            final String rest = path.substring(end + 1);
+            // An object or nested field nests its sub-fields under "properties"; a multi-field (for
+            // example "title.keyword" on a text field) nests them under "fields".
+            Map<String, Object> below = findField(asStringObjectMap(candidate.get("properties")), rest);
+            if (below == null) {
+                below = findField(asStringObjectMap(candidate.get("fields")), rest);
+            }
+            if (below != null) {
+                return below;
+            }
+        }
+        return null;
     }
 
     @SuppressWarnings("unchecked")
@@ -225,7 +288,7 @@ public final class IndexAwareContext {
     @ExperimentalApi
     public static final class Builder {
         private final Map<String, IndexMetadata> targetIndices;
-        private Function<IndexMetadata, Map<String, Object>> fieldMappingsLookup;
+        private Function<IndexMetadata, IndexFieldMappings> fieldMappingsLookup;
         private TaskId searchTaskId = TaskId.EMPTY_TASK_ID;
         private boolean allowPartialSearchResults = true;
         private String parentAction;
@@ -236,14 +299,15 @@ public final class IndexAwareContext {
 
         /**
          * @param fieldMappingsLookup returns the field mappings of an index, as
-         *                            {@link IndexAwareContext#getFieldMappings(String)} documents them. Core
+         *                            {@link IndexAwareContext#getFieldMappings(String)} and
+         *                            {@link IndexAwareContext#isObjectsDisabled(String)} document them. Core
          *                            passes the lookup of the node's {@link IndexMappingSourceCache}, which
          *                            parses each mapping version once for every request. Defaults to the
          *                            lookup of a cache of this context's own, so a test gets the same parsing
          *                            without sharing it with other contexts.
          * @return this builder
          */
-        public Builder fieldMappingsLookup(Function<IndexMetadata, Map<String, Object>> fieldMappingsLookup) {
+        public Builder fieldMappingsLookup(Function<IndexMetadata, IndexFieldMappings> fieldMappingsLookup) {
             this.fieldMappingsLookup = Objects.requireNonNull(fieldMappingsLookup, "fieldMappingsLookup");
             return this;
         }
