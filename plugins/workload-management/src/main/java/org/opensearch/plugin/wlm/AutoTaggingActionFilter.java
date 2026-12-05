@@ -15,6 +15,9 @@ import org.opensearch.action.search.SearchScrollRequest;
 import org.opensearch.action.support.ActionFilter;
 import org.opensearch.action.support.ActionFilterChain;
 import org.opensearch.action.support.ActionRequestMetadata;
+import org.opensearch.action.support.ContextPreservingActionListener;
+import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.logging.HeaderWarning;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.action.ActionResponse;
@@ -35,6 +38,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 import static org.opensearch.plugin.wlm.WorkloadManagementPlugin.PRINCIPAL_ATTRIBUTE_NAME;
 
@@ -47,6 +51,7 @@ public class AutoTaggingActionFilter implements ActionFilter {
     private final Map<Attribute, AttributeExtractorExtension> attributeExtensions;
     private final WlmClusterSettingValuesProvider wlmClusterSettingValuesProvider;
     private final FeatureType featureType;
+    private final ClusterService clusterService;
 
     /**
      * Main constructor
@@ -55,19 +60,22 @@ public class AutoTaggingActionFilter implements ActionFilter {
      * @param attributeExtensions
      * @param wlmClusterSettingValuesProvider
      * @param featureType
+     * @param clusterService to read the workload groups known to this node
      */
     public AutoTaggingActionFilter(
         InMemoryRuleProcessingService ruleProcessingService,
         ThreadPool threadPool,
         Map<Attribute, AttributeExtractorExtension> attributeExtensions,
         WlmClusterSettingValuesProvider wlmClusterSettingValuesProvider,
-        FeatureType featureType
+        FeatureType featureType,
+        ClusterService clusterService
     ) {
         this.ruleProcessingService = ruleProcessingService;
         this.threadPool = threadPool;
         this.attributeExtensions = attributeExtensions;
         this.wlmClusterSettingValuesProvider = wlmClusterSettingValuesProvider;
         this.featureType = featureType;
+        this.clusterService = clusterService;
     }
 
     @Override
@@ -147,8 +155,34 @@ public class AutoTaggingActionFilter implements ActionFilter {
 
         Optional<String> label = ruleProcessingService.evaluateLabel(attributeExtractors);
         ThreadContext threadContext = threadPool.getThreadContext();
-        if (threadContext.getRequestHeadersOnly().containsKey(WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER) == false) {
+        final String headerGroupId = threadContext.getRequestHeadersOnly().get(WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER);
+        ActionListener<Response> listenerToUse = listener;
+        ThreadContext.StoredContext replacedHeaderContext = null;
+        if (headerGroupId == null) {
             label.ifPresent(s -> threadContext.putHeader(WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER, s));
+        } else if (isKnownWorkloadGroup(headerGroupId) == false) {
+            // The header names a group this node does not know, so it is ignored and the rule result applies as if
+            // no header was sent; otherwise the request would silently run with no WLM throttling, limits or
+            // accounting. A CCS sub-request carries the local cluster's group id, which the remote cluster cannot
+            // know, so the remote cluster's own rules apply to it instead.
+            final String resolvedGroupId = label.orElse(WorkloadGroupTask.DEFAULT_WORKLOAD_GROUP_ID_SUPPLIER.get());
+            if (isSearchRequest == false || ((SearchRequest) request).getLocalClusterAlias() == null) {
+                HeaderWarning.addWarning(
+                    "workload group [{}] in the [workloadGroupId] header does not exist and was ignored. "
+                        + "The request uses workload group [{}].",
+                    headerGroupId,
+                    resolvedGroupId
+                );
+            }
+            // Capture the original context before switching so the listener completes in it, and restore the
+            // calling thread's request headers when chain.proceed returns: _msearch starts later items on the
+            // calling thread and they must not inherit the resolved id.
+            final Supplier<ThreadContext.StoredContext> originalContext = threadContext.newRestorableContext(true);
+            listenerToUse = new ContextPreservingActionListener<>(originalContext, listener);
+            replacedHeaderContext = threadContext.stashWithReplacedRequestHeader(
+                WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER,
+                resolvedGroupId
+            );
         }
         // Carried on the task, not the thread context; see WorkloadGroupTask#setThrottlePrincipal.
         if (principalValues != null && task instanceof WorkloadGroupTask) {
@@ -157,6 +191,23 @@ public class AutoTaggingActionFilter implements ActionFilter {
                 ((WorkloadGroupTask) task).setThrottlePrincipal(principal);
             }
         }
-        chain.proceed(task, action, request, listener);
+        try {
+            chain.proceed(task, action, request, listenerToUse);
+        } finally {
+            if (replacedHeaderContext != null) {
+                replacedHeaderContext.close();
+            }
+        }
+    }
+
+    /**
+     * Whether the given workload group id exists on this node: either the default group, which is always known, or
+     * a group in the cluster-state workload group metadata.
+     */
+    private boolean isKnownWorkloadGroup(String workloadGroupId) {
+        if (WorkloadGroupTask.DEFAULT_WORKLOAD_GROUP_ID_SUPPLIER.get().equals(workloadGroupId)) {
+            return true;
+        }
+        return clusterService.state().metadata().workloadGroups().containsKey(workloadGroupId);
     }
 }
