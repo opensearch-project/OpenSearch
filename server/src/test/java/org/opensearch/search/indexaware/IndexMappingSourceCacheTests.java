@@ -34,8 +34,8 @@ public class IndexMappingSourceCacheTests extends OpenSearchTestCase {
 
         // Two separate calls -- standing in for two separate requests, or two processors in one request --
         // for the same (index UUID, mapping version) must not re-parse: same cached instance back.
-        Map<String, Object> first = cache.getFieldMappings(metadata);
-        Map<String, Object> second = cache.getFieldMappings(metadata);
+        Map<String, Object> first = cache.getFieldMappings(metadata).fieldMappings();
+        Map<String, Object> second = cache.getFieldMappings(metadata).fieldMappings();
         assertSame(first, second);
     }
 
@@ -47,8 +47,8 @@ public class IndexMappingSourceCacheTests extends OpenSearchTestCase {
         IndexMetadata first = indexAt(UUID, 1, mapping);
         IndexMetadata second = indexAt(UUID, 1, mapping);
 
-        Map<String, Object> firstResult = cache.getFieldMappings(first);
-        Map<String, Object> secondResult = cache.getFieldMappings(second);
+        Map<String, Object> firstResult = cache.getFieldMappings(first).fieldMappings();
+        Map<String, Object> secondResult = cache.getFieldMappings(second).fieldMappings();
         assertSame(firstResult, secondResult);
     }
 
@@ -58,7 +58,7 @@ public class IndexMappingSourceCacheTests extends OpenSearchTestCase {
         IndexMetadata v2 = indexAt(UUID, 2, Map.of("properties", Map.of("title", Map.of("type", "keyword"))));
         cache.getFieldMappings(v1);
 
-        Map<String, Object> resultV2 = cache.getFieldMappings(v2);
+        Map<String, Object> resultV2 = cache.getFieldMappings(v2).fieldMappings();
 
         assertEquals("keyword", titleType(resultV2));
     }
@@ -81,8 +81,8 @@ public class IndexMappingSourceCacheTests extends OpenSearchTestCase {
         IndexMetadata indexA = indexAt("uuid-a", 1, mapping);
         IndexMetadata indexB = indexAt("uuid-b", 1, mapping);
 
-        Map<String, Object> resultA = cache.getFieldMappings(indexA);
-        Map<String, Object> resultB = cache.getFieldMappings(indexB);
+        Map<String, Object> resultA = cache.getFieldMappings(indexA).fieldMappings();
+        Map<String, Object> resultB = cache.getFieldMappings(indexB).fieldMappings();
         assertNotSame(resultA, resultB);
         assertEquals(2, cache.size());
     }
@@ -94,8 +94,8 @@ public class IndexMappingSourceCacheTests extends OpenSearchTestCase {
         IndexMetadata text = indexWithoutUuid("text-index", Map.of("properties", Map.of("title", Map.of("type", "text"))));
         IndexMetadata keyword = indexWithoutUuid("keyword-index", Map.of("properties", Map.of("title", Map.of("type", "keyword"))));
 
-        Map<String, Object> textResult = cache.getFieldMappings(text);
-        Map<String, Object> keywordResult = cache.getFieldMappings(keyword);
+        Map<String, Object> textResult = cache.getFieldMappings(text).fieldMappings();
+        Map<String, Object> keywordResult = cache.getFieldMappings(keyword).fieldMappings();
 
         assertEquals("text", titleType(textResult));
         assertEquals("keyword", titleType(keywordResult));
@@ -110,7 +110,7 @@ public class IndexMappingSourceCacheTests extends OpenSearchTestCase {
             .numberOfReplicas(0)
             .build();
 
-        assertEquals(Collections.emptyMap(), cache.getFieldMappings(noMapping));
+        assertEquals(Collections.emptyMap(), cache.getFieldMappings(noMapping).fieldMappings());
         assertEquals(0, cache.size());
     }
 
@@ -122,7 +122,7 @@ public class IndexMappingSourceCacheTests extends OpenSearchTestCase {
         IndexMetadata v2 = indexAt(UUID, 2, Map.of("properties", Map.of("title", Map.of("type", "keyword"))));
         cache.getFieldMappings(v2);
 
-        Map<String, Object> resultV1 = cache.getFieldMappings(v1);
+        Map<String, Object> resultV1 = cache.getFieldMappings(v1).fieldMappings();
 
         assertEquals("text", titleType(resultV1));
     }
@@ -132,11 +132,11 @@ public class IndexMappingSourceCacheTests extends OpenSearchTestCase {
         IndexMappingSourceCache cache = new IndexMappingSourceCache();
         IndexMetadata v1 = indexAt(UUID, 1, Map.of("properties", Map.of("title", Map.of("type", "text"))));
         IndexMetadata v2 = indexAt(UUID, 2, Map.of("properties", Map.of("title", Map.of("type", "keyword"))));
-        Map<String, Object> resultV2 = cache.getFieldMappings(v2);
+        Map<String, Object> resultV2 = cache.getFieldMappings(v2).fieldMappings();
 
         cache.getFieldMappings(v1);
 
-        assertSame(resultV2, cache.getFieldMappings(v2));
+        assertSame(resultV2, cache.getFieldMappings(v2).fieldMappings());
     }
 
     public void testConcurrentLookupsShareOneParsedMap() throws Exception {
@@ -154,7 +154,7 @@ public class IndexMappingSourceCacheTests extends OpenSearchTestCase {
                     throw new AssertionError(e);
                 }
                 for (int j = 0; j < 100; j++) {
-                    results.add(cache.getFieldMappings(metadata));
+                    results.add(cache.getFieldMappings(metadata).fieldMappings());
                 }
             });
             workers.add(worker);
@@ -185,13 +185,13 @@ public class IndexMappingSourceCacheTests extends OpenSearchTestCase {
     // tests below cover the map itself, a map nested in it, a list nested in it, and a map inside a list.
 
     public void testCachedMapIsUnmodifiable() {
-        Map<String, Object> fields = new IndexMappingSourceCache().getFieldMappings(indexWithNestedMapping());
+        Map<String, Object> fields = new IndexMappingSourceCache().getFieldMappings(indexWithNestedMapping()).fieldMappings();
 
         expectThrows(UnsupportedOperationException.class, () -> fields.put("x", "y"));
     }
 
     public void testMapNestedInACachedMapIsUnmodifiable() {
-        Map<String, Object> fields = new IndexMappingSourceCache().getFieldMappings(indexWithNestedMapping());
+        Map<String, Object> fields = new IndexMappingSourceCache().getFieldMappings(indexWithNestedMapping()).fieldMappings();
         @SuppressWarnings("unchecked")
         Map<String, Object> title = (Map<String, Object>) fields.get("title");
 
@@ -199,7 +199,7 @@ public class IndexMappingSourceCacheTests extends OpenSearchTestCase {
     }
 
     public void testListNestedInACachedMapIsUnmodifiable() {
-        Map<String, Object> fields = new IndexMappingSourceCache().getFieldMappings(indexWithNestedMapping());
+        Map<String, Object> fields = new IndexMappingSourceCache().getFieldMappings(indexWithNestedMapping()).fieldMappings();
         @SuppressWarnings("unchecked")
         List<Object> copyTo = (List<Object>) ((Map<String, Object>) fields.get("title")).get("copy_to");
 
@@ -207,7 +207,7 @@ public class IndexMappingSourceCacheTests extends OpenSearchTestCase {
     }
 
     public void testMapInsideAListOfACachedMapIsUnmodifiable() {
-        Map<String, Object> fields = new IndexMappingSourceCache().getFieldMappings(indexWithNestedMapping());
+        Map<String, Object> fields = new IndexMappingSourceCache().getFieldMappings(indexWithNestedMapping()).fieldMappings();
         @SuppressWarnings("unchecked")
         Map<String, Object> rule = (Map<String, Object>) ((List<Object>) ((Map<String, Object>) fields.get("embedding")).get("rules")).get(
             0
@@ -234,13 +234,55 @@ public class IndexMappingSourceCacheTests extends OpenSearchTestCase {
             )
         );
 
-        assertEquals(fields, new IndexMappingSourceCache().getFieldMappings(metadata));
+        assertEquals(fields, new IndexMappingSourceCache().getFieldMappings(metadata).fieldMappings());
     }
 
     public void testMappingWithoutFieldsIsEmpty() {
         IndexMetadata metadata = indexAt(UUID, 1, Map.of("dynamic", "strict"));
 
-        assertEquals(Collections.emptyMap(), new IndexMappingSourceCache().getFieldMappings(metadata));
+        assertEquals(Collections.emptyMap(), new IndexMappingSourceCache().getFieldMappings(metadata).fieldMappings());
+    }
+
+    // The root's disable_objects is a sibling of "properties", so it is dropped with the rest of the
+    // mapping unless the cache keeps it. Without it a dotted key cannot be read as a literal field name.
+
+    public void testRootDisableObjectsIsKept() {
+        IndexMetadata metadata = indexAt(UUID, 1, Map.of("disable_objects", true, "properties", Map.of("a.b.c", Map.of("type", "text"))));
+
+        IndexFieldMappings cached = new IndexMappingSourceCache().getFieldMappings(metadata);
+
+        assertTrue(cached.objectsDisabled());
+        assertEquals(Map.of("a.b.c", Map.of("type", "text")), cached.fieldMappings());
+    }
+
+    public void testRootDisableObjectsFalseIsNotDisabled() {
+        IndexMetadata metadata = indexAt(UUID, 1, Map.of("disable_objects", false, "properties", Map.of("title", Map.of("type", "text"))));
+
+        assertFalse(new IndexMappingSourceCache().getFieldMappings(metadata).objectsDisabled());
+    }
+
+    public void testRootWithoutDisableObjectsIsNotDisabled() {
+        assertFalse(new IndexMappingSourceCache().getFieldMappings(indexAt(UUID, 1, titleOfType("text"))).objectsDisabled());
+    }
+
+    public void testNoMappingIsNotObjectsDisabled() {
+        IndexMetadata noMapping = IndexMetadata.builder("no-mapping-index")
+            .settings(settings(Version.CURRENT).put(IndexMetadata.SETTING_INDEX_UUID, UUID))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .build();
+
+        assertFalse(new IndexMappingSourceCache().getFieldMappings(noMapping).objectsDisabled());
+    }
+
+    // A mapping update that turns the flag on must not be served from the entry parsed before it.
+    public void testRootDisableObjectsFollowsTheMappingVersion() {
+        IndexMappingSourceCache cache = new IndexMappingSourceCache();
+        cache.getFieldMappings(indexAt(UUID, 1, titleOfType("text")));
+
+        IndexMetadata v2 = indexAt(UUID, 2, Map.of("disable_objects", true, "properties", Map.of("a.b", Map.of("type", "text"))));
+
+        assertTrue(cache.getFieldMappings(v2).objectsDisabled());
     }
 
     // A size of 0 caches nothing, and every lookup still gets the right fields.
@@ -248,7 +290,7 @@ public class IndexMappingSourceCacheTests extends OpenSearchTestCase {
         IndexMappingSourceCache cache = new IndexMappingSourceCache(0);
         IndexMetadata metadata = indexAt(UUID, 1, titleOfType("keyword"));
 
-        assertEquals("keyword", titleType(cache.getFieldMappings(metadata)));
+        assertEquals("keyword", titleType(cache.getFieldMappings(metadata).fieldMappings()));
         assertEquals(0, cache.size());
     }
 
@@ -317,7 +359,7 @@ public class IndexMappingSourceCacheTests extends OpenSearchTestCase {
         IndexMappingSourceCache cache = new IndexMappingSourceCache(weightOfOneEntry());
         IndexMetadata large = indexAt(UUID, 1, Map.of("properties", Map.of("title", Map.of("type", "text", "meta", "x".repeat(10_000)))));
 
-        Map<String, Object> fields = cache.getFieldMappings(large);
+        Map<String, Object> fields = cache.getFieldMappings(large).fieldMappings();
 
         assertEquals("text", titleType(fields));
         assertEquals(0, cache.size());
@@ -344,7 +386,7 @@ public class IndexMappingSourceCacheTests extends OpenSearchTestCase {
                     start.await();
                     for (int j = 0; j < 500; j++) {
                         int i = random.nextInt(indices.size());
-                        assertEquals("type-" + (char) ('a' + i), titleType(cache.getFieldMappings(indices.get(i))));
+                        assertEquals("type-" + (char) ('a' + i), titleType(cache.getFieldMappings(indices.get(i)).fieldMappings()));
                     }
                 } catch (Throwable e) {
                     failures.add(e);
