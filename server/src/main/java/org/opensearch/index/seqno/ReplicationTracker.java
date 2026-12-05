@@ -64,6 +64,7 @@ import org.opensearch.indices.replication.common.SegmentReplicationLagTimer;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -248,6 +249,8 @@ public class ReplicationTracker extends AbstractIndexShardComponent implements L
     private final double fileBasedRecoveryThreshold;
 
     private final Consumer<ReplicationGroup> onReplicationGroupUpdated;
+
+    private final List<PrimaryModeListener> primaryModeListeners = new ArrayList<>();
 
     private volatile ReplicationCheckpoint latestReplicationCheckpoint;
 
@@ -1388,6 +1391,20 @@ public class ReplicationTracker extends AbstractIndexShardComponent implements L
         );
     }
 
+    public interface PrimaryModeListener {
+        void onPrimaryModeActivated();
+    }
+
+    public synchronized void addPrimaryModeListener(final PrimaryModeListener listener) {
+        primaryModeListeners.add(Objects.requireNonNull(listener));
+    }
+
+    private void notifyPrimaryModeListeners() {
+        for (PrimaryModeListener listener : primaryModeListeners) {
+            listener.onPrimaryModeActivated();
+        }
+    }
+
     /**
      * Initializes the global checkpoint tracker in primary mode (see {@link #primaryMode}. Called on primary activation or promotion.
      */
@@ -1407,6 +1424,7 @@ public class ReplicationTracker extends AbstractIndexShardComponent implements L
         updateGlobalCheckpointOnPrimary();
 
         addPeerRecoveryRetentionLeaseForSolePrimary();
+        notifyPrimaryModeListeners();
         assert invariant();
     }
 
@@ -1866,6 +1884,7 @@ public class ReplicationTracker extends AbstractIndexShardComponent implements L
         // initializeWithPrimaryContext, we might still have missed a cluster state update. This is best effort.
         runAfter.run();
         addPeerRecoveryRetentionLeaseForSolePrimary();
+        notifyPrimaryModeListeners();
         assert invariant();
     }
 
