@@ -14,7 +14,12 @@ import org.opensearch.be.lucene.LucenePlugin;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.FeatureFlags;
+import org.opensearch.index.engine.DataFormatAwareNRTReplicationEngine;
+import org.opensearch.index.engine.exec.Indexer;
+import org.opensearch.index.remote.RemoteSegmentStats;
 import org.opensearch.index.shard.IndexShard;
+import org.opensearch.index.shard.IndexShardTestCase;
+import org.opensearch.index.store.DirectoryFileTransferTracker;
 import org.opensearch.index.store.FileMetadata;
 import org.opensearch.index.store.RemoteSegmentStoreDirectory.UploadedSegmentMetadata;
 import org.opensearch.index.store.remote.metadata.RemoteSegmentMetadata;
@@ -159,6 +164,43 @@ public class DataFormatAwareReplicationIT extends RemoteStoreBaseIntegTestCase {
 
     protected static Set<String> formatsOf(Map<String, UploadedSegmentMetadata> segments) {
         return segments.keySet().stream().map(file -> new FileMetadata(file).dataFormat()).collect(Collectors.toSet());
+    }
+
+    @LockFeatureFlag(FeatureFlags.PLUGGABLE_DATAFORMAT_EXPERIMENTAL_FLAG)
+    public void testReplicaSegmentStatsDoNotAccumulateDownloadTotals() throws Exception {
+        startClusterAndCreateIndex(2, 1);
+        client().admin()
+            .indices()
+            .prepareUpdateSettings(INDEX_NAME)
+            .setSettings(Settings.builder().put("index.refresh_interval", -1))
+            .get();
+        indexDocs(1);
+        refresh(INDEX_NAME);
+
+        IndexShard replica = getIndexShard(replicaNodeNames().get(0), INDEX_NAME);
+        Indexer indexer = IndexShardTestCase.getIndexer(replica);
+        assertTrue(indexer instanceof DataFormatAwareNRTReplicationEngine);
+        assertBusy(() -> assertEquals(0L, replica.getProcessedLocalCheckpoint()), 60, TimeUnit.SECONDS);
+
+        // Record a failed download without causing another replication round to replace the cached stats.
+        DirectoryFileTransferTracker tracker = replica.store().getDirectoryFileTransferTracker();
+        assertTrue("replica should have downloaded segments", tracker.getTransferredBytesSucceeded() > 0);
+        long failedDownloadBytes = 4096L;
+        tracker.addTransferredBytesStarted(failedDownloadBytes);
+        tracker.addTransferredBytesFailed(failedDownloadBytes, System.currentTimeMillis());
+        DirectoryFileTransferTracker.Stats expected = tracker.stats();
+
+        for (int read = 1; read <= 2; read++) {
+            RemoteSegmentStats stats = replica.segmentStats(false, false).getRemoteSegmentStats();
+            assertEquals("failed download bytes on stats read " + read, expected.transferredBytesFailed, stats.getDownloadBytesFailed());
+            assertEquals("started download bytes on stats read " + read, expected.transferredBytesStarted, stats.getDownloadBytesStarted());
+            assertEquals(
+                "successful download bytes on stats read " + read,
+                expected.transferredBytesSucceeded,
+                stats.getDownloadBytesSucceeded()
+            );
+            assertEquals("download time on stats read " + read, expected.totalTransferTimeInMs, stats.getTotalDownloadTime());
+        }
     }
 
     /**
