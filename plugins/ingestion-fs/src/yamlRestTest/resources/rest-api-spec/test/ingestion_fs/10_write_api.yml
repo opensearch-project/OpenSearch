@@ -1,0 +1,161 @@
+---
+setup:
+  - do:
+      cluster.state:
+        metric: [ cluster_manager_node ]
+  - set: { cluster_manager_node: node_id }
+  - do:
+      nodes.info:
+        metric: [ settings ]
+  - set: { nodes.$node_id.settings.path.repo.0: repo }
+
+  - do:
+      indices.create:
+        index: orders
+        body:
+          settings:
+            index.number_of_shards: 3
+            index.number_of_replicas: 0
+            index.replication.type: SEGMENT
+            index.ingestion_source.type: file
+            index.ingestion_source.param.stream: orders
+            index.ingestion_source.param.base_directory: $repo
+            index.ingestion_source.pointer.init.reset: earliest
+            index.ingestion_source.write.enabled: true
+          mappings:
+            properties:
+              item: { type: keyword }
+
+---
+"Bulk writes are accepted with their partition and offset":
+  - do:
+      ingestion.bulk:
+        index: orders
+        body:
+          - index: { _id: "1" }
+          - { item: book }
+          - index: { _id: "2", version: 7, version_type: external }
+          - { item: pen }
+          - index: {}
+          - { item: generated }
+          - delete: { _id: "1" }
+
+  - match: { errors: false }
+  - length: { items: 4 }
+  - match: { items.0.index._index: orders }
+  - match: { items.0.index._id: "1" }
+  - match: { items.0.index.result: accepted }
+  - match: { items.0.index.status: 202 }
+  - match: { items.0.index.offset: "/^\\d+$/" }
+  - gte: { items.0.index.partition: 0 }
+  - lt: { items.0.index.partition: 3 }
+  - match: { items.1.index._version: 7 }
+  - match: { items.1.index.result: accepted }
+  - is_true: items.2.index._id
+  - match: { items.2.index.result: accepted }
+  - match: { items.3.delete._id: "1" }
+  - match: { items.3.delete.result: accepted }
+  - match: { items.3.delete.status: 202 }
+  # an index operation and the delete of the same document go to the same partition
+  - set: { items.0.index.partition: partition_of_1 }
+  - match: { items.3.delete.partition: $partition_of_1 }
+
+---
+"Unsupported bulk operations fail individually":
+  - do:
+      ingestion.bulk:
+        index: orders
+        body:
+          - index: { _id: "1" }
+          - { item: book }
+          - create: { _id: "2" }
+          - { item: pen }
+          - update: { _id: "3" }
+          - { doc: { item: cup } }
+          - index: { _index: other, _id: "4" }
+          - { item: mug }
+
+  - match: { errors: true }
+  - match: { items.0.index.result: accepted }
+  - match: { items.1.create.status: 400 }
+  - match: { items.1.create.error.type: illegal_argument_exception }
+  - match: { items.1.create.error.reason: "the ingestion write API supports only index and delete operations, got [create]" }
+  - match: { items.2.update.status: 400 }
+  - match: { items.2.update.error.reason: "the ingestion write API supports only index and delete operations, got [update]" }
+  - match: { items.3.index.status: 400 }
+  - match: { items.3.index.error.reason: "the ingestion write API writes only to index [orders], got an operation for [other]" }
+
+---
+"Single documents are written and deleted":
+  - do:
+      ingestion.index:
+        index: orders
+        id: "10"
+        version: 1
+        version_type: external
+        body: { item: single }
+
+  - match: { _index: orders }
+  - match: { _id: "10" }
+  - match: { _version: 1 }
+  - match: { result: accepted }
+  - match: { offset: "/^\\d+$/" }
+
+  - do:
+      ingestion.index:
+        index: orders
+        body: { item: generated }
+
+  - is_true: _id
+  - match: { result: accepted }
+
+  - do:
+      ingestion.delete:
+        index: orders
+        id: "10"
+        version: 2
+        version_type: external
+
+  - match: { _id: "10" }
+  - match: { result: accepted }
+
+---
+"Writes fail when the index does not accept them":
+  - do:
+      indices.put_settings:
+        index: orders
+        body:
+          index.ingestion_source.write.enabled: false
+
+  - do:
+      catch: bad_request
+      ingestion.index:
+        index: orders
+        id: "1"
+        body: { item: book }
+
+  - match: { error.type: illegal_argument_exception }
+  - match: { error.reason: "index [orders] does not accept writes; set [index.ingestion_source.write.enabled] to true to enable them" }
+
+  - do:
+      indices.create:
+        index: push
+  - do:
+      catch: bad_request
+      ingestion.bulk:
+        index: push
+        body:
+          - index: { _id: "1" }
+          - { item: book }
+
+  - match: { error.reason: "index [push] is not a pull-based index" }
+
+  - do:
+      catch: missing
+      ingestion.bulk:
+        index: missing
+        body:
+          - index: { _id: "1" }
+          - { item: book }
+
+  - match: { error.type: index_not_found_exception }
