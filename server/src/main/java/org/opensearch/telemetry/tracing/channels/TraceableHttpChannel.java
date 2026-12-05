@@ -56,6 +56,15 @@ public class TraceableHttpChannel implements HttpChannel {
         }
     }
 
+    /**
+     * Returns the underlying HTTP channel.
+     *
+     * @return delegate
+     */
+    public HttpChannel getDelegate() {
+        return delegate;
+    }
+
     @Override
     public void handleException(Exception ex) {
         span.addEvent("The HttpChannel was closed without sending the response");

@@ -47,6 +47,9 @@ import org.opensearch.core.tasks.TaskId;
 import org.opensearch.http.HttpChannel;
 import org.opensearch.http.HttpResponse;
 import org.opensearch.tasks.Task;
+import org.opensearch.telemetry.tracing.Span;
+import org.opensearch.telemetry.tracing.Tracer;
+import org.opensearch.telemetry.tracing.channels.TraceableHttpChannel;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.TestThreadPool;
 import org.opensearch.threadpool.ThreadPool;
@@ -66,7 +69,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
+
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class RestCancellableNodeClientTests extends OpenSearchTestCase {
 
@@ -142,6 +147,28 @@ public class RestCancellableNodeClientTests extends OpenSearchTestCase {
             assertEquals(initialHttpChannels, RestCancellableNodeClient.getNumChannels());
             assertEquals(totalSearches, nodeClient.searchRequests.get());
             assertEquals(totalSearches, nodeClient.cancelledTasks.size());
+        }
+    }
+
+    public void testTracedRequestsOnSameChannelUseSingleCloseListener() throws Exception {
+        try (TestClient testClient = new TestClient(Settings.EMPTY, threadPool, true)) {
+            int initialHttpChannels = RestCancellableNodeClient.getNumChannels();
+            TestHttpChannel channel = new TestHttpChannel();
+            Tracer tracer = mock(Tracer.class);
+            when(tracer.isRecording()).thenReturn(true);
+            int numRequests = randomIntBetween(2, 10);
+            for (int i = 0; i < numRequests; i++) {
+                HttpChannel traceableChannel = TraceableHttpChannel.create(channel, mock(Span.class), tracer);
+                RestCancellableNodeClient client = new RestCancellableNodeClient(testClient, traceableChannel);
+                client.execute(SearchAction.INSTANCE, new SearchRequest(), null);
+            }
+
+            assertEquals(initialHttpChannels + 1, RestCancellableNodeClient.getNumChannels());
+            assertEquals(1, channel.getCloseListenerCount());
+
+            channel.awaitClose();
+            assertEquals(initialHttpChannels, RestCancellableNodeClient.getNumChannels());
+            assertEquals(numRequests, testClient.cancelledTasks.size());
         }
     }
 
@@ -230,7 +257,7 @@ public class RestCancellableNodeClientTests extends OpenSearchTestCase {
 
     private class TestHttpChannel implements HttpChannel {
         private final AtomicBoolean open = new AtomicBoolean(true);
-        private final AtomicReference<ActionListener<Void>> closeListener = new AtomicReference<>();
+        private final Set<ActionListener<Void>> closeListeners = new CopyOnWriteArraySet<>();
         private final CountDownLatch closeLatch = new CountDownLatch(1);
 
         @Override
@@ -251,14 +278,14 @@ public class RestCancellableNodeClientTests extends OpenSearchTestCase {
             if (open.compareAndSet(true, false) == false) {
                 throw new IllegalStateException("channel already closed!");
             }
-            ActionListener<Void> listener = closeListener.get();
-            if (listener != null) {
-                boolean failure = randomBoolean();
+            if (closeListeners.isEmpty() == false) {
                 threadPool.generic().submit(() -> {
-                    if (failure) {
-                        listener.onFailure(new IllegalStateException());
-                    } else {
-                        listener.onResponse(null);
+                    for (ActionListener<Void> listener : closeListeners) {
+                        if (randomBoolean()) {
+                            listener.onFailure(new IllegalStateException());
+                        } else {
+                            listener.onResponse(null);
+                        }
                     }
                     closeLatch.countDown();
                 });
@@ -275,15 +302,17 @@ public class RestCancellableNodeClientTests extends OpenSearchTestCase {
             return open.get();
         }
 
+        private int getCloseListenerCount() {
+            return closeListeners.size();
+        }
+
         @Override
         public void addCloseListener(ActionListener<Void> listener) {
             // if the channel is already closed, the listener gets notified immediately, from the same thread.
             if (open.get() == false) {
                 listener.onResponse(null);
             } else {
-                if (closeListener.compareAndSet(null, listener) == false) {
-                    throw new IllegalStateException("close listener already set, only one is allowed!");
-                }
+                closeListeners.add(listener);
             }
         }
     }
