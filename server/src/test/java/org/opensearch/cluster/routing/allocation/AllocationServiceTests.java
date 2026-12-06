@@ -146,6 +146,22 @@ public class AllocationServiceTests extends OpenSearchTestCase {
         assertThat(abbreviated, not(containsString("original")));
     }
 
+    public void testUnsupportedPartialRerouteUsesLegacyAllocatorAndCancellationSkipsIt() {
+        ShardsAllocator allocator = mock(ShardsAllocator.class);
+        AllocationService service = new AllocationService(
+            new AllocationDeciders(List.of()),
+            new TestGatewayAllocator(),
+            allocator,
+            new EmptyClusterInfoService(),
+            EmptySnapshotsInfoService.INSTANCE
+        );
+        ClusterState state = ClusterState.builder(ClusterName.DEFAULT).build();
+        assertSame(state, service.reroute(state, "cancelled", RerouteMode.MOVE_AND_BALANCE, () -> true));
+        org.mockito.Mockito.verifyNoInteractions(allocator);
+        assertSame(state, service.reroute(state, "unsupported", RerouteMode.MOVE_AND_BALANCE, () -> false));
+        verify(allocator).allocate(org.mockito.ArgumentMatchers.any(RoutingAllocation.class));
+    }
+
     public void testAssignsPrimariesInPriorityOrderThenReplicas() {
         // throttle (incoming) recoveries in order to observe the order of operations, but do not throttle outgoing recoveries since
         // the effects of that depend on the earlier (random) allocations
