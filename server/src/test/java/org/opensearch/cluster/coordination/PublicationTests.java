@@ -66,6 +66,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.stream.Collector;
@@ -290,6 +291,96 @@ public class PublicationTests extends OpenSearchTestCase {
         assertTrue(publication.committed);
 
         assertThat(ackListener.await(0L, TimeUnit.SECONDS), containsInAnyOrder(n1, n2, n3));
+    }
+
+    public void testDurabilityBarrierRunsOnceBeforeApplyCommit() {
+        final VotingConfiguration singleNodeConfig = VotingConfiguration.of(n1);
+        initializeCluster(singleNodeConfig);
+
+        final DiscoveryNodes discoveryNodes = DiscoveryNodes.builder().add(n1).add(n2).add(n3).localNodeId(n1.getId()).build();
+        final PublishRequest publishRequest = node1.coordinationState.handleClientValue(
+            CoordinationStateTests.clusterState(1L, 2L, discoveryNodes, singleNodeConfig, singleNodeConfig, 42L)
+        );
+        final AtomicInteger barrierInvocationCount = new AtomicInteger();
+        final AtomicReference<ActionListener<ApplyCommitRequest>> barrierListener = new AtomicReference<>();
+        final MockPublication publication = new MockPublication(publishRequest, new AssertingAckListener(nodes.size()), () -> 0L) {
+            @Override
+            protected boolean isPublishQuorum(CoordinationState.VoteCollection votes) {
+                return node1.coordinationState.isPublishQuorum(votes);
+            }
+
+            @Override
+            protected Optional<ApplyCommitRequest> handlePublishResponse(DiscoveryNode sourceNode, PublishResponse publishResponse) {
+                return node1.coordinationState.handlePublishResponse(sourceNode, publishResponse);
+            }
+
+            @Override
+            protected void onPublishQuorum(ApplyCommitRequest applyCommit, ActionListener<ApplyCommitRequest> listener) {
+                assertEquals(1, barrierInvocationCount.incrementAndGet());
+                assertTrue(barrierListener.compareAndSet(null, listener));
+            }
+        };
+        publication.start(Collections.emptySet());
+
+        publication.pendingPublications.get(n1)
+            .onResponse(
+                new PublishWithJoinResponse(node1.coordinationState.handlePublishRequest(publication.publishRequest), Optional.empty())
+            );
+        assertEquals(1, barrierInvocationCount.get());
+        assertTrue(publication.pendingCommits.isEmpty());
+
+        for (DiscoveryNode node : List.of(n2, n3)) {
+            publication.pendingPublications.get(node)
+                .onResponse(
+                    new PublishWithJoinResponse(
+                        nodeResolver.apply(node).coordinationState.handlePublishRequest(publication.publishRequest),
+                        Optional.empty()
+                    )
+                );
+        }
+        assertEquals(1, barrierInvocationCount.get());
+        assertTrue(publication.pendingCommits.isEmpty());
+
+        barrierListener.get().onResponse(new ApplyCommitRequest(n1, 1L, 2L));
+        assertThat(publication.pendingCommits.keySet(), equalTo(discoNodes));
+    }
+
+    public void testDurabilityBarrierFailureCancelsPublication() {
+        final VotingConfiguration singleNodeConfig = VotingConfiguration.of(n1);
+        initializeCluster(singleNodeConfig);
+
+        final DiscoveryNodes discoveryNodes = DiscoveryNodes.builder().add(n1).add(n2).add(n3).localNodeId(n1.getId()).build();
+        final PublishRequest publishRequest = node1.coordinationState.handleClientValue(
+            CoordinationStateTests.clusterState(1L, 2L, discoveryNodes, singleNodeConfig, singleNodeConfig, 42L)
+        );
+        final AtomicReference<ActionListener<ApplyCommitRequest>> barrierListener = new AtomicReference<>();
+        final MockPublication publication = new MockPublication(publishRequest, new AssertingAckListener(nodes.size()), () -> 0L) {
+            @Override
+            protected boolean isPublishQuorum(CoordinationState.VoteCollection votes) {
+                return node1.coordinationState.isPublishQuorum(votes);
+            }
+
+            @Override
+            protected Optional<ApplyCommitRequest> handlePublishResponse(DiscoveryNode sourceNode, PublishResponse publishResponse) {
+                return node1.coordinationState.handlePublishResponse(sourceNode, publishResponse);
+            }
+
+            @Override
+            protected void onPublishQuorum(ApplyCommitRequest applyCommit, ActionListener<ApplyCommitRequest> listener) {
+                assertTrue(barrierListener.compareAndSet(null, listener));
+            }
+        };
+        publication.start(Collections.emptySet());
+        publication.pendingPublications.get(n1)
+            .onResponse(
+                new PublishWithJoinResponse(node1.coordinationState.handlePublishRequest(publication.publishRequest), Optional.empty())
+            );
+
+        barrierListener.get().onFailure(new IllegalStateException("permanent remote failure"));
+
+        assertTrue(publication.completed);
+        assertFalse(publication.committed);
+        assertTrue(publication.pendingCommits.isEmpty());
     }
 
     public void testClusterStatePublishingWithFaultyNodeBeforeCommit() throws InterruptedException {
