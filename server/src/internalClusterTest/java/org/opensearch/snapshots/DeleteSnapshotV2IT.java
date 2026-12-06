@@ -11,28 +11,47 @@ package org.opensearch.snapshots;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
 
+import org.opensearch.action.admin.cluster.node.stats.NodesStatsRequest;
 import org.opensearch.action.admin.cluster.snapshots.create.CreateSnapshotResponse;
+import org.opensearch.action.admin.cluster.snapshots.restore.RestoreSnapshotResponse;
 import org.opensearch.action.bulk.BulkRequestBuilder;
 import org.opensearch.action.bulk.BulkResponse;
 import org.opensearch.action.support.clustermanager.AcknowledgedResponse;
 import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.CheckedFunction;
+import org.opensearch.common.blobstore.BlobContainer;
+import org.opensearch.common.blobstore.BlobMetadata;
+import org.opensearch.common.blobstore.BlobPath;
+import org.opensearch.common.blobstore.BlobStore;
+import org.opensearch.common.blobstore.fs.FsBlobContainer;
+import org.opensearch.common.blobstore.fs.FsBlobStore;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.common.unit.ByteSizeUnit;
 import org.opensearch.core.common.unit.ByteSizeValue;
+import org.opensearch.core.xcontent.NamedXContentRegistry;
+import org.opensearch.env.Environment;
 import org.opensearch.index.remote.RemoteStoreEnums;
 import org.opensearch.index.store.remote.file.CleanerDaemonThreadLeakFilter;
 import org.opensearch.indices.RemoteStoreSettings;
+import org.opensearch.indices.recovery.RecoverySettings;
 import org.opensearch.node.Node;
 import org.opensearch.node.remotestore.RemoteStorePinnedTimestampService;
+import org.opensearch.plugins.Plugin;
+import org.opensearch.plugins.RepositoryPlugin;
 import org.opensearch.remotestore.RemoteStoreBaseIntegTestCase;
+import org.opensearch.repositories.Repository;
 import org.opensearch.repositories.blobstore.BlobStoreRepository;
 import org.opensearch.repositories.fs.FsRepository;
 import org.opensearch.test.OpenSearchIntegTestCase;
+import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.threadpool.ThreadPoolStats;
 import org.opensearch.transport.client.Client;
 import org.junit.After;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
@@ -44,9 +63,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.opensearch.cluster.routing.UnassignedInfo.INDEX_DELAYED_NODE_LEFT_TIMEOUT_SETTING;
 import static org.opensearch.common.util.FeatureFlags.WRITABLE_WARM_INDEX_SETTING;
@@ -54,6 +75,7 @@ import static org.opensearch.index.IndexSettings.INDEX_REMOTE_TRANSLOG_KEEP_EXTR
 import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThan;
 import static org.awaitility.Awaitility.await;
 
 @ThreadLeakFilters(filters = CleanerDaemonThreadLeakFilter.class)
@@ -79,6 +101,11 @@ public class DeleteSnapshotV2IT extends AbstractSnapshotIntegTestCase {
             .put(super.nodeSettings(nodeOrdinal))
             .put(Node.NODE_SEARCH_CACHE_SIZE_SETTING.getKey(), cacheSize.toString())
             .build();
+    }
+
+    @Override
+    protected Collection<Class<? extends Plugin>> nodePlugins() {
+        return Stream.concat(super.nodePlugins().stream(), Stream.of(PagedListingFsRepositoryPlugin.class)).collect(Collectors.toList());
     }
 
     @After
@@ -743,6 +770,116 @@ public class DeleteSnapshotV2IT extends AbstractSnapshotIntegTestCase {
         assertBusy(() -> assertFalse(Files.exists(translogPath)), 30, TimeUnit.SECONDS);
     }
 
+    /**
+     * Deleting one of two snapshots of a deleted index runs the cleanup without force clean, here with a repository that
+     * lists page by page, as S3 does. The cleanup deletes metadata files and keeps what the remaining snapshot needs. Live
+     * segment GC is off, so a backlog exists.
+     */
+    public void testRemoteStoreCleanupForDeletedIndexListedPageByPageKeepsDataOfRemainingSnapshot() throws Exception {
+        disableRepoConsistencyCheck("Remote store repository is being used in the test");
+        PagedListingFsRepositoryPlugin.PAGED_LISTINGS.set(0);
+        PagedListingFsRepositoryPlugin.PAGES.set(0);
+        final Path remoteStoreRepoPath = randomRepoPath();
+        final String repositoryType = PagedListingFsRepositoryPlugin.TYPE;
+        final Settings settings = Settings.builder()
+            .put(
+                remoteStoreClusterSettings(
+                    REMOTE_REPO_NAME,
+                    remoteStoreRepoPath,
+                    repositoryType,
+                    REMOTE_REPO_NAME,
+                    remoteStoreRepoPath,
+                    repositoryType
+                )
+            )
+            .put(RemoteStoreSettings.CLUSTER_REMOTE_STORE_PINNED_TIMESTAMP_ENABLED.getKey(), true)
+            .put(RemoteStoreSettings.CLUSTER_REMOTE_STORE_PATH_TYPE_SETTING.getKey(), RemoteStoreEnums.PathType.FIXED.toString())
+            .put(RemoteStoreSettings.CLUSTER_REMOTE_INDEX_SEGMENT_METADATA_RETENTION_MAX_COUNT_SETTING.getKey(), -1)
+            .build();
+        final String clusterManagerName = internalCluster().startClusterManagerOnlyNode(settings);
+        internalCluster().startDataAndWarmNodes(1, settings);
+        final Client clusterManagerClient = internalCluster().clusterManagerClient();
+        ensureStableCluster(2);
+
+        internalCluster().getInstance(RemoteStorePinnedTimestampService.class, clusterManagerName)
+            .rescheduleAsyncUpdatePinnedTimestampTask(TimeValue.timeValueSeconds(1));
+
+        final String snapshotRepoName = "snapshot-repo-name";
+        createRepository(snapshotRepoName, "mock", snapshotRepoSettingsForShallowV2(randomRepoPath()));
+
+        final String indexName = "remote-index-1";
+        createIndex(
+            indexName,
+            Settings.builder().put(getRemoteStoreBackedIndexSettings()).put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0).build()
+        );
+        ensureGreen(indexName);
+        // each round overwrites the earlier ids and adds new ones, so it uploads new segments and metadata files
+        for (int round = 1; round <= 3; round++) {
+            indexDocsAndRefresh(indexName, 0, 5 * round);
+        }
+        keepPinnedTimestampSchedulerUpdated();
+        createSnapshot(snapshotRepoName, "snap1");
+        for (int round = 4; round <= 6; round++) {
+            indexDocsAndRefresh(indexName, 0, 5 * round);
+        }
+        final long docCount = getCountForIndex(indexName);
+        keepPinnedTimestampSchedulerUpdated();
+        createSnapshot(snapshotRepoName, "snap2");
+
+        final String indexUUID = client().admin()
+            .indices()
+            .prepareGetSettings(indexName)
+            .get()
+            .getSetting(indexName, IndexMetadata.SETTING_INDEX_UUID);
+        final Path metadataPath = Path.of(String.valueOf(remoteStoreRepoPath), indexUUID, "0", "segments", "metadata");
+        final int metadataFilesBefore = fileCountOrZero(metadataPath);
+        assertThat("live segment GC is off, so every flush leaves a metadata file", metadataFilesBefore, greaterThan(2));
+
+        assertAcked(client().admin().indices().prepareDelete(indexName));
+        RemoteStoreSettings.setPinnedTimestampsLookbackInterval(TimeValue.ZERO);
+        keepPinnedTimestampSchedulerUpdated();
+        // snap2 still references the deleted index, so this delete starts the cleanup without force clean.
+        deleteSnapshot(clusterManagerClient, snapshotRepoName, "snap1");
+
+        assertBusy(() -> assertThat(fileCountOrZero(metadataPath), lessThan(metadataFilesBefore)), 60, TimeUnit.SECONDS);
+        // Wait for the cleanup to finish before restoring, so the restore cannot race with it.
+        assertBusy(() -> {
+            final ThreadPoolStats.Stats purge = remotePurgeStats(clusterManagerName);
+            assertEquals(0, purge.getActive());
+            assertEquals(0, purge.getQueue());
+        }, 60, TimeUnit.SECONDS);
+
+        final RestoreSnapshotResponse restoreResponse = client().admin()
+            .cluster()
+            .prepareRestoreSnapshot(snapshotRepoName, "snap2")
+            .setIndices(indexName)
+            .setWaitForCompletion(true)
+            .get();
+        assertEquals(0, restoreResponse.getRestoreInfo().failedShards());
+        ensureGreen(indexName);
+        assertDocCount(indexName, docCount);
+        assertThat(PagedListingFsRepositoryPlugin.PAGED_LISTINGS.get(), greaterThan(0));
+        assertThat(PagedListingFsRepositoryPlugin.PAGES.get(), greaterThan(1));
+    }
+
+    private ThreadPoolStats.Stats remotePurgeStats(String nodeName) {
+        final ThreadPoolStats stats = client().admin()
+            .cluster()
+            .prepareNodesStats(nodeName)
+            .clear()
+            .addMetric(NodesStatsRequest.Metric.THREAD_POOL.metricName())
+            .get()
+            .getNodes()
+            .get(0)
+            .getThreadPool();
+        for (ThreadPoolStats.Stats poolStats : stats) {
+            if (ThreadPool.Names.REMOTE_PURGE.equals(poolStats.getName())) {
+                return poolStats;
+            }
+        }
+        throw new AssertionError("no " + ThreadPool.Names.REMOTE_PURGE + " thread pool on " + nodeName);
+    }
+
     private void createSnapshot(String repoName, String snapshotName) {
         CreateSnapshotResponse createSnapshotResponse = client().admin()
             .cluster()
@@ -780,5 +917,64 @@ public class DeleteSnapshotV2IT extends AbstractSnapshotIntegTestCase {
         settings.put(BlobStoreRepository.REMOTE_STORE_INDEX_SHALLOW_COPY.getKey(), Boolean.TRUE);
         settings.put(BlobStoreRepository.SHALLOW_SNAPSHOT_V2.getKey(), true);
         return settings;
+    }
+
+    /** A file system repository whose blob containers list page by page, as S3 does. */
+    public static class PagedListingFsRepositoryPlugin extends Plugin implements RepositoryPlugin {
+        static final String TYPE = "paged-listing-fs";
+        static final AtomicInteger PAGED_LISTINGS = new AtomicInteger();
+        static final AtomicInteger PAGES = new AtomicInteger();
+
+        @Override
+        public Map<String, Repository.Factory> getRepositories(
+            Environment env,
+            NamedXContentRegistry namedXContentRegistry,
+            ClusterService clusterService,
+            RecoverySettings recoverySettings
+        ) {
+            return Map.of(TYPE, metadata -> new FsRepository(metadata, env, namedXContentRegistry, clusterService, recoverySettings) {
+                @Override
+                protected BlobStore createBlobStore() throws Exception {
+                    final FsBlobStore blobStore = (FsBlobStore) super.createBlobStore();
+                    return new FsBlobStore(blobStore.bufferSizeInBytes(), blobStore.path(), isReadOnly()) {
+                        @Override
+                        public BlobContainer blobContainer(BlobPath path) {
+                            try {
+                                return new PagedListingFsBlobContainer(this, path, buildAndCreate(path));
+                            } catch (IOException e) {
+                                throw new UncheckedIOException(e);
+                            }
+                        }
+                    };
+                }
+            });
+        }
+    }
+
+    static class PagedListingFsBlobContainer extends FsBlobContainer {
+        PagedListingFsBlobContainer(FsBlobStore blobStore, BlobPath blobPath, Path path) {
+            super(blobStore, blobPath, path);
+        }
+
+        @Override
+        public boolean listBlobsByPrefixInSortedOrderByPage(
+            String blobNamePrefix,
+            String startAfter,
+            BlobNameSortOrder blobNameSortOrder,
+            CheckedFunction<List<BlobMetadata>, Boolean, IOException> pageConsumer
+        ) throws IOException {
+            PagedListingFsRepositoryPlugin.PAGED_LISTINGS.incrementAndGet();
+            final List<BlobMetadata> blobs = new ArrayList<>(listBlobsByPrefix(blobNamePrefix).values());
+            blobs.removeIf(blob -> startAfter != null && blob.name().compareTo(startAfter) <= 0);
+            blobs.sort(blobNameSortOrder.comparator());
+            // pages of two, so that the metadata files of the test span several pages
+            for (int from = 0; from < blobs.size(); from += 2) {
+                PagedListingFsRepositoryPlugin.PAGES.incrementAndGet();
+                if (pageConsumer.apply(new ArrayList<>(blobs.subList(from, Math.min(blobs.size(), from + 2)))) == false) {
+                    break;
+                }
+            }
+            return true;
+        }
     }
 }

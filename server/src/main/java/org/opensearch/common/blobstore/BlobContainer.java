@@ -34,6 +34,7 @@ package org.opensearch.common.blobstore;
 
 import org.apache.logging.log4j.LogManager;
 import org.opensearch.cluster.metadata.CryptoMetadata;
+import org.opensearch.common.CheckedFunction;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.core.action.ActionListener;
@@ -438,5 +439,31 @@ public interface BlobContainer {
         List<BlobMetadata> blobNames = new ArrayList<>(listBlobsByPrefix(blobNamePrefix).values());
         blobNames.sort(blobNameSortOrder.comparator());
         return blobNames.subList(0, Math.min(blobNames.size(), limit));
+    }
+
+    /**
+     * Lists the blobs that match the prefix in sorted order, one page at a time, without holding the whole listing. Pages
+     * come in order, are never empty, and hold strictly increasing names. The listing stops when the consumer returns false
+     * (never null) or after the last page. Consumer exceptions propagate unchanged. A failed listing may already have
+     * delivered pages. Blobs added or deleted while it runs may or may not be listed.
+     *
+     * <p>The default implementation lists nothing and returns false; callers then use
+     * {@link #listBlobsByPrefixInSortedOrder(String, int, BlobNameSortOrder)}.
+     *
+     * @param blobNamePrefix    the prefix to match against blob names in the container
+     * @param startAfter        list only blobs whose names sort after this name, or null to start from the first blob
+     * @param blobNameSortOrder the order to list blobs in
+     * @param pageConsumer      receives each page; returns false to stop the listing
+     * @return true once the listing has ended or the consumer stopped it; false if this container cannot list page by page
+     * in this order, in which case {@code pageConsumer} is not called
+     * @throws IOException if the listing fails
+     */
+    default boolean listBlobsByPrefixInSortedOrderByPage(
+        String blobNamePrefix,
+        @Nullable String startAfter,
+        BlobNameSortOrder blobNameSortOrder,
+        CheckedFunction<List<BlobMetadata>, Boolean, IOException> pageConsumer
+    ) throws IOException {
+        return false;
     }
 }

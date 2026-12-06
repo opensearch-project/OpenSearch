@@ -16,6 +16,7 @@ import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.store.MMapDirectory;
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.opensearch.action.LatchedActionListener;
+import org.opensearch.common.CheckedFunction;
 import org.opensearch.common.StreamContext;
 import org.opensearch.common.blobstore.AsyncMultiStreamBlobContainer;
 import org.opensearch.common.blobstore.BlobContainer;
@@ -30,6 +31,7 @@ import org.junit.Before;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.NoSuchFileException;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -527,5 +529,30 @@ public class RemoteDirectoryTests extends OpenSearchTestCase {
 
     public void testObtainLock() {
         assertThrows(UnsupportedOperationException.class, () -> remoteDirectory.obtainLock("segment_1"));
+    }
+
+    public void testListFilesByPrefixInLexicographicOrderByPage() throws IOException {
+        final boolean supported = randomBoolean();
+        when(
+            blobContainer.listBlobsByPrefixInSortedOrderByPage(
+                eq("metadata"),
+                eq("metadata__1"),
+                eq(BlobContainer.BlobNameSortOrder.LEXICOGRAPHIC),
+                any()
+            )
+        ).thenAnswer(i -> {
+            if (supported == false) {
+                return false;
+            }
+            final CheckedFunction<List<BlobMetadata>, Boolean, IOException> consumer = i.getArgument(3);
+            consumer.apply(List.of(new PlainBlobMetadata("metadata__2", 10), new PlainBlobMetadata("metadata__3", 20)));
+            return true;
+        });
+        final List<String> names = new ArrayList<>();
+        assertEquals(supported, remoteDirectory.listFilesByPrefixInLexicographicOrderByPage("metadata", "metadata__1", page -> {
+            names.addAll(page);
+            return true;
+        }));
+        assertEquals(supported ? List.of("metadata__2", "metadata__3") : List.of(), names);
     }
 }
