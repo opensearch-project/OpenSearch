@@ -17,6 +17,8 @@ import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.util.EnumMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 
@@ -121,7 +123,8 @@ public class RemoteStateRequestRateLimiter implements Closeable {
 
     void acquire(Operation operation, long deadline, BooleanSupplier cancelled) throws IOException {
         Gate gate = gates.get(operation);
-        synchronized (gate) {
+        gate.lock.lock();
+        try {
             while (true) {
                 ensureActive(operation, cancelled);
                 if (enabled == false) {
@@ -138,7 +141,7 @@ public class RemoteStateRequestRateLimiter implements Closeable {
                 }
                 long wait = Math.min(Math.min(delay, remaining), TimeUnit.MILLISECONDS.toNanos(100));
                 try {
-                    TimeUnit.NANOSECONDS.timedWait(gate, wait);
+                    gate.changed.awaitNanos(wait);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     InterruptedIOException interrupted = new InterruptedIOException(
@@ -148,6 +151,8 @@ public class RemoteStateRequestRateLimiter implements Closeable {
                     throw interrupted;
                 }
             }
+        } finally {
+            gate.lock.unlock();
         }
     }
 
@@ -167,15 +172,13 @@ public class RemoteStateRequestRateLimiter implements Closeable {
     @Override
     public void close() {
         closed = true;
-        for (Gate gate : gates.values()) {
-            synchronized (gate) {
-                gate.notifyAll();
-            }
-        }
+        gates.values().forEach(Gate::reset);
     }
 
     // Separating admission arithmetic from waiting makes timing, idle bursts and rate changes deterministic to test.
     static final class Gate {
+        private final ReentrantLock lock = new ReentrantLock();
+        private final Condition changed = lock.newCondition();
         private long intervalNanos;
         private long lastAdmission;
         private boolean hasAdmission;
@@ -184,24 +187,39 @@ public class RemoteStateRequestRateLimiter implements Closeable {
             setRate(rate);
         }
 
-        synchronized void setRate(int rate) {
-            intervalNanos = (TimeUnit.SECONDS.toNanos(1) + rate - 1) / rate;
-            notifyAll();
-        }
-
-        synchronized void reset() {
-            hasAdmission = false;
-            notifyAll();
-        }
-
-        synchronized long delayOrAcquire(long now) {
-            long delay = hasAdmission ? intervalNanos - (now - lastAdmission) : 0;
-            if (delay > 0) {
-                return delay;
+        void setRate(int rate) {
+            lock.lock();
+            try {
+                intervalNanos = (TimeUnit.SECONDS.toNanos(1) + rate - 1) / rate;
+                changed.signalAll();
+            } finally {
+                lock.unlock();
             }
-            lastAdmission = now;
-            hasAdmission = true;
-            return 0;
+        }
+
+        void reset() {
+            lock.lock();
+            try {
+                hasAdmission = false;
+                changed.signalAll();
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        long delayOrAcquire(long now) {
+            lock.lock();
+            try {
+                long delay = hasAdmission ? intervalNanos - (now - lastAdmission) : 0;
+                if (delay > 0) {
+                    return delay;
+                }
+                lastAdmission = now;
+                hasAdmission = true;
+                return 0;
+            } finally {
+                lock.unlock();
+            }
         }
     }
 }
