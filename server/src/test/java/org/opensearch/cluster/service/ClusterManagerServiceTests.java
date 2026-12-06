@@ -1977,6 +1977,14 @@ public class ClusterManagerServiceTests extends OpenSearchTestCase {
      * executor instance so each is a distinct batch), then releases the gate and waits for all to be processed.
      */
     private void runGatedBatches(ClusterManagerService clusterManagerService, int batches) throws InterruptedException {
+        runGatedBatches(clusterManagerService, batches, ignored -> new CountingExecutor());
+    }
+
+    private void runGatedBatches(
+        ClusterManagerService clusterManagerService,
+        int batches,
+        java.util.function.IntFunction<CountingExecutor> executors
+    ) throws InterruptedException {
         final CountDownLatch gateReached = new CountDownLatch(1);
         final CountDownLatch releaseGate = new CountDownLatch(1);
         clusterManagerService.submitStateUpdateTask("gate", new ClusterStateUpdateTask() {
@@ -2000,7 +2008,7 @@ public class ClusterManagerServiceTests extends OpenSearchTestCase {
                 "gated-" + i,
                 i,
                 ClusterStateTaskConfig.build(Priority.NORMAL),
-                new CountingExecutor(),
+                executors.apply(i),
                 new ClusterStateTaskListener() {
                     @Override
                     public void clusterStateProcessed(String source, ClusterState oldState, ClusterState newState) {
@@ -2016,6 +2024,30 @@ public class ClusterManagerServiceTests extends OpenSearchTestCase {
         }
         releaseGate.countDown();
         assertTrue(processed.await(10, TimeUnit.SECONDS));
+    }
+
+    public void testThrowingPublicationCallbackDoesNotSkipOtherBufferedExecutors() throws Exception {
+        Settings settings = Settings.builder()
+            .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_ENABLED_SETTING.getKey(), true)
+            .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_BATCH_SIZE_SETTING.getKey(), 1000)
+            .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_MAX_WAIT_SETTING.getKey(), TimeValue.ZERO)
+            .build();
+        AtomicInteger publishes = new AtomicInteger();
+        AtomicInteger callbacks = new AtomicInteger();
+        try (ClusterManagerService service = createClusterManagerService(true, settings, publishes, null, null)) {
+            runGatedBatches(service, 3, id -> new CountingExecutor() {
+                @Override
+                public void clusterStatePublished(ClusterChangedEvent event) {
+                    callbacks.incrementAndGet();
+                    if (id == 0) {
+                        throw new IllegalStateException("simulated executor callback failure");
+                    }
+                }
+            });
+            assertBusy(() -> assertEquals(3, callbacks.get()));
+            assertEquals(1, publishes.get());
+            assertEquals(3, appliedTaskCount(discoveryState(service)));
+        }
     }
 
     /** A merged publication advances the cluster state / metadata versions by exactly one. */
