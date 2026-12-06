@@ -8,6 +8,7 @@
 
 package org.opensearch.cluster.coordination;
 
+import org.opensearch.OpenSearchException;
 import org.opensearch.Version;
 import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.cluster.ClusterName;
@@ -478,6 +479,22 @@ public class JoinValidationCacheTests extends OpenSearchTestCase {
             assertEquals(0, responses.get());
             assertEquals(3, failures.get());
             expectThrows(OpenSearchRejectedExecutionException.class, request(cache, state, Version.CURRENT)::actionGet);
+        }
+    }
+
+    public void testCloseNotifiesOtherListenersWhenOneThrows() throws Exception {
+        try (JoinValidationCache cache = cache(Settings.EMPTY, context)) {
+            IllegalStateException listenerFailure = new IllegalStateException("join failure listener threw");
+            cache.get(
+                state,
+                Version.CURRENT,
+                ActionListener.wrap(bytes -> fail("unexpected success"), failure -> { throw listenerFailure; })
+            );
+            PlainActionFuture<BytesReference> other = request(cache, state, Version.CURRENT);
+            assertSame(listenerFailure, expectThrows(OpenSearchException.class, cache::close).getCause());
+            expectThrows(OpenSearchRejectedExecutionException.class, other::actionGet);
+            tasks.remove().run();
+            assertEquals(0, serializations.get());
         }
     }
 
