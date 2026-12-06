@@ -202,6 +202,8 @@ public class RepositoriesServiceTests extends OpenSearchTestCase {
         verify(backend).deleteBlobsIgnoringIfNotExists(routing);
         stateView.close();
         verify(store, never()).close();
+        repositoriesService.stop();
+        expectThrows(IllegalStateException.class, () -> repositoriesService.rateLimitRemoteStateBlobStore(store));
         repositoriesService.close();
         expectThrows(IOException.class, () -> routingView.blobContainer(BlobPath.cleanPath()).readBlob("closed"));
         expectThrows(IllegalStateException.class, () -> repositoriesService.rateLimitRemoteStateBlobStore(store));
