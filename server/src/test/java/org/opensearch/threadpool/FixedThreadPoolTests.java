@@ -42,6 +42,23 @@ import java.util.concurrent.CountDownLatch;
 import static org.hamcrest.CoreMatchers.equalTo;
 
 public class FixedThreadPoolTests extends OpenSearchThreadPoolTestCase {
+    public void testJoinValidationPoolIsBoundedAndConfigurable() throws InterruptedException {
+        for (int size : new int[] { 1, 2 }) {
+            ThreadPool pool = null;
+            try {
+                final Settings.Builder settings = Settings.builder().put("node.name", getTestName());
+                if (size == 2) {
+                    settings.put("thread_pool.join_validation.size", size).put("thread_pool.join_validation.queue_size", 8);
+                }
+                pool = new ThreadPool(settings.build());
+                assertEquals(ThreadPool.ThreadPoolType.FIXED, pool.info(Names.JOIN_VALIDATION).getThreadPoolType());
+                assertEquals(size, pool.info(Names.JOIN_VALIDATION).getMax());
+                assertEquals(size == 1 ? 32 : 8, pool.info(Names.JOIN_VALIDATION).getQueueSize().singles());
+            } finally {
+                terminateThreadPoolIfNeeded(pool);
+            }
+        }
+    }
 
     public void testRejectedExecutionCounter() throws InterruptedException {
         final String threadPoolName = randomThreadPool(ThreadPool.ThreadPoolType.FIXED);
