@@ -61,6 +61,11 @@ public class BlobStoreTransferService implements TransferService {
         this.threadPool = threadPool;
     }
 
+    /** Classifies the backend response without retrying ordinary segment or translog transfers. */
+    public boolean isThrottlingException(Exception failure) {
+        return blobStore.isThrottlingException(failure);
+    }
+
     @Override
     public void uploadBlob(
         String threadPoolName,

@@ -96,6 +96,11 @@ public class EncryptedBlobStore implements BlobStore {
     }
 
     @Override
+    public boolean isThrottlingException(Exception failure) {
+        return blobStore.isThrottlingException(failure);
+    }
+
+    @Override
     public boolean isBlobMetadataEnabled() {
         return blobStore.isBlobMetadataEnabled();
     }
