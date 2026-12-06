@@ -483,6 +483,13 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
         Setting.Property.Final
     );
 
+    public static final Setting<Boolean> USE_DEDICATED_RESTORE_POOL = Setting.boolSetting(
+        "cluster.routing.allocation.snapshot.use_dedicated_restore_pool",
+        false,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
     protected volatile boolean supportURLRepo;
 
     private volatile int maxShardBlobDeleteBatch;
@@ -3044,9 +3051,10 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
     protected void assertSnapshotOrGenericThread() {
         assert Thread.currentThread().getName().contains('[' + ThreadPool.Names.SNAPSHOT_DELETION + ']')
             || Thread.currentThread().getName().contains('[' + ThreadPool.Names.SNAPSHOT + ']')
+            || Thread.currentThread().getName().contains('[' + ThreadPool.Names.SNAPSHOT_RESTORE + ']')
             || Thread.currentThread().getName().contains('[' + ThreadPool.Names.GENERIC + ']') : "Expected current thread ["
                 + Thread.currentThread()
-                + "] to be the snapshot_deletion or snapshot or generic thread.";
+                + "] to be a snapshot, snapshot_restore, snapshot_deletion or generic thread.";
     }
 
     @Override
@@ -4320,7 +4328,10 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
             listener,
             (l, e) -> l.onFailure(new IndexShardRestoreFailedException(shardId, "failed to restore snapshot [" + snapshotId + "]", e))
         );
-        final Executor executor = threadPool.executor(ThreadPool.Names.SNAPSHOT);
+        final String poolName = clusterService.getClusterSettings().get(USE_DEDICATED_RESTORE_POOL)
+            ? ThreadPool.Names.SNAPSHOT_RESTORE
+            : ThreadPool.Names.SNAPSHOT;
+        final Executor executor = threadPool.executor(poolName);
         final BlobContainer container = shardContainer(indexId, snapshotShardId);
         executor.execute(ActionRunnable.wrap(restoreListener, l -> {
             IndexShardSnapshot indexShardSnapshot = loadShardSnapshot(container, snapshotId);
@@ -4338,11 +4349,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                     if (filesToRecover.isEmpty()) {
                         listener.onResponse(null);
                     } else {
-                        // Start as many workers as fit into the snapshot pool at once at the most
-                        final int workers = Math.min(
-                            threadPool.info(ThreadPool.Names.SNAPSHOT).getMax(),
-                            snapshotFiles.indexFiles().size()
-                        );
+                        final int workers = Math.min(threadPool.info(poolName).getMax(), snapshotFiles.indexFiles().size());
                         final BlockingQueue<BlobStoreIndexShardSnapshot.FileInfo> files = new LinkedBlockingQueue<>(filesToRecover);
                         final ActionListener<Void> allFilesListener = fileQueueListener(
                             files,

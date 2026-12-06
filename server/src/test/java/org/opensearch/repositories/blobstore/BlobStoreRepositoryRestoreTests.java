@@ -34,6 +34,7 @@ package org.opensearch.repositories.blobstore;
 
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.util.TestUtil;
+import org.apache.lucene.util.SameThreadExecutorService;
 import org.opensearch.Version;
 import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.cluster.metadata.Metadata;
@@ -69,6 +70,7 @@ import org.opensearch.repositories.fs.FsRepository;
 import org.opensearch.snapshots.Snapshot;
 import org.opensearch.snapshots.SnapshotId;
 import org.opensearch.snapshots.SnapshotInfo;
+import org.opensearch.threadpool.ThreadPool;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -76,15 +78,22 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * This class tests the behavior of {@link BlobStoreRepository} when it
- * restores a shard from a snapshot but some files with same names already
- * exist on disc.
+ * snapshots and restores individual shards.
  */
 public class BlobStoreRepositoryRestoreTests extends IndexShardTestCase {
 
@@ -172,6 +181,67 @@ public class BlobStoreRepositoryRestoreTests extends IndexShardTestCase {
         }
     }
 
+    public void testRestoreUsesSnapshotPoolWhenDedicatedPoolIsDisabled() throws IOException {
+        ExecutorService snapshotExecutor = recordingExecutor();
+        ExecutorService snapshotRestoreExecutor = recordingExecutor();
+
+        restoreShard(false, snapshotExecutor, snapshotRestoreExecutor);
+
+        verify(snapshotExecutor, atLeastOnce()).execute(any(Runnable.class));
+        verify(snapshotRestoreExecutor, never()).execute(any(Runnable.class));
+    }
+
+    public void testRestoreUsesSnapshotRestorePoolWhenDedicatedPoolIsEnabled() throws IOException {
+        ExecutorService snapshotExecutor = recordingExecutor();
+        ExecutorService snapshotRestoreExecutor = recordingExecutor();
+
+        restoreShard(true, snapshotExecutor, snapshotRestoreExecutor);
+
+        verify(snapshotRestoreExecutor, atLeastOnce()).execute(any(Runnable.class));
+        verify(snapshotExecutor, never()).execute(any(Runnable.class));
+    }
+
+    private static ExecutorService recordingExecutor() {
+        return mock(ExecutorService.class, delegatesTo(new SameThreadExecutorService()));
+    }
+
+    private void restoreShard(boolean useDedicatedRestorePool, ExecutorService snapshotExecutor, ExecutorService snapshotRestoreExecutor)
+        throws IOException {
+        ShardId shardId = new ShardId("index", UUIDs.randomBase64UUID(), 0);
+        try (FsRepository repository = createRepository()) {
+            Snapshot snapshot = new Snapshot(repository.getMetadata().name(), new SnapshotId("snapshot", UUIDs.randomBase64UUID()));
+            IndexShard source = newShard(shardId, true);
+            try {
+                recoverShardFromStore(source);
+                indexDoc(source, "_doc", "1");
+                snapshotShard(source, snapshot, repository);
+            } finally {
+                closeShards(source);
+            }
+
+            repository.clusterService.getClusterSettings()
+                .applySettings(
+                    Settings.builder().put(BlobStoreRepository.USE_DEDICATED_RESTORE_POOL.getKey(), useDedicatedRestorePool).build()
+                );
+
+            // Track only restore work. Creating the snapshot above also uses the snapshot pool.
+            ThreadPool threadPool = repository.threadPool();
+            when(threadPool.executor(ThreadPool.Names.SNAPSHOT)).thenReturn(snapshotExecutor);
+            when(threadPool.executor(ThreadPool.Names.SNAPSHOT_RESTORE)).thenReturn(snapshotRestoreExecutor);
+            when(threadPool.info(ThreadPool.Names.SNAPSHOT_RESTORE)).thenReturn(
+                new ThreadPool.Info(ThreadPool.Names.SNAPSHOT_RESTORE, ThreadPool.ThreadPoolType.SCALING, 1)
+            );
+
+            IndexShard target = newShard(shardId, true);
+            try {
+                recoverShardFromSnapshot(target, snapshot, repository);
+                assertTrue(target.recoveryState().getIndex().recoveredFileCount() > 0);
+            } finally {
+                closeShards(target);
+            }
+        }
+    }
+
     public void testSnapshotWithConflictingName() throws Exception {
         final IndexId indexId = new IndexId(randomAlphaOfLength(10), UUIDs.randomBase64UUID());
         final ShardId shardId = new ShardId(indexId.getName(), indexId.getId(), 0);
@@ -241,7 +311,7 @@ public class BlobStoreRepositoryRestoreTests extends IndexShardTestCase {
     }
 
     /** Create a {@link Repository} with a random name **/
-    private Repository createRepository() {
+    private FsRepository createRepository() {
         Settings settings = Settings.builder().put("location", randomAlphaOfLength(10)).build();
         RepositoryMetadata repositoryMetadata = new RepositoryMetadata(randomAlphaOfLength(10), FsRepository.TYPE, settings);
         final ClusterService clusterService = BlobStoreTestUtil.mockClusterService(repositoryMetadata);
