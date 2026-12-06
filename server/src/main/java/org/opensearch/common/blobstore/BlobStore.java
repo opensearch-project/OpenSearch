@@ -49,6 +49,11 @@ public interface BlobStore extends Closeable {
      */
     BlobContainer blobContainer(BlobPath path);
 
+    /** Returns whether the repository explicitly rejected this operation due to throttling. */
+    default boolean isThrottlingException(Exception failure) {
+        return false;
+    }
+
     /**
      * Returns statistics on the count of operations that have been performed on this blob store
      */
