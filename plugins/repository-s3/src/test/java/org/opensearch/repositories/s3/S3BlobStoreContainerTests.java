@@ -2626,4 +2626,72 @@ public class S3BlobStoreContainerTests extends OpenSearchTestCase {
             return exception;
         }
     }
+
+    private S3BlobContainer pageListingContainer(MockListObjectsV2ResponseIterator iterator, ArgumentCaptor<ListObjectsV2Request> request) {
+        final S3BlobStore blobStore = mock(S3BlobStore.class);
+        when(blobStore.getStatsMetricPublisher()).thenReturn(new StatsMetricPublisher());
+        final S3Client client = mock(S3Client.class);
+        when(blobStore.clientReference()).thenReturn(new AmazonS3Reference(client));
+        final BlobPath blobPath = mock(BlobPath.class);
+        when(blobPath.buildAsString()).thenReturn("/dummy/path");
+        final ListObjectsV2Iterable listObjectsV2Iterable = mock(ListObjectsV2Iterable.class);
+        when(client.listObjectsV2Paginator(request.capture())).thenReturn(listObjectsV2Iterable);
+        when(listObjectsV2Iterable.iterator()).thenReturn(iterator);
+        return new S3BlobContainer(blobPath, blobStore);
+    }
+
+    public void testListBlobsByPrefixInSortedOrderByPageHandsOverEveryPageInOrder() throws IOException {
+        final MockListObjectsV2ResponseIterator iterator = new MockListObjectsV2ResponseIterator(3, 4, 100, "/dummy/path");
+        final ArgumentCaptor<ListObjectsV2Request> request = ArgumentCaptor.forClass(ListObjectsV2Request.class);
+        final S3BlobContainer blobContainer = pageListingContainer(iterator, request);
+        final List<List<String>> pages = new ArrayList<>();
+        assertTrue(
+            blobContainer.listBlobsByPrefixInSortedOrderByPage("prefix", null, BlobContainer.BlobNameSortOrder.LEXICOGRAPHIC, page -> {
+                pages.add(page.stream().map(BlobMetadata::name).collect(Collectors.toList()));
+                return true;
+            })
+        );
+        assertEquals(3, pages.size());
+        assertEquals(
+            iterator.getKeysListed().stream().map(key -> key.substring("/dummy/path".length())).collect(Collectors.toList()),
+            pages.stream().flatMap(List::stream).collect(Collectors.toList())
+        );
+        assertEquals(3, iterator.numberOfPagesFetched());
+        assertEquals("/dummy/pathprefix", request.getValue().prefix());
+        assertNull(request.getValue().startAfter());
+    }
+
+    public void testListBlobsByPrefixInSortedOrderByPagePassesConsumerExceptionsThrough() {
+        final MockListObjectsV2ResponseIterator iterator = new MockListObjectsV2ResponseIterator(2, 2, 100, "/dummy/path");
+        final S3BlobContainer blobContainer = pageListingContainer(iterator, ArgumentCaptor.forClass(ListObjectsV2Request.class));
+        final IllegalStateException failure = new IllegalStateException("from the consumer");
+        assertSame(
+            failure,
+            expectThrows(
+                IllegalStateException.class,
+                () -> blobContainer.listBlobsByPrefixInSortedOrderByPage(
+                    null,
+                    null,
+                    BlobContainer.BlobNameSortOrder.LEXICOGRAPHIC,
+                    page -> {
+                        throw failure;
+                    }
+                )
+            )
+        );
+        final IOException ioFailure = new IOException("io from the consumer");
+        final S3BlobContainer other = pageListingContainer(
+            new MockListObjectsV2ResponseIterator(2, 2, 100, "/dummy/path"),
+            ArgumentCaptor.forClass(ListObjectsV2Request.class)
+        );
+        assertSame(
+            ioFailure,
+            expectThrows(
+                IOException.class,
+                () -> other.listBlobsByPrefixInSortedOrderByPage(null, null, BlobContainer.BlobNameSortOrder.LEXICOGRAPHIC, page -> {
+                    throw ioFailure;
+                })
+            )
+        );
+    }
 }

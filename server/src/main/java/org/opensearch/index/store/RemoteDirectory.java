@@ -20,6 +20,8 @@ import org.apache.lucene.store.Lock;
 import org.opensearch.ExceptionsHelper;
 import org.opensearch.action.LatchedActionListener;
 import org.opensearch.cluster.metadata.CryptoMetadata;
+import org.opensearch.common.CheckedFunction;
+import org.opensearch.common.Nullable;
 import org.opensearch.common.blobstore.AsyncMultiStreamBlobContainer;
 import org.opensearch.common.blobstore.BlobContainer;
 import org.opensearch.common.blobstore.BlobMetadata;
@@ -159,6 +161,29 @@ public class RemoteDirectory extends Directory {
         } else {
             return sortedBlobList;
         }
+    }
+
+    /**
+     * Lists the names of files with the given prefix in lexicographic order, one page at a time.
+     * See {@link BlobContainer#listBlobsByPrefixInSortedOrderByPage}.
+     *
+     * @param filenamePrefix the prefix to match against file names
+     * @param startAfter     list only files whose names sort after this name, or null to start from the first file
+     * @param pageConsumer   receives each page of names; returns false to stop the listing
+     * @return false if the blob container cannot list page by page, in which case {@code pageConsumer} is not called
+     * @throws IOException if the listing fails
+     */
+    public boolean listFilesByPrefixInLexicographicOrderByPage(
+        String filenamePrefix,
+        @Nullable String startAfter,
+        CheckedFunction<List<String>, Boolean, IOException> pageConsumer
+    ) throws IOException {
+        return blobContainer.listBlobsByPrefixInSortedOrderByPage(
+            filenamePrefix,
+            startAfter,
+            BlobContainer.BlobNameSortOrder.LEXICOGRAPHIC,
+            page -> pageConsumer.apply(page.stream().map(BlobMetadata::name).collect(Collectors.toList()))
+        );
     }
 
     /**
