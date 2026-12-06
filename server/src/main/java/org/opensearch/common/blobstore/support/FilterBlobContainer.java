@@ -33,6 +33,7 @@
 package org.opensearch.common.blobstore.support;
 
 import org.opensearch.cluster.metadata.CryptoMetadata;
+import org.opensearch.common.CheckedRunnable;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.blobstore.BlobContainer;
 import org.opensearch.common.blobstore.BlobMetadata;
@@ -144,6 +145,12 @@ public abstract class FilterBlobContainer implements BlobContainer {
     @Override
     public DeleteResult delete() throws IOException {
         return delegate.delete();
+    }
+
+    @Override
+    public DeleteResult deleteWithAdmission(CheckedRunnable<IOException> beforeList, CheckedRunnable<IOException> beforeDelete)
+        throws IOException {
+        return delegate.deleteWithAdmission(beforeList, beforeDelete);
     }
 
     @Override

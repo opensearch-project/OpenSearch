@@ -33,6 +33,7 @@
 package org.opensearch.common.blobstore.fs;
 
 import org.opensearch.cluster.metadata.CryptoMetadata;
+import org.opensearch.common.CheckedRunnable;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.UUIDs;
 import org.opensearch.common.blobstore.BlobContainer;
@@ -138,9 +139,21 @@ public class FsBlobContainer extends AbstractBlobContainer {
 
     @Override
     public DeleteResult delete() throws IOException {
+        return deleteWithAdmission(() -> {}, () -> {});
+    }
+
+    @Override
+    public DeleteResult deleteWithAdmission(CheckedRunnable<IOException> beforeList, CheckedRunnable<IOException> beforeDelete)
+        throws IOException {
         final AtomicLong filesDeleted = new AtomicLong(0L);
         final AtomicLong bytesDeleted = new AtomicLong(0L);
         Files.walkFileTree(path, new SimpleFileVisitor<Path>() {
+            @Override
+            public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
+                beforeList.run();
+                return FileVisitResult.CONTINUE;
+            }
+
             @Override
             public FileVisitResult postVisitDirectory(Path dir, IOException impossible) throws IOException {
                 assert impossible == null;
@@ -150,6 +163,7 @@ public class FsBlobContainer extends AbstractBlobContainer {
 
             @Override
             public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                beforeDelete.run();
                 Files.delete(file);
                 filesDeleted.incrementAndGet();
                 bytesDeleted.addAndGet(attrs.size());
