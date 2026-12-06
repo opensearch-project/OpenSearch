@@ -51,6 +51,7 @@ import org.opensearch.cluster.LocalClusterUpdateTask;
 import org.opensearch.cluster.block.ClusterBlocks;
 import org.opensearch.cluster.coordination.ClusterStatePublisher;
 import org.opensearch.cluster.coordination.FailedToCommitClusterStateException;
+import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.common.Nullable;
@@ -147,28 +148,50 @@ public class ClusterManagerServiceTests extends OpenSearchTestCase {
         boolean makeClusterManager,
         Optional<MetricsRegistry> metricsRegistryOptional
     ) {
+        return createClusterManagerService(makeClusterManager, Settings.EMPTY, null, null, null, metricsRegistryOptional);
+    }
+
+    private ClusterManagerService createClusterManagerService(
+        boolean makeClusterManager,
+        Settings extraSettings,
+        AtomicInteger publishCounter,
+        AtomicReference<ClusterChangedEvent> lastPublished,
+        AtomicReference<ClusterSettings> clusterSettingsOut
+    ) {
+        return createClusterManagerService(
+            makeClusterManager,
+            extraSettings,
+            publishCounter,
+            lastPublished,
+            clusterSettingsOut,
+            Optional.empty()
+        );
+    }
+
+    private ClusterManagerService createClusterManagerService(
+        boolean makeClusterManager,
+        Settings extraSettings,
+        AtomicInteger publishCounter,
+        AtomicReference<ClusterChangedEvent> lastPublished,
+        AtomicReference<ClusterSettings> clusterSettingsOut,
+        Optional<MetricsRegistry> metricsRegistry
+    ) {
         final DiscoveryNode localNode = new DiscoveryNode("node1", buildNewFakeTransportAddress(), emptyMap(), emptySet(), Version.CURRENT);
-        final ClusterManagerService clusterManagerService;
-        if (metricsRegistryOptional != null && metricsRegistryOptional.isPresent()) {
-            clusterManagerService = new ClusterManagerService(
-                Settings.builder()
-                    .put(ClusterName.CLUSTER_NAME_SETTING.getKey(), ClusterManagerServiceTests.class.getSimpleName())
-                    .put(Node.NODE_NAME_SETTING.getKey(), "test_node")
-                    .build(),
-                new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS),
-                threadPool,
-                new ClusterManagerMetrics(metricsRegistryOptional.get())
-            );
-        } else {
-            clusterManagerService = new ClusterManagerService(
-                Settings.builder()
-                    .put(ClusterName.CLUSTER_NAME_SETTING.getKey(), ClusterManagerServiceTests.class.getSimpleName())
-                    .put(Node.NODE_NAME_SETTING.getKey(), "test_node")
-                    .build(),
-                new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS),
-                threadPool
-            );
+        final Settings settings = Settings.builder()
+            .put(ClusterName.CLUSTER_NAME_SETTING.getKey(), ClusterManagerServiceTests.class.getSimpleName())
+            .put(Node.NODE_NAME_SETTING.getKey(), "test_node")
+            .put(extraSettings)
+            .build();
+        final ClusterSettings clusterSettings = new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
+        if (clusterSettingsOut != null) {
+            clusterSettingsOut.set(clusterSettings);
         }
+        final ClusterManagerService clusterManagerService = new ClusterManagerService(
+            settings,
+            clusterSettings,
+            threadPool,
+            new ClusterManagerMetrics(metricsRegistry.orElse(NoopMetricsRegistry.INSTANCE))
+        );
 
         final ClusterState initialClusterState = ClusterState.builder(new ClusterName(ClusterManagerServiceTests.class.getSimpleName()))
             .nodes(
@@ -181,6 +204,12 @@ public class ClusterManagerServiceTests extends OpenSearchTestCase {
             .build();
         final AtomicReference<ClusterState> clusterStateRef = new AtomicReference<>(initialClusterState);
         clusterManagerService.setClusterStatePublisher((event, publishListener, ackListener) -> {
+            if (publishCounter != null) {
+                publishCounter.incrementAndGet();
+            }
+            if (lastPublished != null) {
+                lastPublished.set(event);
+            }
             clusterStateRef.set(event.state());
             publishListener.onResponse(null);
         });
@@ -1751,6 +1780,380 @@ public class ClusterManagerServiceTests extends OpenSearchTestCase {
      */
     public static ClusterState discoveryState(ClusterManagerService clusterManagerService) {
         return clusterManagerService.state();
+    }
+
+    // ----------------------------------------------------------------------------------------------------------------
+    // Batched pending-tasks publication (cluster.service.cluster_manager_batch_pending_tasks.*)
+    // ----------------------------------------------------------------------------------------------------------------
+
+    /**
+     * An executor that appends a persistent setting keyed by the (unique) task value to the cluster state, so the
+     * number of applied tasks is observable from the resulting state regardless of how tasks are batched or merged.
+     */
+    private static class CountingExecutor implements ClusterStateTaskExecutor<Integer> {
+
+        @Override
+        public ClusterTasksResult<Integer> execute(ClusterState currentState, List<Integer> tasks) {
+            Metadata.Builder metadata = Metadata.builder(currentState.metadata());
+            Settings.Builder persistent = Settings.builder().put(currentState.metadata().persistentSettings());
+            for (Integer task : tasks) {
+                persistent.put("test.applied.task" + task, task);
+            }
+            metadata.persistentSettings(persistent.build());
+            ClusterState newState = ClusterState.builder(currentState).metadata(metadata).build();
+            return ClusterTasksResult.<Integer>builder().successes(tasks).build(newState);
+        }
+    }
+
+    private static int appliedTaskCount(ClusterState state) {
+        int count = 0;
+        for (String key : state.metadata().persistentSettings().keySet()) {
+            if (key.startsWith("test.applied.")) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /** When batching is disabled, each distinct-executor batch is published on its own, exactly as before. */
+    public void testBatchDisabledBehaviorUnchanged() throws Exception {
+        final AtomicInteger publishCount = new AtomicInteger();
+        try (ClusterManagerService clusterManagerService = createClusterManagerService(true, Settings.EMPTY, publishCount, null, null)) {
+            final int batches = 5;
+            // Each batch uses a distinct executor instance, so with batching disabled each is published separately.
+            runGatedBatches(clusterManagerService, batches);
+            assertEquals(batches, publishCount.get());
+            assertEquals(batches, appliedTaskCount(discoveryState(clusterManagerService)));
+        }
+    }
+
+    /** When batching is enabled, several buffered batches are merged into a single publication. */
+    public void testBatchPublishMergesMultipleBatches() throws Exception {
+        final AtomicInteger publishCount = new AtomicInteger();
+        final int batches = 4;
+        // Large batch size and disabled time-based flush: the merge is driven purely by the queue draining, so all
+        // buffered batches (including the gate) are published together exactly once.
+        final Settings settings = Settings.builder()
+            .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_ENABLED_SETTING.getKey(), true)
+            .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_BATCH_SIZE_SETTING.getKey(), 1000)
+            .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_MAX_WAIT_SETTING.getKey(), TimeValue.ZERO)
+            .build();
+        try (ClusterManagerService clusterManagerService = createClusterManagerService(true, settings, publishCount, null, null)) {
+            runGatedBatches(clusterManagerService, batches);
+            assertEquals(1, publishCount.get());
+            assertEquals(batches, appliedTaskCount(discoveryState(clusterManagerService)));
+        }
+    }
+
+    /** With a large batch size, draining the queue still triggers an immediate merged publication. */
+    public void testQueueEmptyTriggersImmediateFlush() throws Exception {
+        final AtomicInteger publishCount = new AtomicInteger();
+        final Settings settings = Settings.builder()
+            .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_ENABLED_SETTING.getKey(), true)
+            .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_BATCH_SIZE_SETTING.getKey(), 1000)
+            .build();
+        try (ClusterManagerService clusterManagerService = createClusterManagerService(true, settings, publishCount, null, null)) {
+            final CountingExecutor executor = new CountingExecutor();
+            final CountDownLatch processed = new CountDownLatch(1);
+            clusterManagerService.submitStateUpdateTask(
+                "single",
+                1,
+                ClusterStateTaskConfig.build(Priority.NORMAL),
+                executor,
+                new ClusterStateTaskListener() {
+                    @Override
+                    public void clusterStateProcessed(String source, ClusterState oldState, ClusterState newState) {
+                        processed.countDown();
+                    }
+
+                    @Override
+                    public void onFailure(String source, Exception e) {
+                        throw new AssertionError("unexpected failure", e);
+                    }
+                }
+            );
+            assertTrue(processed.await(10, TimeUnit.SECONDS));
+            // Even though batch size (1000) is far from reached, the empty queue forces the flush.
+            assertEquals(1, publishCount.get());
+            assertEquals(1, appliedTaskCount(discoveryState(clusterManagerService)));
+        }
+    }
+
+    /** In batch mode, tasks that fail during execution are still notified immediately via onFailure. */
+    public void testBatchModeFailedTaskStillNotified() throws Exception {
+        final Settings settings = Settings.builder()
+            .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_ENABLED_SETTING.getKey(), true)
+            .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_BATCH_SIZE_SETTING.getKey(), 10)
+            .build();
+        try (ClusterManagerService clusterManagerService = createClusterManagerService(true, settings, null, null, null)) {
+            final CountDownLatch failed = new CountDownLatch(1);
+            final CountDownLatch succeeded = new CountDownLatch(1);
+
+            // Failing task: executor throws for it.
+            clusterManagerService.submitStateUpdateTask("failing", new ClusterStateUpdateTask() {
+                @Override
+                public ClusterState execute(ClusterState currentState) {
+                    throw new IllegalStateException("boom");
+                }
+
+                @Override
+                public void onFailure(String source, Exception e) {
+                    failed.countDown();
+                }
+            });
+
+            // Succeeding task: changes the state, must be notified once the buffer flushes.
+            clusterManagerService.submitStateUpdateTask(
+                "succeeding",
+                1,
+                ClusterStateTaskConfig.build(Priority.NORMAL),
+                new CountingExecutor(),
+                new ClusterStateTaskListener() {
+                    @Override
+                    public void clusterStateProcessed(String source, ClusterState oldState, ClusterState newState) {
+                        succeeded.countDown();
+                    }
+
+                    @Override
+                    public void onFailure(String source, Exception e) {
+                        throw new AssertionError("unexpected failure", e);
+                    }
+                }
+            );
+
+            assertTrue("failed task must be notified in batch mode", failed.await(10, TimeUnit.SECONDS));
+            assertTrue("successful task must be notified after flush", succeeded.await(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /** The batching settings can be toggled at runtime. */
+    public void testBatchSettingHotReload() throws Exception {
+        final AtomicInteger publishCount = new AtomicInteger();
+        final AtomicReference<ClusterSettings> clusterSettingsRef = new AtomicReference<>();
+        try (
+            ClusterManagerService clusterManagerService = createClusterManagerService(
+                true,
+                Settings.EMPTY,
+                publishCount,
+                null,
+                clusterSettingsRef
+            )
+        ) {
+            final int batches = 4;
+
+            // Initially disabled: each queued batch publishes on its own.
+            publishCount.set(0);
+            runGatedBatches(clusterManagerService, batches);
+            assertEquals(batches, publishCount.get());
+
+            // Enable batching; the queued batches now merge into a single publication (queue-drain driven).
+            clusterSettingsRef.get()
+                .applySettings(
+                    Settings.builder()
+                        .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_ENABLED_SETTING.getKey(), true)
+                        .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_BATCH_SIZE_SETTING.getKey(), 1000)
+                        .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_MAX_WAIT_SETTING.getKey(), TimeValue.ZERO)
+                        .build()
+                );
+            publishCount.set(0);
+            runGatedBatches(clusterManagerService, batches);
+            assertEquals(1, publishCount.get());
+
+            // Disable again; behavior reverts to one publication per batch.
+            clusterSettingsRef.get()
+                .applySettings(
+                    Settings.builder()
+                        .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_ENABLED_SETTING.getKey(), false)
+                        .build()
+                );
+            publishCount.set(0);
+            runGatedBatches(clusterManagerService, batches);
+            assertEquals(batches, publishCount.get());
+        }
+    }
+
+    /**
+     * Blocks the update thread with a gate task, queues {@code batches} state-changing tasks (each with its own
+     * executor instance so each is a distinct batch), then releases the gate and waits for all to be processed.
+     */
+    private void runGatedBatches(ClusterManagerService clusterManagerService, int batches) throws InterruptedException {
+        runGatedBatches(clusterManagerService, batches, ignored -> new CountingExecutor());
+    }
+
+    private void runGatedBatches(
+        ClusterManagerService clusterManagerService,
+        int batches,
+        java.util.function.IntFunction<CountingExecutor> executors
+    ) throws InterruptedException {
+        final CountDownLatch gateReached = new CountDownLatch(1);
+        final CountDownLatch releaseGate = new CountDownLatch(1);
+        clusterManagerService.submitStateUpdateTask("gate", new ClusterStateUpdateTask() {
+            @Override
+            public ClusterState execute(ClusterState currentState) throws Exception {
+                gateReached.countDown();
+                releaseGate.await();
+                return currentState;
+            }
+
+            @Override
+            public void onFailure(String source, Exception e) {
+                throw new AssertionError(e);
+            }
+        });
+        assertTrue(gateReached.await(10, TimeUnit.SECONDS));
+
+        final CountDownLatch processed = new CountDownLatch(batches);
+        for (int i = 0; i < batches; i++) {
+            clusterManagerService.submitStateUpdateTask(
+                "gated-" + i,
+                i,
+                ClusterStateTaskConfig.build(Priority.NORMAL),
+                executors.apply(i),
+                new ClusterStateTaskListener() {
+                    @Override
+                    public void clusterStateProcessed(String source, ClusterState oldState, ClusterState newState) {
+                        processed.countDown();
+                    }
+
+                    @Override
+                    public void onFailure(String source, Exception e) {
+                        throw new AssertionError("unexpected failure", e);
+                    }
+                }
+            );
+        }
+        releaseGate.countDown();
+        assertTrue(processed.await(10, TimeUnit.SECONDS));
+    }
+
+    public void testThrowingPublicationCallbackDoesNotSkipOtherBufferedExecutors() throws Exception {
+        Settings settings = Settings.builder()
+            .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_ENABLED_SETTING.getKey(), true)
+            .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_BATCH_SIZE_SETTING.getKey(), 1000)
+            .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_MAX_WAIT_SETTING.getKey(), TimeValue.ZERO)
+            .build();
+        AtomicInteger publishes = new AtomicInteger();
+        AtomicInteger callbacks = new AtomicInteger();
+        try (ClusterManagerService service = createClusterManagerService(true, settings, publishes, null, null)) {
+            runGatedBatches(service, 3, id -> new CountingExecutor() {
+                @Override
+                public void clusterStatePublished(ClusterChangedEvent event) {
+                    callbacks.incrementAndGet();
+                    if (id == 0) {
+                        throw new IllegalStateException("simulated executor callback failure");
+                    }
+                }
+            });
+            assertBusy(() -> assertEquals(3, callbacks.get()));
+            assertEquals(1, publishes.get());
+            assertEquals(3, appliedTaskCount(discoveryState(service)));
+        }
+    }
+
+    /** A merged publication advances the cluster state / metadata versions by exactly one. */
+    public void testBatchVersionContinuity() throws Exception {
+        final AtomicInteger publishCount = new AtomicInteger();
+        final AtomicReference<ClusterChangedEvent> lastEvent = new AtomicReference<>();
+        final int batches = 3;
+        // Large batch size and disabled time-based flush: all batches publish together exactly once.
+        final Settings settings = Settings.builder()
+            .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_ENABLED_SETTING.getKey(), true)
+            .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_BATCH_SIZE_SETTING.getKey(), 1000)
+            .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_MAX_WAIT_SETTING.getKey(), TimeValue.ZERO)
+            .build();
+        try (ClusterManagerService clusterManagerService = createClusterManagerService(true, settings, publishCount, lastEvent, null)) {
+            final long initialVersion = discoveryState(clusterManagerService).version();
+            final long initialMetadataVersion = discoveryState(clusterManagerService).metadata().version();
+
+            runGatedBatches(clusterManagerService, batches);
+
+            assertEquals(1, publishCount.get());
+            final ClusterChangedEvent event = lastEvent.get();
+            assertNotNull(event);
+            // merged publication bumps versions by exactly one, not by the number of merged batches
+            assertEquals(initialVersion + 1, event.state().version());
+            assertEquals(initialMetadataVersion + 1, event.state().metadata().version());
+            // previous state of the merged publication is the last published (earliest buffered) state
+            assertEquals(initialVersion, event.previousState().version());
+        }
+    }
+
+    /**
+     * With a small max_wait, buffered batches are flushed before the queue drains even though the batch size is never
+     * reached, so a busy stream of batches produces more than one publication (unlike the fully-merged case).
+     */
+    public void testBatchMaxWaitTriggersFlush() throws Exception {
+        final AtomicInteger publishCount = new AtomicInteger();
+        final int batches = 5;
+        final Settings settings = Settings.builder()
+            .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_ENABLED_SETTING.getKey(), true)
+            // huge batch size so size never triggers a flush
+            .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_BATCH_SIZE_SETTING.getKey(), 1000)
+            // tiny max_wait so the time-based flush fires between batches
+            .put(ClusterManagerService.CLUSTER_MANAGER_BATCH_PENDING_TASKS_MAX_WAIT_SETTING.getKey(), TimeValue.timeValueMillis(1))
+            .build();
+        try (ClusterManagerService clusterManagerService = createClusterManagerService(true, settings, publishCount, null, null)) {
+            final CountDownLatch gateReached = new CountDownLatch(1);
+            final CountDownLatch releaseGate = new CountDownLatch(1);
+            clusterManagerService.submitStateUpdateTask("gate", new ClusterStateUpdateTask() {
+                @Override
+                public ClusterState execute(ClusterState currentState) throws Exception {
+                    gateReached.countDown();
+                    releaseGate.await();
+                    return currentState;
+                }
+
+                @Override
+                public void onFailure(String source, Exception e) {
+                    throw new AssertionError(e);
+                }
+            });
+            assertTrue(gateReached.await(10, TimeUnit.SECONDS));
+
+            // Each batch's executor sleeps well beyond both max_wait and the cached-time resolution, so by the time the
+            // next batch is buffered its elapsed wait exceeds max_wait and forces a flush.
+            final CountDownLatch processed = new CountDownLatch(batches);
+            for (int i = 0; i < batches; i++) {
+                clusterManagerService.submitStateUpdateTask(
+                    "wait-" + i,
+                    i,
+                    ClusterStateTaskConfig.build(Priority.NORMAL),
+                    new ClusterStateTaskExecutor<Integer>() {
+                        @Override
+                        public ClusterTasksResult<Integer> execute(ClusterState currentState, List<Integer> tasks) throws Exception {
+                            Thread.sleep(250L);
+                            Metadata.Builder metadata = Metadata.builder(currentState.metadata());
+                            Settings.Builder persistent = Settings.builder().put(currentState.metadata().persistentSettings());
+                            for (Integer task : tasks) {
+                                persistent.put("test.applied.task" + task, task);
+                            }
+                            metadata.persistentSettings(persistent.build());
+                            return ClusterTasksResult.<Integer>builder()
+                                .successes(tasks)
+                                .build(ClusterState.builder(currentState).metadata(metadata).build());
+                        }
+                    },
+                    new ClusterStateTaskListener() {
+                        @Override
+                        public void clusterStateProcessed(String source, ClusterState oldState, ClusterState newState) {
+                            processed.countDown();
+                        }
+
+                        @Override
+                        public void onFailure(String source, Exception e) {
+                            throw new AssertionError("unexpected failure", e);
+                        }
+                    }
+                );
+            }
+            releaseGate.countDown();
+            assertTrue(processed.await(30, TimeUnit.SECONDS));
+
+            // Time-based flushes split the stream into more than one publication (a fully-merged run would be exactly 1).
+            assertTrue("expected more than one publication, got " + publishCount.get(), publishCount.get() > 1);
+            // All tasks are still applied and all listeners notified.
+            assertEquals(batches, appliedTaskCount(discoveryState(clusterManagerService)));
+        }
     }
 
 }
