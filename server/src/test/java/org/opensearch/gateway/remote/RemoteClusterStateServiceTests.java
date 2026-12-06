@@ -1164,6 +1164,64 @@ public class RemoteClusterStateServiceTests extends OpenSearchTestCase {
         }
     }
 
+    public void testFullDownloadExpiresWhileEveryDownloadWorkerIsOccupied() throws Exception {
+        int workers = threadPool.info(ThreadPool.Names.REMOTE_STATE_DOWNLOAD).getMax();
+        CountDownLatch entered = new CountDownLatch(workers);
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            for (int i = 0; i < workers; i++) {
+                threadPool.executor(ThreadPool.Names.REMOTE_STATE_DOWNLOAD).execute(() -> {
+                    entered.countDown();
+                    try {
+                        assertTrue(release.await(30, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        throw new AssertionError(e);
+                    }
+                });
+            }
+            assertTrue(entered.await(10, TimeUnit.SECONDS));
+            remoteClusterStateService.setRemoteStateFullDownloadTimeout(TimeValue.timeValueMillis(100));
+            var context = remoteClusterStateService.newFullDownloadContext();
+            try {
+                CountDownLatch cancelled = new CountDownLatch(1);
+                context.addCancellationListener(cancelled::countDown);
+                assertTrue(cancelled.await(10, TimeUnit.SECONDS));
+                assertTrue(context.isCancelled());
+            } finally {
+                context.finish();
+            }
+        } finally {
+            release.countDown();
+        }
+    }
+
+    public void testCancellationInterruptIsClearedBeforeReaderThreadIsReused() throws Exception {
+        var context = remoteClusterStateService.newFullDownloadContext();
+        CountDownLatch entered = new CountDownLatch(1);
+        try {
+            var worker = threadPool.generic().submit(() -> {
+                Thread thread = Thread.currentThread();
+                context.registerReadThread(thread);
+                entered.countDown();
+                try {
+                    long start = System.nanoTime();
+                    while (thread.isInterrupted() == false && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(10)) {
+                        java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+                    }
+                    assertTrue(thread.isInterrupted());
+                } finally {
+                    context.unregisterReadThread(thread);
+                }
+                return thread.isInterrupted();
+            });
+            assertTrue(entered.await(10, TimeUnit.SECONDS));
+            context.cancel(new RemoteStateTransferException("publication superseded"));
+            assertFalse(worker.get(10, TimeUnit.SECONDS));
+        } finally {
+            context.finish();
+        }
+    }
+
     public void testGetClusterStateFromManifest_CodecV1() throws IOException {
         ClusterMetadataManifest manifest = generateClusterMetadataManifestWithAllAttributes().codecVersion(CODEC_V1).build();
         mockBlobStoreObjects();
