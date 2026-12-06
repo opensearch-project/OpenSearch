@@ -35,6 +35,7 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
 import org.opensearch.OpenSearchException;
+import org.opensearch.OpenSearchStatusException;
 import org.opensearch.Version;
 import org.opensearch.cluster.AbstractDiffable;
 import org.opensearch.cluster.ClusterState;
@@ -54,6 +55,7 @@ import org.opensearch.common.util.concurrent.ListenableFuture;
 import org.opensearch.common.util.set.Sets;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.io.stream.StreamOutput;
+import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.discovery.DiscoveryModule;
 import org.opensearch.gateway.GatewayService;
@@ -131,9 +133,21 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
                 new RemoteStateTransferException("remote upload failed", new NoSuchFileException("missing blob"))
             )
         );
-        assertFalse(
-            Coordinator.isRetryableRemoteStateFailure(new RemoteStateTransferException("Repository stat failed: STATUS_NOT_FOUND"))
-        );
+        for (RestStatus status : List.of(RestStatus.FORBIDDEN, RestStatus.UNAUTHORIZED, RestStatus.NOT_FOUND, RestStatus.BAD_REQUEST)) {
+            Exception failure = new RemoteStateTransferException("remote upload failed");
+            failure.addSuppressed(new OpenSearchStatusException("repository request failed", status));
+            assertFalse(Coordinator.isRetryableRemoteStateFailure(failure));
+        }
+        for (RestStatus status : List.of(RestStatus.TOO_MANY_REQUESTS, RestStatus.SERVICE_UNAVAILABLE)) {
+            assertTrue(
+                Coordinator.isRetryableRemoteStateFailure(
+                    new RemoteStateTransferException(
+                        "invalid response while serializing upload",
+                        new OpenSearchStatusException("endpoint not found in pool", status)
+                    )
+                )
+            );
+        }
         assertFalse(
             Coordinator.isRetryableRemoteStateFailure(
                 new RemoteStateTransferException("remote upload failed", new IllegalArgumentException("invalid manifest"))

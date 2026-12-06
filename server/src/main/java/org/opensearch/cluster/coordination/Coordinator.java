@@ -36,6 +36,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.message.ParameterizedMessage;
 import org.apache.lucene.index.CorruptIndexException;
+import org.opensearch.OpenSearchStatusException;
 import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterManagerMetrics;
 import org.opensearch.cluster.ClusterName;
@@ -98,6 +99,7 @@ import org.opensearch.threadpool.Scheduler;
 import org.opensearch.threadpool.ThreadPool.Names;
 import org.opensearch.transport.TransportService;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InvalidClassException;
 import java.io.NotSerializableException;
@@ -110,7 +112,6 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
@@ -209,6 +210,7 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
 
     private static boolean isPermanentRemoteStateFailure(Throwable failure) {
         if (failure instanceof NoSuchFileException
+            || failure instanceof FileNotFoundException
             || failure instanceof AccessDeniedException
             || failure instanceof CorruptIndexException
             || failure instanceof NotSerializableException
@@ -224,21 +226,13 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
             return true;
         }
 
-        final String message = failure.getMessage();
-        if (message == null) {
-            return false;
+        if (failure instanceof OpenSearchStatusException statusException) {
+            return switch (statusException.status()) {
+                case BAD_REQUEST, UNAUTHORIZED, FORBIDDEN, NOT_FOUND -> true;
+                default -> false;
+            };
         }
-        final String normalizedMessage = message.toLowerCase(Locale.ROOT);
-        return normalizedMessage.contains("status_not_found")
-            || normalizedMessage.contains("not found")
-            || normalizedMessage.contains("permission denied")
-            || normalizedMessage.contains("unauthor")
-            || normalizedMessage.contains("forbidden")
-            || normalizedMessage.contains("checksum")
-            || normalizedMessage.contains("serializ")
-            || normalizedMessage.contains("unsupported")
-            || normalizedMessage.contains("invalid")
-            || normalizedMessage.contains("corrupt");
+        return false;
     }
 
     private final Settings settings;
