@@ -1866,9 +1866,7 @@ public class RemoteClusterStateService implements Closeable {
     public FullDownloadContext newFullDownloadContext() {
         final FullDownloadContext context = new FullDownloadContext(remoteStateFullDownloadTimeout);
         try {
-            context.setDeadlineTask(
-                threadpool.schedule(context::timeout, remoteStateFullDownloadTimeout, ThreadPool.Names.REMOTE_STATE_DOWNLOAD)
-            );
+            context.setDeadlineTask(threadpool.schedule(context::timeout, remoteStateFullDownloadTimeout, ThreadPool.Names.GENERIC));
         } catch (RuntimeException e) {
             context.cancel(new RemoteStateTransferException("Failed to schedule the remote full-download deadline", e));
             throw e;
@@ -1883,7 +1881,8 @@ public class RemoteClusterStateService implements Closeable {
         private final Object lifecycleMutex = new Object();
         private final AtomicReference<RemoteStateTransferException> cancellation = new AtomicReference<>();
         private final AtomicReference<ScheduledCancellable> deadlineTask = new AtomicReference<>();
-        private final Set<Thread> readThreads = ConcurrentHashMap.newKeySet();
+        // A true value marks an interrupt delivered by this context while the thread belonged to this read.
+        private final Map<Thread, Boolean> readThreads = new HashMap<>();
         private final Set<Closeable> resources = ConcurrentHashMap.newKeySet();
         private final CopyOnWriteArrayList<Runnable> cancellationListeners = new CopyOnWriteArrayList<>();
 
@@ -1937,9 +1936,13 @@ public class RemoteClusterStateService implements Closeable {
                 }
             }
             cancellationListeners.clear();
-            for (Thread readThread : readThreads) {
-                if (readThread != Thread.currentThread()) {
-                    readThread.interrupt();
+            synchronized (readThreads) {
+                for (Map.Entry<Thread, Boolean> reader : readThreads.entrySet()) {
+                    Thread thread = reader.getKey();
+                    if (thread != Thread.currentThread() && thread.isInterrupted() == false) {
+                        reader.setValue(true);
+                        thread.interrupt();
+                    }
                 }
             }
             for (Closeable resource : resources) {
@@ -1986,18 +1989,24 @@ public class RemoteClusterStateService implements Closeable {
 
         @Override
         public void registerReadThread(Thread thread) {
-            readThreads.add(thread);
-            try {
-                ensureActive();
-            } catch (RuntimeException e) {
-                readThreads.remove(thread);
-                throw e;
+            ensureActive();
+            synchronized (readThreads) {
+                RemoteStateTransferException failure = cancellation.get();
+                if (failure != null) {
+                    throw failure;
+                }
+                readThreads.put(thread, false);
             }
         }
 
         @Override
         public void unregisterReadThread(Thread thread) {
-            readThreads.remove(thread);
+            assert thread == Thread.currentThread();
+            synchronized (readThreads) {
+                if (Boolean.TRUE.equals(readThreads.remove(thread))) {
+                    Thread.interrupted();
+                }
+            }
         }
 
         @Override
