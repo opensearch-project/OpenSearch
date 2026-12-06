@@ -11,6 +11,7 @@ package org.opensearch.gateway.remote;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.common.blobstore.BlobContainer;
 import org.opensearch.common.blobstore.BlobPath;
+import org.opensearch.common.blobstore.BlobStore;
 import org.opensearch.core.xcontent.ToXContent;
 import org.opensearch.repositories.blobstore.BlobStoreRepository;
 
@@ -64,13 +65,12 @@ public class RemoteClusterStateUtils {
         return fileName;
     }
 
-    static BlobContainer clusterUUIDContainer(BlobStoreRepository blobStoreRepository, String clusterName) {
-        return blobStoreRepository.blobStore()
-            .blobContainer(
-                blobStoreRepository.basePath()
-                    .add(Base64.getUrlEncoder().withoutPadding().encodeToString(clusterName.getBytes(StandardCharsets.UTF_8)))
-                    .add(CLUSTER_STATE_PATH_TOKEN)
-            );
+    static BlobContainer clusterUUIDContainer(BlobStoreRepository blobStoreRepository, BlobStore blobStore, String clusterName) {
+        return blobStore.blobContainer(
+            blobStoreRepository.basePath()
+                .add(Base64.getUrlEncoder().withoutPadding().encodeToString(clusterName.getBytes(StandardCharsets.UTF_8)))
+                .add(CLUSTER_STATE_PATH_TOKEN)
+        );
     }
 
     /**

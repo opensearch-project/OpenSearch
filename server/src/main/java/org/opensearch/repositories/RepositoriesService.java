@@ -58,6 +58,7 @@ import org.opensearch.cluster.node.DiscoveryNodeRole;
 import org.opensearch.cluster.service.ClusterManagerTaskThrottler;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.annotation.PublicApi;
+import org.opensearch.common.blobstore.BlobStore;
 import org.opensearch.common.lifecycle.AbstractLifecycleComponent;
 import org.opensearch.common.regex.Regex;
 import org.opensearch.common.settings.Setting;
@@ -67,6 +68,8 @@ import org.opensearch.common.util.concurrent.ConcurrentCollections;
 import org.opensearch.common.util.io.IOUtils;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.Strings;
+import org.opensearch.gateway.remote.RateLimitedRemoteStateBlobStore;
+import org.opensearch.gateway.remote.RemoteStateRequestRateLimiter;
 import org.opensearch.node.remotestore.RemoteStorePinnedTimestampService;
 import org.opensearch.repositories.blobstore.MeteredBlobStoreRepository;
 import org.opensearch.snapshots.SnapshotsService;
@@ -121,6 +124,7 @@ public class RepositoriesService extends AbstractLifecycleComponent implements C
     private final ClusterService clusterService;
 
     private final ThreadPool threadPool;
+    private volatile RemoteStateRequestRateLimiter remoteStateRequestRateLimiter;
 
     private final VerifyNodeRepositoryAction verifyAction;
 
@@ -925,8 +929,19 @@ public class RepositoriesService extends AbstractLifecycleComponent implements C
     }
 
     /**
-     * This method will be used to update the repositories map.
+     * Returns a non-owning RCS-only view. State and routing repositories share this node's operation budgets.
      */
+    synchronized BlobStore rateLimitRemoteStateBlobStore(BlobStore blobStore) {
+        if (lifecycle.closed()) {
+            throw new IllegalStateException("Repositories service is closed");
+        }
+        if (remoteStateRequestRateLimiter == null) {
+            remoteStateRequestRateLimiter = new RemoteStateRequestRateLimiter(clusterService.getClusterSettings());
+        }
+        return new RateLimitedRemoteStateBlobStore(blobStore, remoteStateRequestRateLimiter, threadPool.generic());
+    }
+
+    /** Updates the repositories map. */
     public void updateRepositoriesMap(Map<String, Repository> repos) {
         if (repositories.isEmpty()) {
             repositories = repos;
@@ -1012,6 +1027,11 @@ public class RepositoriesService extends AbstractLifecycleComponent implements C
 
     @Override
     protected void doClose() throws IOException {
+        synchronized (this) {
+            if (remoteStateRequestRateLimiter != null) {
+                remoteStateRequestRateLimiter.close();
+            }
+        }
         clusterService.removeApplier(this);
         final Collection<Repository> repos = new ArrayList<>();
         repos.addAll(internalRepositories.values());

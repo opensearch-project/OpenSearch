@@ -111,6 +111,7 @@ import org.opensearch.gateway.ShardsBatchGatewayAllocator;
 import org.opensearch.gateway.remote.RemoteClusterStateCleanupManager;
 import org.opensearch.gateway.remote.RemoteClusterStateService;
 import org.opensearch.gateway.remote.RemoteIndexMetadataManager;
+import org.opensearch.gateway.remote.RemoteStateRequestRateLimiter;
 import org.opensearch.gateway.remote.model.RemoteRoutingTableBlobStore;
 import org.opensearch.http.HttpTransportSettings;
 import org.opensearch.index.IndexModule;
@@ -837,6 +838,13 @@ public final class ClusterSettings extends AbstractScopedSettings {
                 INDEX_METADATA_UPLOAD_TIMEOUT_SETTING,
                 GLOBAL_METADATA_UPLOAD_TIMEOUT_SETTING,
                 METADATA_MANIFEST_UPLOAD_TIMEOUT_SETTING,
+                RemoteStateRequestRateLimiter.ENABLED,
+                RemoteStateRequestRateLimiter.GET_RATE,
+                RemoteStateRequestRateLimiter.PUT_RATE,
+                RemoteStateRequestRateLimiter.LIST_RATE,
+                RemoteStateRequestRateLimiter.DELETE_RATE,
+                RemoteStateRequestRateLimiter.HEAD_RATE,
+                RemoteStateRequestRateLimiter.MAX_WAIT,
                 RemoteClusterStateService.REMOTE_STATE_READ_TIMEOUT_SETTING,
                 RemoteClusterStateService.CLUSTER_REMOTE_STORE_STATE_PATH_PREFIX,
                 RemoteIndexMetadataManager.REMOTE_INDEX_METADATA_PATH_TYPE_SETTING,

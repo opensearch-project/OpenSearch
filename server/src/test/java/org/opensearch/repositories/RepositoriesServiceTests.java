@@ -56,6 +56,7 @@ import org.opensearch.cluster.service.ClusterApplierService;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.Priority;
 import org.opensearch.common.UUIDs;
+import org.opensearch.common.blobstore.BlobContainer;
 import org.opensearch.common.blobstore.BlobPath;
 import org.opensearch.common.blobstore.BlobStore;
 import org.opensearch.common.crypto.CryptoHandler;
@@ -71,6 +72,7 @@ import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
+import org.opensearch.gateway.remote.RemoteStateRequestRateLimiter;
 import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.snapshots.IndexShardSnapshotStatus;
 import org.opensearch.index.snapshots.blobstore.RemoteStoreShardShallowCopySnapshot;
@@ -106,10 +108,13 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 public class RepositoriesServiceTests extends OpenSearchTestCase {
 
+    private ClusterSettings clusterSettings;
     private RepositoriesService repositoriesService;
     private final String kpTypeA = "kp-type-a";
     private final String kpTypeB = "kp-type-b";
@@ -159,7 +164,7 @@ public class RepositoriesServiceTests extends OpenSearchTestCase {
         when(clusterService.state()).thenReturn(currentClusterState);
 
         when(clusterService.getSettings()).thenReturn(Settings.EMPTY);
-        ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
+        clusterSettings = new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
         when(clusterService.getClusterSettings()).thenReturn(clusterSettings);
 
         RepositoriesService repositoriesService = new RepositoriesService(
@@ -173,6 +178,33 @@ public class RepositoriesServiceTests extends OpenSearchTestCase {
 
         repositoriesService.start();
         return repositoriesService;
+    }
+
+    public void testRemoteStateViewsShareDynamicBudgetAndDoNotOwnRepository() throws Exception {
+        Settings rate = Settings.builder().put(RemoteStateRequestRateLimiter.DELETE_RATE.getKey(), 1000).build();
+        clusterSettings.applySettings(Settings.builder().put(rate).put(RemoteStateRequestRateLimiter.ENABLED.getKey(), true).build());
+        BlobStore store = mock(BlobStore.class);
+        BlobContainer backend = mock(BlobContainer.class);
+        when(store.blobContainer(any())).thenReturn(backend);
+        BlobStore stateView = repositoriesService.rateLimitRemoteStateBlobStore(store);
+        BlobStore routingView = repositoriesService.rateLimitRemoteStateBlobStore(store);
+        stateView.blobContainer(BlobPath.cleanPath()).deleteBlobsIgnoringIfNotExists(List.of("state-a", "state-b"));
+        routingView.blobContainer(BlobPath.cleanPath()).deleteBlobsIgnoringIfNotExists(List.of("routing-a", "routing-b"));
+        for (String name : List.of("state-a", "state-b", "routing-a", "routing-b")) {
+            verify(backend).deleteBlobsIgnoringIfNotExists(List.of(name));
+        }
+        List<String> data = List.of("ordinary-a", "ordinary-b");
+        store.blobContainer(BlobPath.cleanPath()).deleteBlobsIgnoringIfNotExists(data);
+        verify(backend).deleteBlobsIgnoringIfNotExists(data);
+        clusterSettings.applySettings(rate);
+        List<String> routing = List.of("routing-a", "routing-b");
+        routingView.blobContainer(BlobPath.cleanPath()).deleteBlobsIgnoringIfNotExists(routing);
+        verify(backend).deleteBlobsIgnoringIfNotExists(routing);
+        stateView.close();
+        verify(store, never()).close();
+        repositoriesService.close();
+        expectThrows(IOException.class, () -> routingView.blobContainer(BlobPath.cleanPath()).readBlob("closed"));
+        expectThrows(IllegalStateException.class, () -> repositoriesService.rateLimitRemoteStateBlobStore(store));
     }
 
     public void testRegisterInternalRepository() {
