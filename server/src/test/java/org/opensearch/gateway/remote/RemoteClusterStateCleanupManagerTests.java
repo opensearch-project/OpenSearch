@@ -1173,9 +1173,13 @@ public class RemoteClusterStateCleanupManagerTests extends OpenSearchTestCase {
         doAnswer(invocation -> mockTransferService).when(cleanUpManager).getBlobStoreTransferService();
 
         cleanUpManager.start();
+        long previousVersion = cleanUpManager.getLastCleanupAttemptStateVersion();
         cleanUpManager.deleteStaleClusterMetadata(clusterName, clusterUUID, manifestsToRetain, 10);
 
         assertTrue(latch.await(5, TimeUnit.SECONDS));
+
+        assertBusy(() -> assertFalse(cleanUpManager.isDeleteStaleMetadataRunning().get()));
+        assertEquals(previousVersion, cleanUpManager.getLastCleanupAttemptStateVersion());
 
         verify(cleanUpManager, times(maxBatches)).deleteClusterMetadata(
             eq(clusterName),

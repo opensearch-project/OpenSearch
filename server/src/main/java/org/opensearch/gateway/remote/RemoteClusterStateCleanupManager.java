@@ -33,6 +33,7 @@ import org.opensearch.threadpool.ThreadPool;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -286,8 +287,8 @@ public class RemoteClusterStateCleanupManager implements Closeable {
             }
         });
         retained.manifestNames = names;
-        retained.files = filesToKeep;
-        return filesToKeep;
+        retained.files = Collections.unmodifiableSet(filesToKeep);
+        return retained.files;
     }
 
     // visible for testing
@@ -486,7 +487,7 @@ public class RemoteClusterStateCleanupManager implements Closeable {
         threadpool.executor(ThreadPool.Names.REMOTE_PURGE).execute(() -> {
             try {
                 int batchesProcessed = 0;
-                boolean exhausted = false;
+                boolean finishedListing = false;
                 RetainedReferences retained = new RetainedReferences();
 
                 while (batchesProcessed < cleanupMaxBatches) {
@@ -512,7 +513,7 @@ public class RemoteClusterStateCleanupManager implements Closeable {
                             retained
                         );
                         if (batchManifests.size() < batchSize) {
-                            exhausted = true;
+                            finishedListing = true;
                             break;
                         }
                     } else {
@@ -521,12 +522,12 @@ public class RemoteClusterStateCleanupManager implements Closeable {
                             batchManifests == null ? 0 : batchManifests.size(),
                             manifestsToRetain
                         );
-                        exhausted = true;
+                        finishedListing = true;
                         break;
                     }
                 }
 
-                if (exhausted == false) {
+                if (finishedListing == false) {
                     logger.warn("Exhausted batch limit for deleting entities. Attempted [{}] batches", batchesProcessed);
                 } else {
                     // Update version only after successful completion
