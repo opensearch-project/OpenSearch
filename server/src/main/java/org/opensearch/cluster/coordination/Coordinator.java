@@ -998,6 +998,12 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
         return transportService.getLocalNode();
     }
 
+    void registerPublication(CoordinatorPublication publication) {
+        assert Thread.holdsLock(mutex);
+        assert currentPublication.isEmpty();
+        currentPublication = Optional.of(publication);
+    }
+
     // package-visible for testing
     boolean publicationInProgress() {
         synchronized (mutex) {
@@ -1511,7 +1517,7 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
                     ackListener,
                     publishListener
                 );
-                currentPublication = Optional.of(publication);
+                registerPublication(publication);
 
                 final DiscoveryNodes publishNodes = publishRequest.getAcceptedState().nodes();
                 // marking pending disconnects before publish
@@ -1786,9 +1792,11 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
         private long remoteStateStageGeneration;
 
         @Nullable // if using single-node discovery or before transport publication starts
-        private volatile Scheduler.ScheduledCancellable timeoutHandler;
+        // Package-visible for deterministic scheduling tests.
+        volatile Scheduler.ScheduledCancellable timeoutHandler;
         @Nullable
-        private volatile Scheduler.Cancellable infoTimeoutHandler;
+        // Package-visible for deterministic scheduling tests.
+        volatile Scheduler.Cancellable infoTimeoutHandler;
         @Nullable
         private RemoteStateStageExecution activeRemoteStateStage;
         private boolean publicationStarted;
@@ -2005,10 +2013,15 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
             cancel("remote " + execution.stage.description + " failed", failure);
         }
 
+        boolean isCurrentPublication() {
+            synchronized (mutex) {
+                return currentPublication.orElse(null) == this;
+            }
+        }
+
         private boolean isCurrentRemoteStateStage(RemoteStateStageExecution execution) {
             assert Thread.holdsLock(mutex) : "Coordinator mutex not held";
-            return currentPublication.isPresent()
-                && currentPublication.get() == this
+            return isCurrentPublication()
                 && isActiveForCurrentLeader()
                 && activeRemoteStateStage == execution
                 && execution.generation == remoteStateStageGeneration;

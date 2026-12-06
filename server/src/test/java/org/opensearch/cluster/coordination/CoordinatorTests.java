@@ -64,7 +64,6 @@ import org.opensearch.test.telemetry.TestInMemoryCounter;
 import org.opensearch.test.telemetry.TestInMemoryMetricsRegistry;
 
 import java.io.IOException;
-import java.lang.reflect.Field;
 import java.nio.file.NoSuchFileException;
 import java.util.Arrays;
 import java.util.Collections;
@@ -72,7 +71,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
@@ -161,17 +159,11 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
                     ClusterStatePublisher.AckListener.class
                 ), ActionListener.wrap(ignored -> {}, e -> {})
             );
-            final Field currentPublicationField = Coordinator.class.getDeclaredField("currentPublication");
-            currentPublicationField.setAccessible(true);
-            final Field timeoutHandlerField = Coordinator.CoordinatorPublication.class.getDeclaredField("timeoutHandler");
-            timeoutHandlerField.setAccessible(true);
-            final Field infoTimeoutHandlerField = Coordinator.CoordinatorPublication.class.getDeclaredField("infoTimeoutHandler");
-            infoTimeoutHandlerField.setAccessible(true);
             final AtomicInteger attempts = new AtomicInteger();
             final AtomicBoolean completed = new AtomicBoolean();
 
             synchronized (coordinator.mutex) {
-                currentPublicationField.set(coordinator, Optional.of(publication));
+                coordinator.registerPublication(publication);
                 publication.startRemoteStateStage(Coordinator.RemoteStateStage.PRE_PUBLISH, TimeValue.timeValueMinutes(1), () -> {
                     if (attempts.incrementAndGet() < 3) {
                         throw new RemoteStateTransferException("simulated transient remote failure");
@@ -181,12 +173,12 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
                     publication.start(Collections.emptySet());
                 });
             }
-            assertNull(timeoutHandlerField.get(publication));
-            assertNull(infoTimeoutHandlerField.get(publication));
+            assertNull(publication.timeoutHandler);
+            assertNull(publication.infoTimeoutHandler);
             cluster.runFor(2 * DEFAULT_DELAY_VARIABILITY + 1L, "running first remote state attempt");
             assertEquals(1, attempts.get());
-            assertNull(timeoutHandlerField.get(publication));
-            assertNull(infoTimeoutHandlerField.get(publication));
+            assertNull(publication.timeoutHandler);
+            assertNull(publication.infoTimeoutHandler);
 
             cluster.runFor(TimeValue.timeValueSeconds(5).millis() + 2 * DEFAULT_DELAY_VARIABILITY, "retrying remote state stage");
 
@@ -194,9 +186,9 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
             assertTrue(completed.get());
             assertThat(coordinator.getMode(), is(Mode.LEADER));
             assertEquals(initialTerm, coordinator.getCurrentTerm());
-            assertThat(currentPublicationField.get(coordinator), equalTo(Optional.of(publication)));
-            assertNotNull(timeoutHandlerField.get(publication));
-            assertNotNull(infoTimeoutHandlerField.get(publication));
+            assertTrue(publication.isCurrentPublication());
+            assertNotNull(publication.timeoutHandler);
+            assertNotNull(publication.infoTimeoutHandler);
 
             synchronized (coordinator.mutex) {
                 publication.cancel("test complete");
@@ -216,12 +208,10 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
                     ClusterStatePublisher.AckListener.class
                 ), ActionListener.wrap(ignored -> {}, e -> {})
             );
-            final Field currentPublicationField = Coordinator.class.getDeclaredField("currentPublication");
-            currentPublicationField.setAccessible(true);
             final AtomicInteger attempts = new AtomicInteger();
 
             synchronized (coordinator.mutex) {
-                currentPublicationField.set(coordinator, Optional.of(publication));
+                coordinator.registerPublication(publication);
                 publication.startRemoteStateStage(Coordinator.RemoteStateStage.PRE_PUBLISH, TimeValue.timeValueMinutes(1), () -> {
                     attempts.incrementAndGet();
                     throw new RemoteStateTransferException("simulated persistent remote failure");
@@ -237,7 +227,7 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
             cluster.runFor(TimeValue.timeValueSeconds(5).millis(), "checking stale retry cancellation");
 
             assertEquals(attemptsAfterCancellation, attempts.get());
-            assertNotEquals(Optional.of(publication), currentPublicationField.get(coordinator));
+            assertFalse(publication.isCurrentPublication());
         }
     }
 
@@ -253,12 +243,10 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
                     ClusterStatePublisher.AckListener.class
                 ), ActionListener.wrap(ignored -> {}, e -> {})
             );
-            final Field currentPublicationField = Coordinator.class.getDeclaredField("currentPublication");
-            currentPublicationField.setAccessible(true);
             final AtomicInteger attempts = new AtomicInteger();
 
             synchronized (coordinator.mutex) {
-                currentPublicationField.set(coordinator, Optional.of(publication));
+                coordinator.registerPublication(publication);
                 publication.startRemoteStateStage(Coordinator.RemoteStateStage.PRE_PUBLISH, TimeValue.timeValueMillis(2500L), () -> {
                     attempts.incrementAndGet();
                     throw new RemoteStateTransferException("simulated persistent remote failure");
@@ -268,7 +256,7 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
 
             assertThat(attempts.get(), greaterThanOrEqualTo(1));
             final int attemptsAtDeadline = attempts.get();
-            assertNotEquals(Optional.of(publication), currentPublicationField.get(coordinator));
+            assertFalse(publication.isCurrentPublication());
             cluster.runFor(TimeValue.timeValueSeconds(5).millis(), "checking retry cancellation after deadline");
             assertEquals(attemptsAtDeadline, attempts.get());
         }
