@@ -60,6 +60,22 @@ public final class RateLimitedRemoteStateBlobStore implements BlobStore {
         return container instanceof AsyncMultiStreamBlobContainer async ? new AsyncContainer(async) : new Container(container);
     }
 
+    /** Submits an RCS cleanup batch with a cancellation signal independent of the completion listener. */
+    public static void deleteBlobsAsync(
+        AsyncMultiStreamBlobContainer container,
+        List<String> names,
+        BooleanSupplier cancelled,
+        ActionListener<Void> listener
+    ) {
+        if (cancelled.getAsBoolean()) {
+            listener.onFailure(new IOException("RCS delete was cancelled"));
+        } else if (container instanceof AsyncContainer paced) {
+            paced.deleteAsync(names, cancelled, listener);
+        } else {
+            container.deleteBlobsAsyncIgnoringIfNotExists(names, listener);
+        }
+    }
+
     @Override
     public Map<String, Long> stats() {
         return delegate.stats();
@@ -280,7 +296,7 @@ public final class RateLimitedRemoteStateBlobStore implements BlobStore {
             });
         }
 
-        protected void deleteAsync(List<String> names, ActionListener<Void> listener) {
+        protected void deleteAsync(List<String> names, BooleanSupplier cancelled, ActionListener<Void> listener) {
             if (limiter.isEnabled() == false) {
                 ((AsyncMultiStreamBlobContainer) container).deleteBlobsAsyncIgnoringIfNotExists(names, listener);
                 return;
@@ -288,8 +304,7 @@ public final class RateLimitedRemoteStateBlobStore implements BlobStore {
             final List<String> copy = List.copyOf(names);
             final long deadline = limiter.newDeadline();
             execute(listener, () -> {
-                // RCS cleanup cancels its PlainActionFuture when its overall deletion deadline expires.
-                deleteNames(copy, deadline, () -> listener instanceof Future<?> && ((Future<?>) listener).isCancelled());
+                deleteNames(copy, deadline, cancelled);
                 listener.onResponse(null);
             });
         }
@@ -342,7 +357,7 @@ public final class RateLimitedRemoteStateBlobStore implements BlobStore {
 
         @Override
         public void deleteBlobsAsyncIgnoringIfNotExists(List<String> names, ActionListener<Void> listener) {
-            deleteAsync(names, listener);
+            deleteBlobsAsync(this, names, () -> listener instanceof Future<?> future && future.isCancelled(), listener);
         }
     }
 
