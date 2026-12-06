@@ -1112,14 +1112,14 @@ public class RemoteClusterStateService implements Closeable {
                 uploadTasks.add(taskName.apply(item).toString());
                 inFlight.incrementAndGet();
                 final LatchedActionListener<ClusterMetadataManifest.UploadedMetadata> itemListener = new LatchedActionListener<>(
-                    ActionListener.wrap(response -> {
+                    ActionListener.notifyOnce(ActionListener.wrap(response -> {
                         listener.onResponse(response);
                         onUploadComplete();
                     }, ex -> {
                         abort();
                         listener.onFailure(ex);
                         onUploadComplete();
-                    }),
+                    })),
                     new CountDownLatch(1)
                 );
                 try {

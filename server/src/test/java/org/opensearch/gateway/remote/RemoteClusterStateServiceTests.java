@@ -447,9 +447,9 @@ public class RemoteClusterStateServiceTests extends OpenSearchTestCase {
         ArgumentCaptor<WriteContext> writeContextArgumentCaptor = ArgumentCaptor.forClass(WriteContext.class);
         ConcurrentHashMap<String, WriteContext> capturedWriteContext = new ConcurrentHashMap<>();
         doAnswer((i) -> {
-            actionListenerArgumentCaptor.getValue().onResponse(null);
-            WriteContext writeContext = writeContextArgumentCaptor.getValue();
-            capturedWriteContext.put(writeContext.getFileName().split(DELIMITER)[0], writeContextArgumentCaptor.getValue());
+            WriteContext writeContext = i.getArgument(0);
+            capturedWriteContext.put(writeContext.getFileName().split(DELIMITER)[0], writeContext);
+            i.<ActionListener<Void>>getArgument(1).onResponse(null);
             return null;
         }).when(container).asyncBlobUpload(writeContextArgumentCaptor.capture(), actionListenerArgumentCaptor.capture());
 
@@ -516,18 +516,11 @@ public class RemoteClusterStateServiceTests extends OpenSearchTestCase {
         final ClusterState clusterState = generateClusterStateWithOneIndex().nodes(nodesWithLocalNodeClusterManager()).build();
         AsyncMultiStreamBlobContainer container = (AsyncMultiStreamBlobContainer) mockBlobStoreObjects(AsyncMultiStreamBlobContainer.class);
 
-        ArgumentCaptor<ActionListener<Void>> actionListenerArgumentCaptor = ArgumentCaptor.forClass(ActionListener.class);
-
         doAnswer((i) -> {
-            // For async write action listener will be called from different thread, replicating same behaviour here.
-            new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    actionListenerArgumentCaptor.getValue().onFailure(new RuntimeException("Cannot upload to remote"));
-                }
-            }).start();
+            ActionListener<Void> listener = i.getArgument(1);
+            new Thread(() -> listener.onFailure(new RuntimeException("Cannot upload to remote"))).start();
             return null;
-        }).when(container).asyncBlobUpload(any(WriteContext.class), actionListenerArgumentCaptor.capture());
+        }).when(container).asyncBlobUpload(any(WriteContext.class), any());
 
         remoteClusterStateService.start();
         assertThrows(
@@ -585,15 +578,13 @@ public class RemoteClusterStateServiceTests extends OpenSearchTestCase {
         final ClusterState clusterState = generateClusterStateWithOneIndex().nodes(nodesWithLocalNodeClusterManager()).build();
         AsyncMultiStreamBlobContainer container = (AsyncMultiStreamBlobContainer) mockBlobStoreObjects(AsyncMultiStreamBlobContainer.class);
 
-        ArgumentCaptor<ActionListener<Void>> actionListenerArgumentCaptor = ArgumentCaptor.forClass(ActionListener.class);
-
         doAnswer((i) -> {
-            actionListenerArgumentCaptor.getValue().onResponse(null);
+            i.<ActionListener<Void>>getArgument(1).onResponse(null);
             return null;
         }).doAnswer((i) -> {
-            actionListenerArgumentCaptor.getValue().onFailure(new RuntimeException("Cannot upload to remote"));
+            i.<ActionListener<Void>>getArgument(1).onFailure(new RuntimeException("Cannot upload to remote"));
             return null;
-        }).when(container).asyncBlobUpload(any(WriteContext.class), actionListenerArgumentCaptor.capture());
+        }).when(container).asyncBlobUpload(any(WriteContext.class), any());
 
         remoteClusterStateService.start();
         assertThrows(
@@ -759,6 +750,25 @@ public class RemoteClusterStateServiceTests extends OpenSearchTestCase {
         assertEquals(indexCount, submittedIndexWrites.get());
         assertTrue(maxActiveIndexWrites.get() > 0);
         assertTrue(maxActiveIndexWrites.get() <= uploadParallelism);
+    }
+
+    public void testCompletedIndexUploadThatThrowsCannotAbortRemainingBatch() throws Exception {
+        ClusterState state = generateClusterStateWithOneIndex().nodes(nodesWithLocalNodeClusterManager()).build();
+        List<IndexMetadata> indices = buildIndexMetadataList(4);
+        RemoteIndexMetadataManager indicesManager = mock(RemoteIndexMetadataManager.class);
+        RemoteGlobalMetadataManager globalManager = mock(RemoteGlobalMetadataManager.class);
+        when(globalManager.getGlobalMetadataUploadTimeout()).thenReturn(TimeValue.timeValueSeconds(5));
+        doAnswer(invocation -> {
+            String name = invocation.getArgument(0);
+            ActionListener<ClusterMetadataManifest.UploadedMetadata> listener = invocation.getArgument(2);
+            listener.onResponse(new UploadedIndexMetadata(name, name, "index-metadata-file__" + name));
+            throw new IllegalStateException("exception after completion");
+        }).when(indicesManager).writeAsync(anyString(), any(), any());
+        remoteClusterStateService.start();
+        remoteClusterStateService.setRemoteIndexMetadataManager(indicesManager);
+        remoteClusterStateService.setRemoteGlobalMetadataManager(globalManager);
+        assertEquals(indices.size(), writeOnlyIndexAndRoutingMetadata(state, indices, emptyList()).uploadedIndexMetadata.size());
+        verify(indicesManager, times(indices.size())).writeAsync(anyString(), any(), any());
     }
 
     public void testWriteMetadataInParallelStopsAfterFailedIndexMetadataUpload() throws IOException {
@@ -2424,7 +2434,11 @@ public class RemoteClusterStateServiceTests extends OpenSearchTestCase {
         final ClusterMetadataManifest initialManifest = remoteClusterStateService.writeFullMetadata(initialClusterState, "_na_")
             .getClusterMetadataManifest();
 
-        ClusterState newClusterState = clusterStateUpdater.apply(initialClusterState);
+        ClusterState updated = clusterStateUpdater.apply(initialClusterState);
+        // Publication increments the metadata version even when both uploads fall in the same millisecond.
+        ClusterState newClusterState = ClusterState.builder(updated)
+            .metadata(Metadata.builder(updated.metadata()).version(initialClusterState.metadata().version() + 1))
+            .build();
 
         // updating remote cluster state with global metadata
         final ClusterMetadataManifest manifestAfterMetadataUpdate;
@@ -3023,9 +3037,9 @@ public class RemoteClusterStateServiceTests extends OpenSearchTestCase {
         ArgumentCaptor<WriteContext> writeContextArgumentCaptor = ArgumentCaptor.forClass(WriteContext.class);
         ConcurrentHashMap<String, WriteContext> capturedWriteContext = new ConcurrentHashMap<>();
         doAnswer((i) -> {
-            actionListenerArgumentCaptor.getValue().onResponse(null);
-            WriteContext writeContext = writeContextArgumentCaptor.getValue();
-            capturedWriteContext.put(writeContext.getFileName().split(DELIMITER)[0], writeContextArgumentCaptor.getValue());
+            WriteContext writeContext = i.getArgument(0);
+            capturedWriteContext.put(writeContext.getFileName().split(DELIMITER)[0], writeContext);
+            i.<ActionListener<Void>>getArgument(1).onResponse(null);
             return null;
         }).when(container).asyncBlobUpload(writeContextArgumentCaptor.capture(), actionListenerArgumentCaptor.capture());
 
