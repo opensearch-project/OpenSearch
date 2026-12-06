@@ -71,6 +71,7 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.concurrent.ListenableFuture;
 import org.opensearch.common.util.concurrent.OpenSearchExecutors;
+import org.opensearch.common.util.io.IOUtils;
 import org.opensearch.common.xcontent.XContentHelper;
 import org.opensearch.common.xcontent.json.JsonXContent;
 import org.opensearch.core.action.ActionListener;
@@ -982,16 +983,15 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
 
     @Override
     protected void doClose() throws IOException {
-        joinHelper.close();
-        final CoordinationState coordinationState = this.coordinationState.get();
-        if (coordinationState != null) {
-            // This looks like a race that might leak an unclosed CoordinationState if it's created while execution is here, but this method
-            // is synchronized on AbstractLifecycleComponent#lifestyle, as is the doStart() method that creates the CoordinationState, so
-            // it's all ok.
+        IOUtils.close(joinHelper::close, () -> {
+            // Startup and shutdown are serialized by the lifecycle, and coordination state access is protected by the mutex.
             synchronized (mutex) {
-                coordinationState.close();
+                final CoordinationState state = coordinationState.get();
+                if (state != null) {
+                    state.close();
+                }
             }
-        }
+        });
     }
 
     public void invariant() {
