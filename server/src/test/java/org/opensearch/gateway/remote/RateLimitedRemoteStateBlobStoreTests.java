@@ -262,6 +262,38 @@ public class RateLimitedRemoteStateBlobStoreTests extends OpenSearchTestCase {
         }
     }
 
+    public void testCancellationThroughWrappedListenerStopsAfterFirstDelete() throws Exception {
+        ClusterSettings settings = new ClusterSettings(
+            Settings.builder().put(RemoteStateRequestRateLimiter.ENABLED.getKey(), true).build(),
+            ClusterSettings.BUILT_IN_CLUSTER_SETTINGS
+        );
+        try (RemoteStateRequestRateLimiter limiter = new RemoteStateRequestRateLimiter(settings)) {
+            AsyncMultiStreamBlobContainer backend = mock(AsyncMultiStreamBlobContainer.class);
+            BlobStore store = mock(BlobStore.class);
+            when(store.blobContainer(any())).thenReturn(backend);
+            var container = (AsyncMultiStreamBlobContainer) new RateLimitedRemoteStateBlobStore(store, limiter, Runnable::run)
+                .blobContainer(BlobPath.cleanPath());
+            PlainActionFuture<Void> owner = new PlainActionFuture<>();
+            PlainActionFuture<Void> result = new PlainActionFuture<>();
+            doAnswer(invocation -> {
+                owner.cancel(false);
+                return null;
+            }).when(backend).deleteBlobsIgnoringIfNotExists(List.of("first"));
+            RateLimitedRemoteStateBlobStore.deleteBlobsAsync(
+                container,
+                List.of("first", "second"),
+                owner::isCancelled,
+                ActionListener.wrap(result::onResponse, result::onFailure)
+            );
+            assertThat(
+                expectThrows(java.util.concurrent.ExecutionException.class, result::get).getCause().getMessage(),
+                org.hamcrest.Matchers.containsString("cancelled")
+            );
+            verify(backend).deleteBlobsIgnoringIfNotExists(List.of("first"));
+            verify(backend, never()).deleteBlobsIgnoringIfNotExists(List.of("second"));
+        }
+    }
+
     public void testLongAsyncDeleteCompletesAllAdmittedObjects() throws Exception {
         ClusterSettings settings = new ClusterSettings(
             Settings.builder()

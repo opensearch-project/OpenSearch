@@ -34,6 +34,7 @@ import org.opensearch.common.util.io.IOUtils;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.compress.Compressor;
 import org.opensearch.gateway.remote.ClusterMetadataManifest;
+import org.opensearch.gateway.remote.RateLimitedRemoteStateBlobStore;
 import org.opensearch.gateway.remote.RemoteClusterStateUtils;
 import org.opensearch.gateway.remote.RemoteStateTransferException;
 import org.opensearch.gateway.remote.model.RemoteRoutingTableBlobStore;
@@ -316,9 +317,10 @@ public class InternalRemoteRoutingTableService extends AbstractLifecycleComponen
         throws IOException {
         PlainActionFuture<Void> future = new PlainActionFuture<>();
         try {
-            blobContainerForDeletion.deleteBlobsAsyncIgnoringIfNotExists(fileNames, future);
-            future.get(timeout.seconds(), TimeUnit.SECONDS);
+            RateLimitedRemoteStateBlobStore.deleteBlobsAsync(blobContainerForDeletion, fileNames, future::isCancelled, future);
+            future.get(timeout.nanos(), TimeUnit.NANOSECONDS);
         } catch (InterruptedException e) {
+            FutureUtils.cancel(future);
             Thread.currentThread().interrupt();
             throw new IOException("Future got interrupted", e);
         } catch (ExecutionException e) {
