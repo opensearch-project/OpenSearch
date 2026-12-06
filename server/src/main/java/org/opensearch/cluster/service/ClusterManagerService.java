@@ -496,17 +496,7 @@ public class ClusterManagerService extends AbstractLifecycleComponent {
         final long notificationStartTime = threadPool.preciseRelativeTimeInNanos();
         taskOutputs.processedDifferentClusterState(clusterChangedEvent.previousState(), clusterChangedEvent.state());
 
-        try {
-            taskOutputs.clusterStatePublished(clusterChangedEvent);
-        } catch (Exception e) {
-            logger.error(
-                () -> new ParameterizedMessage(
-                    "exception thrown while notifying executor of new cluster state publication [{}]",
-                    clusterChangedEvent.source()
-                ),
-                e
-            );
-        }
+        taskOutputs.clusterStatePublished(clusterChangedEvent);
         final TimeValue executionTime = getTimeSince(notificationStartTime);
         logExecutionTime(
             executionTime,
@@ -726,7 +716,17 @@ public class ClusterManagerService extends AbstractLifecycleComponent {
 
         @Override
         public void clusterStatePublished(ClusterChangedEvent clusterChangedEvent) {
-            taskInputs.executor.clusterStatePublished(clusterChangedEvent);
+            try {
+                taskInputs.executor.clusterStatePublished(clusterChangedEvent);
+            } catch (Exception e) {
+                logger.error(
+                    () -> new ParameterizedMessage(
+                        "exception thrown while notifying executor of new cluster state publication [{}]",
+                        clusterChangedEvent.source()
+                    ),
+                    e
+                );
+            }
         }
 
         @Override
