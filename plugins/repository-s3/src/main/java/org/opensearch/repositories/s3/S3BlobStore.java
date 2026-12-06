@@ -33,10 +33,12 @@
 package org.opensearch.repositories.s3;
 
 import software.amazon.awssdk.services.s3.model.ObjectCannedACL;
+import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.StorageClass;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.opensearch.ExceptionsHelper;
 import org.opensearch.cluster.metadata.RepositoryMetadata;
 import org.opensearch.common.blobstore.BlobContainer;
 import org.opensearch.common.blobstore.BlobPath;
@@ -289,6 +291,12 @@ public class S3BlobStore implements BlobStore {
         statsMetricPublisher.getExtendedStats().forEach((k, v) -> extendedStats.put(k, v.toMap()));
         extendedStats.put(Metric.GENERIC_STATS, genericStatsMetricPublisher.stats());
         return extendedStats;
+    }
+
+    @Override
+    public boolean isThrottlingException(Exception failure) {
+        Throwable cause = ExceptionsHelper.unwrap(failure, S3Exception.class);
+        return cause instanceof S3Exception s3 && s3.isThrottlingException();
     }
 
     @Override

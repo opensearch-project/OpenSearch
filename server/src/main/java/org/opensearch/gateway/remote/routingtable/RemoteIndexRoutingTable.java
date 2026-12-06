@@ -13,6 +13,8 @@ import org.opensearch.cluster.routing.IndexRoutingTable;
 import org.opensearch.common.io.Streams;
 import org.opensearch.common.remote.AbstractClusterMetadataWriteableBlobEntity;
 import org.opensearch.common.remote.BlobPathParameters;
+import org.opensearch.common.remote.ReplayableRemoteMetadata;
+import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.compress.Compressor;
 import org.opensearch.core.index.Index;
 import org.opensearch.gateway.remote.ClusterMetadataManifest;
@@ -28,7 +30,9 @@ import static org.opensearch.gateway.remote.RemoteClusterStateUtils.DELIMITER;
 /**
  * Remote store object for IndexRoutingTable
  */
-public class RemoteIndexRoutingTable extends AbstractClusterMetadataWriteableBlobEntity<IndexRoutingTable> {
+public class RemoteIndexRoutingTable extends AbstractClusterMetadataWriteableBlobEntity<IndexRoutingTable>
+    implements
+        ReplayableRemoteMetadata {
 
     public static final String INDEX_ROUTING_TABLE = "index-routing";
     public static final String INDEX_ROUTING_METADATA_PREFIX = "indexRouting--";
@@ -110,7 +114,12 @@ public class RemoteIndexRoutingTable extends AbstractClusterMetadataWriteableBlo
 
     @Override
     public InputStream serialize() throws IOException {
-        return indexRoutingTableFormat.serialize(indexRoutingTable, generateBlobFileName(), getCompressor()).streamInput();
+        return serializeForUpload().streamInput();
+    }
+
+    @Override
+    public BytesReference serializeForUpload() throws IOException {
+        return indexRoutingTableFormat.serialize(indexRoutingTable, generateBlobFileName(), getCompressor());
     }
 
     @Override
