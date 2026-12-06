@@ -467,9 +467,12 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         if (mode == RerouteMode.FULL) {
             scheduleRerouteIfAllocatorTimedOut(timedOut, mode);
         }
-        final ShardsBalancer remoteShardsBalancer = mode == RerouteMode.FULL
-            ? new RemoteShardsBalancer(logger, allocation)
-            : new RemoteShardsBalancer(logger, allocation, shouldStop);
+        // Full reroutes retain the established remote allocator timeout policy but honor explicit cancellation.
+        final ShardsBalancer remoteShardsBalancer = new RemoteShardsBalancer(
+            logger,
+            allocation,
+            mode == RerouteMode.FULL ? isCancelled : shouldStop
+        );
         if (mode.allocatesUnassigned()) {
             remoteShardsBalancer.allocateUnassigned();
         }
