@@ -932,8 +932,8 @@ public class RepositoriesService extends AbstractLifecycleComponent implements C
      * Returns a non-owning RCS-only view. State and routing repositories share this node's operation budgets.
      */
     synchronized BlobStore rateLimitRemoteStateBlobStore(BlobStore blobStore) {
-        if (lifecycle.closed()) {
-            throw new IllegalStateException("Repositories service is closed");
+        if (lifecycle.stoppedOrClosed()) {
+            throw new IllegalStateException("Repositories service is stopped or closed");
         }
         if (remoteStateRequestRateLimiter == null) {
             remoteStateRequestRateLimiter = new RemoteStateRequestRateLimiter(clusterService.getClusterSettings());
