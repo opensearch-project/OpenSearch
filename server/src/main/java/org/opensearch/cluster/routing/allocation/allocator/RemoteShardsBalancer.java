@@ -111,8 +111,11 @@ public final class RemoteShardsBalancer extends ShardsBalancer {
 
         // move shards that cannot remain on eligible nodes
         final List<ShardRouting> forceMoveShards = new ArrayList<>();
-        eligibleNodes.forEach(sourceNode -> {
+        for (RoutingNode sourceNode : eligibleNodes) {
             for (final ShardRouting shardRouting : sourceNode) {
+                if (timedOut.get()) {
+                    return;
+                }
                 if (ineligibleForMove(shardRouting)) {
                     continue;
                 }
@@ -121,7 +124,7 @@ public final class RemoteShardsBalancer extends ShardsBalancer {
                     forceMoveShards.add(shardRouting);
                 }
             }
-        });
+        }
         for (final ShardRouting shard : forceMoveShards) {
             if (timedOut.get()) {
                 return;
@@ -141,6 +144,9 @@ public final class RemoteShardsBalancer extends ShardsBalancer {
             }
             RoutingNode sourceNode = excludedNodes.poll();
             for (final ShardRouting ineligibleShard : sourceNode) {
+                if (timedOut.get()) {
+                    return;
+                }
                 if (ineligibleForMove(ineligibleShard)) {
                     continue;
                 }
@@ -440,6 +446,9 @@ public final class RemoteShardsBalancer extends ShardsBalancer {
             logger.debug("Allocating shards for index: [{}]", index);
 
             while (shardsToAllocate.isEmpty() == false && nodeQueue.isEmpty() == false) {
+                if (timedOut.get()) {
+                    return;
+                }
                 ShardRouting shard = shardsToAllocate.poll();
                 if (shard.assignedToNode()) {
                     if (logger.isDebugEnabled()) {

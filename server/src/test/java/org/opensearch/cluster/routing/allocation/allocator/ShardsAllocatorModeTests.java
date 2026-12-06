@@ -123,6 +123,30 @@ public class ShardsAllocatorModeTests extends RemoteShardsBalancerBaseTestCase {
         assertTrue(dirty.get());
     }
 
+    public void testFullRerouteHonorsCancellationDuringRemoteShardAllocation() {
+        ClusterState state = createInitialCluster(0, 2, 0, 3);
+        RoutingNodes nodes = new RoutingNodes(state, false);
+        AtomicInteger checked = new AtomicInteger();
+        AllocationDecider decider = new AllocationDecider() {
+            @Override
+            public Decision canAllocate(ShardRouting shard, RoutingAllocation allocation) {
+                checked.incrementAndGet();
+                return Decision.NO;
+            }
+        };
+        RoutingAllocation allocation = new RoutingAllocation(
+            new AllocationDeciders(Collections.singletonList(decider)),
+            nodes,
+            state,
+            ClusterInfo.EMPTY,
+            null,
+            System.nanoTime()
+        );
+        new BalancedShardsAllocator(Settings.EMPTY).allocate(allocation, RerouteMode.FULL, () -> checked.get() > 0);
+        assertEquals(1, checked.get());
+        assertEquals(3 * PRIMARIES * (1 + REPLICAS), nodes.unassigned().size() + nodes.unassigned().ignored().size());
+    }
+
     private TestAllocation createAllocation(int startedShardCount, int unassignedShardCount) {
         final Metadata.Builder metadata = Metadata.builder();
         final RoutingTable.Builder routingTable = RoutingTable.builder();
