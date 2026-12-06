@@ -40,6 +40,7 @@ import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.block.ClusterBlocks;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.metadata.Metadata;
@@ -59,6 +60,7 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.common.util.set.Sets;
 import org.opensearch.core.common.io.stream.StreamInput;
+import org.opensearch.gateway.GatewayService;
 import org.opensearch.telemetry.tracing.noop.NoopTracer;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.gateway.TestGatewayAllocator;
@@ -193,6 +195,37 @@ public class ClusterStateHealthTests extends OpenSearchTestCase {
         logger.info("--> realising task to restore cluster-manager");
         applyLatch.countDown();
         listener.get();
+    }
+
+    public void testSearchOnlyIndexWithoutActiveShardsUsesSameRedStatus() {
+        IndexMetadata index = IndexMetadata.builder("search-only")
+            .settings(settings(Version.CURRENT).put(IndexMetadata.INDEX_BLOCKS_SEARCH_ONLY_SETTING.getKey(), true))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .numberOfSearchReplicas(1)
+            .build();
+        ClusterState state = ClusterState.builder(ClusterName.DEFAULT)
+            .metadata(Metadata.builder().put(index, false))
+            .routingTable(RoutingTable.builder().addAsNew(index).build())
+            .build();
+        assertEquals(ClusterHealthStatus.RED, new ClusterStateHealth(state, CLUSTER).getStatus());
+        assertEquals(ClusterHealthStatus.RED, ClusterStateHealth.computeHealthStatus(state));
+    }
+
+    public void testStatusWithMetadataAwaitingRoutingAndGlobalBlock() {
+        IndexMetadata index = IndexMetadata.builder("awaiting-routing")
+            .settings(settings(Version.CURRENT))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .build();
+        ClusterState state = ClusterState.builder(ClusterName.DEFAULT).metadata(Metadata.builder().put(index, false)).build();
+        assertEquals(ClusterHealthStatus.GREEN, new ClusterStateHealth(state, CLUSTER).getStatus());
+        assertEquals(ClusterHealthStatus.GREEN, ClusterStateHealth.computeHealthStatus(state));
+        ClusterState blocked = ClusterState.builder(state)
+            .blocks(ClusterBlocks.builder().addGlobalBlock(GatewayService.STATE_NOT_RECOVERED_BLOCK))
+            .build();
+        assertEquals(ClusterHealthStatus.RED, new ClusterStateHealth(blocked, CLUSTER).getStatus());
+        assertEquals(ClusterHealthStatus.RED, ClusterStateHealth.computeHealthStatus(blocked));
     }
 
     public void testClusterHealth() throws IOException {
