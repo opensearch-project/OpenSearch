@@ -32,6 +32,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import static org.opensearch.action.admin.indices.tiering.TieringUtils.isWarmIndex;
 
@@ -45,13 +46,19 @@ public final class RemoteShardsBalancer extends ShardsBalancer {
     private final Logger logger;
     private final RoutingAllocation allocation;
     private final RoutingNodes routingNodes;
+    private final Supplier<Boolean> timedOut;
     // indicates if there are any nodes being throttled for allocating any unassigned shards
     private boolean anyNodesThrottled = false;
 
     public RemoteShardsBalancer(Logger logger, RoutingAllocation allocation) {
+        this(logger, allocation, () -> false);
+    }
+
+    public RemoteShardsBalancer(Logger logger, RoutingAllocation allocation, Supplier<Boolean> timedOut) {
         this.logger = logger;
         this.allocation = allocation;
         this.routingNodes = allocation.routingNodes();
+        this.timedOut = timedOut;
     }
 
     /**
@@ -60,6 +67,9 @@ public final class RemoteShardsBalancer extends ShardsBalancer {
      */
     @Override
     void allocateUnassigned() {
+        if (timedOut.get()) {
+            return;
+        }
         unassignIgnoredRemoteShards(allocation);
         if (routingNodes.unassigned().isEmpty()) {
             logger.debug("No unassigned remote shards found.");
@@ -74,7 +84,15 @@ public final class RemoteShardsBalancer extends ShardsBalancer {
         }
 
         Map<String, UnassignedIndexShards> unassignedShardMap = groupUnassignedShardsByIndex();
+        if (timedOut.get()) {
+            ignoreRemainingShards(unassignedShardMap);
+            return;
+        }
         allocateUnassignedPrimaries(nodeQueue, unassignedShardMap);
+        if (timedOut.get()) {
+            ignoreRemainingShards(unassignedShardMap);
+            return;
+        }
         allocateUnassignedReplicas(nodeQueue, unassignedShardMap);
         ignoreRemainingShards(unassignedShardMap);
     }
@@ -84,6 +102,9 @@ public final class RemoteShardsBalancer extends ShardsBalancer {
      */
     @Override
     void moveShards() {
+        if (timedOut.get()) {
+            return;
+        }
         Queue<RoutingNode> eligibleNodes = new ArrayDeque<>();
         Queue<RoutingNode> excludedNodes = new ArrayDeque<>();
         classifyNodesForShardMovement(eligibleNodes, excludedNodes);
@@ -102,6 +123,9 @@ public final class RemoteShardsBalancer extends ShardsBalancer {
             }
         });
         for (final ShardRouting shard : forceMoveShards) {
+            if (timedOut.get()) {
+                return;
+            }
             if (eligibleNodes.isEmpty()) {
                 logger.trace("there are no eligible nodes available, return");
                 return;
@@ -112,6 +136,9 @@ public final class RemoteShardsBalancer extends ShardsBalancer {
 
         // move shards that are currently assigned on excluded nodes
         while (eligibleNodes.isEmpty() == false && excludedNodes.isEmpty() == false) {
+            if (timedOut.get()) {
+                return;
+            }
             RoutingNode sourceNode = excludedNodes.poll();
             for (final ShardRouting ineligibleShard : sourceNode) {
                 if (ineligibleForMove(ineligibleShard)) {
@@ -238,6 +265,9 @@ public final class RemoteShardsBalancer extends ShardsBalancer {
      */
     @Override
     void balance() {
+        if (timedOut.get()) {
+            return;
+        }
         List<RoutingNode> remoteRoutingNodes = getRemoteRoutingNodes();
         logger.trace("Performing balancing for remote shards.");
 
@@ -261,6 +291,9 @@ public final class RemoteShardsBalancer extends ShardsBalancer {
         final ArrayDeque<RoutingNode> sourceNodes = new ArrayDeque<>();
         final ArrayDeque<RoutingNode> targetNodes = new ArrayDeque<>();
         for (RoutingNode node : remoteRoutingNodes) {
+            if (timedOut.get()) {
+                return;
+            }
             if (nodePrimaryShardCount.get(node.nodeId()) > avgPrimaryPerNode) {
                 sourceNodes.add(node);
             } else if (nodePrimaryShardCount.get(node.nodeId()) < avgPrimaryPerNode) {
@@ -269,6 +302,9 @@ public final class RemoteShardsBalancer extends ShardsBalancer {
         }
 
         while (sourceNodes.isEmpty() == false && targetNodes.isEmpty() == false) {
+            if (timedOut.get()) {
+                return;
+            }
             RoutingNode sourceNode = sourceNodes.poll();
             tryRebalanceNode(sourceNode, targetNodes, avgPrimaryPerNode, nodePrimaryShardCount);
         }

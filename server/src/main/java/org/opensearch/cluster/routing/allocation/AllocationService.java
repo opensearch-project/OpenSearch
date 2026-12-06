@@ -77,6 +77,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static java.util.Collections.emptyList;
@@ -541,11 +542,22 @@ public class AllocationService {
      * If the same instance of ClusterState is returned, then no change has been made.
      */
     public ClusterState reroute(ClusterState clusterState, String reason) {
+        return reroute(clusterState, reason, RerouteMode.FULL, () -> false);
+    }
+
+    /** Runs only supported phases, retaining a full reroute for allocators without phase support. */
+    public ClusterState reroute(ClusterState clusterState, String reason, RerouteMode requested, Supplier<Boolean> cancelled) {
+        if (cancelled.get()) {
+            return clusterState;
+        }
+        RerouteMode mode = shardsAllocator.supportsRerouteMode(requested) ? requested : RerouteMode.FULL;
         ClusterState fixedClusterState = adaptAutoExpandReplicas(clusterState);
 
         RoutingNodes routingNodes = getMutableRoutingNodes(fixedClusterState);
         // shuffle the unassigned nodes, just so we won't have things like poison failed shards
-        routingNodes.unassigned().shuffle();
+        if (mode.allocatesUnassigned()) {
+            routingNodes.unassigned().shuffle();
+        }
         RoutingAllocation allocation = new RoutingAllocation(
             allocationDeciders,
             routingNodes,
@@ -555,7 +567,10 @@ public class AllocationService {
             currentNanoTime(),
             settings
         );
-        reroute(allocation);
+        reroute(allocation, mode, cancelled);
+        if (cancelled.get()) {
+            return clusterState;
+        }
         if (fixedClusterState == clusterState && allocation.routingNodesChanged() == false) {
             return clusterState;
         }
@@ -580,6 +595,10 @@ public class AllocationService {
     }
 
     private void reroute(RoutingAllocation allocation) {
+        reroute(allocation, RerouteMode.FULL, () -> false);
+    }
+
+    private void reroute(RoutingAllocation allocation, RerouteMode mode, Supplier<Boolean> cancelled) {
         assert hasDeadNodes(allocation) == false : "dead nodes should be explicitly cleaned up. See disassociateDeadNodes";
         assert AutoExpandReplicas.getAutoExpandReplicaChanges(allocation.metadata(), allocation).isEmpty()
             : "auto-expand replicas out of sync with number of nodes in the cluster";
@@ -588,10 +607,15 @@ public class AllocationService {
 
         assert assertInitialized();
         long rerouteStartTimeNS = System.nanoTime();
-        removeDelayMarkers(allocation);
-
-        allocateExistingUnassignedShards(allocation);  // try to allocate existing shard copies first
-        shardsAllocator.allocate(allocation);
+        if (mode.allocatesUnassigned()) {
+            removeDelayMarkers(allocation);
+            allocateExistingUnassignedShards(allocation);
+        }
+        if (mode == RerouteMode.FULL) {
+            shardsAllocator.allocate(allocation);
+        } else if (cancelled.get() == false) {
+            shardsAllocator.allocate(allocation, mode, cancelled);
+        }
         clusterManagerMetrics.recordLatency(
             clusterManagerMetrics.rerouteHistogram,
             (double) Math.max(0, TimeValue.nsecToMSec(System.nanoTime() - rerouteStartTimeNS))
