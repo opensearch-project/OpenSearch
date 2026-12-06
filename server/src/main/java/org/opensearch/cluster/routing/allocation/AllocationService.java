@@ -569,6 +569,7 @@ public class AllocationService {
         );
         reroute(allocation, mode, cancelled);
         if (cancelled.get()) {
+            logger.trace("discarding cancelled [{}] reroute for [{}]", mode, reason);
             return clusterState;
         }
         if (fixedClusterState == clusterState && allocation.routingNodesChanged() == false) {
