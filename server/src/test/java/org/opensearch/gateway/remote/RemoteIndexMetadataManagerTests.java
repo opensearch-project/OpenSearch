@@ -42,6 +42,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.opensearch.gateway.remote.RemoteClusterStateService.FORMAT_PARAMS;
 import static org.opensearch.gateway.remote.RemoteClusterStateUtils.DELIMITER;
@@ -155,6 +156,39 @@ public class RemoteIndexMetadataManagerTests extends OpenSearchTestCase {
 
     public void testPersistentThrottlingFailsWithinTheRetryBudget() throws Exception {
         assertFragmentAttempts(10, 3, false);
+    }
+
+    public void testLateCompletionOfRejectedAttemptCannotCompleteFragmentTwice() throws Exception {
+        IOException throttled = new IOException("throttled");
+        when(blobStoreTransferService.isThrottlingException(throttled)).thenReturn(true);
+        List<ActionListener<Void>> attempts = new CopyOnWriteArrayList<>();
+        CountDownLatch retryStarted = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            ActionListener<Void> attempt = invocation.getArgument(4);
+            attempts.add(attempt);
+            if (attempts.size() == 1) {
+                attempt.onFailure(throttled);
+            } else {
+                retryStarted.countDown();
+            }
+            return null;
+        }).when(blobStoreTransferService).uploadBlob(any(), any(), any(), eq(WritePriority.URGENT), any(ActionListener.class));
+        AtomicInteger successes = new AtomicInteger();
+        AtomicInteger errors = new AtomicInteger();
+        remoteIndexMetadataManager.writeAsync(
+            INDEX,
+            new RemoteIndexMetadata(getIndexMetadata(INDEX, false), "uuid", compressor, null, null, null, null),
+            ActionListener.wrap(response -> successes.incrementAndGet(), failure -> errors.incrementAndGet())
+        );
+        assertTrue(retryStarted.await(30, TimeUnit.SECONDS));
+        attempts.get(0).onResponse(null);
+        assertEquals(0, successes.get());
+        attempts.get(1).onResponse(null);
+        attempts.get(0).onFailure(new IOException("late failure"));
+        attempts.get(1).onFailure(new IOException("late failure"));
+        assertEquals(2, attempts.size());
+        assertEquals(1, successes.get());
+        assertEquals(0, errors.get());
     }
 
     private void assertFragmentAttempts(int failures, int expectedAttempts, boolean success) throws Exception {
