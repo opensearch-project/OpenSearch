@@ -176,6 +176,7 @@ import org.opensearch.index.mapper.MappingTransformerRegistry;
 import org.opensearch.index.recovery.RemoteStoreRestoreService;
 import org.opensearch.index.remote.RemoteIndexPathUploader;
 import org.opensearch.index.remote.RemoteStoreStatsTrackerFactory;
+import org.opensearch.index.security.ReadAccessPolicyService;
 import org.opensearch.index.store.DefaultCompositeDirectoryFactory;
 import org.opensearch.index.store.DefaultDataFormatAwareStoreDirectoryFactory;
 import org.opensearch.index.store.IndexStoreListener;
@@ -226,6 +227,7 @@ import org.opensearch.persistent.PersistentTasksService;
 import org.opensearch.plugin.stats.AnalyticsBackendTaskCancellationStats;
 import org.opensearch.plugin.stats.NativeAllocatorPoolStats;
 import org.opensearch.plugin.stats.NativeAllocatorStatsRegistry;
+import org.opensearch.plugins.AccessPolicyProviderPlugin;
 import org.opensearch.plugins.ActionPlugin;
 import org.opensearch.plugins.AnalysisPlugin;
 import org.opensearch.plugins.BlockCacheRegistry;
@@ -1102,6 +1104,9 @@ public class Node implements Closeable {
             CacheService cacheService = cacheModule.getCacheService();
 
             final SegmentReplicator segmentReplicator = new SegmentReplicator(threadPool);
+            final ReadAccessPolicyService readAccessPolicyService = new ReadAccessPolicyService(
+                pluginsService.filterPlugins(AccessPolicyProviderPlugin.class)
+            );
             final IndicesService indicesService = new IndicesService(
                 settings,
                 pluginsService,
@@ -1140,7 +1145,8 @@ public class Node implements Closeable {
                 compositeIndexSettings,
                 segmentReplicator::startReplication,
                 segmentReplicator::getSegmentReplicationStats,
-                dataFormatRegistry
+                dataFormatRegistry,
+                readAccessPolicyService
             );
 
             final IngestService ingestService = new IngestService(
@@ -1213,6 +1219,7 @@ public class Node implements Closeable {
             final MetadataDataStreamsService metadataDataStreamsService = new MetadataDataStreamsService(clusterService);
 
             final DefaultPluginComponentRegistry pluginComponentRegistry = new DefaultPluginComponentRegistry();
+            pluginComponentRegistry.register(readAccessPolicyService);
             pluginComponentRegistry.register(new FieldFilterProvider(indicesService.getFieldFilter()));
             pluginComponentRegistry.register(dataFormatRegistry);
             final List<Object> pluginComponents = new ArrayList<>();
@@ -1236,6 +1243,7 @@ public class Node implements Closeable {
                 }
                 pluginComponents.addAll(components);
             }
+            readAccessPolicyService.initialize();
             final NativeAllocator nativeAllocator = pluginComponentRegistry.getComponent(NativeAllocator.class).orElse(null);
             pluginComponentRegistry.seal();
 
@@ -1779,6 +1787,7 @@ public class Node implements Closeable {
                 b.bind(NodeService.class).toInstance(nodeService);
                 b.bind(NamedXContentRegistry.class).toInstance(xContentRegistry);
                 b.bind(PluginsService.class).toInstance(pluginsService);
+                b.bind(ReadAccessPolicyService.class).toInstance(readAccessPolicyService);
                 b.bind(Client.class).toInstance(client);
                 b.bind(NodeClient.class).toInstance(client);
                 b.bind(Environment.class).toInstance(this.environment);
