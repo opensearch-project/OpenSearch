@@ -35,7 +35,6 @@ package org.opensearch.cluster.routing.allocation.allocator;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.util.IntroSorter;
-import org.opensearch.cluster.ClusterInfo;
 import org.opensearch.cluster.routing.RerouteService;
 import org.opensearch.cluster.routing.RoutingNode;
 import org.opensearch.cluster.routing.RoutingNodes;
@@ -60,7 +59,7 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.action.ActionListener;
 
-import java.util.Collections;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -85,10 +84,12 @@ import static org.opensearch.cluster.routing.allocation.ConstraintTypes.INDEX_SH
  * <li><code>cluster.routing.allocation.balance.threshold</code> - A <b>threshold</b> to set the minimal optimization
  * value of operations that should be performed</li>
  * <li><code>cluster.routing.allocation.balance.prefer_primary</code> - Defines whether primary shard balance is desired</li>
- * <li><code>cluster.routing.allocation.balance.disk_usage</code> - The <b>disk-usage balance</b> defines a factor
- * applied to per-shard byte size so rebalancing can be biased by actual disk footprint rather than purely
- * by shard count. Defaults to {@code 0.0f} (disabled). See
- * {@link #DISK_USAGE_BALANCE_FACTOR_SETTING} for calibration guidance.</li>
+ * <li><code>cluster.routing.allocation.balance.disk_usage</code> - The <b>disk-usage balance</b> defines the weight
+ * factor for the bytes held by the shards allocated on a node, relative to the per-node average. Defaults to
+ * {@code 0.0f} (disabled). See {@link #DISK_USAGE_BALANCE_FACTOR_SETTING}.</li>
+ * <li><code>cluster.routing.allocation.balance.mode</code> - Whether the shard and index terms are shard-count
+ * deviations ({@code count}, the default) or deviations relative to their averages ({@code ratio}). See
+ * {@link #BALANCE_MODE_SETTING}.</li>
  * </ul>
  * <p>
  * These parameters are combined in a {@link WeightFunction} that allows calculation of node weights which
@@ -106,7 +107,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         0.55f,
         0.0f,
         Float.MAX_VALUE,
-        new IndexBalanceFactorValidator(),
+        new BalanceFactorValidator("cluster.routing.allocation.balance.index"),
         Property.Dynamic,
         Property.NodeScope
     );
@@ -115,83 +116,60 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         0.45f,
         0.0f,
         Float.MAX_VALUE,
-        new ShardBalanceFactorValidator(),
+        new BalanceFactorValidator("cluster.routing.allocation.balance.shard"),
         Property.Dynamic,
         Property.NodeScope
     );
     /**
-     * Balance factor for the disk-usage component of the shard-balancer weight function.
+     * Balance factor for the disk-usage term of the weight function. The default of {@code 0.0f} disables
+     * byte bookkeeping and preserves the historical weight and rebalance behavior in {@code count} mode.
      *
-     * <p>The disk-usage term in the weight function is normalized by the cluster's average
-     * per-node disk usage, so it is a dimensionless ratio (a node at 2&times; cluster-average
-     * contributes {@code 1.0}). This is <em>different</em> from the count-based terms
-     * {@link #SHARD_BALANCE_FACTOR_SETTING} and {@link #INDEX_BALANCE_FACTOR_SETTING}, which
-     * are raw shard-count deviations (a node with 5 shards above average contributes {@code 5.0}).
-     * The three factors are therefore <em>not</em> directly comparable: to give the disk term
-     * a magnitude similar to the shard term on a cluster where typical skew is {@code K} shards,
-     * this factor needs to be roughly {@code K} times larger than
-     * {@link #SHARD_BALANCE_FACTOR_SETTING}. Operators should tune empirically against
-     * {@link #THRESHOLD_SETTING} (default {@code 1.0}) to observe rebalancing behavior.
+     * <p>The three balance factors are normalized by their sum, so only their proportions matter. With a non-zero
+     * factor, each node's weight gains
+     * {@code disk_usage / (index + shard + disk_usage) * (nodeBytes - avgBytes) / avgBytes}, where
+     * {@code nodeBytes} is the sum of the sizes of the shards the balancer has placed on the node and
+     * {@code avgBytes} is their average per node. The term is zero when the average is zero.
      *
-     * <p>Achievable byte skew is bounded by shard granularity: when shards are large relative
-     * to node capacity or are heterogeneous in size, the allocator converges to a local
-     * optimum dictated by indivisible shard boundaries regardless of this factor.
+     * <p>Shard sizes are taken from the cluster info. A copy without a reported size uses the expected size
+     * recorded on its routing entry (set for relocations and restores), a replica otherwise uses the size of its
+     * primary, and a shard for which none of these is known counts as zero bytes.
      *
-     * <p>The default is {@code 0.0f}, which disables disk-usage balancing entirely and keeps
-     * the factor zero-overhead on the reroute hot path: when the factor is {@code 0.0f} the
-     * allocator uses only the count and index terms and skips per-shard byte bookkeeping.
+     * <p>See {@link #BALANCE_MODE_SETTING} for the scales of the terms and how the threshold applies.
      */
     public static final Setting<Float> DISK_USAGE_BALANCE_FACTOR_SETTING = Setting.floatSetting(
         "cluster.routing.allocation.balance.disk_usage",
         0.0f,
         0.0f,
         Float.MAX_VALUE,
-        new Setting.Validator<Float>() {
-            @Override
-            public void validate(Float value) {
-                if (value != null && Float.isFinite(value) == false) {
-                    throw new IllegalArgumentException(
-                        "Illegal value for [cluster.routing.allocation.balance.disk_usage]: must be a finite number, got [" + value + "]"
-                    );
-                }
-            }
-        },
+        new BalanceFactorValidator("cluster.routing.allocation.balance.disk_usage"),
         Property.Dynamic,
         Property.NodeScope
     );
 
     /**
-     * Selects the scale on which the shard, per-index, and disk-usage balance terms are
-     * expressed in the weight function.
+     * Selects the scale of the shard and index terms of the weight function. With {@code theta_x} denoting a
+     * balance factor divided by the sum of the three balance factors:
      *
      * <ul>
-     *   <li>{@link BalanceMode#COUNT} (default): shard and per-index terms are raw
-     *       shard-count deltas from the cluster average; the disk-usage term is a ratio.
-     *       Preserves historical behavior and {@link #THRESHOLD_SETTING} semantics.</li>
-     *   <li>{@link BalanceMode#RATIO}: all three terms are relative deviations from the
-     *       per-axis cluster average:
-     *       <ul>
-     *         <li>{@code weight_shard(n)  = (n.numShards    - avg)      / max(1, avg)}</li>
-     *         <li>{@code weight_index(n,i)= (n.numShards(i) - avg(i))   / max(1, avg(i))}</li>
-     *         <li>{@code weight_disk(n)   = (n.bytes        - avgBytes) / max(1, avgBytes)}</li>
-     *       </ul>
-     *       All three balance factors ({@link #SHARD_BALANCE_FACTOR_SETTING},
-     *       {@link #INDEX_BALANCE_FACTOR_SETTING}, {@link #DISK_USAGE_BALANCE_FACTOR_SETTING})
-     *       then operate on the same dimensionless scale.</li>
+     *   <li>{@link BalanceMode#COUNT} (default): shard-count deviations,
+     *       {@code theta_shard * (n.numShards - avg) + theta_index * (n.numShards(i) - avg(i))}. With
+     *       {@link #DISK_USAGE_BALANCE_FACTOR_SETTING} at its default of zero this is the historical weight
+     *       function, evaluated with the historical arithmetic.</li>
+     *   <li>{@link BalanceMode#RATIO}: deviations relative to the average,
+     *       {@code theta_shard * (n.numShards - avg) / avg + theta_index * (n.numShards(i) - avg(i)) / avg(i)}.
+     *       A term whose average is zero contributes zero.</li>
      * </ul>
      *
-     * <p><b>Interaction with {@link #THRESHOLD_SETTING}.</b> In {@code count} mode,
-     * {@code threshold} is interpreted as a shard-count delta (default {@code 1.0} meaning
-     * "do not bother unless the imbalance is at least one shard"). In {@code ratio} mode,
-     * {@code threshold} is interpreted as a relative deviation (e.g. {@code 0.1} meaning
-     * "do not bother unless the imbalance is at least 10%"). Operators enabling ratio mode
-     * will typically also lower {@code threshold} from its default of {@code 1.0}.
+     * In both modes the disk-usage term, when enabled, is {@code theta_disk * (n.bytes - avgBytes) / avgBytes}, so
+     * in {@code ratio} mode all three terms are relative deviations and the factors can be weighed against each
+     * other directly.
      *
-     * <p><b>Sensitivity to small indices.</b> Ratio mode amplifies the weight of indices
-     * with few shards: a single misplaced shard of a 3-shard index is a 33% deviation,
-     * while the same misplacement on a 30-shard index is a 3% deviation. This is
-     * semantically correct (small indices genuinely are more imbalanced per misplaced
-     * shard) but changes prioritization relative to the default mode.
+     * <p>{@link #THRESHOLD_SETTING} is compared with the weight difference between two nodes, with a tolerance of
+     * {@code 0.001}. In {@code count} mode with zero disk weight, the difference must also exceed {@code 1.0}.
+     * With {@code ratio} mode or a non-zero disk weight, a relocation instead needs to reduce the absolute
+     * difference between the nodes' weights. Thresholds below {@code 1.0} can then allow beneficial moves.
+     *
+     * <p>One shard produces a larger relative deviation for an index with fewer shards.
      */
     public static final Setting<BalanceMode> BALANCE_MODE_SETTING = new Setting<>(
         "cluster.routing.allocation.balance.mode",
@@ -352,13 +330,9 @@ public class BalancedShardsAllocator implements ShardsAllocator {
 
     @Inject
     public BalancedShardsAllocator(Settings settings, ClusterSettings clusterSettings) {
-        setShardBalanceFactor(SHARD_BALANCE_FACTOR_SETTING.get(settings));
-        setIndexBalanceFactor(INDEX_BALANCE_FACTOR_SETTING.get(settings));
-        setDiskUsageBalanceFactor(DISK_USAGE_BALANCE_FACTOR_SETTING.get(settings));
-        setBalanceMode(BALANCE_MODE_SETTING.get(settings));
         setPreferPrimaryShardRebalanceBuffer(PRIMARY_SHARD_REBALANCE_BUFFER.get(settings));
         setIgnoreThrottleInRestore(IGNORE_THROTTLE_FOR_REMOTE_RESTORE.get(settings));
-        updateWeightFunction();
+        updateBalanceWeights(settings);
         setThreshold(THRESHOLD_SETTING.get(settings));
         setPrimaryConstraintThresholdSetting(PRIMARY_CONSTRAINT_THRESHOLD_SETTING.get(settings));
         setPreferPrimaryShardBalance(PREFER_PRIMARY_SHARD_BALANCE.get(settings));
@@ -370,10 +344,15 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         clusterSettings.addSettingsUpdateConsumer(PREFER_PRIMARY_SHARD_BALANCE, this::setPreferPrimaryShardBalance);
         clusterSettings.addSettingsUpdateConsumer(SHARD_MOVE_PRIMARY_FIRST_SETTING, this::setMovePrimaryFirst);
         clusterSettings.addSettingsUpdateConsumer(SHARD_MOVEMENT_STRATEGY_SETTING, this::setShardMovementStrategy);
-        clusterSettings.addSettingsUpdateConsumer(INDEX_BALANCE_FACTOR_SETTING, this::updateIndexBalanceFactor);
-        clusterSettings.addSettingsUpdateConsumer(SHARD_BALANCE_FACTOR_SETTING, this::updateShardBalanceFactor);
-        clusterSettings.addSettingsUpdateConsumer(DISK_USAGE_BALANCE_FACTOR_SETTING, this::updateDiskUsageBalanceFactor);
-        clusterSettings.addSettingsUpdateConsumer(BALANCE_MODE_SETTING, this::updateBalanceMode);
+        // Validate each changed key before applying the complete update in the grouped consumer.
+        clusterSettings.addSettingsUpdateConsumer(INDEX_BALANCE_FACTOR_SETTING, value -> {});
+        clusterSettings.addSettingsUpdateConsumer(SHARD_BALANCE_FACTOR_SETTING, value -> {});
+        clusterSettings.addSettingsUpdateConsumer(DISK_USAGE_BALANCE_FACTOR_SETTING, value -> {});
+        clusterSettings.addSettingsUpdateConsumer(BALANCE_MODE_SETTING, value -> {});
+        clusterSettings.addSettingsUpdateConsumer(
+            this::updateBalanceWeights,
+            List.of(INDEX_BALANCE_FACTOR_SETTING, SHARD_BALANCE_FACTOR_SETTING, DISK_USAGE_BALANCE_FACTOR_SETTING, BALANCE_MODE_SETTING)
+        );
         clusterSettings.addSettingsUpdateConsumer(PRIMARY_SHARD_REBALANCE_BUFFER, this::updatePreferPrimaryShardBalanceBuffer);
         clusterSettings.addSettingsUpdateConsumer(PREFER_PRIMARY_SHARD_REBALANCE, this::setPreferPrimaryShardRebalance);
         clusterSettings.addSettingsUpdateConsumer(
@@ -418,43 +397,20 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         }
     }
 
-    private void setIndexBalanceFactor(float indexBalanceFactor) {
-        this.indexBalanceFactor = indexBalanceFactor;
-    }
-
-    private void setShardBalanceFactor(float shardBalanceFactor) {
-        this.shardBalanceFactor = shardBalanceFactor;
-    }
-
-    private void setDiskUsageBalanceFactor(float diskUsageBalanceFactor) {
-        this.diskUsageBalanceFactor = diskUsageBalanceFactor;
-    }
-
-    private void setBalanceMode(BalanceMode balanceMode) {
-        this.balanceMode = balanceMode;
-    }
-
     private void setPreferPrimaryShardRebalanceBuffer(float preferPrimaryShardRebalanceBuffer) {
         this.preferPrimaryShardRebalanceBuffer = preferPrimaryShardRebalanceBuffer;
     }
 
-    private void updateIndexBalanceFactor(float indexBalanceFactor) {
-        this.indexBalanceFactor = indexBalanceFactor;
-        updateWeightFunction();
-    }
-
-    private void updateShardBalanceFactor(float shardBalanceFactor) {
-        this.shardBalanceFactor = shardBalanceFactor;
-        updateWeightFunction();
-    }
-
-    private void updateDiskUsageBalanceFactor(float diskUsageBalanceFactor) {
-        this.diskUsageBalanceFactor = diskUsageBalanceFactor;
-        updateWeightFunction();
-    }
-
-    private void updateBalanceMode(BalanceMode balanceMode) {
-        this.balanceMode = balanceMode;
+    /**
+     * Applies an update to any of the balance factors or the balance mode as a single step.
+     *
+     * @param balanceSettings the effective values of those settings after the update; absent keys take their defaults
+     */
+    private void updateBalanceWeights(Settings balanceSettings) {
+        this.indexBalanceFactor = INDEX_BALANCE_FACTOR_SETTING.get(balanceSettings);
+        this.shardBalanceFactor = SHARD_BALANCE_FACTOR_SETTING.get(balanceSettings);
+        this.diskUsageBalanceFactor = DISK_USAGE_BALANCE_FACTOR_SETTING.get(balanceSettings);
+        this.balanceMode = BALANCE_MODE_SETTING.get(balanceSettings);
         updateWeightFunction();
     }
 
@@ -662,61 +618,76 @@ public class BalancedShardsAllocator implements ShardsAllocator {
     }
 
     /**
-     * Validates that the index balance factor, combined with the shard balance factor, sums to a value greater than zero.
+     * Validator shared by {@link #INDEX_BALANCE_FACTOR_SETTING}, {@link #SHARD_BALANCE_FACTOR_SETTING} and
+     * {@link #DISK_USAGE_BALANCE_FACTOR_SETTING}. Each factor must be a number, and the three factors together must
+     * satisfy {@link #validateBalanceFactors}, the same rule {@link WeightFunction} enforces when it is constructed.
      *
      * @opensearch.internal
      */
-    static final class IndexBalanceFactorValidator implements Setting.Validator<Float> {
+    static final class BalanceFactorValidator implements Setting.Validator<Float> {
+
+        private final String key;
+
+        BalanceFactorValidator(String key) {
+            this.key = key;
+        }
 
         @Override
-        public void validate(Float value) {}
+        public void validate(Float value) {
+            // the range check of a float setting lets NaN through because every comparison with NaN is false
+            if (Float.isFinite(value) == false) {
+                throw new IllegalArgumentException("Illegal value for [" + key + "]: must be a finite number but was [" + value + "]");
+            }
+        }
 
         @Override
         public void validate(final Float value, final Map<Setting<?>, Object> settings) {
-            final float shardBalance = (Float) settings.get(SHARD_BALANCE_FACTOR_SETTING);
-            doValidateBalanceFactorSum(value, shardBalance);
+            validateBalanceFactors(
+                factor(INDEX_BALANCE_FACTOR_SETTING, value, settings),
+                factor(SHARD_BALANCE_FACTOR_SETTING, value, settings),
+                factor(DISK_USAGE_BALANCE_FACTOR_SETTING, value, settings)
+            );
+        }
+
+        private float factor(Setting<Float> setting, Float value, Map<Setting<?>, Object> settings) {
+            return setting.getKey().equals(key) ? value : (Float) settings.get(setting);
         }
 
         @Override
         public Iterator<Setting<?>> settings() {
-            final List<Setting<?>> settings = Collections.singletonList(SHARD_BALANCE_FACTOR_SETTING);
-            return settings.iterator();
+            final List<Setting<?>> otherFactors = new ArrayList<>(3);
+            otherFactors.add(INDEX_BALANCE_FACTOR_SETTING);
+            otherFactors.add(SHARD_BALANCE_FACTOR_SETTING);
+            otherFactors.add(DISK_USAGE_BALANCE_FACTOR_SETTING);
+            otherFactors.removeIf(setting -> setting.getKey().equals(key));
+            return otherFactors.iterator();
         }
     }
 
     /**
-     * Validates that the shard balance factor, combined with the index balance factor, sums to a value greater than zero.
-     *
-     * @opensearch.internal
+     * Rejects balance factors the weight function cannot normalize: each factor must be finite and non-negative and
+     * at least one of them must be positive. The sum is taken in {@code double} so that factors near
+     * {@link Float#MAX_VALUE}, which the settings allow, cannot overflow it.
      */
-    static final class ShardBalanceFactorValidator implements Setting.Validator<Float> {
-
-        @Override
-        public void validate(Float value) {}
-
-        @Override
-        public void validate(final Float value, final Map<Setting<?>, Object> settings) {
-            final float indexBalance = (Float) settings.get(INDEX_BALANCE_FACTOR_SETTING);
-            doValidateBalanceFactorSum(indexBalance, value);
-        }
-
-        @Override
-        public Iterator<Setting<?>> settings() {
-            final List<Setting<?>> settings = Collections.singletonList(INDEX_BALANCE_FACTOR_SETTING);
-            return settings.iterator();
-        }
-    }
-
-    static void doValidateBalanceFactorSum(float indexBalance, float shardBalance) {
-        float sum = indexBalance + shardBalance;
-        if (sum <= 0.0f) {
+    static void validateBalanceFactors(float indexBalance, float shardBalance, float diskUsageBalance) {
+        final double sum = (double) indexBalance + shardBalance + diskUsageBalance;
+        // every comparison with NaN is false, so phrasing the checks positively rejects NaN factors as well
+        final boolean nonNegative = indexBalance >= 0.0f && shardBalance >= 0.0f && diskUsageBalance >= 0.0f;
+        final boolean positiveFiniteSum = sum > 0.0 && Double.isFinite(sum);
+        if (nonNegative == false || positiveFiniteSum == false) {
             throw new IllegalArgumentException(
                 "Balance factors ["
                     + INDEX_BALANCE_FACTOR_SETTING.getKey()
-                    + "] and ["
+                    + "], ["
                     + SHARD_BALANCE_FACTOR_SETTING.getKey()
-                    + "] must sum to a value greater than zero but was ["
-                    + sum
+                    + "] and ["
+                    + DISK_USAGE_BALANCE_FACTOR_SETTING.getKey()
+                    + "] must be finite, non-negative and must sum to a value greater than zero but were ["
+                    + indexBalance
+                    + "], ["
+                    + shardBalance
+                    + "] and ["
+                    + diskUsageBalance
                     + "]"
             );
         }
@@ -728,7 +699,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
      * <ul>
      * <li><code>index balance</code> - balance property over shards per index</li>
      * <li><code>shard balance</code> - balance property over shards per cluster</li>
-     * <li><code>disk-usage balance</code> - balance property over per-shard byte size per node</li>
+     * <li><code>disk-usage balance</code> - balance property over the bytes held by the shards on a node</li>
      * </ul>
      * <p>
      * Each of these properties are expressed as factor such that the properties factor defines the relative
@@ -736,24 +707,25 @@ public class BalancedShardsAllocator implements ShardsAllocator {
      * the weights only based on a global (shard) balance the index balance can be set to {@code 0.0} and will
      * in turn have no effect on the distribution.
      * </p>
-     * The weight per index is calculated based on the following formula:
+     * The factors are normalized by their sum, <code>theta<sub>x</sub> = xBalance / (indexBalance + shardBalance +
+     * diskUsageBalance)</code>, and the weight is calculated based on the following formula:
      * <ul>
      * <li>
-     * <code>weight<sub>index</sub>(node, index) = indexBalance * (node.numShards(index) - avgShardsPerNode(index))</code>
+     * <code>weight<sub>index</sub>(node, index) = theta<sub>index</sub> * (node.numShards(index) - avgShardsPerNode(index))</code>
      * </li>
      * <li>
-     * <code>weight<sub>node</sub>(node, index) = shardBalance * (node.numShards() - avgShardsPerNode)</code>
+     * <code>weight<sub>node</sub>(node, index) = theta<sub>shard</sub> * (node.numShards() - avgShardsPerNode)</code>
      * </li>
      * <li>
-     * <code>weight<sub>disk</sub>(node) = diskUsageBalance * (node.diskUsageInBytes() - avgDiskUsage) / avgDiskUsage</code>
-     * (contributes {@code 0} when {@code avgDiskUsage == 0})
+     * <code>weight<sub>disk</sub>(node) = theta<sub>disk</sub> * (node.diskUsageInBytes() - avgDiskUsage) / avgDiskUsage</code>
+     * (omitted when {@code diskUsageBalance} is zero, and {@code 0} when {@code avgDiskUsage} is zero)
      * </li>
      * </ul>
      * <code>weight(node, index) = weight<sub>index</sub>(node, index) + weight<sub>node</sub>(node, index) + weight<sub>disk</sub>(node)</code>
      * <p>
-     * Note: the index and shard terms are raw shard-count deviations; the disk term is a dimensionless
-     * ratio normalized by the cluster average. See {@link #DISK_USAGE_BALANCE_FACTOR_SETTING} for the
-     * implications when tuning {@code diskUsageBalance} relative to the other two factors.
+     * In {@link BalanceMode#RATIO} the index and node terms are additionally divided by their respective average
+     * (and are {@code 0} when that average is zero), which makes all three terms relative deviations. See
+     * {@link #BALANCE_MODE_SETTING} and {@link #DISK_USAGE_BALANCE_FACTOR_SETTING}.
      * <p>
      * package-private for testing
      */
@@ -780,13 +752,20 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             boolean preferPrimaryShardRebalance,
             boolean ratioMode
         ) {
-            float sum = indexBalance + shardBalance + diskUsageBalance;
-            if (sum <= 0.0f) {
-                throw new IllegalArgumentException("Balance factors must sum to a value > 0 but was: " + sum);
+            validateBalanceFactors(indexBalance, shardBalance, diskUsageBalance);
+            final float sum = indexBalance + shardBalance + diskUsageBalance;
+            if (Float.isFinite(sum)) {
+                // the historical arithmetic; adding a zero disk-usage factor leaves the sum bit-for-bit unchanged
+                theta0 = shardBalance / sum;
+                theta1 = indexBalance / sum;
+                theta2 = diskUsageBalance / sum;
+            } else {
+                // the factors are individually valid but their float sum overflowed, which would turn every theta into zero
+                final double exactSum = (double) indexBalance + shardBalance + diskUsageBalance;
+                theta0 = (float) (shardBalance / exactSum);
+                theta1 = (float) (indexBalance / exactSum);
+                theta2 = (float) (diskUsageBalance / exactSum);
             }
-            theta0 = shardBalance / sum;
-            theta1 = indexBalance / sum;
-            theta2 = diskUsageBalance / sum;
             this.indexBalance = indexBalance;
             this.shardBalance = shardBalance;
             this.diskUsageBalance = diskUsageBalance;
@@ -809,13 +788,21 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         }
 
         /**
-         * Returns the raw disk_usage balance factor configured on this weight function.
-         * Callers (e.g. {@link LocalShardsBalancer}) use this to decide whether the
-         * per-shard byte bookkeeping in {@link ModelNode} should be performed, so that
-         * the default (0.0f) stays zero-overhead.
+         * Returns {@code true} if the disk-usage term is enabled. {@link LocalShardsBalancer} looks up and tracks
+         * shard sizes only in that case, so the default costs nothing.
          */
-        float diskUsageBalance() {
-            return diskUsageBalance;
+        boolean tracksDiskUsage() {
+            return theta2 > 0.0f;
+        }
+
+        /**
+         * Returns {@code true} if the effect of relocating a shard on the weights of the two nodes involved has to
+         * be computed for that shard, which is the case in {@link BalanceMode#RATIO} and whenever the disk-usage
+         * term is enabled. Otherwise every relocation shifts both weights by exactly {@code 1.0} and the balancer
+         * keeps the historical fixed-step checks.
+         */
+        boolean usesRelocationSpecificWeights() {
+            return ratioMode || tracksDiskUsage();
         }
 
         public float weightWithRebalanceConstraints(ShardsBalancer balancer, ModelNode node, String index) {
@@ -824,55 +811,57 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         }
 
         /**
-         * Computes the balance weight for a single (node, index) pair.
-         *
-         * <p>Two modes are supported, selected by the
-         * {@link #BALANCE_MODE_SETTING} cluster setting:
-         *
-         * <ul>
-         *   <li><b>Default (count-based) mode:</b> {@code weight_shard} and
-         *     {@code weight_index} are raw shard-count deviations while
-         *     {@code weight_disk} is a dimensionless ratio. The three terms are not
-         *     directly comparable in magnitude; see
-         *     {@link #DISK_USAGE_BALANCE_FACTOR_SETTING} javadoc for tuning guidance.</li>
-         *   <li><b>Ratio mode:</b> all three terms are relative deviations normalized by
-         *     the cluster average for that axis, so the three balance factors operate on
-         *     the same dimensionless scale and can be tuned directly relative to each
-         *     other. See {@link #BALANCE_MODE_SETTING} javadoc for threshold guidance.</li>
-         * </ul>
-         *
-         * <p>Numerical precision: the disk term subtracts a {@code long} byte count from a
-         * {@code double} average and divides in {@code double} before casting the final
-         * weighted contribution to {@code float}. This preserves sub-MB resolution on
-         * multi-TB clusters where a {@code float} division would round away small deltas.
+         * Computes the balance weight for a single (node, index) pair as described on {@link WeightFunction}.
+         * <p>
+         * In {@link BalanceMode#COUNT} the shard and index terms use the historical single-precision arithmetic, so
+         * with the disk-usage term disabled the result is bit-for-bit what it was before the term and the mode were
+         * introduced, and no disk-usage average is requested from the balancer.
          */
         float weight(ShardsBalancer balancer, ModelNode node, String index) {
-            final double avgShards = balancer.avgShardsPerNode();
-            final double avgShardsIdx = balancer.avgShardsPerNode(index);
-            final double avgBytes = balancer.avgDiskUsageInBytesPerNode();
-            final double nodeBytes = (double) node.diskUsageInBytes();
-
-            final double shardDelta = node.numShards() - avgShards;
-            final double indexDelta = node.numShards(index) - avgShardsIdx;
-            final double bytesDelta = nodeBytes - avgBytes;
-
-            final double weightShard;
-            final double weightIndex;
-            final double weightDisk;
-            if (ratioMode) {
-                // All three terms are dimensionless relative deviations. Guard against a
-                // zero denominator (empty index / empty cluster) by contributing zero for
-                // that term: a node cannot be "imbalanced" on an axis whose total is zero.
-                weightShard = avgShards > 0.0 ? shardDelta / avgShards : 0.0;
-                weightIndex = avgShardsIdx > 0.0 ? indexDelta / avgShardsIdx : 0.0;
-                weightDisk = avgBytes > 0.0 ? bytesDelta / avgBytes : 0.0;
-            } else {
-                // Historical behavior: raw count deviations for shard/index, ratio for disk.
-                weightShard = shardDelta;
-                weightIndex = indexDelta;
-                weightDisk = avgBytes > 0.0 ? bytesDelta / avgBytes : 0.0;
+            final float avgShards = balancer.avgShardsPerNode();
+            final float avgIndexShards = balancer.avgShardsPerNode(index);
+            final float weightShard = node.numShards() - avgShards;
+            final float weightIndex = node.numShards(index) - avgIndexShards;
+            if (ratioMode == false) {
+                final float countWeight = theta0 * weightShard + theta1 * weightIndex;
+                if (theta2 == 0.0f) {
+                    return countWeight;
+                }
+                return (float) (countWeight + theta2 * relativeDiskUsage(balancer, node));
             }
-            return (float) (theta0 * weightShard + theta1 * weightIndex + theta2 * weightDisk);
+            double weight = theta0 * relativeTo(weightShard, avgShards) + theta1 * relativeTo(weightIndex, avgIndexShards);
+            if (theta2 != 0.0f) {
+                weight += theta2 * relativeDiskUsage(balancer, node);
+            }
+            return (float) weight;
+        }
+
+        /**
+         * Returns {@code deviation / average}, or zero if nothing is allocated on that axis: there is nothing to
+         * balance, and the division would not be defined.
+         */
+        private static double relativeTo(float deviation, float average) {
+            return average > 0.0f ? (double) deviation / average : 0.0;
+        }
+
+        /**
+         * Returns {@code (nodeBytes - avgBytes) / avgBytes}, or zero if no bytes are tracked.
+         * <p>
+         * Byte counts are subtracted as integers and only the final ratio is computed in floating point. Converting
+         * both operands first would round each of them and then cancel their leading digits, losing real
+         * differences: with a single-precision average, differences below a megabyte already disappear at about ten
+         * terabytes per node. The whole bytes of the average are therefore subtracted exactly, and the sub-byte
+         * remainder that integer division drops from the average is applied afterwards.
+         */
+        private static double relativeDiskUsage(ShardsBalancer balancer, ModelNode node) {
+            final long avgWholeBytes = balancer.avgDiskUsageInBytesPerNode();
+            final double avgFractionalBytes = balancer.avgDiskUsageFractionalBytesPerNode();
+            final double avgBytes = avgWholeBytes + avgFractionalBytes;
+            if ((avgBytes > 0.0) == false) {
+                return 0.0;
+            }
+            final long wholeBytesAboveAvg = node.diskUsageInBytes() - avgWholeBytes;
+            return (wholeBytesAboveAvg - avgFractionalBytes) / avgBytes;
         }
 
         void updateAllocationConstraint(String constraint, boolean enable) {
@@ -897,30 +886,17 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         private final Map<String, ModelIndex> indices = new HashMap<>();
         private int numShards = 0;
         private int numPrimaryShards = 0;
-        private long diskUsageInBytes = 0;
-        private final RoutingNode routingNode;
-        private final ClusterInfo clusterInfo;
+        private long diskUsageInBytes = 0L;
         /**
-         * When {@code false} the per-shard byte bookkeeping in {@link #addShard} / {@link #removeShard}
-         * is skipped entirely. This keeps the feature zero-overhead on the hot path when
-         * {@link BalancedShardsAllocator#DISK_USAGE_BALANCE_FACTOR_SETTING} is at its 0.0f default,
-         * avoiding a {@link ClusterInfo#getShardSize} call (and its shard-identifier string
-         * allocation) per shard per reroute.
+         * The size each shard was added with, for the shards added with a non-zero size. {@link #removeShardAndGetSize} takes
+         * the size from here instead of looking it up again, so a shard always leaves the node with exactly the
+         * bytes it arrived with. Stays {@code null} while disk usage is not tracked.
          */
-        private final boolean trackDiskUsage;
+        private Map<ShardRouting, Long> shardSizesInBytes;
+        private final RoutingNode routingNode;
 
         ModelNode(RoutingNode routingNode) {
-            this(routingNode, ClusterInfo.EMPTY, false);
-        }
-
-        ModelNode(RoutingNode routingNode, ClusterInfo clusterInfo) {
-            this(routingNode, clusterInfo, true);
-        }
-
-        ModelNode(RoutingNode routingNode, ClusterInfo clusterInfo, boolean trackDiskUsage) {
             this.routingNode = routingNode;
-            this.clusterInfo = clusterInfo == null ? ClusterInfo.EMPTY : clusterInfo;
-            this.trackDiskUsage = trackDiskUsage;
         }
 
         public ModelIndex getIndex(String indexId) {
@@ -953,6 +929,9 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             return numPrimaryShards;
         }
 
+        /**
+         * Returns the sum of the sizes the shards on this node were {@link #addShard(ShardRouting, long) added} with.
+         */
         public long diskUsageInBytes() {
             return diskUsageInBytes;
         }
@@ -966,6 +945,15 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         }
 
         public void addShard(ShardRouting shard) {
+            addShard(shard, 0L);
+        }
+
+        /**
+         * Adds a shard that occupies the given number of bytes. Callers that do not balance by disk usage pass zero,
+         * in which case nothing is recorded for the shard.
+         */
+        public void addShard(ShardRouting shard, long shardSizeInBytes) {
+            assert shardSizeInBytes >= 0L : "negative size [" + shardSizeInBytes + "] for " + shard;
             ModelIndex index = indices.get(shard.getIndexName());
             if (index == null) {
                 index = new ModelIndex(shard.getIndexName());
@@ -976,13 +964,22 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                 numPrimaryShards++;
             }
 
-            if (trackDiskUsage) {
-                diskUsageInBytes += clusterInfo.getShardSize(shard, 0L);
+            if (shardSizeInBytes > 0L) {
+                if (shardSizesInBytes == null) {
+                    shardSizesInBytes = new HashMap<>();
+                }
+                shardSizesInBytes.put(shard, shardSizeInBytes);
+                diskUsageInBytes += shardSizeInBytes;
             }
             numShards++;
         }
 
         public void removeShard(ShardRouting shard) {
+            removeShardAndGetSize(shard);
+        }
+
+        /** Removes a shard and returns the number of bytes it was added with. */
+        long removeShardAndGetSize(ShardRouting shard) {
             ModelIndex index = indices.get(shard.getIndexName());
             if (index != null) {
                 index.removeShard(shard);
@@ -995,10 +992,12 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                 numPrimaryShards--;
             }
 
-            if (trackDiskUsage) {
-                diskUsageInBytes -= clusterInfo.getShardSize(shard, 0L);
+            final Long shardSizeInBytes = shardSizesInBytes == null ? null : shardSizesInBytes.remove(shard);
+            if (shardSizeInBytes != null) {
+                diskUsageInBytes -= shardSizeInBytes;
             }
             numShards--;
+            return shardSizeInBytes == null ? 0L : shardSizeInBytes;
         }
 
         @Override

@@ -11,6 +11,7 @@ package org.opensearch.cluster.routing.allocation.allocator;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.IntroSorter;
+import org.opensearch.cluster.ClusterInfo;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.routing.RecoverySource;
@@ -67,6 +68,16 @@ public class LocalShardsBalancer extends ShardsBalancer {
 
     private final boolean ignoreThrottleInRestore;
     private final BalancedShardsAllocator.WeightFunction weight;
+    /**
+     * Whether shard sizes are looked up and summed per node. Only the case when the weight function has a disk-usage
+     * term; otherwise no size is ever requested and {@link #totalDiskUsageInBytes} stays zero.
+     */
+    private final boolean trackDiskUsage;
+    /**
+     * Whether a relocation is judged by recomputing the weights of the two nodes with the candidate shard moved
+     * ({@code true}) or by the historical assumption that it shifts both weights by exactly {@code 1.0}.
+     */
+    private final boolean relocationSpecificWeights;
 
     private final float threshold;
     private final Metadata metadata;
@@ -78,6 +89,12 @@ public class LocalShardsBalancer extends ShardsBalancer {
     private final Supplier<Boolean> timedOutFunc;
     private final Set<String> clusterExcludedNodeIds;
     private int totalShardCount = 0;
+    /**
+     * Sum of {@link BalancedShardsAllocator.ModelNode#diskUsageInBytes()} over all model nodes. Like
+     * {@link #totalShardCount} it is only changed by {@link #addShardToModel} and {@link #removeShardFromModel}, so
+     * the average never has to be recomputed by scanning the nodes.
+     */
+    private long totalDiskUsageInBytes = 0L;
 
     public LocalShardsBalancer(
         Logger logger,
@@ -94,6 +111,8 @@ public class LocalShardsBalancer extends ShardsBalancer {
         this.logger = logger;
         this.allocation = allocation;
         this.weight = weight;
+        this.trackDiskUsage = weight.tracksDiskUsage();
+        this.relocationSpecificWeights = weight.usesRelocationSpecificWeights();
         this.threshold = threshold;
         this.routingNodes = allocation.routingNodes();
         this.metadata = allocation.metadata();
@@ -166,29 +185,95 @@ public class LocalShardsBalancer extends ShardsBalancer {
     }
 
     /**
-     * Returns the average disk usage in bytes per node.
-     * <p>
-     * Computed on demand by summing {@code diskUsageInBytes} across the live {@link BalancedShardsAllocator.ModelNode}
-     * map. The per-node value is kept current inside {@link BalancedShardsAllocator.ModelNode#addShard}
-     * and {@link BalancedShardsAllocator.ModelNode#removeShard}, so this is the single source of truth
-     * for the cluster-wide mean during a balance round and cannot drift out of sync with
-     * {@link #allocateUnassigned()}, {@link #moveShards()}, and {@link #tryRelocateShard}.
-     * <p>
-     * Returned as {@code double} so that the subsequent ratio computation in
-     * {@link BalancedShardsAllocator.WeightFunction#weight} does not lose precision on multi-TB
-     * clusters (a {@code float} total has only ~1 MB resolution at 10 TB, which can hide
-     * sub-MB shards entirely).
+     * Returns the whole bytes of the average disk usage per node: the bytes of all shards in the model divided by
+     * the number of nodes shards are balanced across, which is the same divisor as for {@link #avgShardsPerNode()}.
      */
     @Override
-    public double avgDiskUsageInBytesPerNode() {
-        if (nodes.isEmpty()) {
-            return 0.0;
-        }
-        long total = 0L;
+    public long avgDiskUsageInBytesPerNode() {
+        return balanceNodeCount > 0 ? totalDiskUsageInBytes / balanceNodeCount : 0L;
+    }
+
+    /**
+     * Returns the fraction of a byte that {@link #avgDiskUsageInBytesPerNode()} rounds away.
+     */
+    @Override
+    public double avgDiskUsageFractionalBytesPerNode() {
+        return balanceNodeCount > 0 ? (double) (totalDiskUsageInBytes % balanceNodeCount) / balanceNodeCount : 0.0;
+    }
+
+    /**
+     * Adds a shard to a model node, keeping the balancer-wide totals the averages are derived from in step. Every
+     * addition to the model goes through here.
+     */
+    private void addShardToModel(BalancedShardsAllocator.ModelNode node, ShardRouting shard, long shardSizeInBytes) {
+        node.addShard(shard, shardSizeInBytes);
+        ++totalShardCount;
+        totalDiskUsageInBytes += shardSizeInBytes;
+    }
+
+    /**
+     * Removes a shard from a model node, keeping the balancer-wide totals in step. Every removal from the model
+     * goes through here.
+     *
+     * @return the bytes the shard was counted with, to be passed on when the shard is added to another node
+     */
+    private long removeShardFromModel(BalancedShardsAllocator.ModelNode node, ShardRouting shard) {
+        final long shardSizeInBytes = node.removeShardAndGetSize(shard);
+        --totalShardCount;
+        totalDiskUsageInBytes -= shardSizeInBytes;
+        return shardSizeInBytes;
+    }
+
+    /**
+     * Assertion helper: recounts what {@link #totalShardCount} and {@link #totalDiskUsageInBytes} keep running totals of.
+     */
+    private boolean modelTotalsAreConsistent() {
+        int shardCount = 0;
+        long diskUsageInBytes = 0L;
         for (BalancedShardsAllocator.ModelNode node : nodes.values()) {
-            total += node.diskUsageInBytes();
+            shardCount += node.numShards();
+            diskUsageInBytes += node.diskUsageInBytes();
         }
-        return (double) total / nodes.size();
+        assert shardCount == totalShardCount : "model holds [" + shardCount + "] shards but [" + totalShardCount + "] are counted";
+        assert diskUsageInBytes == totalDiskUsageInBytes : "model holds ["
+            + diskUsageInBytes
+            + "] bytes but ["
+            + totalDiskUsageInBytes
+            + "] are counted";
+        assert trackDiskUsage || totalDiskUsageInBytes == 0L : "disk usage is not tracked but ["
+            + totalDiskUsageInBytes
+            + "] bytes are counted";
+        return true;
+    }
+
+    /**
+     * Returns the bytes a shard copy entering the model is counted with, or zero without any lookup if disk usage
+     * is not tracked. The size reported for the copy wins. A copy without one, typically because it was only just
+     * assigned, uses the expected size recorded on its routing entry; a replica for which that is unknown as well
+     * is assumed to grow to the size of its primary.
+     * <p>
+     * The result is only used when a shard enters the model. The model node remembers it and returns it when the
+     * shard is removed, and a relocated shard is added to its target with that same value, so the bytes of a shard
+     * do not change for as long as it is in the model.
+     */
+    private long modelShardSizeInBytes(ShardRouting shard) {
+        if (trackDiskUsage == false) {
+            return 0L;
+        }
+        final ClusterInfo clusterInfo = allocation.clusterInfo();
+        final long unknown = ShardRouting.UNAVAILABLE_EXPECTED_SHARD_SIZE;
+        long shardSizeInBytes = clusterInfo == null ? unknown : clusterInfo.getShardSize(shard, unknown);
+        if (shardSizeInBytes < 0L) {
+            // UNAVAILABLE_EXPECTED_SHARD_SIZE, which is negative, unless the copy is initializing or relocating
+            shardSizeInBytes = shard.getExpectedShardSize();
+        }
+        if (shardSizeInBytes < 0L && shard.primary() == false && clusterInfo != null) {
+            final ShardRouting primary = routingNodes.activePrimary(shard.shardId());
+            if (primary != null) {
+                shardSizeInBytes = clusterInfo.getShardSize(primary, 0L);
+            }
+        }
+        return Math.max(0L, shardSizeInBytes);
     }
 
     /**
@@ -248,7 +333,9 @@ public class LocalShardsBalancer extends ShardsBalancer {
             logger.trace("skipping rebalance as single node only");
             return;
         }
+        assert trackDiskUsage == false || modelTotalsAreConsistent();
         balanceByWeights();
+        assert trackDiskUsage == false || modelTotalsAreConsistent();
     }
 
     /**
@@ -314,11 +401,17 @@ public class LocalShardsBalancer extends ShardsBalancer {
                 // more even, it doesn't make sense to execute the heavyweight operation of relocating a shard unless
                 // the gains make it worth it, as defined by the threshold
                 boolean deltaAboveThreshold = lessThan(currentDelta, threshold) == false;
-                // calculate the delta of the weights of the two nodes if we were to add the shard to the
-                // node in question and move it away from the node that currently holds it.
-                // hence we add 2.0f to the weight delta
-                float proposedDelta = 2.0f + nodeWeight - currentWeight;
-                boolean betterWeightWithShardAdded = proposedDelta < currentDelta;
+                final boolean betterWeightWithShardAdded;
+                if (relocationSpecificWeights) {
+                    // the test tryRelocateShard() applies to this shard before relocating it
+                    betterWeightWithShardAdded = deltaAboveThreshold && relocationImprovesBalance(currentNode, node, shard);
+                } else {
+                    // calculate the delta of the weights of the two nodes if we were to add the shard to the
+                    // node in question and move it away from the node that currently holds it.
+                    // hence we add 2.0f to the weight delta
+                    float proposedDelta = 2.0f + nodeWeight - currentWeight;
+                    betterWeightWithShardAdded = proposedDelta < currentDelta;
+                }
 
                 rebalanceConditionsMet = deltaAboveThreshold && betterWeightWithShardAdded;
                 // if the simulated weight delta with the shard moved away is better than the weight delta
@@ -485,7 +578,7 @@ public class LocalShardsBalancer extends ShardsBalancer {
                             delta
                         );
                     }
-                    if (delta <= 1.0f) {
+                    if (relocationSpecificWeights == false && delta <= 1.0f) {
                         /*
                          * prevent relocations that only swap the weights of the two nodes. a relocation must bring us closer to the
                          * balance if we only achieve the same delta the relocation is useless
@@ -493,6 +586,10 @@ public class LocalShardsBalancer extends ShardsBalancer {
                          * NB this comment above was preserved from an earlier version but doesn't obviously describe the code today. We
                          * already know that lessThan(delta, threshold) == false and threshold defaults to 1.0, so by default we never
                          * hit this case anyway.
+                         *
+                         * The fixed 1.0 is the amount by which one relocation shifts each of the two weights, which only holds while
+                         * the weight is made of shard counts. In ratio mode or with a disk-usage term the shift depends on the shard,
+                         * so tryRelocateShard() applies the equivalent test to each candidate instead.
                          */
                         logger.trace(
                             "Couldn't find shard to relocate from node [{}] to node [{}]",
@@ -705,26 +802,14 @@ public class LocalShardsBalancer extends ShardsBalancer {
             if (moveDecision.isDecisionTaken() && moveDecision.forceMove()) {
                 final BalancedShardsAllocator.ModelNode sourceNode = nodes.get(shardRouting.currentNodeId());
                 final BalancedShardsAllocator.ModelNode targetNode = nodes.get(moveDecision.getTargetNode().getId());
-                if (weight.diskUsageBalance() != 0f && logger.isDebugEnabled()) {
-                    logger.debug(
-                        "disk_usage-aware move: shard [{}] from [{}] (bytes={}) to [{}] (bytes={})",
-                        shardRouting.shardId(),
-                        sourceNode.getNodeId(),
-                        sourceNode.diskUsageInBytes(),
-                        targetNode.getNodeId(),
-                        targetNode.diskUsageInBytes()
-                    );
-                }
-                sourceNode.removeShard(shardRouting);
-                --totalShardCount;
+                final long modelShardSizeInBytes = removeShardFromModel(sourceNode, shardRouting);
                 Tuple<ShardRouting, ShardRouting> relocatingShards = routingNodes.relocateShard(
                     shardRouting,
                     targetNode.getNodeId(),
                     allocation.clusterInfo().getShardSize(shardRouting, ShardRouting.UNAVAILABLE_EXPECTED_SHARD_SIZE),
                     allocation.changes()
                 );
-                targetNode.addShard(relocatingShards.v2());
-                ++totalShardCount;
+                addShardToModel(targetNode, relocatingShards.v2(), modelShardSizeInBytes);
                 if (logger.isTraceEnabled()) {
                     logger.trace("Moved shard [{}] to node [{}]", shardRouting, targetNode.getRoutingNode());
                 }
@@ -837,11 +922,7 @@ public class LocalShardsBalancer extends ShardsBalancer {
     private Map<String, BalancedShardsAllocator.ModelNode> buildModelFromAssigned() {
         Map<String, BalancedShardsAllocator.ModelNode> nodes = new HashMap<>();
         for (RoutingNode rn : routingNodes) {
-            BalancedShardsAllocator.ModelNode node = new BalancedShardsAllocator.ModelNode(
-                rn,
-                allocation.clusterInfo(),
-                weight.diskUsageBalance() != 0f
-            );
+            BalancedShardsAllocator.ModelNode node = new BalancedShardsAllocator.ModelNode(rn);
             nodes.put(rn.nodeId(), node);
             for (ShardRouting shard : rn) {
                 assert rn.nodeId().equals(shard.currentNodeId());
@@ -849,8 +930,7 @@ public class LocalShardsBalancer extends ShardsBalancer {
                 if ((RoutingPool.LOCAL_ONLY.equals(RoutingPool.getShardPool(shard, allocation))
                     || (FeatureFlags.isEnabled(FeatureFlags.WRITABLE_WARM_INDEX_EXPERIMENTAL_FLAG) && isPartialShard(shard, allocation)))
                     && shard.state() != RELOCATING) {
-                    node.addShard(shard);
-                    ++totalShardCount;
+                    addShardToModel(node, shard, modelShardSizeInBytes(shard));
                     if (logger.isTraceEnabled()) {
                         logger.trace("Assigned shard [{}] to node [{}]", shard, node.getNodeId());
                     }
@@ -967,8 +1047,7 @@ public class LocalShardsBalancer extends ShardsBalancer {
                         allocation.routingTable()
                     );
                     shard = routingNodes.initializeShard(shard, minNode.getNodeId(), null, shardSize, allocation.changes());
-                    minNode.addShard(shard);
-                    ++totalShardCount;
+                    addShardToModel(minNode, shard, modelShardSizeInBytes(shard));
                     if (!shard.primary()) {
                         // copy over the same replica shards to the secondary array so they will get allocated
                         // in a subsequent iteration, allowing replicas of other shards to be allocated first
@@ -997,8 +1076,8 @@ public class LocalShardsBalancer extends ShardsBalancer {
                             allocation.metadata(),
                             allocation.routingTable()
                         );
-                        minNode.addShard(shard.initialize(minNode.getNodeId(), null, shardSize));
-                        ++totalShardCount;
+                        final ShardRouting initializingShard = shard.initialize(minNode.getNodeId(), null, shardSize);
+                        addShardToModel(minNode, initializingShard, modelShardSizeInBytes(initializingShard));
                     } else {
                         if (logger.isTraceEnabled()) {
                             logger.trace("No Node found to assign shard [{}]", shard);
@@ -1148,7 +1227,8 @@ public class LocalShardsBalancer extends ShardsBalancer {
             if (preferPrimaryBalance == true) {
                 routingStream = routingStream.sorted(PRIMARY_FIRST);
             }
-            final Iterable<ShardRouting> shardRoutings = routingStream::iterator;
+            // Candidate scoring temporarily changes the model index, so snapshot it when scoring is enabled.
+            final Iterable<ShardRouting> shardRoutings = relocationSpecificWeights ? routingStream.toList() : routingStream::iterator;
             final AllocationDeciders deciders = allocation.deciders();
             for (ShardRouting shard : shardRoutings) {
                 final Decision rebalanceDecision = deciders.canRebalance(shard, allocation);
@@ -1159,52 +1239,109 @@ public class LocalShardsBalancer extends ShardsBalancer {
                 if (allocationDecision.type() == Decision.Type.NO) {
                     continue;
                 }
-                // This is a safety net which prevents un-necessary primary shard relocations from maxNode to minNode when
-                // doing such relocation wouldn't help in primary balance. The condition won't be applicable when we enable node level
-                // primary rebalance
-                if (preferPrimaryBalance == true
-                    && preferPrimaryRebalance == false
-                    && shard.primary()
-                    && maxNode.numPrimaryShards(shard.getIndexName()) - minNode.numPrimaryShards(shard.getIndexName()) < 2) {
+                if (isFutilePrimaryRelocation(maxNode, minNode, shard)) {
                     continue;
                 }
-                // Relax the above condition to per node to allow rebalancing to attain global balance
-                if (preferPrimaryRebalance == true && shard.primary() && maxNode.numPrimaryShards() - minNode.numPrimaryShards() < 2) {
+                if (relocationSpecificWeights && relocationNarrowsWeightDelta(maxNode, minNode, shard) == false) {
+                    // a smaller or larger shard of this index may still fit, so keep looking
                     continue;
                 }
                 final Decision decision = new Decision.Multi().add(allocationDecision).add(rebalanceDecision);
-                maxNode.removeShard(shard);
-                --totalShardCount;
+                final long modelShardSizeInBytes = removeShardFromModel(maxNode, shard);
                 long shardSize = allocation.clusterInfo().getShardSize(shard, ShardRouting.UNAVAILABLE_EXPECTED_SHARD_SIZE);
 
                 if (decision.type() == Decision.Type.YES) {
                     /* only allocate on the cluster if we are not throttled */
                     logger.debug("Relocate [{}] from [{}] to [{}]", shard, maxNode.getNodeId(), minNode.getNodeId());
-                    if (weight.diskUsageBalance() != 0f && logger.isDebugEnabled()) {
-                        logger.debug(
-                            "disk_usage-aware relocation: shard [{}] from [{}] (bytes={}) to [{}] (bytes={})",
-                            shard.shardId(),
-                            maxNode.getNodeId(),
-                            maxNode.diskUsageInBytes(),
-                            minNode.getNodeId(),
-                            minNode.diskUsageInBytes()
-                        );
-                    }
-                    minNode.addShard(routingNodes.relocateShard(shard, minNode.getNodeId(), shardSize, allocation.changes()).v1());
-                    ++totalShardCount;
+                    final Tuple<ShardRouting, ShardRouting> relocatingShards = routingNodes.relocateShard(
+                        shard,
+                        minNode.getNodeId(),
+                        shardSize,
+                        allocation.changes()
+                    );
+                    addShardToModel(minNode, relocatingShards.v1(), modelShardSizeInBytes);
                     return true;
                 } else {
                     /* allocate on the model even if throttled */
                     logger.debug("Simulate relocation of [{}] from [{}] to [{}]", shard, maxNode.getNodeId(), minNode.getNodeId());
                     assert decision.type() == Decision.Type.THROTTLE;
-                    minNode.addShard(shard.relocate(minNode.getNodeId(), shardSize));
-                    ++totalShardCount;
+                    addShardToModel(minNode, shard.relocate(minNode.getNodeId(), shardSize), modelShardSizeInBytes);
                     return false;
                 }
             }
         }
         logger.trace("No shards of [{}] can relocate from [{}] to [{}]", idx, maxNode.getNodeId(), minNode.getNodeId());
         return false;
+    }
+
+    /**
+     * Safety nets that keep a primary on its node when relocating it would not help the primary balance that was
+     * asked for. They only look at primary counts, so they hold whatever the weight function is made of.
+     */
+    private boolean isFutilePrimaryRelocation(
+        BalancedShardsAllocator.ModelNode source,
+        BalancedShardsAllocator.ModelNode target,
+        ShardRouting shard
+    ) {
+        // This is a safety net which prevents un-necessary primary shard relocations from maxNode to minNode when
+        // doing such relocation wouldn't help in primary balance. The condition won't be applicable when we enable node level
+        // primary rebalance
+        if (preferPrimaryBalance == true
+            && preferPrimaryRebalance == false
+            && shard.primary()
+            && source.numPrimaryShards(shard.getIndexName()) - target.numPrimaryShards(shard.getIndexName()) < 2) {
+            return true;
+        }
+        // Relax the above condition to per node to allow rebalancing to attain global balance
+        return preferPrimaryRebalance == true && shard.primary() && source.numPrimaryShards() - target.numPrimaryShards() < 2;
+    }
+
+    /**
+     * Tests whether an individual candidate improves balance. Reroute also chooses which shards and node pairs to try.
+     */
+    private boolean relocationImprovesBalance(
+        BalancedShardsAllocator.ModelNode source,
+        BalancedShardsAllocator.ModelNode target,
+        ShardRouting shard
+    ) {
+        return isFutilePrimaryRelocation(source, target, shard) == false && relocationNarrowsWeightDelta(source, target, shard);
+    }
+
+    /**
+     * Returns {@code true} if moving the shard from {@code source} to {@code target} leaves the weights of the two
+     * nodes, for the index of the shard, strictly closer together than they are now.
+     * <p>
+     * Recompute both weights with the shard moved so the score includes the same rebalance constraints used to rank
+     * nodes. The absolute comparison rejects a move that only swaps the weights or widens the gap. A relocation
+     * preserves the model-wide shard and byte totals, so the averages stay fixed during the comparison.
+     */
+    private boolean relocationNarrowsWeightDelta(
+        BalancedShardsAllocator.ModelNode source,
+        BalancedShardsAllocator.ModelNode target,
+        ShardRouting shard
+    ) {
+        if (source.containsShard(shard) == false) {
+            return false;
+        }
+        final String index = shard.getIndexName();
+        final float currentDelta = weightDelta(source, target, index);
+        if (lessThan(currentDelta, threshold)) {
+            return false;
+        }
+        final float proposedDelta;
+        final long modelShardSizeInBytes = source.removeShardAndGetSize(shard);
+        target.addShard(shard, modelShardSizeInBytes);
+        try {
+            proposedDelta = weightDelta(source, target, index);
+        } finally {
+            target.removeShard(shard);
+            source.addShard(shard, modelShardSizeInBytes);
+        }
+        return Math.abs(proposedDelta) < currentDelta;
+    }
+
+    private float weightDelta(BalancedShardsAllocator.ModelNode source, BalancedShardsAllocator.ModelNode target, String index) {
+        return weight.weightWithRebalanceConstraints(this, source, index) - weight.weightWithRebalanceConstraints(this, target, index);
     }
 
 }

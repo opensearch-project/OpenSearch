@@ -11,26 +11,23 @@ package org.opensearch.cluster.routing.allocation.allocator;
 import java.util.Locale;
 
 /**
- * Selects the scale on which the shard, per-index, and disk-usage balance terms are expressed
- * in {@link BalancedShardsAllocator.WeightFunction}. String values are used as-is for the
- * {@link BalancedShardsAllocator#BALANCE_MODE_SETTING} cluster setting.
+ * Selects the scale of the shard and per-index terms of {@link BalancedShardsAllocator.WeightFunction}. The
+ * lower-cased names are the values of the {@link BalancedShardsAllocator#BALANCE_MODE_SETTING} cluster setting,
+ * whose documentation describes both modes and their interaction with
+ * {@link BalancedShardsAllocator#THRESHOLD_SETTING} in full.
  *
  * @opensearch.internal
  */
 public enum BalanceMode {
     /**
-     * Raw shard-count deltas for the shard and per-index terms; ratio for the disk term.
-     * Preserves the historical behavior and {@link BalancedShardsAllocator#THRESHOLD_SETTING}
-     * semantics ({@code threshold} = "at least N shards of imbalance"). This is the default.
+     * The shard and per-index terms are shard-count deviations from the per-node average. This is the default and,
+     * while {@link BalancedShardsAllocator#DISK_USAGE_BALANCE_FACTOR_SETTING} is zero, the historical behavior.
      */
     COUNT,
 
     /**
-     * All three terms are expressed as relative deviations from the per-axis cluster average.
-     * The shard, per-index, and disk-usage balance factors then operate on the same
-     * dimensionless scale. {@code threshold} is interpreted as a relative deviation
-     * (e.g. {@code 0.1} = "at least 10% imbalance"); operators enabling ratio mode typically
-     * lower {@code threshold} from its default of {@code 1.0}.
+     * The shard and per-index terms are divided by their per-node average, which makes them relative deviations like
+     * the disk-usage term, so that all three balance factors act on one scale.
      */
     RATIO;
 

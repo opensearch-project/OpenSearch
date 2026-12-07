@@ -25,12 +25,17 @@ import org.opensearch.cluster.routing.RoutingTable;
 import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.cluster.routing.ShardRoutingState;
 import org.opensearch.cluster.routing.TestShardRouting;
+import org.opensearch.cluster.routing.allocation.AllocationDecision;
 import org.opensearch.cluster.routing.allocation.AllocationService;
+import org.opensearch.cluster.routing.allocation.RoutingAllocation;
+import org.opensearch.cluster.routing.allocation.decider.AllocationDeciders;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.index.shard.ShardId;
+import org.opensearch.snapshots.SnapshotShardSizeInfo;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -50,12 +55,21 @@ public class DiskUsageBalanceTests extends OpenSearchAllocationTestCase {
     private static final class FixedAverageShardsBalancer extends ShardsBalancer {
         private final float avgShards;
         private final float avgShardsForIndex;
-        private final double avgDiskUsageInBytes;
+        private final long avgDiskUsageWholeBytes;
+        private final double avgDiskUsageFractionalBytes;
+        /** How often the weight function asked for the disk-usage average. */
+        private int diskAverageCalls = 0;
 
         FixedAverageShardsBalancer(float avgShards, float avgShardsForIndex, double avgDiskUsageInBytes) {
+            this(avgShards, avgShardsForIndex, (long) avgDiskUsageInBytes, avgDiskUsageInBytes - (long) avgDiskUsageInBytes);
+        }
+
+        /** For averages a {@code double} cannot hold: the whole bytes and the sub-byte remainder are given separately. */
+        FixedAverageShardsBalancer(float avgShards, float avgShardsForIndex, long avgWholeBytes, double avgFractionalBytes) {
             this.avgShards = avgShards;
             this.avgShardsForIndex = avgShardsForIndex;
-            this.avgDiskUsageInBytes = avgDiskUsageInBytes;
+            this.avgDiskUsageWholeBytes = avgWholeBytes;
+            this.avgDiskUsageFractionalBytes = avgFractionalBytes;
         }
 
         @Override
@@ -79,8 +93,15 @@ public class DiskUsageBalanceTests extends OpenSearchAllocationTestCase {
         }
 
         @Override
-        public double avgDiskUsageInBytesPerNode() {
-            return avgDiskUsageInBytes;
+        public long avgDiskUsageInBytesPerNode() {
+            diskAverageCalls++;
+            return avgDiskUsageWholeBytes;
+        }
+
+        @Override
+        public double avgDiskUsageFractionalBytesPerNode() {
+            diskAverageCalls++;
+            return avgDiskUsageFractionalBytes;
         }
 
         @Override
@@ -111,7 +132,7 @@ public class DiskUsageBalanceTests extends OpenSearchAllocationTestCase {
     private static BalancedShardsAllocator.ModelNode makeModelNode(String nodeId, long perShardBytes, int shardsToAdd) {
         DiscoveryNode discoveryNode = newNode(nodeId);
         RoutingNode routingNode = new RoutingNode(nodeId, discoveryNode);
-        Map<String, Long> shardSizes = new HashMap<>();
+        BalancedShardsAllocator.ModelNode modelNode = new BalancedShardsAllocator.ModelNode(routingNode);
         for (int i = 0; i < shardsToAdd; i++) {
             ShardRouting shard = TestShardRouting.newShardRouting(
                 new ShardId(INDEX_SMALL, IndexMetadata.INDEX_UUID_NA_VALUE, i),
@@ -119,18 +140,7 @@ public class DiskUsageBalanceTests extends OpenSearchAllocationTestCase {
                 true,
                 ShardRoutingState.STARTED
             );
-            shardSizes.put(shardIdentifier(shard), perShardBytes);
-        }
-        ClusterInfo clusterInfo = new ClusterInfo(Map.of(), Map.of(), shardSizes, Map.of(), Map.of(), Map.of(), Map.of());
-        BalancedShardsAllocator.ModelNode modelNode = new BalancedShardsAllocator.ModelNode(routingNode, clusterInfo);
-        for (int i = 0; i < shardsToAdd; i++) {
-            ShardRouting shard = TestShardRouting.newShardRouting(
-                new ShardId(INDEX_SMALL, IndexMetadata.INDEX_UUID_NA_VALUE, i),
-                nodeId,
-                true,
-                ShardRoutingState.STARTED
-            );
-            modelNode.addShard(shard);
+            modelNode.addShard(shard, perShardBytes);
         }
         return modelNode;
     }
@@ -188,7 +198,7 @@ public class DiskUsageBalanceTests extends OpenSearchAllocationTestCase {
         );
 
         BalancedShardsAllocator.ModelNode node = makeModelNode("n1", 999_999L, 4); // huge disk, should be ignored
-        ShardsBalancer balancer = new FixedAverageShardsBalancer(2.5f, 1.5f, 10.0f);
+        final var balancer = new FixedAverageShardsBalancer(2.5f, 1.5f, 10.0f);
 
         // Compute expected weight using only the count-and-index two-term formula.
         float sum = indexBalance + shardBalance;
@@ -197,7 +207,8 @@ public class DiskUsageBalanceTests extends OpenSearchAllocationTestCase {
         float expected = theta0 * (node.numShards() - balancer.avgShardsPerNode()) + theta1 * (node.numShards(INDEX_SMALL) - balancer
             .avgShardsPerNode(INDEX_SMALL));
 
-        assertEquals(expected, withDisk.weight(balancer, node, INDEX_SMALL), 1e-4f);
+        assertEquals(Float.floatToRawIntBits(expected), Float.floatToRawIntBits(withDisk.weight(balancer, node, INDEX_SMALL)));
+        assertEquals(0, balancer.diskAverageCalls);
     }
 
     /** 3. Sum of balance factors must be strictly positive. */
@@ -208,6 +219,22 @@ public class DiskUsageBalanceTests extends OpenSearchAllocationTestCase {
         );
         String msg = iae.getMessage() == null ? "" : iae.getMessage();
         assertTrue("expected message to mention sum or '> 0' but was: " + msg, msg.contains("sum") || msg.contains("> 0"));
+    }
+
+    public void testDiskWeightPreservesOneByteAboveLargeAverage() {
+        final long average = (1L << 53) + 1L;
+        final var weight = new BalancedShardsAllocator.WeightFunction(0.0f, 0.0f, 1.0f, 0.0f, 0L, false, false, false);
+        final var balancer = new FixedAverageShardsBalancer(1.0f, 1.0f, average, 0.0);
+        final var node = makeModelNode("node", average + 1, 1);
+
+        assertEquals((float) (1.0 / average), weight.weight(balancer, node, INDEX_SMALL), 0.0f);
+    }
+
+    public void testDiskWeightWithSubByteAverage() {
+        final var weight = new BalancedShardsAllocator.WeightFunction(0.0f, 0.0f, 1.0f, 0.0f, 0L, false, false, false);
+        final var balancer = new FixedAverageShardsBalancer(0.5f, 0.5f, 0L, 0.5);
+        assertEquals(1.0f, weight.weight(balancer, makeModelNode("populated", 1L, 1), INDEX_SMALL), 0.0f);
+        assertEquals(-1.0f, weight.weight(balancer, makeModelNode("empty", 0L, 0), INDEX_SMALL), 0.0f);
     }
 
     /** 4. Dynamic setting update of balance.disk_usage must rebuild the weight function. */
@@ -594,5 +621,51 @@ public class DiskUsageBalanceTests extends OpenSearchAllocationTestCase {
         after = startInitializingShardsAndReroute(strategy, after);
 
         assertEquals("with disk_usage=0 a count-balanced layout must not move any large shards off node-0", 3, largeShardsOnNode0(after));
+    }
+
+    public void testDiskRebalanceSkipsOvershootAndFindsSmallerMove() {
+        final Map<String, Long> shardSizes = new HashMap<>();
+        final ClusterState state = buildCountBalancedButByteSkewedState(shardSizes);
+        final IndexRoutingTable sourceIndex = state.routingTable().index("idx_large");
+        final ShardRouting smallCandidate = sourceIndex.shard(0).primaryShard();
+        final ShardRouting overshootingCandidate = sourceIndex.shard(2).primaryShard();
+        state.routingTable().index("idx_small").forEach(shard -> shardSizes.put(shardIdentifier(shard.primaryShard()), 32L));
+        shardSizes.put(shardIdentifier(smallCandidate), 5L);
+        shardSizes.put(shardIdentifier(sourceIndex.shard(1).primaryShard()), 50L);
+        shardSizes.put(shardIdentifier(overshootingCandidate), 60L);
+        final ClusterInfo clusterInfo = new ClusterInfo(Map.of(), Map.of(), shardSizes, Map.of(), Map.of(), Map.of(), Map.of());
+        final Settings settings = Settings.builder()
+            .put(BalancedShardsAllocator.SHARD_BALANCE_FACTOR_SETTING.getKey(), 0.0f)
+            .put(BalancedShardsAllocator.INDEX_BALANCE_FACTOR_SETTING.getKey(), 0.0f)
+            .put(BalancedShardsAllocator.DISK_USAGE_BALANCE_FACTOR_SETTING.getKey(), 1.0f)
+            .put(BalancedShardsAllocator.THRESHOLD_SETTING.getKey(), 0.1f)
+            .build();
+
+        // The nodes hold 115, 96 and 96 bytes. Only the 5-byte shard can narrow the 19-byte gap.
+        final RoutingAllocation allocation = new RoutingAllocation(
+            new AllocationDeciders(List.of()),
+            state.getRoutingNodes(),
+            state,
+            clusterInfo,
+            SnapshotShardSizeInfo.EMPTY,
+            0L
+        );
+        final BalancedShardsAllocator allocator = new BalancedShardsAllocator(settings);
+        assertEquals(
+            AllocationDecision.NO,
+            allocator.decideShardAllocation(overshootingCandidate, allocation).getMoveDecision().getAllocationDecision()
+        );
+        assertEquals(
+            AllocationDecision.YES,
+            allocator.decideShardAllocation(smallCandidate, allocation).getMoveDecision().getAllocationDecision()
+        );
+
+        final AllocationService service = createAllocationService(settings, () -> clusterInfo);
+        final ClusterState rerouted = service.reroute(state, "rebalance uneven shard sizes");
+        final IndexRoutingTable reroutedIndex = rerouted.routingTable().index("idx_large");
+        assertTrue(reroutedIndex.shard(0).primaryShard().relocating());
+        assertTrue(reroutedIndex.shard(2).primaryShard().started());
+        final ClusterState settled = startInitializingShardsAndReroute(service, rerouted);
+        assertSame(settled, service.reroute(settled, "balanced"));
     }
 }

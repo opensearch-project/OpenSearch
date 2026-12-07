@@ -11,9 +11,11 @@ package org.opensearch.cluster.routing.allocation;
 import org.opensearch.cluster.ClusterInfoService;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.MockInternalClusterInfoService;
+import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.routing.RoutingNode;
 import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.cluster.routing.allocation.allocator.BalancedShardsAllocator;
+import org.opensearch.cluster.routing.allocation.decider.EnableAllocationDecider;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.plugins.Plugin;
@@ -49,8 +51,6 @@ public class DiskUsageBalanceIT extends OpenSearchIntegTestCase {
     private static final String INDEX_SMALL = "index-small";
     private static final String INDEX_LARGE = "index-large";
 
-    // Use small byte values to stay away from float-precision edge cases in the balancer's
-    // weight math (see MockDiskUsagesIT which uses 1-byte shards for the same reason).
     private static final long SMALL_SHARD_SIZE = 1L;
     private static final long LARGE_SHARD_SIZE = 100L;
 
@@ -74,6 +74,9 @@ public class DiskUsageBalanceIT extends OpenSearchIntegTestCase {
                         .putNull(BalancedShardsAllocator.DISK_USAGE_BALANCE_FACTOR_SETTING.getKey())
                         .putNull(BalancedShardsAllocator.BALANCE_MODE_SETTING.getKey())
                         .putNull(BalancedShardsAllocator.THRESHOLD_SETTING.getKey())
+                        .putNull(BalancedShardsAllocator.INDEX_BALANCE_FACTOR_SETTING.getKey())
+                        .putNull(BalancedShardsAllocator.SHARD_BALANCE_FACTOR_SETTING.getKey())
+                        .putNull(EnableAllocationDecider.CLUSTER_ROUTING_REBALANCE_ENABLE_SETTING.getKey())
                 )
         );
     }
@@ -137,66 +140,97 @@ public class DiskUsageBalanceIT extends OpenSearchIntegTestCase {
     }
 
     /**
-     * Enabling {@code cluster.routing.allocation.balance.disk_usage} as the only non-zero
-     * balance factor must not destabilize the cluster: all shards stay assigned, and the
-     * byte-spread across nodes does not grow. Because the default shard-count balancer
-     * already produces an even distribution for a homogeneous-per-index workload, "no worse
-     * than before" is the correct and stable invariant to check here.
+     * Creates a count-balanced but byte-skewed fixture: 3 large shards pinned to the first node and
+     * 6 small shards split 3/3 across the other two nodes. Every node holds exactly 3 shards, but
+     * the byte spread is 3 * LARGE - 3 * SMALL. Allocation filters are cleared afterwards so the
+     * balancer is free to move shards.
      */
-    public void testDiskUsageBalanceRebalancesByBytes() throws Exception {
-        final MockInternalClusterInfoService clusterInfoService = getMockInternalClusterInfoService();
-        clusterInfoService.setUpdateFrequency(TimeValue.timeValueMillis(200));
-        clusterInfoService.setShardSizeFunctionAndRefresh(DiskUsageBalanceIT::fakeShardSize);
-
+    private List<String> createCountBalancedByteSkewedFixture() {
         final List<String> nodeIds = StreamSupport.stream(
             client().admin().cluster().prepareState().get().getState().getRoutingNodes().spliterator(),
             false
-        ).map(RoutingNode::nodeId).collect(Collectors.toList());
+        ).map(RoutingNode::nodeId).sorted().collect(Collectors.toList());
         assertThat("cluster must have 3 data nodes", nodeIds.size(), equalTo(3));
 
-        // 6 small + 6 large shards, 0 replicas. With 3 nodes the default shard-count
-        // balancer places 4 shards per node.
-        assertAcked(prepareCreate(INDEX_SMALL).setSettings(Settings.builder().put("number_of_shards", 6).put("number_of_replicas", 0)));
-        assertAcked(prepareCreate(INDEX_LARGE).setSettings(Settings.builder().put("number_of_shards", 6).put("number_of_replicas", 0)));
+        final String excludeIdKey = IndexMetadata.INDEX_ROUTING_EXCLUDE_GROUP_SETTING.getConcreteSettingForNamespace("_id").getKey();
+        assertAcked(
+            prepareCreate(INDEX_LARGE).setSettings(
+                Settings.builder()
+                    .put("number_of_shards", 3)
+                    .put("number_of_replicas", 0)
+                    .put(excludeIdKey, nodeIds.get(1) + "," + nodeIds.get(2))
+            )
+        );
+        assertAcked(
+            prepareCreate(INDEX_SMALL).setSettings(
+                Settings.builder().put("number_of_shards", 6).put("number_of_replicas", 0).put(excludeIdKey, nodeIds.get(0))
+            )
+        );
         ensureGreen(INDEX_SMALL, INDEX_LARGE);
+        assertAcked(
+            client().admin().indices().prepareUpdateSettings(INDEX_SMALL, INDEX_LARGE).setSettings(Settings.builder().putNull(excludeIdKey))
+        );
+        ensureGreen(INDEX_SMALL, INDEX_LARGE);
+        return nodeIds;
+    }
 
-        clusterInfoService.refresh();
-
-        final Map<String, Integer> initialShardCounts = getShardCountByNodeId();
-        for (String nodeId : nodeIds) {
-            assertThat(
-                "node " + nodeId + " should have 4 shards under default shard-count balancer",
-                initialShardCounts.get(nodeId),
-                equalTo(4)
-            );
-        }
-        assertThat("no unassigned shards initially", totalUnassigned(), equalTo(0));
-
-        final long spreadBefore = spread(getBytesByNodeId(DiskUsageBalanceIT::fakeShardSize));
-        logger.info("--> byte spread before enabling disk_usage balance = {}", spreadBefore);
-
-        // Turn on disk-usage balance alongside shard-count balance. We intentionally leave
-        // SHARD_BALANCE_FACTOR at its default so the allocator's weight function stays well
-        // conditioned (index+shard+disk_usage must sum to > 0, and we don't want to force
-        // arbitrarily-large relocations).
+    private void assertDiskBalancingReducesByteSpread(String balanceMode) throws Exception {
+        final MockInternalClusterInfoService clusterInfoService = getMockInternalClusterInfoService();
+        clusterInfoService.setUpdateFrequency(TimeValue.timeValueMillis(200));
+        clusterInfoService.setShardSizeFunctionAndRefresh(DiskUsageBalanceIT::fakeShardSize);
         assertAcked(
             client().admin()
                 .cluster()
                 .prepareUpdateSettings()
-                .setPersistentSettings(Settings.builder().put(BalancedShardsAllocator.DISK_USAGE_BALANCE_FACTOR_SETTING.getKey(), 1.0f))
+                .setPersistentSettings(
+                    Settings.builder().put(EnableAllocationDecider.CLUSTER_ROUTING_REBALANCE_ENABLE_SETTING.getKey(), "none")
+                )
         );
 
+        final List<String> nodeIds = createCountBalancedByteSkewedFixture();
+        clusterInfoService.refresh();
+
+        final Map<String, Integer> shardCounts = getShardCountByNodeId();
+        for (String nodeId : nodeIds) {
+            assertThat("fixture must be count-balanced", shardCounts.get(nodeId), equalTo(3));
+        }
+        assertThat("no unassigned shards initially", totalUnassigned(), equalTo(0));
+        final long spreadBefore = spread(getBytesByNodeId(DiskUsageBalanceIT::fakeShardSize));
+        assertThat("fixture must be byte-skewed", spreadBefore, equalTo(3 * LARGE_SHARD_SIZE - 3 * SMALL_SHARD_SIZE));
+
+        assertAcked(
+            client().admin()
+                .cluster()
+                .prepareUpdateSettings()
+                .setPersistentSettings(
+                    Settings.builder()
+                        .put(EnableAllocationDecider.CLUSTER_ROUTING_REBALANCE_ENABLE_SETTING.getKey(), "all")
+                        .put(BalancedShardsAllocator.BALANCE_MODE_SETTING.getKey(), balanceMode)
+                        .put(BalancedShardsAllocator.DISK_USAGE_BALANCE_FACTOR_SETTING.getKey(), 1.0f)
+                        .put(BalancedShardsAllocator.INDEX_BALANCE_FACTOR_SETTING.getKey(), 0.0f)
+                        .put(BalancedShardsAllocator.SHARD_BALANCE_FACTOR_SETTING.getKey(), 0.0f)
+                        .put(BalancedShardsAllocator.THRESHOLD_SETTING.getKey(), 0.1f)
+                )
+        );
         clusterInfoService.refresh();
         assertAcked(client().admin().cluster().prepareReroute());
 
-        // Let any rebalance triggered by the setting update settle, then verify invariants.
         assertBusy(() -> {
             ensureGreen(INDEX_SMALL, INDEX_LARGE);
-            assertThat("still no unassigned shards", totalUnassigned(), equalTo(0));
+            assertThat("no unassigned shards after enabling disk balancing", totalUnassigned(), equalTo(0));
             final long spreadAfter = spread(getBytesByNodeId(DiskUsageBalanceIT::fakeShardSize));
-            logger.info("--> byte spread after enabling disk_usage balance = {}", spreadAfter);
-            assertThat("byte spread should not increase once disk_usage balance is enabled", spreadAfter, lessThanOrEqualTo(spreadBefore));
+            logger.info("--> byte spread before={} after={}", spreadBefore, spreadAfter);
+            assertThat("each node should hold about the same bytes", spreadAfter, lessThanOrEqualTo(3 * SMALL_SHARD_SIZE));
         }, 30, java.util.concurrent.TimeUnit.SECONDS);
+    }
+
+    /**
+     * In the default {@code count} mode, dynamically enabling
+     * {@code cluster.routing.allocation.balance.disk_usage} must move bytes off the overloaded node
+     * of a count-balanced, byte-skewed cluster.
+     */
+    public void testDiskUsageBalanceRebalancesByBytes() throws Exception {
+        assertDiskBalancingReducesByteSpread("count");
     }
 
     /**
@@ -237,56 +271,8 @@ public class DiskUsageBalanceIT extends OpenSearchIntegTestCase {
         assertThat("disk_usage factor must be unset (default 0.0f) for this test", persistent.get(key, "0.0"), equalTo("0.0"));
     }
 
-    /**
-     * With {@code balance.mode=ratio}, disk_usage balance enabled, and a lower
-     * {@code threshold} (because threshold is now a relative-deviation fraction rather
-     * than a shard-count delta), the allocator must rebalance by bytes without
-     * destabilizing the cluster: all shards stay assigned and the byte-spread across
-     * nodes does not grow relative to the count-mode baseline.
-     */
     public void testRatioModeRebalancesByBytes() throws Exception {
-        final MockInternalClusterInfoService clusterInfoService = getMockInternalClusterInfoService();
-        clusterInfoService.setUpdateFrequency(TimeValue.timeValueMillis(200));
-        clusterInfoService.setShardSizeFunctionAndRefresh(DiskUsageBalanceIT::fakeShardSize);
-
-        final List<String> nodeIds = StreamSupport.stream(
-            client().admin().cluster().prepareState().get().getState().getRoutingNodes().spliterator(),
-            false
-        ).map(RoutingNode::nodeId).collect(Collectors.toList());
-        assertThat("cluster must have 3 data nodes", nodeIds.size(), equalTo(3));
-
-        assertAcked(prepareCreate(INDEX_SMALL).setSettings(Settings.builder().put("number_of_shards", 6).put("number_of_replicas", 0)));
-        assertAcked(prepareCreate(INDEX_LARGE).setSettings(Settings.builder().put("number_of_shards", 6).put("number_of_replicas", 0)));
-        ensureGreen(INDEX_SMALL, INDEX_LARGE);
-
-        clusterInfoService.refresh();
-
-        final long spreadBefore = spread(getBytesByNodeId(DiskUsageBalanceIT::fakeShardSize));
-        logger.info("--> byte spread before enabling ratio mode = {}", spreadBefore);
-
-        assertAcked(
-            client().admin()
-                .cluster()
-                .prepareUpdateSettings()
-                .setPersistentSettings(
-                    Settings.builder()
-                        .put(BalancedShardsAllocator.BALANCE_MODE_SETTING.getKey(), "ratio")
-                        .put(BalancedShardsAllocator.DISK_USAGE_BALANCE_FACTOR_SETTING.getKey(), 1.0f)
-                        // threshold is a relative-deviation fraction in ratio mode.
-                        .put(BalancedShardsAllocator.THRESHOLD_SETTING.getKey(), 0.1f)
-                )
-        );
-
-        clusterInfoService.refresh();
-        assertAcked(client().admin().cluster().prepareReroute());
-
-        assertBusy(() -> {
-            ensureGreen(INDEX_SMALL, INDEX_LARGE);
-            assertThat("still no unassigned shards under ratio mode", totalUnassigned(), equalTo(0));
-            final long spreadAfter = spread(getBytesByNodeId(DiskUsageBalanceIT::fakeShardSize));
-            logger.info("--> byte spread under ratio mode = {}", spreadAfter);
-            assertThat("ratio-mode byte spread should not exceed count-mode baseline", spreadAfter, lessThanOrEqualTo(spreadBefore));
-        }, 30, java.util.concurrent.TimeUnit.SECONDS);
+        assertDiskBalancingReducesByteSpread("ratio");
     }
 
     /**
