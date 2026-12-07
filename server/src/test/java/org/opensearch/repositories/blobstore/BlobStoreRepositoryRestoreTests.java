@@ -97,6 +97,8 @@ import static org.mockito.Mockito.when;
  */
 public class BlobStoreRepositoryRestoreTests extends IndexShardTestCase {
 
+    private ClusterService clusterService;
+
     /**
      * Restoring a snapshot that contains multiple files must succeed even when
      * some files already exist in the shard's store.
@@ -208,7 +210,7 @@ public class BlobStoreRepositoryRestoreTests extends IndexShardTestCase {
     private void restoreShard(boolean useDedicatedRestorePool, ExecutorService snapshotExecutor, ExecutorService snapshotRestoreExecutor)
         throws IOException {
         ShardId shardId = new ShardId("index", UUIDs.randomBase64UUID(), 0);
-        try (FsRepository repository = createRepository()) {
+        try (Repository repository = createRepository()) {
             Snapshot snapshot = new Snapshot(repository.getMetadata().name(), new SnapshotId("snapshot", UUIDs.randomBase64UUID()));
             IndexShard source = newShard(shardId, true);
             try {
@@ -219,13 +221,13 @@ public class BlobStoreRepositoryRestoreTests extends IndexShardTestCase {
                 closeShards(source);
             }
 
-            repository.clusterService.getClusterSettings()
+            clusterService.getClusterSettings()
                 .applySettings(
                     Settings.builder().put(BlobStoreRepository.USE_DEDICATED_RESTORE_POOL.getKey(), useDedicatedRestorePool).build()
                 );
 
             // Track only restore work. Creating the snapshot above also uses the snapshot pool.
-            ThreadPool threadPool = repository.threadPool();
+            ThreadPool threadPool = clusterService.getClusterApplierService().threadPool();
             when(threadPool.executor(ThreadPool.Names.SNAPSHOT)).thenReturn(snapshotExecutor);
             when(threadPool.executor(ThreadPool.Names.SNAPSHOT_RESTORE)).thenReturn(snapshotRestoreExecutor);
             when(threadPool.info(ThreadPool.Names.SNAPSHOT_RESTORE)).thenReturn(
@@ -311,10 +313,10 @@ public class BlobStoreRepositoryRestoreTests extends IndexShardTestCase {
     }
 
     /** Create a {@link Repository} with a random name **/
-    private FsRepository createRepository() {
+    private Repository createRepository() {
         Settings settings = Settings.builder().put("location", randomAlphaOfLength(10)).build();
         RepositoryMetadata repositoryMetadata = new RepositoryMetadata(randomAlphaOfLength(10), FsRepository.TYPE, settings);
-        final ClusterService clusterService = BlobStoreTestUtil.mockClusterService(repositoryMetadata);
+        clusterService = BlobStoreTestUtil.mockClusterService(repositoryMetadata);
         final FsRepository repository = new FsRepository(
             repositoryMetadata,
             createEnvironment(),

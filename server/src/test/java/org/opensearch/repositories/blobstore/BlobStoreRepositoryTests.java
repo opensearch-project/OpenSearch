@@ -151,6 +151,22 @@ public class BlobStoreRepositoryTests extends BlobStoreRepositoryHelperTests {
         }
     }
 
+    public void testSnapshotRestoreWorkerCanReadSnapshotInfo() throws Exception {
+        String repositoryName = "restore-repo";
+        Settings.Builder settings = Settings.builder().put("location", OpenSearchIntegTestCase.randomRepoPath(node().settings()));
+        OpenSearchIntegTestCase.putRepository(client().admin().cluster(), repositoryName, FsRepository.TYPE, settings);
+        createIndex("index");
+        ensureGreen("index");
+        SnapshotId snapshotId = createSnapshot(repositoryName, "snapshot", List.of("index")).snapshotId();
+
+        Repository repository = getInstanceFromNode(RepositoriesService.class).repository(repositoryName);
+        ThreadPool threadPool = getInstanceFromNode(ThreadPool.class);
+        SnapshotId restoredInfoId = threadPool.executor(ThreadPool.Names.SNAPSHOT_RESTORE)
+            .submit(() -> repository.getSnapshotInfo(snapshotId).snapshotId())
+            .get();
+        assertEquals(snapshotId, restoredInfoId);
+    }
+
     public void testRetrieveSnapshots() throws Exception {
         final Client client = client();
         final Path location = OpenSearchIntegTestCase.randomRepoPath(node().settings());
