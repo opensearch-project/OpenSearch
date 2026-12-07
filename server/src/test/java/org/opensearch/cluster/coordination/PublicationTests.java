@@ -346,6 +346,25 @@ public class PublicationTests extends OpenSearchTestCase {
     }
 
     public void testDurabilityBarrierFailureCancelsPublication() {
+        final AtomicReference<ActionListener<ApplyCommitRequest>> barrierListener = new AtomicReference<>();
+        final MockPublication publication = startPublicationAwaitingDurability(barrierListener);
+        barrierListener.get().onFailure(new IllegalStateException("permanent remote failure"));
+        assertTrue(publication.completed);
+        assertFalse(publication.committed);
+        assertTrue(publication.pendingCommits.isEmpty());
+    }
+
+    public void testLeadershipLossBeforeDurabilitySuccessPreventsApplyCommit() {
+        final AtomicReference<ActionListener<ApplyCommitRequest>> barrierListener = new AtomicReference<>();
+        final MockPublication publication = startPublicationAwaitingDurability(barrierListener);
+        publication.cancel("leadership lost");
+        barrierListener.get().onResponse(new ApplyCommitRequest(n1, 1L, 2L));
+        assertTrue(publication.completed);
+        assertFalse(publication.committed);
+        assertTrue(publication.pendingCommits.isEmpty());
+    }
+
+    private MockPublication startPublicationAwaitingDurability(AtomicReference<ActionListener<ApplyCommitRequest>> barrierListener) {
         final VotingConfiguration singleNodeConfig = VotingConfiguration.of(n1);
         initializeCluster(singleNodeConfig);
 
@@ -353,7 +372,6 @@ public class PublicationTests extends OpenSearchTestCase {
         final PublishRequest publishRequest = node1.coordinationState.handleClientValue(
             CoordinationStateTests.clusterState(1L, 2L, discoveryNodes, singleNodeConfig, singleNodeConfig, 42L)
         );
-        final AtomicReference<ActionListener<ApplyCommitRequest>> barrierListener = new AtomicReference<>();
         final MockPublication publication = new MockPublication(publishRequest, new AssertingAckListener(nodes.size()), () -> 0L) {
             @Override
             protected boolean isPublishQuorum(CoordinationState.VoteCollection votes) {
@@ -375,12 +393,9 @@ public class PublicationTests extends OpenSearchTestCase {
             .onResponse(
                 new PublishWithJoinResponse(node1.coordinationState.handlePublishRequest(publication.publishRequest), Optional.empty())
             );
-
-        barrierListener.get().onFailure(new IllegalStateException("permanent remote failure"));
-
-        assertTrue(publication.completed);
-        assertFalse(publication.committed);
+        assertNotNull(barrierListener.get());
         assertTrue(publication.pendingCommits.isEmpty());
+        return publication;
     }
 
     public void testClusterStatePublishingWithFaultyNodeBeforeCommit() throws InterruptedException {

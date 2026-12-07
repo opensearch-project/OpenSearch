@@ -210,6 +210,34 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
         }
     }
 
+    public void testAccessDeniedDuringRemotePreCommitAbortsWithoutRetry() throws Exception {
+        try (Cluster cluster = new Cluster(3)) {
+            cluster.stabilise();
+            Coordinator coordinator = cluster.getAnyLeader().coordinator;
+            AtomicReference<Exception> failure = new AtomicReference<>();
+            AtomicInteger attempts = new AtomicInteger();
+            Coordinator.CoordinatorPublication publication = coordinator.new CoordinatorPublication(
+                new PublishRequest(coordinator.getLastAcceptedState()), mock(PublicationTransportHandler.PublicationContext.class),
+                new ListenableFuture<>(), mock(ClusterStatePublisher.AckListener.class), ActionListener.wrap(
+                    ignored -> fail("publication was committed"),
+                    failure::set
+                )
+            );
+            synchronized (coordinator.mutex) {
+                coordinator.registerPublication(publication);
+                publication.startRemoteStateStage(Coordinator.RemoteStateStage.PRE_COMMIT, TimeValue.timeValueMinutes(1), () -> {
+                    attempts.incrementAndGet();
+                    throw new RemoteStateTransferException("put manifest", new OpenSearchStatusException("denied", RestStatus.FORBIDDEN));
+                }, () -> fail("commit was applied"));
+            }
+
+            cluster.runFor(TimeValue.timeValueSeconds(5).millis(), "waiting past the first retry interval");
+            assertEquals(1, attempts.get());
+            assertFalse(publication.isCurrentPublication());
+            assertNotNull(failure.get());
+        }
+    }
+
     public void testRemoteStateStageStopsRetryingAfterLeadershipLoss() throws Exception {
         try (Cluster cluster = new Cluster(3)) {
             cluster.runRandomly();

@@ -800,7 +800,7 @@ public class GatewayMetaStatePersistedStateTests extends OpenSearchTestCase {
         when(remoteClusterStateService.markLastStateAsCommitted(Mockito.any(), Mockito.any(), eq(false))).thenReturn(
             new RemoteClusterStateManifestInfo(manifest, "path/to/manifest")
         );
-        remotePersistedState.markLastAcceptedStateAsCommitted();
+        remotePersistedState.markLastAcceptedStateAsCommitted(secondClusterState);
         Mockito.verify(remoteClusterStateService, times(1)).markLastStateAsCommitted(Mockito.any(), Mockito.any(), eq(false));
 
         assertThat(remotePersistedState.getLastAcceptedState(), equalTo(secondClusterState));
@@ -939,7 +939,17 @@ public class GatewayMetaStatePersistedStateTests extends OpenSearchTestCase {
         final ClusterState secondState = createClusterState(2L, metadata, true);
         final ClusterMetadataManifest secondManifest = ClusterMetadataManifest.builder().clusterTerm(1L).stateVersion(2L).build();
 
+        expectThrows(CoordinationStateRejectedException.class, () -> remotePersistedState.markLastAcceptedStateAsCommitted(secondState));
         remotePersistedState.setLastAcceptedStateAndManifest(secondState, secondManifest);
+        final Metadata earlierTermMetadata = Metadata.builder(metadata)
+            .coordinationMetadata(CoordinationMetadata.builder().term(0L).build())
+            .build();
+        final ClusterState earlierTerm = createClusterState(3L, earlierTermMetadata, true);
+        expectThrows(CoordinationStateRejectedException.class, () -> remotePersistedState.markLastAcceptedStateAsCommitted(earlierTerm));
+        expectThrows(
+            CoordinationStateRejectedException.class,
+            () -> remotePersistedState.setLastAcceptedStateAndManifest(earlierTerm, secondManifest)
+        );
 
         expectThrows(
             CoordinationStateRejectedException.class,
@@ -953,6 +963,10 @@ public class GatewayMetaStatePersistedStateTests extends OpenSearchTestCase {
             .markLastStateAsCommitted(Mockito.any(), Mockito.any(), Mockito.anyBoolean());
 
         final ClusterState conflictingState = ClusterState.builder(secondState).stateUUID(randomAlphaOfLength(22)).build();
+        expectThrows(
+            CoordinationStateRejectedException.class,
+            () -> remotePersistedState.markLastAcceptedStateAsCommitted(conflictingState)
+        );
         expectThrows(
             CoordinationStateRejectedException.class,
             () -> remotePersistedState.setLastAcceptedStateAndManifest(conflictingState, secondManifest)
