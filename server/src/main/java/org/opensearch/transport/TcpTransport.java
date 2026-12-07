@@ -976,17 +976,18 @@ public abstract class TcpTransport extends AbstractLifecycleComponent implements
             .rxSize(bytesRead)
             .txCount(messagesSent)
             .txSize(bytesWritten);
-        EventLoopStats eventLoopStats = eventLoopStats();
-        if (eventLoopStats != null) {
-            builder.eventLoopStats(eventLoopStats);
+        int[] eventLoopPendingTasks = eventLoopPendingTasks();
+        if (eventLoopPendingTasks != null) {
+            builder.eventLoopPendingTasks(eventLoopPendingTasks);
         }
         return builder.build();
     }
 
     /**
-     * Netty event-loop queue stats for this transport. Transports that do not use Netty event loops return {@code null}.
+     * Pending task counts of the (up to 3) busiest Netty event-loop workers of this transport. Transports that do not use
+     * Netty event loops return {@code null}.
      */
-    protected EventLoopStats eventLoopStats() {
+    protected int[] eventLoopPendingTasks() {
         return null;
     }
 

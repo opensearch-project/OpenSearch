@@ -15,7 +15,6 @@ import org.opensearch.http.AbstractHttpServerTransport;
 import org.opensearch.http.HttpInfo;
 import org.opensearch.http.HttpServerTransport;
 import org.opensearch.http.HttpStats;
-import org.opensearch.transport.EventLoopStats;
 
 import java.io.IOException;
 
@@ -43,19 +42,19 @@ public class Netty4CompositeHttpServerTransport extends AbstractLifecycleCompone
     @Override
     public HttpStats stats() {
         long serverOpen = 0L, totalOpen = 0L;
-        EventLoopStats eventLoopStats = null;
+        int[] eventLoopPendingTasks = null;
 
         for (AbstractHttpServerTransport transport : transports) {
             final HttpStats stats = transport.stats();
             serverOpen += stats.getServerOpen();
             totalOpen += stats.getTotalOpen();
-            if (eventLoopStats == null) {
-                eventLoopStats = stats.getEventLoopStats();
+            if (eventLoopPendingTasks == null) {
+                eventLoopPendingTasks = stats.getEventLoopPendingTasks();
             }
         }
         HttpStats.Builder builder = new HttpStats.Builder().serverOpen(serverOpen).totalOpen(totalOpen);
-        if (eventLoopStats != null) {
-            builder.eventLoopStats(eventLoopStats);
+        if (eventLoopPendingTasks != null) {
+            builder.eventLoopPendingTasks(eventLoopPendingTasks);
         }
         return builder.build();
     }

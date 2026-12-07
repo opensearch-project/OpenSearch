@@ -52,7 +52,6 @@ import org.opensearch.core.common.unit.ByteSizeValue;
 import org.opensearch.core.indices.breaker.CircuitBreakerService;
 import org.opensearch.telemetry.tracing.Tracer;
 import org.opensearch.threadpool.ThreadPool;
-import org.opensearch.transport.EventLoopStats;
 import org.opensearch.transport.Netty4NioSocketChannel;
 import org.opensearch.transport.NettyAllocator;
 import org.opensearch.transport.NettyByteBufSizer;
@@ -350,12 +349,12 @@ public class Netty4Transport extends TcpTransport {
     }
 
     @Override
-    protected EventLoopStats eventLoopStats() {
+    protected int[] eventLoopPendingTasks() {
         SharedGroupFactory.SharedGroup group = sharedGroup;
         if (group == null) {
             return null;
         }
-        return NettyEventLoopStats.collect(group.getLowLevelGroup(), sharedGroupFactory.isHttpGroupShared());
+        return NettyEventLoopStats.collect(group.getLowLevelGroup());
     }
 
     protected class ClientChannelInitializer extends ChannelInitializer<Channel> {

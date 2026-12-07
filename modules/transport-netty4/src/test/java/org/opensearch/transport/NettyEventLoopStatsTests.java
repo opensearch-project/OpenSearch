@@ -19,10 +19,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import io.netty.util.concurrent.EventExecutor;
-import io.netty.util.concurrent.SingleThreadEventExecutor;
 
-import static org.hamcrest.Matchers.containsString;
-import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 
 public class NettyEventLoopStatsTests extends OpenSearchTestCase {
@@ -48,18 +45,53 @@ public class NettyEventLoopStatsTests extends OpenSearchTestCase {
                 executors.get(1).execute(() -> {});
             }
 
-            EventLoopStats stats = NettyEventLoopStats.collect(group.getLowLevelGroup(), factory.isHttpGroupShared());
+            int[] pendingTasks = NettyEventLoopStats.collect(group.getLowLevelGroup());
 
-            assertNotNull(stats);
-            assertTrue(stats.isSharedGroup());
-            assertThat(stats.getWorkerCount(), equalTo(2));
-            assertThat(pendingTasks(stats, threadName(executors.get(0))), equalTo(1));
-            assertThat(pendingTasks(stats, threadName(executors.get(1))), equalTo(4));
-            assertThat(stats.getPendingTasks(), equalTo(5L));
-            assertThat(stats.getMaxPendingTasks(), equalTo(4));
-            assertThat(stats.getWorkers().get(0).getName(), containsString("transport_worker"));
+            // the busiest worker comes first
+            assertArrayEquals(new int[] { 4, 1 }, pendingTasks);
         } finally {
             release.countDown();
+            group.shutdown();
+        }
+    }
+
+    public void testOnlyTheBusiestWorkersAreReported() throws Exception {
+        int workers = NettyEventLoopStats.MAX_REPORTED_WORKERS + 1;
+        SharedGroupFactory factory = new SharedGroupFactory(Settings.builder().put(Netty4Transport.WORKER_COUNT.getKey(), workers).build());
+        SharedGroupFactory.SharedGroup group = factory.getTransportGroup();
+        CountDownLatch started = new CountDownLatch(workers);
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            List<EventExecutor> executors = executors(group);
+            assertThat(executors, hasSize(workers));
+            for (EventExecutor executor : executors) {
+                executor.execute(() -> {
+                    started.countDown();
+                    awaitUninterruptibly(release);
+                });
+            }
+            assertTrue(started.await(10, TimeUnit.SECONDS));
+            // worker i has i + 1 queued tasks, so the least busy worker (1 task) is dropped
+            for (int i = 0; i < workers; i++) {
+                for (int task = 0; task <= i; task++) {
+                    executors.get(i).execute(() -> {});
+                }
+            }
+
+            assertArrayEquals(new int[] { 4, 3, 2 }, NettyEventLoopStats.collect(group.getLowLevelGroup()));
+        } finally {
+            release.countDown();
+            group.shutdown();
+        }
+    }
+
+    public void testIdleWorkersAreNotReported() {
+        SharedGroupFactory factory = new SharedGroupFactory(Settings.builder().put(Netty4Transport.WORKER_COUNT.getKey(), 3).build());
+        SharedGroupFactory.SharedGroup group = factory.getTransportGroup();
+        try {
+            assertThat(executors(group), hasSize(3));
+            assertArrayEquals(new int[0], NettyEventLoopStats.collect(group.getLowLevelGroup()));
+        } finally {
             group.shutdown();
         }
     }
@@ -83,12 +115,11 @@ public class NettyEventLoopStatsTests extends OpenSearchTestCase {
             executor.execute(() -> {});
             executor.execute(() -> {});
 
-            EventLoopStats transportStats = NettyEventLoopStats.collect(transportGroup.getLowLevelGroup(), true);
-            EventLoopStats httpStats = NettyEventLoopStats.collect(httpGroup.getLowLevelGroup(), true);
+            int[] transportPendingTasks = NettyEventLoopStats.collect(transportGroup.getLowLevelGroup());
+            int[] httpPendingTasks = NettyEventLoopStats.collect(httpGroup.getLowLevelGroup());
 
-            assertThat(transportStats, equalTo(httpStats));
-            assertThat(transportStats.getPendingTasks(), equalTo(2L));
-            assertThat(transportStats.getWorkers().get(0).getName(), containsString("transport_worker"));
+            assertArrayEquals(new int[] { 2 }, transportPendingTasks);
+            assertArrayEquals(transportPendingTasks, httpPendingTasks);
         } finally {
             release.countDown();
             httpGroup.shutdown();
@@ -118,15 +149,11 @@ public class NettyEventLoopStatsTests extends OpenSearchTestCase {
             executor.execute(() -> {});
             executor.execute(() -> {});
 
-            EventLoopStats transportStats = NettyEventLoopStats.collect(transportGroup.getLowLevelGroup(), false);
-            EventLoopStats httpStats = NettyEventLoopStats.collect(httpGroup.getLowLevelGroup(), false);
+            int[] transportPendingTasks = NettyEventLoopStats.collect(transportGroup.getLowLevelGroup());
+            int[] httpPendingTasks = NettyEventLoopStats.collect(httpGroup.getLowLevelGroup());
 
-            assertFalse(transportStats.isSharedGroup());
-            assertFalse(httpStats.isSharedGroup());
-            assertThat(transportStats.getPendingTasks(), equalTo(2L));
-            assertThat(httpStats.getPendingTasks(), equalTo(0L));
-            assertThat(transportStats.getWorkers().get(0).getName(), containsString("transport_worker"));
-            assertThat(httpStats.getWorkers().get(0).getName(), containsString("http_server_worker"));
+            assertArrayEquals(new int[] { 2 }, transportPendingTasks);
+            assertArrayEquals(new int[0], httpPendingTasks);
         } finally {
             release.countDown();
             httpGroup.shutdown();
@@ -138,31 +165,17 @@ public class NettyEventLoopStatsTests extends OpenSearchTestCase {
         SharedGroupFactory factory = new SharedGroupFactory(Settings.builder().put(Netty4Transport.WORKER_COUNT.getKey(), 1).build());
         SharedGroupFactory.SharedGroup group = factory.getTransportGroup();
         try {
-            assertNull(NettyEventLoopStats.collect(null, true));
+            assertNull(NettyEventLoopStats.collect(null));
         } finally {
             group.shutdown();
         }
-        assertNull(NettyEventLoopStats.collect(group.getLowLevelGroup(), true));
+        assertNull(NettyEventLoopStats.collect(group.getLowLevelGroup()));
     }
 
     private static List<EventExecutor> executors(SharedGroupFactory.SharedGroup group) {
         List<EventExecutor> executors = new ArrayList<>();
         group.getLowLevelGroup().iterator().forEachRemaining(executors::add);
         return executors;
-    }
-
-    private static String threadName(EventExecutor executor) {
-        return ((SingleThreadEventExecutor) executor).threadProperties().name();
-    }
-
-    private static int pendingTasks(EventLoopStats stats, String name) {
-        for (EventLoopStats.Worker worker : stats.getWorkers()) {
-            if (worker.getName().equals(name)) {
-                return worker.getPendingTasks();
-            }
-        }
-        fail("missing worker [" + name + "] in " + stats);
-        return -1;
     }
 
     private static void awaitUninterruptibly(CountDownLatch latch) {

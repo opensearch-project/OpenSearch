@@ -62,7 +62,6 @@ import org.opensearch.telemetry.tracing.channels.TraceableHttpChannel;
 import org.opensearch.telemetry.tracing.channels.TraceableRestChannel;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.BindTransportException;
-import org.opensearch.transport.EventLoopStats;
 import org.opensearch.transport.Transport;
 
 import java.io.IOException;
@@ -170,17 +169,18 @@ public abstract class AbstractHttpServerTransport extends AbstractLifecycleCompo
     @Override
     public HttpStats stats() {
         HttpStats.Builder builder = new HttpStats.Builder().serverOpen(httpChannels.size()).totalOpen(totalChannelsAccepted.get());
-        EventLoopStats eventLoopStats = eventLoopStats();
-        if (eventLoopStats != null) {
-            builder.eventLoopStats(eventLoopStats);
+        int[] eventLoopPendingTasks = eventLoopPendingTasks();
+        if (eventLoopPendingTasks != null) {
+            builder.eventLoopPendingTasks(eventLoopPendingTasks);
         }
         return builder.build();
     }
 
     /**
-     * Netty event-loop queue stats for this HTTP transport. Transports that do not use Netty event loops return {@code null}.
+     * Pending task counts of the (up to 3) busiest Netty event-loop workers of this HTTP transport. Transports that do not use
+     * Netty event loops return {@code null}.
      */
-    protected EventLoopStats eventLoopStats() {
+    protected int[] eventLoopPendingTasks() {
         return null;
     }
 

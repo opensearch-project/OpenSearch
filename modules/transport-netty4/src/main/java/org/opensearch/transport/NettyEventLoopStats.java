@@ -9,6 +9,7 @@
 package org.opensearch.transport;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 
 import io.netty.channel.EventLoopGroup;
@@ -21,44 +22,36 @@ import io.netty.util.concurrent.SingleThreadEventExecutor;
  */
 public final class NettyEventLoopStats {
 
+    /** The maximum number of workers reported, so the response stays small however many workers a node has. */
+    static final int MAX_REPORTED_WORKERS = 3;
+
     private NettyEventLoopStats() {}
 
     /**
-     * @param sharedGroup true when HTTP and transport are configured to use {@code group}
-     * @return worker queue stats, or {@code null} when the group is closed or shutting down
+     * Collects the number of pending tasks of the busiest workers in the group.
+     * Idle workers (no pending tasks) are left out, so the result stays empty on a healthy node.
+     *
+     * @return up to {@value #MAX_REPORTED_WORKERS} pending task counts in descending order (empty when no worker has queued work),
+     *         or {@code null} when the group is closed or shutting down
      */
-    public static EventLoopStats collect(EventLoopGroup group, boolean sharedGroup) {
+    public static int[] collect(EventLoopGroup group) {
         if (group == null || group.isShuttingDown()) {
             return null;
         }
-        List<EventLoopStats.Worker> workers = new ArrayList<>();
-        int index = 0;
+        List<Integer> pendingTasks = new ArrayList<>();
         try {
             for (EventExecutor executor : group) {
-                workers.add(workerStats(executor, index));
-                index++;
+                if (executor instanceof SingleThreadEventExecutor eventExecutor) {
+                    int pending = eventExecutor.pendingTasks();
+                    if (pending > 0) {
+                        pendingTasks.add(pending);
+                    }
+                }
             }
         } catch (RuntimeException e) {
             return null;
         }
-        return new EventLoopStats(sharedGroup, workers);
-    }
-
-    private static EventLoopStats.Worker workerStats(EventExecutor executor, int index) {
-        if (executor instanceof SingleThreadEventExecutor eventExecutor) {
-            // Read the queue before resolving the thread name. Resolving the name of an idle loop starts its thread,
-            // and that startup task must not be counted as application backlog.
-            int pendingTasks = eventExecutor.pendingTasks();
-            return new EventLoopStats.Worker(threadName(eventExecutor, index), pendingTasks);
-        }
-        return new EventLoopStats.Worker("event_loop[" + index + "]", 0);
-    }
-
-    private static String threadName(SingleThreadEventExecutor executor, int index) {
-        try {
-            return executor.threadProperties().name();
-        } catch (RuntimeException e) {
-            return "event_loop[" + index + "]";
-        }
+        pendingTasks.sort(Comparator.reverseOrder());
+        return pendingTasks.stream().limit(MAX_REPORTED_WORKERS).mapToInt(Integer::intValue).toArray();
     }
 }

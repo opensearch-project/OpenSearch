@@ -35,7 +35,6 @@ import org.opensearch.plugins.SecureHttpTransportSettingsProvider.SecureHttpTran
 import org.opensearch.plugins.TransportExceptionHandler;
 import org.opensearch.telemetry.tracing.Tracer;
 import org.opensearch.threadpool.ThreadPool;
-import org.opensearch.transport.EventLoopStats;
 import org.opensearch.transport.NettyAllocator;
 import org.opensearch.transport.NettyByteBufSizer;
 import org.opensearch.transport.NettyEventLoopStats;
@@ -292,12 +291,12 @@ public class Netty4Http3ServerTransport extends AbstractHttpServerTransport {
     }
 
     @Override
-    protected EventLoopStats eventLoopStats() {
+    protected int[] eventLoopPendingTasks() {
         SharedGroupFactory.SharedGroup group = sharedGroup;
         if (group == null) {
             return null;
         }
-        return NettyEventLoopStats.collect(group.getLowLevelGroup(), sharedGroupFactory.isHttpGroupShared());
+        return NettyEventLoopStats.collect(group.getLowLevelGroup());
     }
 
     @Override

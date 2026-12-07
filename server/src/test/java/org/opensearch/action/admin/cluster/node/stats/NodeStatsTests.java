@@ -110,7 +110,6 @@ import org.opensearch.search.suggest.completion.CompletionStats;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.VersionUtils;
 import org.opensearch.threadpool.ThreadPoolStats;
-import org.opensearch.transport.EventLoopStats;
 import org.opensearch.transport.TransportStats;
 
 import java.io.IOException;
@@ -355,14 +354,20 @@ public class NodeStatsTests extends OpenSearchTestCase {
                     assertEquals(nodeStats.getTransport().getServerOpen(), deserializedNodeStats.getTransport().getServerOpen());
                     assertEquals(nodeStats.getTransport().getTxCount(), deserializedNodeStats.getTransport().getTxCount());
                     assertEquals(nodeStats.getTransport().getTxSize(), deserializedNodeStats.getTransport().getTxSize());
-                    assertEquals(nodeStats.getTransport().getEventLoopStats(), deserializedNodeStats.getTransport().getEventLoopStats());
+                    assertArrayEquals(
+                        nodeStats.getTransport().getEventLoopPendingTasks(),
+                        deserializedNodeStats.getTransport().getEventLoopPendingTasks()
+                    );
                 }
                 if (nodeStats.getHttp() == null) {
                     assertNull(deserializedNodeStats.getHttp());
                 } else {
                     assertEquals(nodeStats.getHttp().getServerOpen(), deserializedNodeStats.getHttp().getServerOpen());
                     assertEquals(nodeStats.getHttp().getTotalOpen(), deserializedNodeStats.getHttp().getTotalOpen());
-                    assertEquals(nodeStats.getHttp().getEventLoopStats(), deserializedNodeStats.getHttp().getEventLoopStats());
+                    assertArrayEquals(
+                        nodeStats.getHttp().getEventLoopPendingTasks(),
+                        deserializedNodeStats.getHttp().getEventLoopPendingTasks()
+                    );
                 }
                 if (nodeStats.getBreaker() == null) {
                     assertNull(deserializedNodeStats.getBreaker());
@@ -652,16 +657,15 @@ public class NodeStatsTests extends OpenSearchTestCase {
         }
     }
 
-    private static EventLoopStats randomEventLoopStats() {
+    private static int[] randomEventLoopPendingTasks() {
         if (randomBoolean()) {
             return null;
         }
-        int workerCount = randomIntBetween(0, 5);
-        List<EventLoopStats.Worker> workers = new ArrayList<>();
-        for (int i = 0; i < workerCount; i++) {
-            workers.add(new EventLoopStats.Worker(randomAlphaOfLengthBetween(3, 12), randomIntBetween(0, 100)));
+        int[] pendingTasks = new int[randomIntBetween(0, 5)];
+        for (int i = 0; i < pendingTasks.length; i++) {
+            pendingTasks[i] = randomIntBetween(1, 100);
         }
-        return new EventLoopStats(randomBoolean(), workers);
+        return pendingTasks;
     }
 
     public static NodeStats createNodeStats() throws IOException {
@@ -844,13 +848,13 @@ public class NodeStatsTests extends OpenSearchTestCase {
                 .rxSize(randomNonNegativeLong())
                 .txCount(randomNonNegativeLong())
                 .txSize(randomNonNegativeLong())
-                .eventLoopStats(randomEventLoopStats())
+                .eventLoopPendingTasks(randomEventLoopPendingTasks())
                 .build()
             : null;
         HttpStats httpStats = frequently()
             ? new HttpStats.Builder().serverOpen(randomNonNegativeLong())
                 .totalOpen(randomNonNegativeLong())
-                .eventLoopStats(randomEventLoopStats())
+                .eventLoopPendingTasks(randomEventLoopPendingTasks())
                 .build()
             : null;
         AllCircuitBreakerStats allCircuitBreakerStats = null;
