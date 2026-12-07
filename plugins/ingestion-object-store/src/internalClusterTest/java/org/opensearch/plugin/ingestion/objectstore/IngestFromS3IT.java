@@ -63,6 +63,11 @@ public class IngestFromS3IT extends OpenSearchIntegTestCase {
     private static final String REPOSITORY = "object_store_s3_repo";
     private static final String INDEX = "test-s3-index";
     private static final String MAPPINGS = "{\"properties\":{\"name\":{\"type\": \"text\"},\"age\":{\"type\": \"integer\"}}}";
+    /**
+     * SigV4 signs with an HMAC key derived from "AWS4" + secret, and FIPS approved-only mode needs at least 112 bits for it, so the
+     * secret has at least 10 characters. LocalStack accepts any credentials.
+     */
+    private static final String LOCALSTACK_SECRET_KEY = "test-secret-key";
 
     /**
      * Pinned by manifest-list digest, not by tag alone: a tag is mutable, so pinning only {@code 4.14.0} would let a
@@ -80,7 +85,7 @@ public class IngestFromS3IT extends OpenSearchIntegTestCase {
     @BeforeClass
     public static void startLocalStack() {
         localstack = new LocalStackContainer(LOCALSTACK_IMAGE).withEnv("AWS_ACCESS_KEY_ID", "test")
-            .withEnv("AWS_SECRET_ACCESS_KEY", "test")
+            .withEnv("AWS_SECRET_ACCESS_KEY", LOCALSTACK_SECRET_KEY)
             .withServices(LocalStackContainer.Service.S3);
         localstack.start();
     }
