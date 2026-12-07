@@ -728,14 +728,16 @@ public class MetadataIndexStateServiceTests extends OpenSearchTestCase {
             null,
             null
         );
-        final RemoveIndexBlockClusterStateUpdateRequest request = new RemoveIndexBlockClusterStateUpdateRequest(APIBlock.WRITE).indices(
-            new Index[0]
-        );
-        final IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> service.removeIndexBlock(request, PlainActionFuture.newFuture())
-        );
-        assertThat(e.getMessage(), equalTo("Index name is required"));
+        for (Index[] indices : new Index[][] { null, new Index[0] }) {
+            final RemoveIndexBlockClusterStateUpdateRequest request = new RemoveIndexBlockClusterStateUpdateRequest(APIBlock.WRITE).indices(
+                indices
+            );
+            final IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> service.removeIndexBlock(request, PlainActionFuture.newFuture())
+            );
+            assertThat(e.getMessage(), equalTo("Index name is required"));
+        }
     }
 
     public void testRemoveIndexBlockServiceAnswersWithPerIndexResultsOnceAcknowledged() throws Exception {
