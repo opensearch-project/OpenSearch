@@ -17,6 +17,7 @@ import org.opensearch.search.startree.StarTreeNodeCollector;
 import org.opensearch.search.startree.filter.DimensionFilter;
 import org.opensearch.search.startree.filter.DimensionFilterMergerUtils;
 import org.opensearch.search.startree.filter.ExactMatchDimFilter;
+import org.opensearch.search.startree.filter.MatchNoneFilter;
 import org.opensearch.search.startree.filter.RangeMatchDimFilter;
 import org.opensearch.search.startree.filter.provider.DimensionFilterMapper;
 import org.opensearch.test.OpenSearchTestCase;
@@ -324,7 +325,9 @@ public class DimensionFilterMergerUtilsTests extends OpenSearchTestCase {
             }
 
             @Override
-            public void initialiseForSegment(StarTreeValues starTreeValues, SearchContext searchContext) {}
+            public DimensionFilter forSegment(StarTreeValues starTreeValues, SearchContext searchContext) {
+                return this;
+            }
 
             @Override
             public void matchStarTreeNodes(StarTreeNode parentNode, StarTreeValues starTreeValues, StarTreeNodeCollector collector) {}
@@ -402,5 +405,11 @@ public class DimensionFilterMergerUtilsTests extends OpenSearchTestCase {
 
     private void assertNoIntersection(DimensionFilter filter1, DimensionFilter filter2, DimensionFilterMapper mapper) {
         assertNull(DimensionFilterMergerUtils.intersect(filter1, filter2, mapper));
+    }
+
+    public void testIntersectionWithAFilterThatMatchesNothingIsNull() {
+        DimensionFilter exact = new ExactMatchDimFilter("status", List.of(200L));
+        assertNull(DimensionFilterMergerUtils.intersect(new MatchNoneFilter(), exact, numericMapper));
+        assertNull(DimensionFilterMergerUtils.intersect(exact, new MatchNoneFilter(), numericMapper));
     }
 }
