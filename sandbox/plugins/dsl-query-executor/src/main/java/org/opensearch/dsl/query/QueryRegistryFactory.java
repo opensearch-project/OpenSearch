@@ -23,6 +23,7 @@ public class QueryRegistryFactory {
         registry.register(new TermQueryTranslator());
         registry.register(new TermsQueryTranslator());
         registry.register(new MatchAllQueryTranslator());
+        registry.register(new MatchNoneQueryTranslator());
         registry.register(new ExistsQueryTranslator());
         registry.register(new RangeQueryTranslator());
         registry.register(new BoolQueryTranslator(registry));
