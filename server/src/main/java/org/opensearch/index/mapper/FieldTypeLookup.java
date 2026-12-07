@@ -146,8 +146,9 @@ class FieldTypeLookup implements Iterable<MappedFieldType> {
      * Returns a list of the full names of a simple match regex like pattern against full name and index name.
      */
     public Set<String> simpleMatchToFullName(String pattern) {
-        if (isPrefixPattern(pattern)) {
-            return prefixMatchToFullName(pattern.substring(0, pattern.length() - 1));
+        String prefix = literalPrefix(pattern);
+        if (prefix != null) {
+            return prefixMatchToFullName(prefix);
         }
         Set<String> fields = new HashSet<>();
         for (MappedFieldType fieldType : this) {
@@ -164,10 +165,18 @@ class FieldTypeLookup implements Iterable<MappedFieldType> {
     }
 
     /**
-     * Returns whether the pattern is a literal prefix followed by a single trailing wildcard, such as {@code foo.*}.
+     * Returns the literal prefix of a pattern whose only wildcards are trailing, such as {@code foo.*} or {@code foo.**}, or
+     * null for any other pattern.
      */
-    private static boolean isPrefixPattern(String pattern) {
-        return pattern != null && pattern.endsWith("*") && pattern.indexOf('*') == pattern.length() - 1;
+    private static String literalPrefix(String pattern) {
+        if (pattern == null) {
+            return null;
+        }
+        int end = pattern.length();
+        while (end > 0 && pattern.charAt(end - 1) == '*') {
+            end--;
+        }
+        return end < pattern.length() && pattern.indexOf('*') == end ? pattern.substring(0, end) : null;
     }
 
     /**
@@ -183,6 +192,8 @@ class FieldTypeLookup implements Iterable<MappedFieldType> {
 
     private String[] sortedMatchableNames() {
         String[] names = sortedMatchableNames;
+        // No lock: threads that make the first prefix lookup at the same time may each build the array, which is cheap
+        // and gives the same result.
         if (names == null) {
             Set<String> allNames = new HashSet<>(aliasToConcreteName.keySet());
             for (MappedFieldType fieldType : this) {
