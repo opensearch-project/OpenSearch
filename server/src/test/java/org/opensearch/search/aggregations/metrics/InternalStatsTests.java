@@ -45,6 +45,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
+
 public class InternalStatsTests extends InternalAggregationTestCase<InternalStats> {
 
     @Override
@@ -286,5 +290,16 @@ public class InternalStatsTests extends InternalAggregationTestCase<InternalStat
                 + "}",
             builder.toString()
         );
+    }
+
+    public void testAsStringValuesAreStrings() throws IOException {
+        for (DocValueFormat format : List.of(DocValueFormat.BOOLEAN, DocValueFormat.UNSIGNED_LONG)) {
+            Map<String, Object> rendered = renderToMap(createInstance("stats", 3, 22, 3, 12, format, null));
+            for (String field : List.of("min_as_string", "max_as_string", "avg_as_string", "sum_as_string")) {
+                assertThat(field + " with " + format, rendered.get(field), instanceOf(String.class));
+            }
+        }
+        Map<String, Object> rendered = renderToMap(createInstance("stats", 3, 22, 3, 12, DocValueFormat.BOOLEAN, null));
+        assertThat(rendered.get("min_as_string"), equalTo("true"));
     }
 }
