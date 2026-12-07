@@ -12,6 +12,7 @@ import org.opensearch.Version;
 import org.opensearch.cluster.ClusterInfo;
 import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.EmptyClusterInfoService;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.node.DiscoveryNode;
@@ -23,6 +24,8 @@ import org.opensearch.cluster.routing.RoutingNodes;
 import org.opensearch.cluster.routing.RoutingTable;
 import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.cluster.routing.ShardRoutingState;
+import org.opensearch.cluster.routing.UnassignedInfo;
+import org.opensearch.cluster.routing.allocation.AllocationService;
 import org.opensearch.cluster.routing.allocation.RemoteShardsBalancerBaseTestCase;
 import org.opensearch.cluster.routing.allocation.RerouteMode;
 import org.opensearch.cluster.routing.allocation.RoutingAllocation;
@@ -30,14 +33,17 @@ import org.opensearch.cluster.routing.allocation.ShardAllocationDecision;
 import org.opensearch.cluster.routing.allocation.decider.AllocationDecider;
 import org.opensearch.cluster.routing.allocation.decider.AllocationDeciders;
 import org.opensearch.cluster.routing.allocation.decider.Decision;
+import org.opensearch.cluster.routing.allocation.decider.ReplicaAfterPrimaryActiveAllocationDecider;
 import org.opensearch.common.Priority;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.test.gateway.TestGatewayAllocator;
 
 import java.util.Collections;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 public class ShardsAllocatorModeTests extends RemoteShardsBalancerBaseTestCase {
 
@@ -60,7 +66,7 @@ public class ShardsAllocatorModeTests extends RemoteShardsBalancerBaseTestCase {
         assertFalse(allocator.supportsRerouteMode(RerouteMode.ALLOCATE_AND_MOVE));
         assertFalse(allocator.supportsRerouteMode(RerouteMode.MOVE_AND_BALANCE));
 
-        allocator.allocate(null, RerouteMode.FULL);
+        allocator.allocate(null, RerouteMode.FULL, () -> false);
         assertTrue(allocateCalled.get());
     }
 
@@ -145,6 +151,129 @@ public class ShardsAllocatorModeTests extends RemoteShardsBalancerBaseTestCase {
         new BalancedShardsAllocator(Settings.EMPTY).allocate(allocation, RerouteMode.FULL, () -> checked.get() > 0);
         assertEquals(1, checked.get());
         assertEquals(3 * PRIMARIES * (1 + REPLICAS), nodes.unassigned().size() + nodes.unassigned().ignored().size());
+    }
+
+    public void testCancelledPartialRerouteDiscardsAssignmentsAndCanRetry() {
+        ClusterState state = createInitialCluster(0, 2, 0, 1);
+        AtomicBoolean cancelled = new AtomicBoolean();
+        BalancedShardsAllocator allocator = new BalancedShardsAllocator(Settings.EMPTY) {
+            @Override
+            public void allocate(RoutingAllocation allocation, RerouteMode mode, Supplier<Boolean> isCancelled) {
+                super.allocate(allocation, mode, isCancelled);
+                assertFalse(allocation.routingNodes().shardsWithState(ShardRoutingState.INITIALIZING).isEmpty());
+                cancelled.set(true);
+            }
+        };
+        AllocationService service = new AllocationService(
+            new AllocationDeciders(Collections.singletonList(new ReplicaAfterPrimaryActiveAllocationDecider())),
+            new TestGatewayAllocator(),
+            allocator,
+            EmptyClusterInfoService.INSTANCE,
+            SNAPSHOT_INFO_SERVICE_WITH_NO_SHARD_SIZES
+        );
+        assertSame(state, service.reroute(state, "cancel after assignment", RerouteMode.ALLOCATE_UNASSIGNED, cancelled::get));
+        assertEquals(totalShards(1), state.getRoutingNodes().unassigned().size());
+        ClusterState retry = service.reroute(state, "retry", RerouteMode.ALLOCATE_UNASSIGNED, () -> false);
+        assertFalse(retry.getRoutingNodes().shardsWithState(ShardRoutingState.INITIALIZING).isEmpty());
+    }
+
+    public void testOnlyAllocationPassesMarkPrimariesWhenThereAreNoNodes() {
+        ClusterState state = createInitialCluster(0, 0, 1, 0);
+        RoutingNodes nodes = new RoutingNodes(state, false);
+        RoutingAllocation allocation = getRoutingAllocation(state, nodes);
+        BalancedShardsAllocator allocator = new BalancedShardsAllocator(Settings.EMPTY);
+        allocator.allocate(allocation, RerouteMode.ALLOCATE_UNASSIGNED, () -> true);
+        allocator.allocate(allocation, RerouteMode.MOVE_AND_BALANCE);
+        for (ShardRouting shard : nodes.unassigned()) {
+            assertEquals(UnassignedInfo.AllocationStatus.NO_ATTEMPT, shard.unassignedInfo().getLastAllocationStatus());
+        }
+        allocator.allocate(allocation, RerouteMode.ALLOCATE_UNASSIGNED);
+        for (ShardRouting shard : nodes.unassigned()) {
+            assertEquals(
+                shard.primary() ? UnassignedInfo.AllocationStatus.DECIDERS_NO : UnassignedInfo.AllocationStatus.NO_ATTEMPT,
+                shard.unassignedInfo().getLastAllocationStatus()
+            );
+        }
+    }
+
+    public void testPartialTimeoutFallsBackToNormalReroute() {
+        AtomicInteger continuations = new AtomicInteger();
+        RerouteService reroute = (reason, priority, listener) -> continuations.incrementAndGet();
+        BalancedShardsAllocator allocator = new BalancedShardsAllocator(Settings.EMPTY) {
+            @Override
+            protected boolean allocatorTimedOut(long startTimeNanos, TimeValue timeout) {
+                return true;
+            }
+        };
+        allocator.setRerouteService(reroute);
+        allocator.allocate(createAllocation(1, 0).allocation, RerouteMode.MOVE_AND_BALANCE, () -> true);
+        assertEquals(0, continuations.get());
+        allocator.allocate(createAllocation(1, 0).allocation, RerouteMode.MOVE_AND_BALANCE);
+        assertEquals(1, continuations.get());
+    }
+
+    public void testRemoteAllocationKeepsEveryShardWhenCancelled() {
+        ClusterState state = createInitialCluster(0, 2, 0, 1);
+        // Interrupt each checkpoint in turn, including the interval between primaries and replicas.
+        for (int budget = 0;; budget++) {
+            RoutingNodes nodes = new RoutingNodes(state, false);
+            RoutingAllocation allocation = new RoutingAllocation(
+                new AllocationDeciders(Collections.singletonList(new ReplicaAfterPrimaryActiveAllocationDecider())),
+                nodes,
+                state,
+                ClusterInfo.EMPTY,
+                null,
+                System.nanoTime()
+            );
+            AtomicInteger checks = new AtomicInteger();
+            int limit = budget;
+            new RemoteShardsBalancer(logger, allocation, () -> checks.getAndIncrement() >= limit).allocateUnassigned();
+            int assigned = nodes.shardsWithState(ShardRoutingState.INITIALIZING).size();
+            assertEquals(totalShards(1), assigned + nodes.unassigned().size() + nodes.unassigned().ignored().size());
+            if (budget == 0) {
+                assertEquals(0, assigned);
+            }
+            if (checks.get() <= budget) {
+                assertTrue(assigned >= PRIMARIES);
+                break;
+            }
+        }
+    }
+
+    public void testCancelledRemoteMoveAndBalanceLeaveStartedShardsInPlace() {
+        ClusterState state = createInitialCluster(0, 2, 0, 1);
+        RoutingNodes nodes = new RoutingNodes(state, false);
+        String source = getNodeId(0, true);
+        RoutingChangesObserver changes = new RoutingChangesObserver.AbstractRoutingChangesObserver();
+        for (var it = nodes.unassigned().iterator(); it.hasNext();) {
+            if (it.next().primary()) {
+                nodes.startShard(logger, it.initialize(source, null, ShardRouting.UNAVAILABLE_EXPECTED_SHARD_SIZE, changes), changes);
+            }
+        }
+        AtomicBoolean cancelled = new AtomicBoolean();
+        AllocationDecider decider = new AllocationDecider() {
+            @Override
+            public Decision canRemain(ShardRouting shard, RoutingNode node, RoutingAllocation allocation) {
+                cancelled.set(true);
+                return Decision.NO;
+            }
+        };
+        RoutingAllocation allocation = new RoutingAllocation(
+            new AllocationDeciders(Collections.singletonList(decider)),
+            nodes,
+            state,
+            ClusterInfo.EMPTY,
+            null,
+            System.nanoTime()
+        );
+        RemoteShardsBalancer balancer = new RemoteShardsBalancer(logger, allocation, cancelled::get);
+        balancer.moveShards();
+        assertTrue(cancelled.get());
+        balancer.balance();
+        assertEquals(PRIMARIES, nodes.shardsWithState(ShardRoutingState.STARTED).size());
+        assertTrue(nodes.shardsWithState(ShardRoutingState.RELOCATING).isEmpty());
+        new RemoteShardsBalancer(logger, allocation).balance();
+        assertFalse(nodes.shardsWithState(ShardRoutingState.RELOCATING).isEmpty());
     }
 
     private TestAllocation createAllocation(int startedShardCount, int unassignedShardCount) {
