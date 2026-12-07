@@ -12,6 +12,8 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.message.ParameterizedMessage;
 import org.opensearch.OpenSearchTimeoutException;
+import org.opensearch.action.ActionRequest;
+import org.opensearch.action.ActionRequestValidationException;
 import org.opensearch.action.ActionRunnable;
 import org.opensearch.action.DocWriteRequest;
 import org.opensearch.action.DocWriteRequest.OpType;
@@ -43,6 +45,7 @@ import org.opensearch.index.IngestionWriter;
 import org.opensearch.index.VersionType;
 import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.indices.pollingingest.IngestionWriterService;
+import org.opensearch.indices.pollingingest.XContentIngestionPayloadDecoder;
 import org.opensearch.indices.pollingingest.mappers.IngestionMessageMapper;
 import org.opensearch.ingest.IngestService;
 import org.opensearch.tasks.Task;
@@ -122,7 +125,9 @@ public class TransportIngestionBulkAction extends HandledTransportAction<Ingesti
             throw blocked;
         }
         final IndexMetadata indexMetadata = state.metadata().getIndexSafe(index);
-        final IngestionWriter writer = ingestionWriterService.getWriter(indexMetadata);
+        // checked here, but the writer is only created where the messages are written, which is another node when the
+        // request is forwarded to an ingest node
+        ingestionWriterService.checkWritable(indexMetadata);
         IngestionMessageMapper.MapperType mapperType = indexMetadata.getIngestionSource().getMapperType();
         if (mapperType != IngestionMessageMapper.MapperType.DEFAULT) {
             throw new IllegalArgumentException(
@@ -130,6 +135,21 @@ public class TransportIngestionBulkAction extends HandledTransportAction<Ingesti
                     + index.getName()
                     + "] uses ["
                     + mapperType.getName()
+                    + "]"
+            );
+        }
+        // the messages are JSON, which only the xcontent decoder reads
+        String decoderType = indexMetadata.getIngestionSource().getDecoderType();
+        if (XContentIngestionPayloadDecoder.NAME.equals(decoderType) == false) {
+            throw new IllegalArgumentException(
+                "the ingestion write API requires ["
+                    + IndexMetadata.SETTING_INGESTION_SOURCE_DECODER_TYPE
+                    + "] ["
+                    + XContentIngestionPayloadDecoder.NAME
+                    + "], but index ["
+                    + index.getName()
+                    + "] uses ["
+                    + decoderType
                     + "]"
             );
         }
@@ -147,19 +167,19 @@ public class TransportIngestionBulkAction extends HandledTransportAction<Ingesti
             }
             if (item instanceof IndexRequest indexRequest) {
                 ingestService.resolvePipelines(item, indexRequest, state.metadata());
-                // the shard runs the final pipeline when it reads the message
+                // the shard runs the final pipeline when it reads the message; system pipelines, which run after the final
+                // pipeline when indexing, are not run for pull-based indices for now
                 indexRequest.setFinalPipeline(IngestService.NOOP_PIPELINE_NAME);
-                // the shard runs only the final pipeline, so a system ingest pipeline must run here too
-                hasPipelines |= IngestService.NOOP_PIPELINE_NAME.equals(indexRequest.getPipeline()) == false
-                    || IngestService.NOOP_PIPELINE_NAME.equals(indexRequest.getSystemIngestPipeline()) == false;
+                indexRequest.setSystemIngestPipeline(IngestService.NOOP_PIPELINE_NAME);
+                hasPipelines |= IngestService.NOOP_PIPELINE_NAME.equals(indexRequest.getPipeline()) == false;
             }
             pending.add(slot);
         }
 
         if (hasPipelines == false) {
-            write(request, index, indexMetadata, writer, responses, pending, startNanos, listener);
+            write(request, index, indexMetadata, responses, pending, startNanos, listener);
         } else if (clusterService.localNode().isIngestNode()) {
-            runPipelines(request, index, indexMetadata, writer, responses, pending, startNanos, listener);
+            runPipelines(request, index, indexMetadata, responses, pending, startNanos, listener);
         } else {
             // as _bulk does: the ingest node runs the pipelines and writes the messages
             ingestForwarder.forwardIngestRequest(IngestionBulkAction.INSTANCE, request, listener);
@@ -194,7 +214,6 @@ public class TransportIngestionBulkAction extends HandledTransportAction<Ingesti
         IngestionBulkRequest request,
         Index index,
         IndexMetadata indexMetadata,
-        IngestionWriter writer,
         AtomicReferenceArray<IngestionBulkItemResponse> responses,
         List<Integer> pending,
         long startNanos,
@@ -237,9 +256,19 @@ public class TransportIngestionBulkAction extends HandledTransportAction<Ingesti
                     );
                     continue;
                 }
+                // pipelines can set write options such as _if_seq_no or _version_type, which the message cannot carry
+                Exception rejection = checkItem(item, request.index(), index.getName());
+                if (rejection == null) {
+                    ActionRequestValidationException invalid = ((ActionRequest) item).validate();
+                    rejection = invalid == null ? null : new IllegalArgumentException(invalid.getMessage());
+                }
+                if (rejection != null) {
+                    responses.set(slot, IngestionBulkItemResponse.failed(item.opType(), index.getName(), item.id(), rejection));
+                    continue;
+                }
                 remaining.add(slot);
             }
-            write(request, index, indexMetadata, writer, responses, remaining, startNanos, listener);
+            write(request, index, indexMetadata, responses, remaining, startNanos, listener);
         }, i -> {
             DocWriteRequest<?> item = toProcess.get(i);
             responses.set(pending.get(i), IngestionBulkItemResponse.noop(item.opType(), index.getName(), item.id()));
@@ -250,7 +279,6 @@ public class TransportIngestionBulkAction extends HandledTransportAction<Ingesti
         IngestionBulkRequest request,
         Index index,
         IndexMetadata indexMetadata,
-        IngestionWriter writer,
         AtomicReferenceArray<IngestionBulkItemResponse> responses,
         List<Integer> slots,
         long startNanos,
@@ -271,6 +299,13 @@ public class TransportIngestionBulkAction extends HandledTransportAction<Ingesti
         };
         if (slots.isEmpty()) {
             respond.run();
+            return;
+        }
+        final IngestionWriter writer;
+        try {
+            writer = ingestionWriterService.getWriter(indexMetadata);
+        } catch (Exception e) {
+            listener.onFailure(e);
             return;
         }
 

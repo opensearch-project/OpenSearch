@@ -71,8 +71,6 @@ public class RestIngestionDocAction extends BaseRestHandler {
             deleteRequest.routing(request.param("routing"));
             deleteRequest.version(RestActions.parseVersion(request));
             deleteRequest.versionType(VersionType.fromString(request.param("version_type"), deleteRequest.versionType()));
-            deleteRequest.setIfSeqNo(request.paramAsLong("if_seq_no", deleteRequest.ifSeqNo()));
-            deleteRequest.setIfPrimaryTerm(request.paramAsLong("if_primary_term", deleteRequest.ifPrimaryTerm()));
             item = deleteRequest;
         } else {
             IndexRequest indexRequest = new IndexRequest(index);
@@ -82,8 +80,6 @@ public class RestIngestionDocAction extends BaseRestHandler {
             indexRequest.source(request.requiredContent(), request.getMediaType());
             indexRequest.version(RestActions.parseVersion(request));
             indexRequest.versionType(VersionType.fromString(request.param("version_type"), indexRequest.versionType()));
-            indexRequest.setIfSeqNo(request.paramAsLong("if_seq_no", indexRequest.ifSeqNo()));
-            indexRequest.setIfPrimaryTerm(request.paramAsLong("if_primary_term", indexRequest.ifPrimaryTerm()));
             item = indexRequest;
         }
         IngestionBulkRequest ingestionBulkRequest = new IngestionBulkRequest(index).timeout(

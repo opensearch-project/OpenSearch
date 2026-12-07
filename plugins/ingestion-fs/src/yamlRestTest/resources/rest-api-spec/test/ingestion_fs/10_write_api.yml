@@ -46,9 +46,9 @@ setup:
   - match: { items.0.index._id: "1" }
   - match: { items.0.index.result: accepted }
   - match: { items.0.index.status: 202 }
-  - match: { items.0.index.offset: "/^\\d+$/" }
-  - gte: { items.0.index.partition: 0 }
-  - lt: { items.0.index.partition: 3 }
+  - match: { items.0.index._ingestion.offset: "/^\\d+$/" }
+  - gte: { items.0.index._ingestion.partition: 0 }
+  - lt: { items.0.index._ingestion.partition: 3 }
   - match: { items.1.index._version: 7 }
   - match: { items.1.index.result: accepted }
   - is_true: items.2.index._id
@@ -57,8 +57,8 @@ setup:
   - match: { items.3.delete.result: accepted }
   - match: { items.3.delete.status: 202 }
   # an index operation and the delete of the same document go to the same partition
-  - set: { items.0.index.partition: partition_of_1 }
-  - match: { items.3.delete.partition: $partition_of_1 }
+  - set: { items.0.index._ingestion.partition: partition_of_1 }
+  - match: { items.3.delete._ingestion.partition: $partition_of_1 }
 
 ---
 "Unsupported bulk operations fail individually":
@@ -99,7 +99,7 @@ setup:
   - match: { _id: "10" }
   - match: { _version: 1 }
   - match: { result: accepted }
-  - match: { offset: "/^\\d+$/" }
+  - match: { _ingestion.offset: "/^\\d+$/" }
 
   - do:
       ingestion.index:

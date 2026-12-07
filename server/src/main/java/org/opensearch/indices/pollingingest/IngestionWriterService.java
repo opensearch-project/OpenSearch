@@ -90,6 +90,14 @@ public class IngestionWriterService implements ClusterStateListener, Closeable {
      */
     public IngestionWriter getWriter(IndexMetadata indexMetadata) {
         Index index = indexMetadata.getIndex();
+        // most writes find a cached writer for the current settings, without taking the lock compute holds per index
+        IndexWriter cached = writers.get(index.getUUID());
+        if (cached != null && closed == false) {
+            IndexMetadata current = clusterState.get().metadata().index(index);
+            if (current != null && current.getIngestionSource() != null && cached.config.sameWriter(WriterConfig.of(current))) {
+                return cached.writer;
+            }
+        }
         IndexWriter result = writers.compute(index.getUUID(), (uuid, existing) -> {
             if (closed) {
                 throw new IllegalStateException("ingestion writer service is closed");
@@ -138,6 +146,16 @@ public class IngestionWriterService implements ClusterStateListener, Closeable {
             return getWriter(indexMetadata);
         }
         return result.writer;
+    }
+
+    /**
+     * Checks that writes to an index can be accepted, without creating its writer.
+     *
+     * @param indexMetadata the index to write to
+     * @throws IllegalArgumentException if the index is not a write-enabled pull-based index or its source has no writer
+     */
+    public void checkWritable(IndexMetadata indexMetadata) {
+        factory(indexMetadata);
     }
 
     private IngestionWriterFactory factory(IndexMetadata indexMetadata) {

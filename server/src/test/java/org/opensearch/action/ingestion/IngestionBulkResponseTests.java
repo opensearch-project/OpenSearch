@@ -30,12 +30,39 @@ public class IngestionBulkResponseTests extends OpenSearchTestCase {
         assertEquals(
             Map.of(
                 "index",
-                Map.of("_index", "orders", "_id", "1", "_version", 7, "result", "accepted", "status", 202, "partition", 0, "offset", "41")
+                Map.of(
+                    "_index",
+                    "orders",
+                    "_id",
+                    "1",
+                    "_version",
+                    7,
+                    "result",
+                    "accepted",
+                    "status",
+                    202,
+                    "_ingestion",
+                    Map.of("partition", 0, "offset", "41")
+                )
             ),
             toMap(IngestionBulkItemResponse.accepted(OpType.INDEX, "orders", "1", 7L, 0, "41"))
         );
         assertEquals(
-            Map.of("delete", Map.of("_index", "orders", "_id", "3", "result", "accepted", "status", 202, "partition", 1, "offset", "17")),
+            Map.of(
+                "delete",
+                Map.of(
+                    "_index",
+                    "orders",
+                    "_id",
+                    "3",
+                    "result",
+                    "accepted",
+                    "status",
+                    202,
+                    "_ingestion",
+                    Map.of("partition", 1, "offset", "17")
+                )
+            ),
             toMap(IngestionBulkItemResponse.accepted(OpType.DELETE, "orders", "3", null, 1, "17"))
         );
         assertEquals(
@@ -56,7 +83,7 @@ public class IngestionBulkResponseTests extends OpenSearchTestCase {
         assertEquals(400, create.get("status"));
         assertEquals("5", create.get("_id"));
         assertFalse(create.containsKey("result"));
-        assertFalse(create.containsKey("partition"));
+        assertFalse(create.containsKey("_ingestion"));
         @SuppressWarnings("unchecked")
         Map<String, Object> error = (Map<String, Object>) create.get("error");
         assertEquals("illegal_argument_exception", error.get("type"));
@@ -78,7 +105,7 @@ public class IngestionBulkResponseTests extends OpenSearchTestCase {
         IngestionBulkItemResponse.accepted(OpType.INDEX, "orders", "1", null, 0, "43").innerToXContent(builder, ToXContent.EMPTY_PARAMS);
         builder.endObject();
         assertEquals(
-            Map.of("_index", "orders", "_id", "1", "result", "accepted", "partition", 0, "offset", "43"),
+            Map.of("_index", "orders", "_id", "1", "result", "accepted", "_ingestion", Map.of("partition", 0, "offset", "43")),
             XContentHelper.convertToMap(BytesReference.bytes(builder), false, MediaTypeRegistry.JSON).v2()
         );
     }

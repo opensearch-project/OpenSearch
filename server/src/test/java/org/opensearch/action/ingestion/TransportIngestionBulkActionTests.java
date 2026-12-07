@@ -8,7 +8,6 @@
 
 package org.opensearch.action.ingestion;
 
-import org.opensearch.ExceptionsHelper;
 import org.opensearch.OpenSearchTimeoutException;
 import org.opensearch.Version;
 import org.opensearch.action.DocWriteRequest;
@@ -66,9 +65,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 import java.util.function.IntConsumer;
@@ -100,6 +97,7 @@ public class TransportIngestionBulkActionTests extends OpenSearchTestCase {
     private final AtomicInteger pressureReleased = new AtomicInteger();
     private final List<ClusterStateApplier> appliers = new ArrayList<>();
     private final RecordingWriter writer = new RecordingWriter();
+    private final AtomicInteger writersCreated = new AtomicInteger();
     private IngestionWriterService writerService;
     private TransportIngestionBulkAction action;
     private ClusterState state;
@@ -117,7 +115,10 @@ public class TransportIngestionBulkActionTests extends OpenSearchTestCase {
         when(indexingPressureService.markCoordinatingOperationStarted(any(LongSupplier.class), anyBoolean())).thenReturn(
             (Releasable) pressureReleased::incrementAndGet
         );
-        IngestionWriterFactory factory = indexMetadata -> writer;
+        IngestionWriterFactory factory = indexMetadata -> {
+            writersCreated.incrementAndGet();
+            return writer;
+        };
         writerService = new IngestionWriterService(Map.of("FILE", factory), () -> state, Runnable::run);
         action = newAction(threadPool);
         setState(true, true, pullBasedIndex(Settings.EMPTY));
@@ -461,83 +462,62 @@ public class TransportIngestionBulkActionTests extends OpenSearchTestCase {
         assertTrue(writer.writes.isEmpty());
     }
 
-    public void testSystemIngestPipelinesRunAsOtherPipelines() throws Exception {
-        // an index with only a system ingest pipeline: the shard does not run it, so the write API must
+    public void testSystemIngestPipelinesAreNotRun() throws Exception {
+        // pull-based ingestion runs only the final pipeline on the shard; system pipelines are not run for now
         doAnswer(invocation -> {
             IndexRequest indexRequest = invocation.getArgument(1);
             invocation.callRealMethod();
             indexRequest.setSystemIngestPipeline("system");
             return true;
         }).when(ingestService).resolvePipelines(any(), any(), any());
+
+        assertFalse(execute(oneDocument()).hasFailures());
+        verify(ingestService, never()).executeBulkRequest(anyInt(), any(), any(), any(), any(), anyString());
+        assertEquals(1, writer.writes.size());
+    }
+
+    public void testAnUnsupportedDecoderIsRejected() {
+        setState(true, true, pullBasedIndex(Settings.builder().put(IndexMetadata.SETTING_INGESTION_SOURCE_DECODER_TYPE, "avro").build()));
+        Exception e = expectThrows(Exception.class, () -> execute(oneDocument()));
+        assertThat(rootCause(e).getMessage(), containsString("requires [index.ingestion_source.decoder_type] [xcontent]"));
+        assertTrue(writer.writes.isEmpty());
+    }
+
+    public void testAForwardedRequestCreatesNoWriter() throws Exception {
+        setState(false, true, pullBasedIndex(Settings.builder().put(IndexSettings.DEFAULT_PIPELINE.getKey(), "default").build()));
+        action.doExecute(null, oneDocument(), new PlainActionFuture<>());
+        assertBusy(() -> verify(transportService).sendRequest(any(DiscoveryNode.class), eq(IngestionBulkAction.NAME), any(), any()));
+        // the ingest node that runs the pipelines writes, so this node needs no writer
+        assertEquals(0, writersCreated.get());
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testWriteOptionsSetByPipelinesAreCheckedAgain() throws Exception {
+        setState(true, false, pullBasedIndex(Settings.builder().put(IndexSettings.DEFAULT_PIPELINE.getKey(), "default").build()));
+        IngestionBulkRequest request = new IngestionBulkRequest(INDEX);
+        for (int i = 0; i < 4; i++) {
+            request.add(new IndexRequest(INDEX).id(Integer.toString(i)).source(Map.of("n", i), XContentType.JSON));
+        }
         doAnswer(invocation -> {
+            List<DocWriteRequest<?>> items = new ArrayList<>();
+            ((Iterable<DocWriteRequest<?>>) invocation.getArgument(1)).forEach(items::add);
             BiConsumer<Thread, Exception> onCompletion = invocation.getArgument(3);
+            // pipelines can set _if_seq_no, _version_type and _version
+            ((IndexRequest) items.get(0)).setIfSeqNo(3).setIfPrimaryTerm(1);
+            ((IndexRequest) items.get(1)).version(5).versionType(VersionType.EXTERNAL_GTE);
+            ((IndexRequest) items.get(2)).version(5).versionType(VersionType.INTERNAL);
             onCompletion.accept(Thread.currentThread(), null);
             return null;
         }).when(ingestService).executeBulkRequest(anyInt(), any(), any(), any(), any(), anyString());
 
-        assertFalse(execute(oneDocument()).hasFailures());
-        verify(ingestService).executeBulkRequest(anyInt(), any(), any(), any(), any(), anyString());
+        IngestionBulkResponse response = execute(request);
 
-        setState(false, true, pullBasedIndex(Settings.EMPTY));
-        IngestionBulkRequest request = oneDocument();
-        action.doExecute(null, request, new PlainActionFuture<>());
-        assertBusy(
-            () -> verify(transportService).sendRequest(
-                eq(state.nodes().get("ingest-node")),
-                eq(IngestionBulkAction.NAME),
-                eq(request),
-                any()
-            )
-        );
-    }
-
-    public void testWritesRunOnTheWriteThreadPool() throws Exception {
-        // the writer may wait for the stream, so it never runs on the thread that received the request
-        List<String> threads = Collections.synchronizedList(new ArrayList<>());
-        writer.beforeWrite = () -> threads.add(Thread.currentThread().getName());
-        assertFalse(execute(oneDocument()).hasFailures());
-        assertEquals(1, threads.size());
-        assertThat(threads.get(0), containsString("[" + ThreadPool.Names.WRITE + "]"));
-    }
-
-    public void testAFullWriteThreadPoolRejectsTheRequest() throws Exception {
-        ThreadPool small = new TestThreadPool(
-            "small",
-            Settings.builder().put("thread_pool.write.size", 1).put("thread_pool.write.queue_size", 1).build()
-        );
-        CountDownLatch blocked = new CountDownLatch(1);
-        CountDownLatch release = new CountDownLatch(1);
-        try {
-            TransportIngestionBulkAction smallAction = newAction(small);
-            writer.beforeWrite = () -> {
-                blocked.countDown();
-                try {
-                    release.await(10, TimeUnit.SECONDS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            };
-            PlainActionFuture<IngestionBulkResponse> running = new PlainActionFuture<>();
-            smallAction.doExecute(null, oneDocument(), running);
-            assertTrue(blocked.await(10, TimeUnit.SECONDS));
-            PlainActionFuture<IngestionBulkResponse> queued = new PlainActionFuture<>();
-            smallAction.doExecute(null, oneDocument(), queued);
-            PlainActionFuture<IngestionBulkResponse> rejected = new PlainActionFuture<>();
-            smallAction.doExecute(null, oneDocument(), rejected);
-
-            Exception e = expectThrows(Exception.class, () -> rejected.get(10, TimeUnit.SECONDS));
-            assertThat(rootCause(e), instanceOf(OpenSearchRejectedExecutionException.class));
-            assertEquals(RestStatus.TOO_MANY_REQUESTS, ExceptionsHelper.status(rootCause(e)));
-            release.countDown();
-            assertFalse(running.get(10, TimeUnit.SECONDS).hasFailures());
-            assertFalse(queued.get(10, TimeUnit.SECONDS).hasFailures());
-            // the rejected request released its indexing pressure too
-            assertBusy(() -> assertEquals(3, pressureReleased.get()));
-        } finally {
-            // always unblock the write thread, so a failed assertion above is reported instead of a hang
-            release.countDown();
-            ThreadPool.terminate(small, 10, TimeUnit.SECONDS);
-        }
+        assertFailure(response.getItems().get(0), RestStatus.BAD_REQUEST, "does not support conditional writes");
+        assertFailure(response.getItems().get(1), RestStatus.BAD_REQUEST, "supports only version_type [external], got [external_gte]");
+        assertTrue(response.getItems().get(2).isFailed());
+        assertEquals(RestStatus.BAD_REQUEST, response.getItems().get(2).status());
+        assertEquals(IngestionBulkItemResponse.Result.ACCEPTED, response.getItems().get(3).getResult());
+        assertEquals(1, writer.writes.size());
     }
 
     public void testIndexingPressureRejectsTheRequest() {

@@ -195,8 +195,11 @@ public class IngestionBulkItemResponse implements Writeable, ToXContentObject {
         } else {
             builder.field("result", result.getLowercase());
             if (partition != null) {
+                // where the operation is in the stream, grouped so that more stream details can be added later
+                builder.startObject("_ingestion");
                 builder.field("partition", partition);
                 builder.field("offset", offset);
+                builder.endObject();
             }
         }
         return builder;

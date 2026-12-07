@@ -110,7 +110,21 @@ public class RestIngestionWriteActionTests extends RestActionTestCase {
         assertEquals(false, body.get("errors"));
         assertEquals(
             List.of(
-                Map.of("index", Map.of("_index", "orders", "_id", "1", "result", "accepted", "status", 202, "partition", 0, "offset", "41"))
+                Map.of(
+                    "index",
+                    Map.of(
+                        "_index",
+                        "orders",
+                        "_id",
+                        "1",
+                        "result",
+                        "accepted",
+                        "status",
+                        202,
+                        "_ingestion",
+                        Map.of("partition", 0, "offset", "41")
+                    )
+                )
             ),
             body.get("items")
         );
@@ -129,6 +143,23 @@ public class RestIngestionWriteActionTests extends RestActionTestCase {
             assertTrue(
                 channel.capturedResponse().content().utf8ToString(),
                 channel.capturedResponse().content().utf8ToString().contains("refresh is not supported by the ingestion write API")
+            );
+        }
+        assertNull(captured.get());
+    }
+
+    public void testConditionalWriteParametersAreNotAccepted() {
+        for (String param : List.of("if_seq_no", "if_primary_term")) {
+            FakeRestChannel channel = dispatch(
+                RestRequest.Method.PUT,
+                "/orders/ingestion/_doc/1",
+                Map.of(param, "1"),
+                "{\"item\":\"book\"}"
+            );
+            assertEquals(RestStatus.BAD_REQUEST, channel.capturedResponse().status());
+            assertTrue(
+                channel.capturedResponse().content().utf8ToString(),
+                channel.capturedResponse().content().utf8ToString().contains(param)
             );
         }
         assertNull(captured.get());
@@ -153,7 +184,18 @@ public class RestIngestionWriteActionTests extends RestActionTestCase {
 
         assertEquals(RestStatus.ACCEPTED, channel.capturedResponse().status());
         assertEquals(
-            Map.of("_index", "orders", "_id", "1", "_version", 7, "result", "accepted", "partition", 0, "offset", "43"),
+            Map.of(
+                "_index",
+                "orders",
+                "_id",
+                "1",
+                "_version",
+                7,
+                "result",
+                "accepted",
+                "_ingestion",
+                Map.of("partition", 0, "offset", "43")
+            ),
             body(channel)
         );
     }
