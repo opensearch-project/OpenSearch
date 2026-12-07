@@ -14,7 +14,7 @@ import org.apache.lucene.index.IndexCommit;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.ReferenceManager;
 import org.apache.lucene.store.AlreadyClosedException;
-import org.opensearch.OpenSearchException;
+import org.apache.lucene.util.BytesRef;
 import org.opensearch.common.Booleans;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.SetOnce;
@@ -23,6 +23,9 @@ import org.opensearch.common.concurrent.GatedCloseable;
 import org.opensearch.common.concurrent.GatedConditionalCloseable;
 import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.logging.Loggers;
+import org.opensearch.common.lucene.Lucene;
+import org.opensearch.common.lucene.uid.Versions;
+import org.opensearch.common.metrics.CounterMetric;
 import org.opensearch.common.queue.DefaultLockableHolder;
 import org.opensearch.common.queue.LockablePool;
 import org.opensearch.common.unit.TimeValue;
@@ -31,9 +34,14 @@ import org.opensearch.common.util.io.IOUtils;
 import org.opensearch.core.common.unit.ByteSizeValue;
 import org.opensearch.core.index.AppendOnlyIndexOperationRetryException;
 import org.opensearch.core.index.shard.ShardId;
+import org.opensearch.index.IndexModule;
 import org.opensearch.index.VersionType;
 import org.opensearch.index.engine.dataformat.DataFormat;
 import org.opensearch.index.engine.dataformat.DataFormatRegistry;
+import org.opensearch.index.engine.dataformat.DeleteExecutionEngine;
+import org.opensearch.index.engine.dataformat.DeleteInput;
+import org.opensearch.index.engine.dataformat.DeleteResult;
+import org.opensearch.index.engine.dataformat.DocumentLocation;
 import org.opensearch.index.engine.dataformat.FileInfos;
 import org.opensearch.index.engine.dataformat.FlushInput;
 import org.opensearch.index.engine.dataformat.IndexingEngineConfig;
@@ -46,6 +54,7 @@ import org.opensearch.index.engine.dataformat.RowIdAwareWriter;
 import org.opensearch.index.engine.dataformat.WriteResult;
 import org.opensearch.index.engine.dataformat.Writer;
 import org.opensearch.index.engine.dataformat.WriterConfig;
+import org.opensearch.index.engine.dataformat.WriterState;
 import org.opensearch.index.engine.dataformat.merge.DataFormatAwareMergePolicy;
 import org.opensearch.index.engine.dataformat.merge.MergeFailedEngineException;
 import org.opensearch.index.engine.dataformat.merge.MergeHandler;
@@ -53,11 +62,14 @@ import org.opensearch.index.engine.dataformat.merge.MergeScheduler;
 import org.opensearch.index.engine.dataformat.merge.OneMerge;
 import org.opensearch.index.engine.exec.CatalogSnapshotLifecycleListener;
 import org.opensearch.index.engine.exec.CombinedCatalogSnapshotDeletionPolicy;
+import org.opensearch.index.engine.exec.DocumentLookupSupport;
+import org.opensearch.index.engine.exec.DocumentMetadataResolver;
 import org.opensearch.index.engine.exec.EngineReaderManager;
 import org.opensearch.index.engine.exec.FileDeleter;
 import org.opensearch.index.engine.exec.FilesListener;
 import org.opensearch.index.engine.exec.IndexReaderProvider;
 import org.opensearch.index.engine.exec.Indexer;
+import org.opensearch.index.engine.exec.LiveDocsSource;
 import org.opensearch.index.engine.exec.PrimaryTermFieldType;
 import org.opensearch.index.engine.exec.Segment;
 import org.opensearch.index.engine.exec.WriterFileSet;
@@ -66,6 +78,7 @@ import org.opensearch.index.engine.exec.commit.CommitterConfig;
 import org.opensearch.index.engine.exec.coord.CatalogSnapshot;
 import org.opensearch.index.engine.exec.coord.CatalogSnapshotManager;
 import org.opensearch.index.engine.exec.coord.DataformatAwareCatalogSnapshot;
+import org.opensearch.index.get.DocumentLookupResult;
 import org.opensearch.index.mapper.DocumentMapperForType;
 import org.opensearch.index.mapper.IdFieldMapper;
 import org.opensearch.index.mapper.ParsedDocument;
@@ -78,6 +91,7 @@ import org.opensearch.index.seqno.LocalCheckpointTracker;
 import org.opensearch.index.seqno.SeqNoStats;
 import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.index.shard.DocsStats;
+import org.opensearch.index.shard.RemoteStoreRefreshListener;
 import org.opensearch.index.store.Store;
 import org.opensearch.index.translog.DefaultTranslogDeletionPolicy;
 import org.opensearch.index.translog.InternalTranslogManager;
@@ -89,12 +103,13 @@ import org.opensearch.index.translog.TranslogManager;
 import org.opensearch.index.translog.TranslogOperationHelper;
 import org.opensearch.index.translog.listener.TranslogEventListener;
 import org.opensearch.indices.pollingingest.PollingIngestStats;
+import org.opensearch.plugins.DocumentLookupProvider;
 import org.opensearch.search.suggest.completion.CompletionStats;
 
 import java.io.Closeable;
 import java.io.IOException;
-import java.io.UnsupportedEncodingException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
@@ -102,6 +117,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -112,6 +128,7 @@ import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiFunction;
+import java.util.function.Function;
 
 import static org.opensearch.index.engine.Engine.MAX_UNSAFE_AUTO_ID_TIMESTAMP_COMMIT_ID;
 import static org.opensearch.index.seqno.SequenceNumbers.UNASSIGNED_SEQ_NO;
@@ -135,7 +152,7 @@ import static org.opensearch.index.seqno.SequenceNumbers.UNASSIGNED_SEQ_NO;
  * @opensearch.experimental
  */
 @ExperimentalApi
-public class DataFormatAwareEngine implements Indexer {
+public class DataFormatAwareEngine implements Indexer, SearcherSupplierProvider {
 
     private final Logger logger;
     private final EngineConfig engineConfig;
@@ -144,14 +161,20 @@ public class DataFormatAwareEngine implements Indexer {
 
     private final IndexingExecutionEngine indexingExecutionEngine;
     private final IndexingStrategyPlanner indexingStrategyPlanner;
+    private final DeletionStrategyPlanner deletionStrategyPlanner;
+    private final DocumentCountTracker documentCountTracker;
+    private final AtomicLong pendingRowCount = new AtomicLong();
     private final LockablePool<DefaultLockableHolder<Writer<?>>> writerPool;
     private final AtomicLong writerGenerationCounter;
 
     private final Map<DataFormat, EngineReaderManager<?>> readerManagers;
+    private final DataFormatAwareSearcherSupport searcherSupport;
 
     private final CatalogSnapshotManager catalogSnapshotManager;
     private final Committer committer;
+    private final DeleteExecutionEngine<?> deleteExecutionEngine;
     private final List<ReferenceManager.RefreshListener> refreshListeners;
+    private final CatalogSnapshotStatsCache statsCache;
 
     // Translog for durability and recovery
     private final TranslogManager translogManager;
@@ -160,9 +183,23 @@ public class DataFormatAwareEngine implements Indexer {
     private final LocalCheckpointTracker localCheckpointTracker;
     private final AtomicLong maxSeqNoOfUpdatesOrDeletes;
 
+    // The scope used by the current bulk thread. Active scopes are also registered globally so refresh/commit can
+    // force every operation represented by a segment into the translog before publishing that segment.
+    private final ThreadLocal<TranslogBatchScope> activeBatch = new ThreadLocal<>();
+    private final Set<TranslogBatchScope> activeBatches = ConcurrentHashMap.newKeySet();
+
+    // Wall-clock time (ms) of the last version-map delete-tombstone prune; used to throttle maybePruneDeletes().
+    protected volatile long lastDeleteVersionPruneTimeMSec;
+
     // Throttling
     private final IndexingThrottler throttle;
     private final AtomicInteger throttleRequestCount = new AtomicInteger();
+
+    @Nullable
+    private final DocumentLookupProvider documentLookupProvider;
+    private final DocumentMetadataResolver documentMetadataResolver;
+    // Shared get-by-id flow (parquet lookup + read version-conflict checks), common to all DataFormatAware* engines.
+    private final DocumentLookupSupport documentLookup;
 
     // Timestamps and seq-no markers
     private final AtomicLong maxUnsafeAutoIdTimestamp = new AtomicLong(-1);
@@ -188,16 +225,29 @@ public class DataFormatAwareEngine implements Indexer {
     // Merge
     private final MergeScheduler mergeScheduler;
 
+    /**
+     * When {@code true}, tiering-sensitive operations are blocked: primary index ops, merges,
+     * refresh, flush, and merge-result catalog commits (each with documented bypasses below).
+     * Set in three places: the constructor (freeze-on-open when a shard opens mid-tiering),
+     * {@link #onSettingsChanged} (when INDEX_TIERING_STATE transitions to HOT_TO_WARM),
+     * and {@link #freezeForTiering()} (explicitly, from the prepare action). Cleared when the state
+     * returns to HOT (tiering cancel or prepare failure).
+     */
+    private final AtomicBoolean frozenForTiering = new AtomicBoolean(false);
+
     // TODO Refactor these flush managing activities into FlushManager.
 
-    // Segments flushed inline by indexing threads (via preIndex) that are pending
-    // registration in the catalog. Drained by the next refresh() call.
+    // Segments flushed inline outside refresh — by indexing threads (preIndex cooperative drain)
+    // or by failure-handling retirement (retireWriterIfNeeded). Drained by the next refresh().
     private final ConcurrentLinkedQueue<Segment> pendingSegments = new ConcurrentLinkedQueue<>();
 
     // Writers that have been flushed inline but not yet closed. Their Lucene temp
     // directories must remain on disk until refresh incorporates them via addIndexes.
     // Closed after refresh completes.
     private final ConcurrentLinkedQueue<Writer<?>> pendingWritersToClose = new ConcurrentLinkedQueue<>();
+
+    /** Set when deletes were applied without publishing a segment; the next refresh consumes it to reopen readers. */
+    private final AtomicBoolean unpublishedDeletes = new AtomicBoolean();
 
     // Shared queue of writers pending flush. Populated by refresh (checkoutAll),
     // drained cooperatively by both the refresh thread and write threads (backpressure).
@@ -206,6 +256,9 @@ public class DataFormatAwareEngine implements Indexer {
     // Latch for the current refresh cycle — decremented by any thread that flushes a writer.
     // Refresh thread awaits this before proceeding with catalog commit.
     private volatile CountDownLatch activeFlushLatch;
+    private final LiveVersionMap versionMap;
+    private final CounterMetric numVersionLookups = new CounterMetric();
+    private final CounterMetric numIndexVersionsLookups = new CounterMetric();
 
     /**
      * System property to enable or disable pluggable dataformat merge operations.
@@ -226,13 +279,35 @@ public class DataFormatAwareEngine implements Indexer {
      * @param engineConfig the engine configuration
      */
     public DataFormatAwareEngine(EngineConfig engineConfig) {
+        // DataFormatAwareEngine is the writable primary-side engine. Read-only replicas
+        // (segment-rep) and warm-tier shards must use a read-only engine instead — fail
+        // fast so a misconfiguration surfaces before any indexing or recovery.
+        if (engineConfig.isReadOnlyReplica() || engineConfig.getIndexSettings().isWarmIndex()) {
+            throw new IllegalStateException(
+                "DataFormatAwareEngine cannot be used on a read-only shard ["
+                    + engineConfig.getShardId()
+                    + "] (readOnlyReplica="
+                    + engineConfig.isReadOnlyReplica()
+                    + ", warm="
+                    + engineConfig.getIndexSettings().isWarmIndex()
+                    + "); use a segment-consuming or read-only engine"
+            );
+        }
+        ensureDefaultPrimaryOperationPolicy(engineConfig);
         this.logger = Loggers.getLogger(DataFormatAwareEngine.class, engineConfig.getShardId());
         this.engineConfig = engineConfig;
         this.shardId = engineConfig.getShardId();
         this.store = engineConfig.getStore();
         this.throttle = new IndexingThrottler();
+        this.documentLookupProvider = engineConfig.getDocumentLookupProvider();
+        this.documentMetadataResolver = engineConfig.getDocumentMetadataResolver() != null
+            ? engineConfig.getDocumentMetadataResolver()
+            : DocumentMetadataResolver.NOOP;
+        this.documentLookup = new DocumentLookupSupport(shardId, this.documentLookupProvider, this.documentMetadataResolver);
+        this.versionMap = new LiveVersionMap();
 
         List<ReferenceManager.RefreshListener> refreshListeners = new ArrayList<>();
+        refreshListeners.add(versionMap);
         if (engineConfig.getInternalRefreshListener() != null) {
             refreshListeners.addAll(engineConfig.getInternalRefreshListener());
         }
@@ -266,7 +341,11 @@ public class DataFormatAwareEngine implements Indexer {
             // Lucene merges that skip because the shared writer has no matching segments —
             // applyMergeChanges acquires refreshLock itself. Either way, applyMergeChanges
             // releases the lock before returning.
-            this.committer = engineConfig.getCommitterFactory().getCommitter(new CommitterConfig(engineConfig, refreshLock::lock));
+            this.committer = engineConfig.getCommitterFactory().getCommitter(new CommitterConfig(engineConfig, () -> {
+                if (refreshLock.isHeldByCurrentThread() == false) {
+                    refreshLock.lock();
+                }
+            }));
 
             // 2. Read translogUUID and history UUID from last committed data
             final Map<String, String> userData = committer.getLastCommittedData();
@@ -282,12 +361,14 @@ public class DataFormatAwareEngine implements Indexer {
 
             // 4. Initialize local checkpoint tracker
             this.localCheckpointTracker = createLocalCheckpointTracker(LocalCheckpointTracker::new);
+            this.lastDeleteVersionPruneTimeMSec = engineConfig.getThreadPool().relativeTimeInMillis();
             maxSeqNoOfUpdatesOrDeletes = new AtomicLong(
                 SequenceNumbers.max(localCheckpointTracker.getMaxSeqNo(), translogManager.getMaxSeqNo())
             );
 
             // 5. Create IndexingExecutionEngine and ReaderManagers
             DataFormatRegistry registry = engineConfig.getDataFormatRegistry();
+            this.deleteExecutionEngine = registry.getDeleteExecutionEngine(committer);
             this.indexingExecutionEngine = registry.getIndexingEngine(
                 new IndexingEngineConfig(
                     committer,
@@ -316,6 +397,7 @@ public class DataFormatAwareEngine implements Indexer {
                 long gen = writerGenerationCounter.incrementAndGet();
                 assert gen > 0 : "writer generation must be positive but was: " + gen;
                 Writer<?> writer = indexingExecutionEngine.createWriter(new WriterConfig(gen));
+                deleteExecutionEngine.createDeleter(writer);
                 return DefaultLockableHolder.of(new RowIdAwareWriter<>(writer));
             }, LinkedList::new, Runtime.getRuntime().availableProcessors());
             // Create Reader managers
@@ -327,9 +409,11 @@ public class DataFormatAwareEngine implements Indexer {
                     indexingExecutionEngine.getDataFormat(),
                     registry,
                     store.shardPath(),
-                    store.getDataformatAwareStoreHandles()
+                    store.getDataformatAwareStoreHandles(),
+                    engineConfig.getIndexSettings()
                 )
             );
+            this.searcherSupport = new DataFormatAwareSearcherSupport(shardId, engineConfig, readerManagers.keySet());
 
             // 6. Create CombinedCatalogSnapshotDeletionPolicy
             CombinedCatalogSnapshotDeletionPolicy combinedPolicy = new CombinedCatalogSnapshotDeletionPolicy(
@@ -362,18 +446,47 @@ public class DataFormatAwareEngine implements Indexer {
 
             this.lastRefreshedCheckpointListener = new LastRefreshedCheckpointListener(localCheckpointTracker);
             this.refreshListeners.add(this.lastRefreshedCheckpointListener);
+
+            // Create and register stats cache as refresh listener
+            this.statsCache = new CatalogSnapshotStatsCache(catalogSnapshotManager, store, engineConfig, () -> {
+                try {
+                    return committer.getLastCommittedData();
+                } catch (IOException e) {
+                    logger.warn("Failed to get last committed data for stats cache", e);
+                    return Collections.emptyMap();
+                }
+            }, LiveDocsSource.docCountsResolver(readerManagers.values()), logger);
+            this.refreshListeners.add(this.statsCache);
+            this.documentCountTracker = new DocumentCountTracker(shardId, () -> {
+                // First get active writes as active writes are only reduced after catalog snapshot refresh
+                // This prevents under-accounting
+                long docsIngested = pendingRowCount.get();
+                try (var cs = catalogSnapshotManager.acquireSnapshot()) {
+                    docsIngested += cs.get().getNumDocs();
+                }
+                return docsIngested;
+            }, indexingExecutionEngine.maxIndexableDocs());
             this.indexingStrategyPlanner = new IndexingStrategyPlanner(
                 engineConfig.getIndexSettings(),
                 engineConfig.getShardId(),
-                new LiveVersionMap(),
+                this.versionMap,
                 maxUnsafeAutoIdTimestamp::get,
                 () -> 0L,
                 localCheckpointTracker::getProcessedCheckpoint,
                 this::hasBeenProcessedBefore,
                 op -> OpVsEngineDocStatus.OP_NEWER,
-                (a, b) -> null,
+                this::resolveDocVersion,
                 this::updateAutoIdTimestamp,
-                (a, b) -> null
+                documentCountTracker::tryAcquireInFlightDocs
+            );
+            this.deletionStrategyPlanner = new DeletionStrategyPlanner(
+                engineConfig.getIndexSettings(),
+                engineConfig.getShardId(),
+                this::hasBeenProcessedBefore,
+                op -> OpVsEngineDocStatus.OP_NEWER,
+                this::resolveDocVersion,
+                documentCountTracker::tryAcquireInFlightDocs,
+                this::incrementVersionLookup
             );
             // All critical engine components must be initialized before the engine is considered ready
             assert translogManager != null : "translog manager must be initialized";
@@ -401,14 +514,24 @@ public class DataFormatAwareEngine implements Indexer {
                     return gen;
                 }
             );
-            this.mergeScheduler = new MergeScheduler(
-                mergeHandler,
-                this::applyMergeChanges,
-                shardId,
-                engineConfig.getIndexSettings(),
-                engineConfig.getThreadPool()
-            );
 
+            // Restore version map and checkpoint tracker after recovery.
+            restoreVersionMapAndCheckpointTracker();
+
+            // Merge failure cleanup: cleans up unreferenced files and acts as a safety net
+            // for refreshLock. The preMergeCommitHook acquires refreshLock on the merge thread;
+            // if the merge fails before applyMergeChanges can release it, this callback ensures
+            // the lock is not permanently held.
+            this.mergeScheduler = new MergeScheduler(mergeHandler, this::applyMergeChanges, () -> {
+                try {
+                    catalogSnapshotManager.incrementUnreferencedFileCleanUps();
+                } finally {
+                    if (refreshLock.isHeldByCurrentThread()) {
+                        logger.debug("releasing refreshLock held after merge failure (safety-net unlock)");
+                        refreshLock.unlock();
+                    }
+                }
+            }, shardId, engineConfig.getIndexSettings(), engineConfig.getThreadPool());
             success = true;
             logger.trace("created new DataFormatBasedEngine");
         } catch (IOException | TranslogCorruptedException e) {
@@ -513,15 +636,25 @@ public class DataFormatAwareEngine implements Indexer {
      */
     @Override
     public Engine.IndexResult index(Engine.Index index) throws IOException {
+        if (isFrozenForTiering() && index.origin() == Engine.Operation.Origin.PRIMARY) {
+            throw new IllegalStateException("Engine is frozen for tiering — index operations blocked");
+        }
+
         assert Objects.equals(index.uid().field(), IdFieldMapper.NAME) : index.uid().field();
+        // DataFormatAwareEngine is the primary-side engine in a segment-replication cluster.
+        // Replicas use a separate engine (analogous to NRTReplicationEngine) that consumes segments.
         assert (index.origin() == Engine.Operation.Origin.PRIMARY
             || index.origin() == Engine.Operation.Origin.LOCAL_TRANSLOG_RECOVERY
             || index.origin() == Engine.Operation.Origin.LOCAL_RESET)
             : "DataFormatAwareEngine only supports PRIMARY, LOCAL_TRANSLOG_RECOVERY, or LOCAL_RESET origins but got: " + index.origin();
         final boolean doThrottle = index.origin().isRecovery() == false;
-        try (ReleasableLock ignored = readLock.acquire()) {
+        int rows = 0;
+        try (ReleasableLock releasableLock = readLock.acquire()) {
             ensureOpen();
-            try (Releasable indexThrottle = doThrottle ? throttle.acquireThrottle() : () -> {}) {
+            try (
+                Releasable ignored = versionMap.acquireLock(index.uid().bytes());
+                Releasable indexThrottle = doThrottle ? throttle.acquireThrottle() : () -> {}
+            ) {
                 lastWriteNanos = index.startTime();
                 final IndexingStrategy plan;
                 if (index.origin() == Engine.Operation.Origin.PRIMARY) {
@@ -529,6 +662,7 @@ public class DataFormatAwareEngine implements Indexer {
                 } else {
                     plan = indexingStrategyPlanner.planOperationAsNonPrimary(index);
                 }
+                rows = plan.reservedDocs;
                 final Engine.IndexResult indexResult;
                 if (plan.earlyResultOnPreFlightError.isPresent()) {
                     assert index.origin() == Engine.Operation.Origin.PRIMARY : index.origin();
@@ -577,6 +711,10 @@ public class DataFormatAwareEngine implements Indexer {
                     }
                 }
                 return indexResult;
+            } finally {
+                if (rows > 0) {
+                    documentCountTracker.releaseInFlightDocs(rows);
+                }
             }
         } catch (RuntimeException | IOException e) {
             maybeFailEngine("index id[" + index.id() + "] origin[" + index.origin() + "]", e);
@@ -589,18 +727,23 @@ public class DataFormatAwareEngine implements Indexer {
         Engine.IndexResult indexResult;
 
         assert index.seqNo() >= 0 : "ops should have an assigned seq no.; origin: " + index.origin();
-        // Primary term must be positive — it identifies the current primary shard
         assert index.primaryTerm() > 0 : "primary term must be positive but was: " + index.primaryTerm();
-
-        // Convert ParsedDocument to DocumentInput and write via the execution engine's writer
-        Writer currentWriter = null;
+        DefaultLockableHolder<Writer<?>> lockedWriter = null;
+        boolean writerCheckedOut = false;
         long mappingVersion = currentMappingVersion();
-        DefaultLockableHolder<Writer<?>> lockedWriter = writerPool.getAndLock(
-            h -> h.get().isSchemaMutable() || h.get().mappingVersion() >= mappingVersion
-        );
         try {
-            currentWriter = lockedWriter.get();
+            lockedWriter = writerPool.getAndLock(h -> {
+                Writer<?> w = h.get();
+                if (w.state() != WriterState.ACTIVE) return false;
+                return w.isSchemaMutable() || w.mappingVersion() >= mappingVersion;
+            });
+            Writer currentWriter = lockedWriter.get();
             currentWriter.updateMappingVersion(mappingVersion);
+            if (currentWriter.state() != WriterState.ACTIVE) {
+                writerCheckedOut = retireWriterIfNeeded(lockedWriter);
+                lockedWriter = null;
+                return indexIntoEngine(index, plan);
+            }
             // Writer pool must never return null — it creates on demand via the supplier
             assert index.seqNo() >= 0 : "seqNo must be assigned before writing but was: " + index.seqNo();
             assert index.primaryTerm() > 0 : "primaryTerm must be positive but was: " + index.primaryTerm();
@@ -611,82 +754,398 @@ public class DataFormatAwareEngine implements Indexer {
             WriteResult result = currentWriter.addDoc(index.parsedDoc().getDocumentInput());
 
             if (result instanceof WriteResult.Success) {
-                indexResult = new Engine.IndexResult(plan.version, index.primaryTerm(), index.seqNo(), true);
-                // The result must carry the same seq no that was assigned to the operation
+                indexResult = new Engine.IndexResult(plan.version, index.primaryTerm(), index.seqNo(), plan.currentNotFoundOrDeleted);
                 assert indexResult.getSeqNo() == index.seqNo() : "IndexResult seq no ["
                     + indexResult.getSeqNo()
                     + "] must match operation seq no ["
                     + index.seqNo()
                     + "]";
+                if (plan.useUpdateDocument) {
+                    deleteExecutionEngine.deleteDocument(
+                        new DeleteInput(IdFieldMapper.NAME, index.id(), currentWriter.generation()),
+                        currentWriter
+                    );
+                }
+                assert currentWriter instanceof RowIdAwareWriter : "writer pool must wrap every writer in a RowIdAwareWriter; got "
+                    + currentWriter.getClass().getName();
+                long insertionRowId = ((RowIdAwareWriter<?>) currentWriter).docCount() - 1;
+                deleteExecutionEngine.recordWrite(index.id(), new DocumentLocation(currentWriter.generation(), insertionRowId));
+                pendingRowCount.incrementAndGet();
             } else {
                 WriteResult.Failure f = (WriteResult.Failure) result;
+                try {
+                    writerCheckedOut = retireWriterIfNeeded(lockedWriter);
+                } catch (IllegalStateException bufferLoss) {
+                    // Acked docs can't reach the catalog (writer in an unreconcilable state, or
+                    // flush-on-retire threw). Fail the engine so recovery replays the translog.
+                    writerCheckedOut = true;
+                    failEngine("writer retirement could not preserve buffered acked docs", bufferLoss);
+                }
                 indexResult = new Engine.IndexResult(f.cause(), plan.version, index.primaryTerm(), index.seqNo());
             }
         } catch (Exception e) {
-            indexResult = new Engine.IndexResult(e, plan.version, index.primaryTerm(), index.seqNo());
+            // A throw from addDoc is unmodeled. Known per-doc rejections must come back as
+            // WriteResult.Failure with the writer's state already reconciled (ACTIVE after a
+            // self-rollback, or PENDING_ROLLBACK awaiting CompositeWriter rollback). Anything thrown
+            // means we don't know the writer's buffer state and cannot safely retire it —
+            // fail the engine and let recovery replay the translog.
+            failEngine("uncaught exception during indexing id[" + index.id() + "] seq#[" + index.seqNo() + "]", e);
+            throw e;
         } finally {
-            if (currentWriter != null) {
-                writerPool.releaseAndUnlock(lockedWriter);
+            if (lockedWriter != null) {
+                // Invariant: writerCheckedOut ⇒ writer no longer registered in the pool.
+                assert writerCheckedOut == false || writerPool.isRegistered(lockedWriter) == false
+                    : "writer claimed checked-out but still registered in pool";
+                if (writerPool.isRegistered(lockedWriter)) {
+                    writerPool.releaseAndUnlock(lockedWriter);
+                }
             }
         }
 
+        // When a translog batch is active for THIS thread and this is a successful primary (non-translog-origin) Index
+        // op, defer its translog append into the batch. The version, seqNo and term are already known; only the
+        // Location is deferred inside a PendingLocation held by the version-map entry. The batch's flush() assigns the
+        // location, marks the seqNo processed, and (via the fsync callback) marks it persisted -- so we must NOT run
+        // the inline markSeqNoAsProcessed / markSeqNoAsPersisted tail below for a deferred op. Deletes and NoOps stay
+        // inline (handled by the non-deferred branch and by delete()).
+        boolean deferred = false;
+        final TranslogBatchScope batch = activeBatch.get();
         if (index.origin().isFromTranslog() == false) {
-            final Translog.Location location;
-            if (indexResult.getResultType() == Engine.Result.Type.SUCCESS) {
-                location = translogManager.add(new Translog.Index(index, indexResult));
-            } else if (indexResult.getSeqNo() != UNASSIGNED_SEQ_NO
-                && indexResult.getFailure() != null
-                && !(indexResult.getFailure() instanceof AppendOnlyIndexOperationRetryException)) {
-                    final Engine.NoOp noOp = new Engine.NoOp(
-                        indexResult.getSeqNo(),
-                        index.primaryTerm(),
-                        index.origin(),
-                        index.startTime(),
-                        indexResult.getFailure().toString()
+            if (batch != null && indexResult.getResultType() == Engine.Result.Type.SUCCESS) {
+                final IndexVersionValue.PendingLocation pending = new IndexVersionValue.PendingLocation(batch);
+                indexResult.setTook(System.nanoTime() - index.startTime());
+                batch.add(new Translog.Index(index, indexResult), indexResult, pending, indexResult.getSeqNo());
+                versionMap.maybePutIndexUnderLock(
+                    index.uid().bytes(),
+                    IndexVersionValue.withPendingLocation(pending, indexResult.getVersion(), index.seqNo(), index.primaryTerm())
+                );
+                deferred = true;
+            } else {
+                final Translog.Location location;
+                if (indexResult.getResultType() == Engine.Result.Type.SUCCESS) {
+                    location = translogManager.add(new Translog.Index(index, indexResult));
+                    versionMap.maybePutIndexUnderLock(
+                        index.uid().bytes(),
+                        new IndexVersionValue(location, indexResult.getVersion(), index.seqNo(), index.primaryTerm())
                     );
-                    location = translogManager.add(new Translog.NoOp(noOp.seqNo(), noOp.primaryTerm(), noOp.reason()));
-                } else {
-                    location = null;
-                }
-            indexResult.setTranslogLocation(location);
+                } else if (indexResult.getSeqNo() != UNASSIGNED_SEQ_NO
+                    && indexResult.getFailure() != null
+                    && !(indexResult.getFailure() instanceof AppendOnlyIndexOperationRetryException)) {
+                        flushActiveBatchBeforeInlineWrite();
+                        final Engine.NoOp noOp = new Engine.NoOp(
+                            indexResult.getSeqNo(),
+                            index.primaryTerm(),
+                            index.origin(),
+                            index.startTime(),
+                            indexResult.getFailure().toString()
+                        );
+                        location = translogManager.add(new Translog.NoOp(noOp.seqNo(), noOp.primaryTerm(), noOp.reason()));
+                    } else {
+                        location = null;
+                    }
+                indexResult.setTranslogLocation(location);
+            }
         }
-        // Non-translog-origin successful operations must be recorded in the translog for durability
-        assert index.origin().isFromTranslog()
-            || indexResult.getResultType() != Engine.Result.Type.SUCCESS
-            || indexResult.getTranslogLocation() != null : "successful non-translog-origin op must have a translog location";
-        // Translog-origin operations must NOT be written back to the translog (would cause duplicates)
-        assert index.origin().isFromTranslog() == false || indexResult.getTranslogLocation() == null
-            : "translog-origin op should not have a translog location";
 
-        // Track the sequence number
-        localCheckpointTracker.markSeqNoAsProcessed(indexResult.getSeqNo());
-        if (indexResult.getTranslogLocation() == null) {
-            localCheckpointTracker.markSeqNoAsPersisted(indexResult.getSeqNo());
+        if (deferred == false) {
+            // Non-translog-origin successful operations must be recorded in the translog for durability
+            assert index.origin().isFromTranslog()
+                || indexResult.getResultType() != Engine.Result.Type.SUCCESS
+                || indexResult.getTranslogLocation() != null : "successful non-translog-origin op must have a translog location";
+            // Translog-origin operations must NOT be written back to the translog (would cause duplicates)
+            assert index.origin().isFromTranslog() == false || indexResult.getTranslogLocation() == null
+                : "translog-origin op should not have a translog location";
+
+            // Track the sequence number
+            assert indexResult.getSeqNo() >= 0 : "indexResult must have assigned seqNo but was: " + indexResult.getSeqNo();
+            localCheckpointTracker.markSeqNoAsProcessed(indexResult.getSeqNo());
+            if (indexResult.getTranslogLocation() == null) {
+                localCheckpointTracker.markSeqNoAsPersisted(indexResult.getSeqNo());
+            }
+        } else {
+            // The batch owns processed-checkpoint advancement (on flush) and persisted-checkpoint advancement (on the
+            // translog fsync callback). The seqNo must still be valid.
+            assert indexResult.getSeqNo() >= 0 : "indexResult must have assigned seqNo but was: " + indexResult.getSeqNo();
         }
 
-        indexResult.setTook(System.nanoTime() - index.startTime());
-        indexResult.freeze();
+        if (deferred == false) {
+            indexResult.setTook(System.nanoTime() - index.startTime());
+            indexResult.freeze();
+        }
+        // A deferred result is timed before entering the batch and frozen when its chunk is appended.
         return indexResult;
     }
 
     /**
-     * Not supported — delete operations are not implemented for data-format-aware engines.
-     *
-     * @throws UnsupportedEncodingException always
+     * Begin a remote-store translog batch for the current bulk execution. Local-store composite indexes and all
+     * non-composite engines retain inline translog appends even when the prototype setting is present.
      */
     @Override
-    public Engine.DeleteResult delete(Engine.Delete delete) throws IOException {
-        throw new UnsupportedEncodingException("delete operation not supported.");
+    public Engine.TranslogBatch beginTranslogBatch() {
+        if (engineConfig.getIndexSettings().isTranslogBatchAppendEnabled() == false
+            || engineConfig.getIndexSettings().isRemoteStoreEnabled() == false
+            || engineConfig.getIndexSettings().isRemoteTranslogStoreEnabled() == false
+            || engineConfig.getIndexSettings().isSegRepEnabledOrRemoteNode() == false) {
+            return Engine.NO_OP_TRANSLOG_BATCH;
+        }
+        // A scope opened against a closed engine would only fail at its first append with the same
+        // AlreadyClosedException; refuse it up front so the bulk is retried on the new primary without doing any work.
+        ensureOpen();
+        if (activeBatch.get() != null) {
+            throw new IllegalStateException("a translog batch is already active on this bulk thread");
+        }
+        final TranslogBatchScope batch = new TranslogBatchScope(
+            translogManager,
+            localCheckpointTracker,
+            shardId,
+            // Same decision as a per-operation translog failure in index(): fail the engine only if the exception is the
+            // translog's tragic event (or an AlreadyClosedException over one); otherwise only the request fails.
+            this::maybeFailEngine,
+            this::onTranslogBatchFinished,
+            engineConfig.getIndexSettings().getTranslogBatchAppendMaxOperations(),
+            engineConfig.getIndexSettings().getTranslogBatchAppendMaxSize().getBytes()
+        );
+        activeBatch.set(batch);
+        activeBatches.add(batch);
+        return batch;
+    }
+
+    private void onTranslogBatchFinished(TranslogBatchScope batch) {
+        activeBatches.remove(batch);
+        if (activeBatch.get() == batch) {
+            activeBatch.remove();
+        }
     }
 
     /**
-     * Not supported — no-op operations are not implemented for data-format-aware engines.
+     * Deletes, no-ops and the no-op recorded for a failed index are written inline. If this bulk thread still holds
+     * index operations in its batch, append them first so the translog keeps request order (an index of a document
+     * precedes the delete of the same document) whichever path the caller took.
+     */
+    private void flushActiveBatchBeforeInlineWrite() {
+        final TranslogBatchScope batch = activeBatch.get();
+        if (batch != null) {
+            batch.flush();
+        }
+    }
+
+    /** Force every live bulk scope to append its current chunk before publishing a catalog snapshot. */
+    /**
+     * Appends every live bulk scope's pending chunk so that a refresh or flush publishes no row whose translog record
+     * is still deferred.
      *
-     * @throws UnsupportedOperationException always
+     * <p>A scope's append failure belongs to the bulk that owns the scope: the scope has recorded it, completed its
+     * pending readers exceptionally and rethrows it at {@code finish()}, and {@code maybeFailEngine} has already been
+     * consulted for it exactly as for a per-operation {@code Translog#add} failure. The drainer therefore only stops
+     * for a failure that is the translog's tragic event (the translog is closed and the engine is failing); any other
+     * failure is the owning request's to report, and the drainer carries on with the remaining scopes. Whether the
+     * engine fails must not depend on which thread happened to drain the chunk. The rows of the failed scope are
+     * unacknowledged with unprocessed sequence numbers, the same state the stock engine leaves a document in between
+     * its Lucene add and its translog add.
+     */
+    private void flushActiveTranslogBatches() {
+        for (TranslogBatchScope batch : activeBatches) {
+            try {
+                batch.flush();
+            } catch (Exception e) {
+                if (e instanceof AlreadyClosedException || translogManager.getTragicExceptionIfClosed() != null) {
+                    throw e;
+                }
+                logger.debug(() -> new ParameterizedMessage("[{}] batched translog append failed while draining", shardId), e);
+            }
+        }
+    }
+
+    /**
+     * Deletes a document using primary planning or local recovery/reset semantics, then updates
+     * sequence-number, translog, checkpoint, and version-map state.
+     *
+     * @param delete the delete operation
+     * @return the delete result
+     * @throws IOException if the engine or translog write fails
+     */
+    @Override
+    public Engine.DeleteResult delete(Engine.Delete delete) throws IOException {
+        versionMap.enforceSafeAccess();
+        assert delete.origin() == Engine.Operation.Origin.PRIMARY
+            || delete.origin() == Engine.Operation.Origin.LOCAL_TRANSLOG_RECOVERY
+            || delete.origin() == Engine.Operation.Origin.LOCAL_RESET
+            : "DataFormatAwareEngine only supports PRIMARY, LOCAL_TRANSLOG_RECOVERY, or LOCAL_RESET origins but got: " + delete.origin();
+        flushActiveBatchBeforeInlineWrite();
+        final Engine.DeleteResult deleteResult;
+        int reservedDocs = 0;
+        try (ReleasableLock ignored = readLock.acquire(); Releasable ignored2 = versionMap.acquireLock(delete.uid().bytes())) {
+            ensureOpen();
+            lastWriteNanos = delete.startTime();
+            final DeletionStrategy plan = planDelete(delete);
+            reservedDocs = plan.reservedDocs;
+            if (plan.earlyResultOnPreFlightError.isPresent()) {
+                assert delete.origin() == Engine.Operation.Origin.PRIMARY : delete.origin();
+                deleteResult = (Engine.DeleteResult) plan.earlyResultOnPreFlightError.get();
+            } else {
+                delete = generateSeqNoForDelete(delete);
+                deleteResult = executeDeletePlan(delete, plan);
+            }
+            finalizeDelete(delete, deleteResult);
+        } catch (RuntimeException | IOException e) {
+            try {
+                maybeFailEngine("delete", e);
+            } catch (Exception inner) {
+                e.addSuppressed(inner);
+            }
+            throw e;
+        } finally {
+            documentCountTracker.releaseInFlightDocs(reservedDocs);
+        }
+        maybePruneDeletes();
+        return deleteResult;
+    }
+
+    /** Chooses the primary or local recovery/reset deletion plan. */
+    private DeletionStrategy planDelete(Engine.Delete delete) throws IOException {
+        if (delete.origin() == Engine.Operation.Origin.PRIMARY) {
+            return deletionStrategyPlanner.planOperationAsPrimary(delete);
+        }
+        return deletionStrategyPlanner.planOperationAsNonPrimary(delete);
+    }
+
+    /** Assigns a new primary sequence number or marks a local recovery/reset sequence number as seen. */
+    private Engine.Delete generateSeqNoForDelete(Engine.Delete delete) {
+        if (delete.origin() == Engine.Operation.Origin.PRIMARY) {
+            delete = new Engine.Delete(
+                delete.id(),
+                delete.uid(),
+                generateSeqNoForOperationOnPrimary(delete),
+                delete.primaryTerm(),
+                delete.version(),
+                delete.versionType(),
+                delete.origin(),
+                delete.startTime(),
+                delete.getIfSeqNo(),
+                delete.getIfPrimaryTerm()
+            );
+            advanceMaxSeqNoOfUpdatesOrDeletes(delete.seqNo());
+        } else {
+            markSeqNoAsSeen(delete.seqNo());
+        }
+        assert delete.seqNo() >= 0 : "ops should have an assigned seq no.; origin: " + delete.origin();
+        return delete;
+    }
+
+    /** Applies the deletion plan and records a tombstone for executed operations. */
+    private Engine.DeleteResult executeDeletePlan(Engine.Delete delete, DeletionStrategy plan) throws IOException {
+        if (plan.executeOpOnEngine == false && plan.addStaleOpToEngine == false) {
+            return new Engine.DeleteResult(plan.version, delete.primaryTerm(), delete.seqNo(), plan.currentlyDeleted == false);
+        }
+        final Engine.DeleteResult deleteResult = deleteInEngine(delete, plan);
+        if (plan.executeOpOnEngine) {
+            versionMap.putDeleteUnderLock(
+                delete.uid().bytes(),
+                new DeleteVersionValue(
+                    plan.version,
+                    delete.seqNo(),
+                    delete.primaryTerm(),
+                    engineConfig.getThreadPool().relativeTimeInMillis()
+                )
+            );
+        }
+        return deleteResult;
+    }
+
+    /**
+     * Records non-translog deletes, updates checkpoint state, and finalizes the result. A successful
+     * delete is appended as a delete; a failed one already holds an issued sequence number, so it is
+     * appended as a no-op to keep recovery gap-free (mirroring the indexing path).
+     */
+    private void finalizeDelete(Engine.Delete delete, Engine.DeleteResult deleteResult) throws IOException {
+        if (delete.origin().isFromTranslog() == false) {
+            final Translog.Location location;
+            if (deleteResult.getResultType() == Engine.Result.Type.SUCCESS) {
+                location = translogManager.add(new Translog.Delete(delete, deleteResult));
+            } else if (deleteResult.getSeqNo() != SequenceNumbers.UNASSIGNED_SEQ_NO) {
+                location = translogManager.add(
+                    new Translog.NoOp(deleteResult.getSeqNo(), delete.primaryTerm(), deleteResult.getFailure().toString())
+                );
+            } else {
+                // A pre-flight failure (version conflict) never issued a sequence number.
+                location = null;
+            }
+            deleteResult.setTranslogLocation(location);
+        }
+        localCheckpointTracker.markSeqNoAsProcessed(deleteResult.getSeqNo());
+        if (deleteResult.getTranslogLocation() == null) {
+            assert delete.origin().isFromTranslog() || deleteResult.getSeqNo() == SequenceNumbers.UNASSIGNED_SEQ_NO;
+            localCheckpointTracker.markSeqNoAsPersisted(deleteResult.getSeqNo());
+        }
+        deleteResult.setTook(System.nanoTime() - delete.startTime());
+        deleteResult.freeze();
+    }
+
+    /**
+     * Routes the planned delete to the {@link DeleteExecutionEngine} under a locked active writer
+     * (locked only for the generation context; no document is added), mapping its {@link DeleteResult}.
+     */
+    private Engine.DeleteResult deleteInEngine(Engine.Delete delete, DeletionStrategy plan) throws IOException {
+        // Deletes need only an active writer for generation context; they do not apply mappings.
+        DefaultLockableHolder<Writer<?>> lockedWriter = writerPool.getAndLock(h -> h.get().state() == WriterState.ACTIVE);
+        try {
+            Writer<?> currentWriter = lockedWriter.get();
+            DeleteResult deleteResult = deleteExecutionEngine.deleteDocument(
+                new DeleteInput(IdFieldMapper.NAME, delete.id(), currentWriter.generation()),
+                currentWriter
+            );
+            if (deleteResult instanceof DeleteResult.Success) {
+                return new Engine.DeleteResult(plan.version, delete.primaryTerm(), delete.seqNo(), plan.currentlyDeleted == false);
+            }
+            DeleteResult.Failure f = (DeleteResult.Failure) deleteResult;
+            return new Engine.DeleteResult(f.cause(), plan.version, delete.primaryTerm(), delete.seqNo(), false);
+        } finally {
+            if (writerPool.isRegistered(lockedWriter)) {
+                writerPool.releaseAndUnlock(lockedWriter);
+            }
+        }
+    }
+
+    /**
+     * Records a no-op for the given seqNo. Used for failed indexing attempts (so the failed
+     * seqNo is durably recorded), translog replay, and {@link #fillSeqNoGaps} after a
+     * primary-term bump.
+     *
+     * <p>Unlike {@code InternalEngine.noOp}, this implementation does not write a tombstone
+     * document — DataFormatAwareEngine has no soft-delete tracking. The seqNo is marked as
+     * seen and processed so the local checkpoint advances, and a {@link Translog.NoOp} is
+     * appended when the op originated outside the translog itself.
      */
     @Override
     public Engine.NoOpResult noOp(Engine.NoOp noOp) throws IOException {
-        throw new UnsupportedOperationException("no_op operation not supported.");
+        flushActiveBatchBeforeInlineWrite();
+        try (ReleasableLock ignored = readLock.acquire()) {
+            ensureOpen();
+            return innerNoOp(noOp);
+        }
+    }
+
+    /**
+     * Lock-free no-op: marks the seqNo as seen + processed and (when not from translog)
+     * appends a Translog.NoOp. No tombstone is written — DataFormatAwareEngine has no
+     * soft-delete tracking. Caller must hold either the readLock or the writeLock.
+     */
+    private Engine.NoOpResult innerNoOp(Engine.NoOp noOp) throws IOException {
+        assert rwl.getReadHoldCount() > 0 || rwl.isWriteLockedByCurrentThread() : "innerNoOp requires a read or write lock";
+        assert noOp.seqNo() != SequenceNumbers.UNASSIGNED_SEQ_NO : "noOp must have an assigned seqNo: " + noOp;
+        markSeqNoAsSeen(noOp.seqNo());
+        Engine.NoOpResult result = new Engine.NoOpResult(noOp.primaryTerm(), noOp.seqNo());
+        if (noOp.origin().isFromTranslog() == false) {
+            Translog.Location location = translogManager.add(new Translog.NoOp(noOp.seqNo(), noOp.primaryTerm(), noOp.reason()));
+            result.setTranslogLocation(location);
+        }
+        localCheckpointTracker.markSeqNoAsProcessed(noOp.seqNo());
+        if (result.getTranslogLocation() == null) {
+            localCheckpointTracker.markSeqNoAsPersisted(noOp.seqNo());
+        }
+        result.setTook(System.nanoTime() - noOp.startTime());
+        result.freeze();
+        return result;
     }
 
     /**
@@ -744,9 +1203,18 @@ public class DataFormatAwareEngine implements Indexer {
     }
 
     /**
-     * Not supported — delete operations are not implemented for data-format-aware engines.
+     * Builds an {@link Engine.Delete} operation for the given document id. The {@code _id} term is
+     * constructed from the id via {@link Uid#encodeId}.
      *
-     * @throws UnsupportedOperationException always
+     * @param id            the document id to delete
+     * @param seqNo         the sequence number ({@code UNASSIGNED_SEQ_NO} for primary)
+     * @param primaryTerm   the primary term
+     * @param version       the expected version
+     * @param versionType   the version type
+     * @param origin        the operation origin
+     * @param ifSeqNo       the conditional sequence number
+     * @param ifPrimaryTerm the conditional primary term
+     * @return the prepared delete operation
      */
     @Override
     public Engine.Delete prepareDelete(
@@ -759,7 +1227,24 @@ public class DataFormatAwareEngine implements Indexer {
         long ifSeqNo,
         long ifPrimaryTerm
     ) {
-        throw new UnsupportedOperationException("delete operation not supported.");
+        return prepareDelete(id, null, seqNo, primaryTerm, version, versionType, origin, ifSeqNo, ifPrimaryTerm);
+    }
+
+    @Override
+    public Engine.Delete prepareDelete(
+        String id,
+        String routing,
+        long seqNo,
+        long primaryTerm,
+        long version,
+        VersionType versionType,
+        Engine.Operation.Origin origin,
+        long ifSeqNo,
+        long ifPrimaryTerm
+    ) {
+        long startTime = System.nanoTime();
+        final Term uid = new Term(IdFieldMapper.NAME, Uid.encodeId(id));
+        return new Engine.Delete(id, uid, seqNo, primaryTerm, version, versionType, origin, startTime, ifSeqNo, ifPrimaryTerm, routing);
     }
 
     /**
@@ -778,10 +1263,15 @@ public class DataFormatAwareEngine implements Indexer {
         final long refreshStartNanos = System.nanoTime();
         final long localCheckpointBeforeRefresh = localCheckpointTracker.getProcessedCheckpoint();
         boolean refreshed = false;
+        boolean deletesApplied = false;
         List<Closeable> toClose = new ArrayList<>();
         try (ReleasableLock ignored = readLock.acquire()) {
             ensureOpen();
+            ensureNoTragicException();
             refreshLock.lock();
+
+            // refresh only if new segments have been created or force param is true
+            notifyRefreshListenersBefore();
             try (GatedCloseable<CatalogSnapshot> catalogSnapshot = catalogSnapshotManager.acquireSnapshot()) {
                 if (store.tryIncRef()) {
                     try {
@@ -791,6 +1281,7 @@ public class DataFormatAwareEngine implements Indexer {
 
                         final long flushAllStartNanos = System.nanoTime();
                         int writerCount = writers.size();
+                        long rowsToRelease = 0L;
 
                         // Add all checked-out writers to the shared flushQueue with a latch
                         // so the refresh thread can wait for ALL writers to be flushed
@@ -805,34 +1296,44 @@ public class DataFormatAwareEngine implements Indexer {
                         Writer<?> writerToFlush;
                         while ((writerToFlush = flushQueue.poll()) != null) {
                             ensureOpen(); // short-circuit if engine has failed/closed concurrently
-                            final long writerFlushStartNanos = System.nanoTime();
-                            FileInfos fileInfos = writerToFlush.flush(FlushInput.EMPTY);
-                            final long writerFlushElapsedMs = TimeValue.nsecToMSec(System.nanoTime() - writerFlushStartNanos);
+                            try {
+                                final long writerFlushStartNanos = System.nanoTime();
+                                FileInfos fileInfos = writerToFlush.flush(FlushInput.EMPTY);
+                                final long writerFlushElapsedMs = TimeValue.nsecToMSec(System.nanoTime() - writerFlushStartNanos);
 
-                            Segment.Builder segmentBuilder = Segment.builder(writerToFlush.generation());
-                            boolean hasFiles = false;
-                            for (Map.Entry<DataFormat, WriterFileSet> entry : fileInfos.writerFilesMap().entrySet()) {
+                                Segment.Builder segmentBuilder = Segment.builder(writerToFlush.generation());
+                                boolean hasFiles = false;
+                                for (Map.Entry<DataFormat, WriterFileSet> entry : fileInfos.writerFilesMap().entrySet()) {
+                                    logger.trace(
+                                        "Writer gen={} flushed format=[{}] files={}",
+                                        writerToFlush.generation(),
+                                        entry.getKey().name(),
+                                        entry.getValue().files()
+                                    );
+                                    segmentBuilder.addSearchableFiles(entry.getKey(), entry.getValue());
+                                    hasFiles = true;
+                                }
                                 logger.trace(
-                                    "Writer gen={} flushed format=[{}] files={}",
+                                    "refresh[{}]: writer gen={} flush took [{}ms] hasFiles={}",
+                                    source,
                                     writerToFlush.generation(),
-                                    entry.getKey().name(),
-                                    entry.getValue().files()
+                                    writerFlushElapsedMs,
+                                    hasFiles
                                 );
-                                segmentBuilder.addSearchableFiles(entry.getKey(), entry.getValue());
-                                hasFiles = true;
+                                if (hasFiles) {
+                                    Segment segment = segmentBuilder.build();
+                                    newSegments.add(segment);
+                                    rowsToRelease += segment.dfGroupedSearchableFiles().values().stream().findFirst().get().numRows();
+                                } else if (writerToFlush instanceof RowIdAwareWriter<?> rowIdAwareWriter) {
+                                    // Release admitted rows even when a fully deleted generation produces no files.
+                                    rowsToRelease += rowIdAwareWriter.docCount();
+                                }
+                                refreshed |= hasFiles;
+                            } catch (Exception e) {
+                                IOUtils.closeWhileHandlingException(writerToFlush);
+                                throw e;
                             }
-                            logger.trace(
-                                "refresh[{}]: writer gen={} flush took [{}ms] hasFiles={}",
-                                source,
-                                writerToFlush.generation(),
-                                writerFlushElapsedMs,
-                                hasFiles
-                            );
                             toClose.add(writerToFlush);
-                            if (hasFiles) {
-                                newSegments.add(segmentBuilder.build());
-                            }
-                            refreshed |= hasFiles;
                             flushLatch.countDown();
                         }
 
@@ -859,6 +1360,7 @@ public class DataFormatAwareEngine implements Indexer {
                         Segment pendingSeg;
                         while ((pendingSeg = pendingSegments.poll()) != null) {
                             newSegments.add(pendingSeg);
+                            rowsToRelease += pendingSeg.dfGroupedSearchableFiles().values().stream().findFirst().get().numRows();
                             refreshed = true;
                         }
                         // Drain pending writers so they get closed after addIndexes incorporates their files
@@ -866,6 +1368,14 @@ public class DataFormatAwareEngine implements Indexer {
                         while ((pendingWriter = pendingWritersToClose.poll()) != null) {
                             toClose.add(pendingWriter);
                         }
+
+                        for (Closeable retiring : toClose) {
+                            if (retiring instanceof Writer<?> retiringWriter) {
+                                deletesApplied |= deleteExecutionEngine.onWriterCheckedOut(retiringWriter.generation());
+                            }
+                        }
+
+                        deletesApplied |= unpublishedDeletes.getAndSet(false);
 
                         logger.debug(
                             "refresh[{}]: flushed {} writers producing {} new segments in [{}ms]",
@@ -877,7 +1387,6 @@ public class DataFormatAwareEngine implements Indexer {
                         // Every new segment must contain files from at least one data format
                         assert newSegments.stream().allMatch(s -> s.dfGroupedSearchableFiles().isEmpty() == false)
                             : "new segments must have at least one format's files";
-
                         // No two new segments may share the same generation
                         assert newSegments.stream().map(Segment::generation).distinct().count() == newSegments.size()
                             : "new segments must have unique generations";
@@ -887,46 +1396,74 @@ public class DataFormatAwareEngine implements Indexer {
                             .noneMatch(ns -> existingSegments.stream().anyMatch(es -> es.generation() == ns.generation()))
                             : "new segment generation collides with an existing segment generation";
 
-                        // refresh only if new segments have been created or force param is true
-                        notifyRefreshListenersBefore();
-                        if (refreshed) {
+                        if (refreshed || deletesApplied) {
                             final long engineRefreshStartNanos = System.nanoTime();
-                            RefreshInput refreshInput = new RefreshInput(existingSegments, newSegments);
+                            long nextGen = newSegments.size() > 1 ? writerGenerationCounter.incrementAndGet() : RefreshInput.NO_GENERATION;
+                            RefreshInput refreshInput = new RefreshInput(existingSegments, newSegments, nextGen, deletesApplied);
                             RefreshResult result = indexingExecutionEngine.refresh(refreshInput);
                             final long engineRefreshElapsedMs = TimeValue.nsecToMSec(System.nanoTime() - engineRefreshStartNanos);
                             logger.debug(
                                 "refresh[{}]: indexingExecutionEngine.refresh took [{}ms] "
-                                    + "existingSegments={} newSegments={} resultSegments={}",
+                                    + "existingSegments={} newSegments={} resultSegments={} dropped={}",
                                 source,
                                 engineRefreshElapsedMs,
                                 existingSegments.size(),
                                 newSegments.size(),
-                                result.refreshedSegments().size()
+                                result.refreshedSegments().size(),
+                                result.droppedGenerations().size()
                             );
-                            // Refresh result must contain at least as many segments as existed before (existing + new)
-                            assert result.refreshedSegments().size() >= existingSegments.size()
+                            // Refresh must not lose existing segments beyond those fully deleted (dropped).
+                            assert result.refreshedSegments().size() >= existingSegments.size() - result.droppedGenerations().size()
                                 : "refresh must not lose existing segments; had "
                                     + existingSegments.size()
+                                    + " dropped "
+                                    + result.droppedGenerations().size()
                                     + " but got "
                                     + result.refreshedSegments().size();
 
+                            // Drop fully-deleted generations so the catalog stays consistent with the reader.
+                            final List<Segment> finalSegments = result.refreshedSegments()
+                                .stream()
+                                .filter(seg -> result.droppedGenerations().contains(seg.generation()) == false)
+                                .toList();
+
                             final long commitStartNanos = System.nanoTime();
-                            catalogSnapshotManager.commitNewSnapshot(result.refreshedSegments());
+                            // A writer can be flushed while its bulk still owns deferred translog entries. Append every
+                            // pending chunk before publishing the segments so that, for every row whose bulk thread has
+                            // reached batch.add, the WAL record exists before the row is searchable. The residual window
+                            // is a thread that has written its row to the writer but not yet called batch.add; the
+                            // stock engine has the same window between the Lucene add and translogManager.add, and in
+                            // both cases the operation is unacknowledged until its append and sync complete.
+                            flushActiveTranslogBatches();
+                            catalogSnapshotManager.commitNewSnapshot(finalSegments);
+                            // A refresh that published segments must have rows to release; a pure delete
+                            // that flushed nothing adds none.
+                            if (refreshed) {
+                                assert rowsToRelease > 0L : "Rows to release from active writes should be greater than 0 but was: "
+                                    + rowsToRelease
+                                    + " for shard: "
+                                    + shardId;
+                            }
+                            // Dropped generations may release rows without publishing segments.
+                            if (rowsToRelease > 0L) {
+                                pendingRowCount.addAndGet(-rowsToRelease);
+                            }
                             final long commitElapsedMs = TimeValue.nsecToMSec(System.nanoTime() - commitStartNanos);
                             logger.trace("refresh[{}]: catalogSnapshot commit took [{}ms]", source, commitElapsedMs);
                         } else if ("flush".equals(source)) {
                             catalogSnapshotManager.bumpGeneration();
                         }
-                        notifyRefreshListenersAfter(refreshed);
                     } finally {
                         store.decRef();
                     }
-                    if (refreshed) {
+                    if (refreshed || deletesApplied) {
                         lastRefreshedCheckpointListener.updateRefreshedCheckpoint(localCheckpointBeforeRefresh);
+                        maybePruneDeletes();
                         triggerPossibleMerges(); // trigger merges
                     }
                 }
             } finally {
+                notifyRefreshListenersAfter(refreshed || deletesApplied);
                 IOUtils.close(toClose);
                 refreshLock.unlock();
             }
@@ -977,6 +1514,7 @@ public class DataFormatAwareEngine implements Indexer {
         }
         try (ReleasableLock ignored = readLock.acquire()) {
             ensureOpen();
+            ensureNoTragicException();
             if (flushLock.tryLock() == false) {
                 if (waitIfOngoing == false) {
                     return;
@@ -984,74 +1522,104 @@ public class DataFormatAwareEngine implements Indexer {
                 flushLock.lock();
             }
             try {
-                // Refresh first to flush buffered data to segments
-                refresh("flush");
-                translogManager.rollTranslogGeneration();
-                // Persist the latest catalog snapshot so it survives restart
-                try (GatedConditionalCloseable<CatalogSnapshot> snapshotRef = catalogSnapshotManager.acquireSnapshotForCommit()) {
-                    CatalogSnapshot snapshot = snapshotRef.get();
-                    Map<String, String> lastCommitData = committer.getLastCommittedData();
-                    String lastCommittedSnapshotId = lastCommitData.get(CatalogSnapshot.CATALOG_SNAPSHOT_ID);
-                    // commit only if last committed CS id is different from the one we are about to commit or if force param is true
-                    if (force || lastCommittedSnapshotId == null || snapshot.getId() != Long.parseLong(lastCommittedSnapshotId)) {
-                        // Sync translog before commit so the global checkpoint is persisted
-                        // and available to the deletion policy when onCommit is triggered.
-                        translogManager.ensureCanFlush();
-                        translogManager.syncTranslog();
-                        Map<String, String> commitData = new HashMap<>();
-                        commitData.put(CatalogSnapshot.LAST_COMPOSITE_WRITER_GEN_KEY, Long.toString(snapshot.getLastWriterGeneration()));
-                        commitData.put(CatalogSnapshot.CATALOG_SNAPSHOT_ID, Long.toString(snapshot.getId()));
-                        commitData.put(Translog.TRANSLOG_UUID_KEY, translogManager.getTranslogUUID());
-                        commitData.put(
-                            SequenceNumbers.LOCAL_CHECKPOINT_KEY,
-                            Long.toString(localCheckpointTracker.getProcessedCheckpoint())
-                        );
-                        commitData.put(SequenceNumbers.MAX_SEQ_NO, Long.toString(localCheckpointTracker.getMaxSeqNo()));
-                        commitData.put(MAX_UNSAFE_AUTO_ID_TIMESTAMP_COMMIT_ID, Long.toString(maxUnsafeAutoIdTimestamp.get()));
-                        commitData.put(Engine.HISTORY_UUID_KEY, historyUUID);
+                // Hold refreshLock across the whole flush so a concurrent refresh cannot advance
+                // latestCatalogSnapshot between commit() and updateLastCommitInfo(). Reentrant.
+                refreshLock.lock();
+                try {
+                    // Capture the processed checkpoint BEFORE refreshing. The refresh persists the
+                    // current writer buffer into the catalog snapshot; any operation processed
+                    // concurrently DURING this flush lands in a NEW writer that is not part of this
+                    // snapshot. Committing the live (post-refresh) processed checkpoint would
+                    // over-claim those ops, so a subsequent recovery/relocation would start replay
+                    // past them (seeding them as "already processed") and silently drop them.
+                    // Capturing here keeps the committed local checkpoint <= what the snapshot
+                    // durably contains, mirroring Lucene's InternalEngine.commitIndexWriter (which
+                    // captures the checkpoint before IndexWriter.commit flushes). See
+                    // DataFormatAwareEngineTests#testFlushMustNotCommitCheckpointAheadOfPersistedSnapshot.
+                    // Include operations already applied by live bulk scopes in the checkpoint whenever possible. The
+                    // refresh path drains again immediately before catalog publication to close concurrent races.
+                    flushActiveTranslogBatches();
+                    final long committedLocalCheckpoint = localCheckpointTracker.getProcessedCheckpoint();
+                    // Refresh first to flush buffered data to segments
+                    refresh("flush");
+                    translogManager.rollTranslogGeneration();
+                    // Persist the latest catalog snapshot so it survives restart
+                    try (GatedConditionalCloseable<CatalogSnapshot> snapshotRef = catalogSnapshotManager.acquireSnapshotForCommit()) {
+                        CatalogSnapshot snapshot = snapshotRef.get();
+                        Map<String, String> lastCommitData = committer.getLastCommittedData();
+                        String lastCommittedSnapshotId = lastCommitData.get(CatalogSnapshot.CATALOG_SNAPSHOT_ID);
+                        // commit only if last committed CS id is different from the one we are about to commit or if force param is true
+                        if (force || lastCommittedSnapshotId == null || snapshot.getId() != Long.parseLong(lastCommittedSnapshotId)) {
+                            // Sync translog before commit so the global checkpoint is persisted
+                            // and available to the deletion policy when onCommit is triggered.
+                            translogManager.ensureCanFlush();
+                            translogManager.syncTranslog();
+                            Map<String, String> commitData = new HashMap<>();
+                            commitData.put(
+                                CatalogSnapshot.LAST_COMPOSITE_WRITER_GEN_KEY,
+                                Long.toString(snapshot.getLastWriterGeneration())
+                            );
+                            commitData.put(CatalogSnapshot.CATALOG_SNAPSHOT_ID, Long.toString(snapshot.getId()));
+                            commitData.put(Translog.TRANSLOG_UUID_KEY, translogManager.getTranslogUUID());
+                            commitData.put(SequenceNumbers.LOCAL_CHECKPOINT_KEY, Long.toString(committedLocalCheckpoint));
+                            commitData.put(SequenceNumbers.MAX_SEQ_NO, Long.toString(localCheckpointTracker.getMaxSeqNo()));
+                            commitData.put(MAX_UNSAFE_AUTO_ID_TIMESTAMP_COMMIT_ID, Long.toString(maxUnsafeAutoIdTimestamp.get()));
+                            commitData.put(Engine.HISTORY_UUID_KEY, historyUUID);
 
-                        // Update snapshot userData so deletion policy can read max_seq_no
-                        snapshot.setUserData(commitData, true);
+                            // Update snapshot userData so deletion policy can read max_seq_no
+                            snapshot.setUserData(commitData, true);
 
-                        // Now add snapshot to commit data so it has latest snapshot
-                        commitData.put(CatalogSnapshot.CATALOG_SNAPSHOT_KEY, snapshot.serializeToString());
+                            // Now add snapshot to commit data so it has latest snapshot
+                            commitData.put(CatalogSnapshot.CATALOG_SNAPSHOT_KEY, snapshot.serializeToString());
 
-                        // Commit data must contain all keys required for recovery
-                        assert commitData.containsKey(CatalogSnapshot.CATALOG_SNAPSHOT_KEY) : "commit data missing catalog snapshot";
-                        assert commitData.containsKey(Translog.TRANSLOG_UUID_KEY) : "commit data missing translog UUID";
-                        assert commitData.containsKey(SequenceNumbers.LOCAL_CHECKPOINT_KEY) : "commit data missing local checkpoint";
-                        assert commitData.containsKey(SequenceNumbers.MAX_SEQ_NO) : "commit data missing max seq no";
-                        assert commitData.containsKey(Engine.HISTORY_UUID_KEY) : "commit data missing history UUID";
-                        assert snapshot.getId() >= 0 : "snapshot ID must be non-negative but was: " + snapshot.getId();
-                        assert Long.parseLong(commitData.get(SequenceNumbers.LOCAL_CHECKPOINT_KEY)) >= -1
-                            : "local checkpoint in commit data must be >= -1";
-                        assert Long.parseLong(commitData.get(SequenceNumbers.MAX_SEQ_NO)) >= -1 : "max seq no in commit data must be >= -1";
+                            // Commit data must contain all keys required for recovery
+                            assert commitData.containsKey(CatalogSnapshot.CATALOG_SNAPSHOT_KEY) : "commit data missing catalog snapshot";
+                            assert commitData.containsKey(Translog.TRANSLOG_UUID_KEY) : "commit data missing translog UUID";
+                            assert commitData.containsKey(SequenceNumbers.LOCAL_CHECKPOINT_KEY) : "commit data missing local checkpoint";
+                            assert commitData.containsKey(SequenceNumbers.MAX_SEQ_NO) : "commit data missing max seq no";
+                            assert commitData.containsKey(Engine.HISTORY_UUID_KEY) : "commit data missing history UUID";
+                            assert snapshot.getId() >= 0 : "snapshot ID must be non-negative but was: " + snapshot.getId();
+                            assert Long.parseLong(commitData.get(SequenceNumbers.LOCAL_CHECKPOINT_KEY)) >= -1
+                                : "local checkpoint in commit data must be >= -1";
+                            assert Long.parseLong(commitData.get(SequenceNumbers.MAX_SEQ_NO)) >= -1
+                                : "max seq no in commit data must be >= -1";
 
-                        // We do an additional commit on engine start due to no catalog snapshot present in earlier commit during empty
-                        // recovery
-                        Committer.CommitResult commitResult = committer.commit(
-                            new Committer.CommitInput(commitData.entrySet(), snapshot, 0)
-                        );
+                            // We do an additional commit on engine start due to no catalog snapshot present in earlier commit during empty
+                            // recovery
+                            Committer.CommitResult commitResult = committer.commit(
+                                new Committer.CommitInput(commitData.entrySet(), snapshot, 0)
+                            );
 
-                        if (commitResult != null && snapshot instanceof DataformatAwareCatalogSnapshot dfaSnapshot) {
-                            // If the catalog snapshot changed during the flush, this will ensure the latest one
-                            // has the commit format.
-                            // Any new snapshots created post this should track this commit info.
-                            catalogSnapshotManager.updateLastCommitInfo(commitResult);
+                            if (commitResult != null && snapshot instanceof DataformatAwareCatalogSnapshot dfaSnapshot) {
+                                // If the catalog snapshot changed during the flush, this will ensure the latest one
+                                // has the commit format.
+                                // Any new snapshots created post this should track this commit info.
+                                catalogSnapshotManager.updateLastCommitInfo(commitResult);
+                            }
+                            snapshotRef.markSuccess();
+                            translogManager.trimUnreferencedReaders();
                         }
-                        snapshotRef.markSuccess();
-                        translogManager.trimUnreferencedReaders();
                     }
+                    logger.trace("flush completed");
+
+                    // Notify stats cache that flush completed to refresh committed state
+                    statsCache.onFlushCompleted();
+                } finally {
+                    refreshLock.unlock();
                 }
-                logger.trace("flush completed");
             } catch (AlreadyClosedException e) {
                 failOnTragicEvent(e);
                 throw e;
             } catch (Exception e) {
+                maybeFailEngine("flush", e);
                 throw new FlushFailedEngineException(shardId, e);
             } finally {
                 flushLock.unlock();
             }
+        }
+
+        if (engineConfig.isEnableGcDeletes()) {
+            pruneDeletedTombstones();
         }
     }
 
@@ -1090,6 +1658,20 @@ public class DataFormatAwareEngine implements Indexer {
         refresh("write indexing buffer");
     }
 
+    /**
+     * Forces a merge to reduce the number of segments to at most {@code maxNumSegments}.
+     * <p>
+     * This method is a no-op for {@code upgrade}, {@code upgradeOnlyAncientSegments}, and
+     * {@code onlyExpungeDeletes} operations since those are Lucene-specific concepts not
+     * applicable to the data format engine.
+     * <p>
+     * When {@code flush} is true, a full flush is performed first to ensure all in-flight
+     * indexing data (pending VSR writes, buffered segments) is committed before merge
+     * candidate selection runs. This guarantees force merge operates on the complete
+     * set of segments.
+     * <p>
+     * Runs synchronously on the calling {@code FORCE_MERGE} thread.
+     */
     @Override
     public void forceMerge(
         boolean flush,
@@ -1099,12 +1681,27 @@ public class DataFormatAwareEngine implements Indexer {
         boolean upgradeOnlyAncientSegments,
         String forceMergeUUID
     ) throws EngineException, IOException {
-        mergeScheduler.forceMerge(1);
+        if (upgrade || upgradeOnlyAncientSegments || onlyExpungeDeletes) {
+            return;
+        }
+        if (isFrozenForTiering()) {
+            logger.debug("forceMerge blocked — engine is frozen for tiering");
+            return;
+        }
+        mergeScheduler.forceMerge(maxNumSegments);
+        if (flush) {
+            flush(true, true);
+        }
     }
 
-    /** {@inheritDoc} Returns the RAM bytes used by the indexing execution engine. */
+    /** {@inheritDoc} Returns the heap RAM bytes used by the indexing execution engine. */
     @Override
-    public long getIndexBufferRAMBytesUsed() {
+    public long getHeapBytesUsed() {
+        return indexingExecutionEngine.getHeapBytesUsed() + deleteExecutionEngine.ramBytesUsed();
+    }
+
+    @Override
+    public long getNativeBytesUsed() {
         return indexingExecutionEngine.getNativeBytesUsed();
     }
 
@@ -1143,6 +1740,7 @@ public class DataFormatAwareEngine implements Indexer {
      */
     @Override
     public void onSettingsChanged(TimeValue translogRetentionAge, ByteSizeValue translogRetentionSize, long softDeletesRetentionOps) {
+        maybePruneDeletes();
         if (engineConfig.isAutoGeneratedIDsOptimizationEnabled() == false) {
             updateAutoIdTimestamp(Long.MAX_VALUE, true);
         }
@@ -1152,6 +1750,45 @@ public class DataFormatAwareEngine implements Indexer {
 
         // This checks if the settings related to merge are changed and based on that updates the local variables in the class
         mergeScheduler.refreshConfig();
+        updateTieringFreezeState();
+    }
+
+    /**
+     * Detects tiering state transitions and freezes/unfreezes the engine accordingly.
+     * Only freezes for HOT_TO_WARM (actual data migration in progress).
+     * The prepare action explicitly calls freezeForTiering() while the index is still
+     * HOT, so there is no separate transient state to freeze on here.
+     * Unfreeze logic covers both cancel (HOT_TO_WARM → HOT) and prepare failure
+     * (frozen-while-HOT → HOT) to ensure merge scheduler resumes.
+     */
+    private void updateTieringFreezeState() {
+        String tieringStateStr = engineConfig.getIndexSettings()
+            .getSettings()
+            .get(IndexModule.INDEX_TIERING_STATE.getKey(), IndexModule.TieringState.HOT.name());
+        boolean shouldFreeze;
+        try {
+            IndexModule.TieringState tieringState = IndexModule.TieringState.valueOf(tieringStateStr);
+            shouldFreeze = tieringState == IndexModule.TieringState.HOT_TO_WARM;
+        } catch (IllegalArgumentException e) {
+            // Unrecognized tiering-state value — treat as not frozen, but surface the misconfiguration.
+            logger.warn(
+                "Unrecognized {} value [{}]; treating engine as not frozen for tiering",
+                IndexModule.INDEX_TIERING_STATE.getKey(),
+                tieringStateStr
+            );
+            shouldFreeze = false;
+        }
+        if (shouldFreeze) {
+            if (frozenForTiering.compareAndSet(false, true)) {
+                logger.info("Freezing engine for tiering — blocking merges, refresh, flush, and catalog commits");
+                mergeScheduler.freeze();
+            }
+        } else {
+            if (frozenForTiering.compareAndSet(true, false)) {
+                logger.info("Unfreezing engine — tiering cancelled, resuming normal operations");
+                mergeScheduler.unfreeze();
+            }
+        }
     }
 
     /** {@inheritDoc} Always returns {@code true} — a refresh is always considered needed. */
@@ -1159,6 +1796,61 @@ public class DataFormatAwareEngine implements Indexer {
     public boolean refreshNeeded() {
         // A refresh is needed if there are operations since the last refresh
         return true;
+    }
+
+    /**
+     * Returns true if the engine is frozen for tiering and the operation should be blocked.
+     * <p>
+     * Prefers the cached volatile flag, which is set by the constructor on open, by
+     * {@link #onSettingsChanged} on a tiering transition, and by {@link #freezeForTiering()}. The
+     * live-settings fallback also returns true for a shard opened mid-tiering (restart/relocation) —
+     * though the constructor already covers that — and, more importantly, closes the apply-ordering
+     * gap on a live engine where the index settings already reflect HOT_TO_WARM but
+     * {@link #onSettingsChanged} has not yet flipped the flag, so a request arriving in that window
+     * is still blocked. (Requests already past this guard are drained separately by the prepare
+     * action acquiring all primary permits.)
+     */
+    private boolean isFrozenForTiering() {
+        if (frozenForTiering.get()) {
+            return true;
+        }
+        // Fallback: read live settings to close the apply-ordering gap described above.
+        String state = engineConfig.getIndexSettings()
+            .getSettings()
+            .get(IndexModule.INDEX_TIERING_STATE.getKey(), IndexModule.TieringState.HOT.name());
+        return IndexModule.TieringState.HOT_TO_WARM.name().equals(state);
+    }
+
+    /**
+     * Registers a listener that fires when all in-flight merges have completed.
+     * If merges are already drained, fires the listener immediately inline.
+     * Otherwise, the listener will fire on the merge thread when
+     * the last merge finishes.
+     *
+     * @param listener the callback to fire when merges are drained
+     */
+    @Override
+    public void onMergesDrained(Runnable listener) {
+        mergeScheduler.onDrained(listener);
+    }
+
+    /**
+     * Returns the number of currently active (in-flight) merge tasks.
+     *
+     * @return the active merge count, or 0 if no merges are running
+     */
+    @Override
+    public int getActiveMergeCount() {
+        return mergeScheduler.getActiveMergeCount();
+    }
+
+    /**
+     * Returns whether any merges are queued but not yet started. DFA primary delegates
+     * directly to its {@link MergeScheduler} (orthogonal to active count).
+     */
+    @Override
+    public boolean hasPendingMerges() {
+        return mergeScheduler.hasPendingMerges();
     }
 
     /** {@inheritDoc} Delegates to {@link #refresh(String)} and always returns {@code true}. */
@@ -1171,7 +1863,24 @@ public class DataFormatAwareEngine implements Indexer {
     /** No-op — data-format engines do not maintain Lucene-style delete tombstones. */
     @Override
     public void maybePruneDeletes() {
-        // No-op: data-format engines do not maintain Lucene-style delete tombstones
+        // Pruning walks the deletes map taking a per-uid lock, so it is throttled to once per 1/4 of gcDeletes,
+        // mirroring InternalEngine. The version map carries delete tombstones used by the get-by-id/version path.
+        if (engineConfig.isEnableGcDeletes()
+            && engineConfig.getThreadPool().relativeTimeInMillis() - lastDeleteVersionPruneTimeMSec > getGcDeletesInMillis() * 0.25) {
+            pruneDeletedTombstones();
+        }
+    }
+
+    /**
+     * Prunes delete tombstones from the version map: those older than one GC-delete cycle whose sequence number
+     * is at most the processed checkpoint (the single trimming strategy used by {@code InternalEngine}, correct
+     * on both primary and replica). Updates {@link #lastDeleteVersionPruneTimeMSec}.
+     */
+    protected void pruneDeletedTombstones() {
+        final long timeMSec = engineConfig.getThreadPool().relativeTimeInMillis();
+        final long maxTimestampToPrune = timeMSec - engineConfig.getIndexSettings().getGcDeletesInMillis();
+        versionMap.pruneTombstones(maxTimestampToPrune, localCheckpointTracker.getProcessedCheckpoint());
+        lastDeleteVersionPruneTimeMSec = timeMSec;
     }
 
     /**
@@ -1216,7 +1925,7 @@ public class DataFormatAwareEngine implements Indexer {
 
     @Override
     public void advanceMaxSeqNoOfUpdatesOrDeletes(long maxSeqNoOfUpdatesOnPrimary) {
-        throw new UnsupportedOperationException("updates/deletes not supported");
+        this.maxSeqNoOfUpdatesOrDeletes.updateAndGet(curr -> Math.max(curr, maxSeqNoOfUpdatesOnPrimary));
     }
 
     @Override
@@ -1289,8 +1998,30 @@ public class DataFormatAwareEngine implements Indexer {
 
     @Override
     public int fillSeqNoGaps(long primaryTerm) throws IOException {
-        // No-op: data-format engines do not maintain Lucene-style gaps
-        return 0;
+        try (ReleasableLock ignored = writeLock.acquire()) {
+            ensureOpen();
+            return SeqNoGapFiller.fillGaps(localCheckpointTracker, translogManager, primaryTerm, noOp -> innerNoOp(noOp));
+        }
+    }
+
+    @Override
+    public void refreshPrimaryOperationPolicy() {
+        // A plugin can key its policy off an updatable setting, so the combination this engine rejects at
+        // construction can also appear later. Fail here rather than silently ignoring the policy.
+        ensureDefaultPrimaryOperationPolicy(engineConfig);
+    }
+
+    private static void ensureDefaultPrimaryOperationPolicy(EngineConfig engineConfig) {
+        final PrimaryOperationPolicy policy = engineConfig.getPrimaryOperationPolicy();
+        if (policy != DefaultPrimaryOperationPolicy.INSTANCE) {
+            throw new IllegalStateException(
+                "DataFormatAwareEngine does not support primary operation policy ["
+                    + policy
+                    + "] requested for shard ["
+                    + engineConfig.getShardId()
+                    + "]; pluggable data format cannot be combined with a non-default primary operation policy"
+            );
+        }
     }
 
     @Override
@@ -1300,40 +2031,59 @@ public class DataFormatAwareEngine implements Indexer {
 
     @Override
     public DocsStats docStats() {
-        try (GatedCloseable<CatalogSnapshot> snapshot = acquireSnapshot()) {
-            // Row count: ONE format per segment (findFirst) — each format holds the same numRows
-            // for a given segment; flatMap-summing would double-count multi-format segments.
-            long count = snapshot.get()
-                .getSegments()
-                .stream()
-                .map(
-                    segment -> segment.dfGroupedSearchableFiles()
-                        .values()
-                        .stream()
-                        .findFirst()
-                        .orElseGet(() -> new WriterFileSet("", -1L, Set.of(), 0L, 0L))
-                )
-                .mapToLong(WriterFileSet::numRows)
-                .sum();
-            // Total size: sum across all format files — each format contributes distinct disk bytes.
-            long totalSize = snapshot.get()
-                .getSegments()
-                .stream()
-                .flatMap(segment -> segment.dfGroupedSearchableFiles().values().stream())
-                .mapToLong(WriterFileSet::getTotalSize)
-                .sum();
-            assert count >= 0 : "doc count must be non-negative but was: " + count;
-            assert totalSize >= 0 : "total size must be non-negative but was: " + totalSize;
-            return new DocsStats.Builder().deleted(0L).count(count).totalSizeInBytes(totalSize).build();
-        } catch (IOException ex) {
-            throw new OpenSearchException(ex);
-        }
+        // Fast path - return precomputed stats from cache
+        return statsCache.getDocsStats();
+    }
+
+    @Override
+    public List<org.opensearch.index.engine.Segment> segments(boolean verbose) {
+        ensureOpen();
+        // Fast path - return precomputed segments from cache
+        // verbose is Lucene-specific (RAM tree breakdown per segment) — not applicable to DFAE, ignored.
+        return statsCache.getSegments();
     }
 
     @Override
     public SegmentsStats segmentsStats(boolean includeSegmentFileSizes, boolean includeUnloadedSegments) {
-        SegmentsStats stats = new SegmentsStats();
-        throw new UnsupportedOperationException("Unsupported operation");
+        ensureOpen();
+        // includeUnloadedSegments is a Lucene concept (segments on disk not yet loaded into a SegmentReader).
+        // In DFAE, all segments are tracked in the catalog snapshot regardless of load state — no distinction exists.
+
+        if (includeSegmentFileSizes) {
+            // When file sizes are requested, compute on-demand with current snapshot
+            try (GatedCloseable<CatalogSnapshot> snapshotRef = catalogSnapshotManager.acquireSnapshot()) {
+                CatalogSnapshot snapshot = snapshotRef.get();
+
+                SegmentsStats stats = statsCache.buildSegmentsStats(
+                    indexingExecutionEngine.getNativeBytesUsed(),
+                    maxUnsafeAutoIdTimestamp.get(),
+                    snapshot
+                );
+                stats.addVersionMapMemoryInBytes(deleteExecutionEngine.ramBytesUsed());
+                return stats;
+            } catch (Exception e) {
+                logger.warn("Failed to compute segments stats with file sizes, falling back to cached stats", e);
+                return statsCache.getSegmentsStats();
+            }
+        } else {
+            // Fast path - return precomputed stats from cache (without file sizes)
+            SegmentsStats cachedStats = statsCache.getSegmentsStats();
+            final long deleteRamBytes = deleteExecutionEngine.ramBytesUsed();
+            if (cachedStats.getFileSizes() != null && cachedStats.getFileSizes().isEmpty() == false) {
+                // Create a copy without file sizes when includeSegmentFileSizes=false
+                SegmentsStats statsWithoutFileSizes = new SegmentsStats();
+                statsWithoutFileSizes.add(cachedStats.getCount());
+                statsWithoutFileSizes.addIndexWriterMemoryInBytes(cachedStats.getIndexWriterMemoryInBytes());
+                statsWithoutFileSizes.addVersionMapMemoryInBytes(cachedStats.getVersionMapMemoryInBytes() + deleteRamBytes);
+                statsWithoutFileSizes.updateMaxUnsafeAutoIdTimestamp(cachedStats.getMaxUnsafeAutoIdTimestamp());
+                return statsWithoutFileSizes;
+            }
+            // Copy the shared cached stats before adding delete-tracking memory.
+            SegmentsStats statsWithDeleteBytes = new SegmentsStats();
+            statsWithDeleteBytes.add(cachedStats);
+            statsWithDeleteBytes.addVersionMapMemoryInBytes(deleteRamBytes);
+            return statsWithDeleteBytes;
+        }
     }
 
     @Override
@@ -1356,6 +2106,13 @@ public class DataFormatAwareEngine implements Indexer {
         return throttle.getThrottleTimeInMillis();
     }
 
+    /**
+     * Returns 0 because DataFormatAwareEngine has no in-flight write state visible to the IMC.
+     * Unlike InternalEngine where IndexWriter stays open after flushNextBuffer() (keeping bytes
+     * reported via ramBytesUsed while they're being written to disk), here refresh closes and
+     * destroys all writers — memory reporting drops to 0 immediately on close, so there are
+     * never bytes that are "reported as used but already being freed."
+     */
     @Override
     public long getWritingBytes() {
         return 0L;
@@ -1363,12 +2120,7 @@ public class DataFormatAwareEngine implements Indexer {
 
     @Override
     public long unreferencedFileCleanUpsPerformed() {
-        return 0;
-    }
-
-    @Override
-    public long getNativeBytesUsed() {
-        return indexingExecutionEngine.getNativeBytesUsed();
+        return catalogSnapshotManager.getUnreferencedFileCleanUpsPerformed();
     }
 
     @Override
@@ -1378,7 +2130,7 @@ public class DataFormatAwareEngine implements Indexer {
 
     @Override
     public SafeCommitInfo getSafeCommitInfo() {
-        return committer.getSafeCommitInfo();
+        return catalogSnapshotManager.getSafeCommitInfo();
     }
 
     @Override
@@ -1388,7 +2140,7 @@ public class DataFormatAwareEngine implements Indexer {
 
     @Override
     public Closeable acquireHistoryRetentionLock() {
-        return () -> {};
+        return translogManager.acquireHistoryRetentionLock();
     }
 
     /**
@@ -1463,6 +2215,15 @@ public class DataFormatAwareEngine implements Indexer {
                     assert isClosed.get() : "engine must be closed after failEngine";
                 } finally {
                     logger.warn(() -> new ParameterizedMessage("failed engine [{}]", reason), failure);
+                    // Delegate corruption marking to the committer (same as Engine.java's intent)
+                    if (failure != null && Lucene.isCorruptionException(failure)) {
+                        committer.markStoreCorrupted(
+                            new IOException(
+                                "failed engine (reason: [" + reason + "])",
+                                org.opensearch.ExceptionsHelper.unwrapCorruption(failure)
+                            )
+                        );
+                    }
                     engineConfig.getEventListener().onFailedEngine(reason, failure);
                 }
             } catch (Exception inner) {
@@ -1474,6 +2235,93 @@ public class DataFormatAwareEngine implements Indexer {
         } else {
             logger.debug(() -> new ParameterizedMessage("tried to fail engine but could not acquire lock [{}]", reason), failure);
         }
+    }
+
+    /**
+     * Retires the writer if its {@link WriterState} is non-ACTIVE: ACTIVE returns {@code false}
+     * (writer stays in the pool); RETIRED_FLUSHABLE checks the writer out, flushes the buffered
+     * N-1 docs into {@link #pendingSegments}, and closes it; any other state — or a flush failure
+     * — throws {@link IllegalStateException} so the caller can {@link #failEngine} and let
+     * recovery replay the translog. The writer is checked out of the pool before any work that
+     * could throw, so on throw the caller can still safely flag it as checked-out.
+     */
+
+    private boolean retireWriterIfNeeded(DefaultLockableHolder<Writer<?>> lockedWriter) {
+        Writer<?> writer = lockedWriter.get();
+        WriterState postState = writer.state();
+        if (postState == WriterState.ACTIVE) {
+            return false;
+        }
+        try (Releasable ignored = writerPool.checkout(lockedWriter)) {
+            if (postState != WriterState.RETIRED_FLUSHABLE) {
+                throw new IllegalStateException(
+                    "writer generation [" + writer.generation() + "] retired with inconsistent buffer (state=" + postState + ")"
+                );
+            }
+
+            // Drain deletes and remove tracking before publishing the retired segment.
+            try {
+                if (deleteExecutionEngine.onWriterCheckedOut(writer.generation())) {
+                    unpublishedDeletes.set(true);
+                }
+            } catch (IOException deleteEx) {
+                throw new IllegalStateException(
+                    "could not apply buffered deletes while retiring writer generation [" + writer.generation() + "]",
+                    deleteEx
+                );
+            }
+
+            // RETIRED_FLUSHABLE: flush the buffered N-1 docs. A throw here loses those acked
+            // docs; surface as IllegalStateException so the caller fails the engine for recovery.
+            FileInfos retiredFileInfos;
+            try {
+                retiredFileInfos = writer.flush(FlushInput.EMPTY);
+            } catch (Exception flushEx) {
+                throw new IllegalStateException(
+                    "flush failed retiring writer generation [" + writer.generation() + "]; buffered acked docs lost",
+                    flushEx
+                );
+            }
+            Segment.Builder segBuilder = Segment.builder(writer.generation());
+            boolean hasFiles = false;
+            for (Map.Entry<DataFormat, WriterFileSet> entry : retiredFileInfos.writerFilesMap().entrySet()) {
+                segBuilder.addSearchableFiles(entry.getKey(), entry.getValue());
+                hasFiles = true;
+            }
+            if (hasFiles) {
+                Segment retiredSegment = segBuilder.build();
+                assert retiredSegment.generation() == writer.generation() : "retired segment generation must match writer generation";
+                assert assertRetiredSegmentInvariants(writer, retiredFileInfos);
+                pendingSegments.add(retiredSegment);
+            }
+        } finally {
+            IOUtils.closeWhileHandlingException(writer);
+        }
+        assert writerPool.isRegistered(lockedWriter) == false : "retired writer must not be in pool";
+        return true;
+    }
+
+    /**
+     * Verifies cross-format row-count parity on a retired writer's flushed segment.
+     * Always called inside an {@code assert} so the map walk is stripped when assertions are disabled.
+     */
+    private static boolean assertRetiredSegmentInvariants(Writer<?> writer, FileInfos retiredFileInfos) {
+        Map<DataFormat, WriterFileSet> filesMap = retiredFileInfos.writerFilesMap();
+        long expectedRows = filesMap.values().iterator().next().numRows();
+        for (Map.Entry<DataFormat, WriterFileSet> entry : filesMap.entrySet()) {
+            long rows = entry.getValue().numRows();
+            if (rows != expectedRows) {
+                throw new AssertionError(
+                    "retired segment row counts diverge across formats: format ["
+                        + entry.getKey().name()
+                        + "] has "
+                        + rows
+                        + " rows, expected "
+                        + expectedRows
+                );
+            }
+        }
+        return true;
     }
 
     /**
@@ -1489,6 +2337,84 @@ public class DataFormatAwareEngine implements Indexer {
     @Override
     public byte[] serializeSnapshotToRemoteMetadata(CatalogSnapshot catalogSnapshot) throws IOException {
         return catalogSnapshotManager.serializeToCommitFormat(catalogSnapshot);
+    }
+
+    /**
+     * Delegates get-by-id to the installed {@link DocumentLookupProvider}, acquiring a
+     * per-format reader on the current snapshot and passing it to the plugin.
+     * Throws {@link UnsupportedOperationException} if no plugin is wired.
+     */
+    @Override
+    public Engine.GetResult getById(Engine.Get get, BiFunction<String, Engine.SearcherScope, Engine.Searcher> searcherFactory)
+        throws IOException {
+        if (documentLookup.isSupported() == false) {
+            throw new UnsupportedOperationException("getById not supported: no DocumentLookupProvider installed");
+        }
+        try (ReleasableLock ignored = readLock.acquire()) {
+            ensureOpen();
+            if (get.realtime()) {
+                VersionValue versionValue;
+                try (Releasable ignore = versionMap.acquireLock(get.uid().bytes())) {
+                    versionValue = getVersionFromMap(get.uid().bytes());
+                }
+                if (versionValue != null) {
+                    if (versionValue.isDelete()) {
+                        return Engine.GetResult.NOT_EXISTS;
+                    }
+                    if (get.versionType().isVersionConflictForReads(versionValue.version, get.version())) {
+                        throw new VersionConflictEngineException(
+                            shardId,
+                            get.id(),
+                            get.versionType().explainConflictForReads(versionValue.version, get.version())
+                        );
+                    }
+                    if (get.getIfSeqNo() != SequenceNumbers.UNASSIGNED_SEQ_NO
+                        && (get.getIfSeqNo() != versionValue.seqNo || get.getIfPrimaryTerm() != versionValue.term)) {
+                        throw new VersionConflictEngineException(
+                            shardId,
+                            get.id(),
+                            get.getIfSeqNo(),
+                            get.getIfPrimaryTerm(),
+                            versionValue.seqNo,
+                            versionValue.term
+                        );
+                    }
+                    if (get.isReadFromTranslog() && versionValue.getLocation() != null) {
+                        try {
+                            Translog.Operation operation = translogManager.readOperation(versionValue.getLocation());
+                            if (operation != null) {
+                                Translog.Index index = (Translog.Index) operation;
+                                return new DocumentLookupResult(
+                                    get.id(),
+                                    index.version(),
+                                    true,
+                                    index.source(),
+                                    index.seqNo(),
+                                    index.primaryTerm(),
+                                    Map.of(),
+                                    Map.of()
+                                ).toGetResult();
+                            }
+                        } catch (IOException e) {
+                            throw new EngineException(shardId, "failed to read operation from translog", e);
+                        }
+                    }
+                    assert versionValue.seqNo >= 0 : versionValue;
+                }
+            }
+
+            // Fall through: read from parquet. Resolved through DocumentLookupSupport#getById,
+            // which applies read-time version/if_seq_no conflicts to the result — the realtime
+            // branch above checks them inline, and the read-only and NRT replica engines already
+            // go through this same helper. Calling lookupFromReader directly skipped the checks,
+            // so a stale precondition on a get (and therefore on an update of any committed
+            // document, since UpdateHelper rebuilds the index request from the get's seqNo) was
+            // silently dropped rather than enforced.
+            try (GatedCloseable<Reader> readerRef = acquireReader()) {
+                DocumentLookupResult result = documentLookup.getById(get, readerRef.get());
+                return result.exists() ? result.toGetResult() : Engine.GetResult.NOT_EXISTS;
+            }
+        } // readLock
     }
 
     /**
@@ -1548,6 +2474,24 @@ public class DataFormatAwareEngine implements Indexer {
         }
     }
 
+    /**
+     * Builds a point-in-time {@link Engine.SearcherSupplier} over the searchable reader of this shard's
+     * data formats. Shared with {@link DataFormatAwareReadOnlyEngine} so a warm shard behaves identically.
+     */
+    @Override
+    public Engine.SearcherSupplier acquireSearcherSupplier(Function<Engine.Searcher, Engine.Searcher> wrapper, Engine.SearcherScope scope) {
+        // One point-in-time view per catalog snapshot, so there is no separate INTERNAL reader; IndexShard only asks for EXTERNAL.
+        assert scope == Engine.SearcherScope.EXTERNAL : "unexpected searcher scope " + scope;
+        ensureOpen();
+        final GatedCloseable<Reader> readerRef;
+        try {
+            readerRef = acquireReader();
+        } catch (IOException e) {
+            throw new EngineException(shardId, "failed to acquire reader for searcher", e);
+        }
+        return searcherSupport.acquireSearcherSupplier(readerRef, wrapper);
+    }
+
     @Override
     public void ensureOpen() {
         if (isClosed.get()) {
@@ -1586,9 +2530,26 @@ public class DataFormatAwareEngine implements Indexer {
             refreshLock.lock();
         }
         try (GatedCloseable<CatalogSnapshot> oldSnapshotRef = catalogSnapshotManager.acquireSnapshot()) {
-            notifyRefreshListenersBefore();
+            // A merge only swaps segments in the catalog; it does not advance the checkpoint, so
+            // checkpoint-publishing listeners must not be notified. We invoke only the
+            // RemoteStoreRefreshListener so the merged segments get uploaded to the remote store.
+            for (ReferenceManager.RefreshListener refreshListener : refreshListeners) {
+                if (refreshListener instanceof RemoteStoreRefreshListener) {
+                    refreshListener.beforeRefresh();
+                }
+            }
             catalogSnapshotManager.applyMergeResults(mergeResult, oneMerge);
-            notifyRefreshListenersAfter(true);
+            for (ReferenceManager.RefreshListener refreshListener : refreshListeners) {
+                if (refreshListener instanceof RemoteStoreRefreshListener) {
+                    refreshListener.afterRefresh(true);
+                }
+            }
+            // A merge replaces segments and drops rows that were hidden by a delete or an update, so
+            // doc counts and per-segment stats change even though no checkpoint moved. applyMergeResults
+            // ends by committing the post-merge snapshot, which registers a reader for it, so liveness
+            // can be read here. Without this the stats cache would keep serving pre-merge numbers until
+            // the next ordinary refresh.
+            statsCache.forceRefresh();
         } catch (Exception ex) {
             try {
                 logger.error(() -> new ParameterizedMessage("Merge failed while registering merged files in Snapshot"), ex);
@@ -1607,6 +2568,9 @@ public class DataFormatAwareEngine implements Indexer {
             logger.debug("Pluggable dataformat merge is disabled via system property [{}], skipping merge", MERGE_ENABLED_PROPERTY);
             return;
         }
+        if (isFrozenForTiering()) {
+            return;
+        }
         mergeScheduler.triggerMerges();
     }
 
@@ -1615,11 +2579,32 @@ public class DataFormatAwareEngine implements Indexer {
             assert rwl.isWriteLockedByCurrentThread() || failEngineLock.isHeldByCurrentThread()
                 : "Either the write lock must be held or the engine must be currently failing";
             try {
+                final EngineException closeFailure = new EngineException(shardId, "engine closed with pending translog batches: " + reason);
+                for (TranslogBatchScope batch : activeBatches) {
+                    batch.abort(closeFailure);
+                }
+                activeBatches.clear();
+                this.versionMap.clear();
+                // Stop accepting new merges immediately
+                mergeScheduler.shutdown();
+                // Discard any pending segments not yet picked up by refresh
+                pendingSegments.clear();
+                // Close any writers queued for deferred close (their files won't reach the catalog)
+                Writer<?> pendingWriter;
+                while ((pendingWriter = pendingWritersToClose.poll()) != null) {
+                    IOUtils.closeWhileHandlingException(pendingWriter);
+                }
+                // Close writers still in the flush queue (checked out of pool, not yet flushed).
+                // Without this, their LuceneWriter IndexWriter locks remain in LOCK_HELD.
+                Writer<?> queuedWriter;
+                while ((queuedWriter = flushQueue.poll()) != null) {
+                    IOUtils.closeWhileHandlingException(queuedWriter);
+                }
                 // Close all writers still in the pool (unflushed writers from the current cycle)
                 for (var holder : writerPool.checkoutAll()) {
                     IOUtils.closeWhileHandlingException(holder.get());
                 }
-                IOUtils.close(indexingExecutionEngine, committer, translogManager);
+                IOUtils.close(deleteExecutionEngine, indexingExecutionEngine, committer, translogManager);
                 closeReaders();
             } catch (Exception e) {
                 logger.warn("failed to close engine resources", e);
@@ -1652,6 +2637,126 @@ public class DataFormatAwareEngine implements Indexer {
         }
     }
 
+    protected VersionValue resolveDocVersion(final Engine.Operation op, boolean loadSeqNo) throws IOException {
+        assert incrementVersionLookup();
+        VersionValue versionValue = getVersionFromMap(op.uid().bytes());
+        if (versionValue == null) {
+            if (documentLookupProvider == null) {
+                return null;
+            }
+            assert incrementIndexVersionLookup();
+            DocumentLookupResult lookupResult;
+            try (GatedCloseable<Reader> readerRef = acquireReader()) {
+                Reader reader = readerRef.get();
+                if (reader.catalogSnapshot().getSegments().isEmpty()) {
+                    return null;
+                }
+                lookupResult = documentLookupProvider.getVersionMetadata(op.id(), reader, shardId.getIndex(), documentMetadataResolver);
+            }
+            if (lookupResult.version() != Versions.NOT_FOUND) {
+                versionValue = new IndexVersionValue(null, lookupResult.version(), lookupResult.seqNo(), lookupResult.primaryTerm());
+            }
+        } else {
+            if (engineConfig.isEnableGcDeletes()
+                && versionValue.isDelete()
+                && (engineConfig.getThreadPool().relativeTimeInMillis()
+                    - ((DeleteVersionValue) versionValue).time) > getGcDeletesInMillis()) {
+                versionValue = null;
+            }
+        }
+        return versionValue;
+    }
+
+    long getGcDeletesInMillis() {
+        return engineConfig.getIndexSettings().getGcDeletesInMillis();
+    }
+
+    private boolean incrementVersionLookup() { // only used by asserts
+        numVersionLookups.inc();
+        return true;
+    }
+
+    private boolean incrementIndexVersionLookup() {
+        numIndexVersionsLookups.inc();
+        return true;
+    }
+
+    private static OpVsEngineDocStatus compareOpToVersionMapOnSeqNo(String id, long seqNo, long primaryTerm, VersionValue versionValue) {
+        Objects.requireNonNull(versionValue);
+        if (seqNo > versionValue.seqNo) {
+            return OpVsEngineDocStatus.OP_NEWER;
+        } else if (seqNo == versionValue.seqNo) {
+            assert versionValue.term == primaryTerm : "primary term not matched; id="
+                + id
+                + " seq_no="
+                + seqNo
+                + " op_term="
+                + primaryTerm
+                + " existing_term="
+                + versionValue.term;
+            return OpVsEngineDocStatus.OP_STALE_OR_EQUAL;
+        } else {
+            return OpVsEngineDocStatus.OP_STALE_OR_EQUAL;
+        }
+    }
+
+    private void restoreVersionMapAndCheckpointTracker() {
+        try {
+            final long persistedCheckpoint = localCheckpointTracker.getPersistedCheckpoint();
+            if (documentLookupProvider != null) {
+                try (GatedCloseable<Reader> readerRef = acquireReader()) {
+                    List<DocumentLookupResult> docs = documentLookupProvider.getDocsAboveSeqNo(
+                        persistedCheckpoint,
+                        readerRef.get(),
+                        shardId.getIndex(),
+                        documentMetadataResolver
+                    );
+                    for (DocumentLookupResult doc : docs) {
+                        localCheckpointTracker.markSeqNoAsProcessed(doc.seqNo());
+                        localCheckpointTracker.markSeqNoAsPersisted(doc.seqNo());
+                        final BytesRef uid = new Term(IdFieldMapper.NAME, Uid.encodeId(doc.id())).bytes();
+                        try (Releasable ignored = versionMap.acquireLock(uid)) {
+                            final VersionValue curr = versionMap.getUnderLock(uid);
+                            if (curr == null
+                                || compareOpToVersionMapOnSeqNo(
+                                    doc.id(),
+                                    doc.seqNo(),
+                                    doc.primaryTerm(),
+                                    curr
+                                ) == OpVsEngineDocStatus.OP_NEWER) {
+                                versionMap.putIndexUnderLock(
+                                    uid,
+                                    new IndexVersionValue(null, doc.version(), doc.seqNo(), doc.primaryTerm())
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (IOException e) {
+            throw new EngineCreationFailureException(
+                config().getShardId(),
+                "failed to restore version map and local checkpoint tracker",
+                e
+            );
+        }
+    }
+
+    private VersionValue getVersionFromMap(BytesRef id) {
+        if (versionMap.isUnsafe()) {
+            synchronized (versionMap) {
+                // we are switching from an unsafe map to a safe map. This might happen concurrently
+                // but we only need to do this once since the last operation per ID is to add to the version
+                // map so once we pass this point we can safely lookup from the version map.
+                if (versionMap.isUnsafe()) {
+                    refresh("unsafe_version_map");
+                }
+                versionMap.enforceSafeAccess();
+            }
+        }
+        return versionMap.getUnderLock(id);
+    }
+
     private void awaitPendingClose() {
         try {
             closedLatch.await();
@@ -1661,7 +2766,7 @@ public class DataFormatAwareEngine implements Indexer {
     }
 
     private long currentMappingVersion() {
-        return engineConfig.getMapperService().getIndexSettings().getIndexMetadata().getMappingVersion();
+        return engineConfig.getMapperService().documentMapper().getVersion();
     }
 
     /**
@@ -1685,6 +2790,10 @@ public class DataFormatAwareEngine implements Indexer {
             final long flushStartNanos = System.nanoTime();
             FileInfos fileInfos = writerToFlush.flush(FlushInput.EMPTY);
             final long flushElapsedMs = TimeValue.nsecToMSec(System.nanoTime() - flushStartNanos);
+
+            if (deleteExecutionEngine.onWriterCheckedOut(writerToFlush.generation())) {
+                unpublishedDeletes.set(true);
+            }
 
             if (fileInfos.writerFilesMap().isEmpty() == false) {
                 Segment.Builder segmentBuilder = Segment.builder(writerToFlush.generation());
@@ -1720,6 +2829,16 @@ public class DataFormatAwareEngine implements Indexer {
     }
 
     private boolean failOnTragicEvent(AlreadyClosedException ex) {
+        // Safety net for AlreadyClosedException caught mid-refresh / mid-flush — e.g., a
+        // background merge in a format's underlying writer turns tragic between an entry-time
+        // ensureNoTragicException check and the actual addIndexes / commit call. Consult the
+        // indexing engine (multiplexes across formats) and the translog: either can be the
+        // source of an ACE reaching this catch.
+        Exception engineTragic = indexingExecutionEngine.getTragicException();
+        if (engineTragic != null) {
+            failEngine("already closed by tragic event on indexing engine", engineTragic);
+            return true;
+        }
         if (translogManager.getTragicExceptionIfClosed() != null) {
             failEngine("already closed by tragic event on the translog", translogManager.getTragicExceptionIfClosed());
             return true;
@@ -1729,8 +2848,25 @@ public class DataFormatAwareEngine implements Indexer {
         return false;
     }
 
+    /**
+     * If any per-format indexing engine has recorded a tragic exception (e.g., an
+     * unrecoverable IndexWriter failure), fail the engine. Called at refresh and flush entry
+     * points so a tragic event surfaces on the next maintenance op rather than on a doc
+     * write — keeping the indexing hot path free of cross-component state checks.
+     */
+    private void ensureNoTragicException() {
+        Exception engineTragic = indexingExecutionEngine.getTragicException();
+        if (engineTragic != null) {
+            failEngine("tragic event on indexing engine", engineTragic);
+            throw new AlreadyClosedException(shardId + " engine is closed", engineTragic);
+        }
+    }
+
     private boolean maybeFailEngine(String source, Exception e) {
-        if (e instanceof AlreadyClosedException) {
+        if (Lucene.isCorruptionException(e)) {
+            failEngine("corrupt file (source: [" + source + "])", e);
+            return true;
+        } else if (e instanceof AlreadyClosedException) {
             return failOnTragicEvent((AlreadyClosedException) e);
         } else if (e != null && translogManager.getTragicExceptionIfClosed() == e) {
             failEngine(source, e);
@@ -1821,4 +2957,60 @@ public class DataFormatAwareEngine implements Indexer {
         }
     }
 
+    // -- Visible for testing --
+
+    /** Returns the writers in the pool. Visible for testing only. */
+    public Iterable<Writer<?>> getWriterPool() {
+        List<Writer<?>> writers = new ArrayList<>();
+        for (DefaultLockableHolder<Writer<?>> holder : writerPool) {
+            writers.add(holder.get());
+        }
+        return writers;
+    }
+
+    /** Returns whether the writer is registered in the pool. Visible for testing only. */
+    boolean isWriterRegistered(Writer<?> writer) {
+        for (DefaultLockableHolder<Writer<?>> holder : writerPool) {
+            if (holder.get() == writer) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Returns the indexing execution engine. Visible for testing only. */
+    IndexingExecutionEngine<?, ?> getIndexingExecutionEngine() {
+        return indexingExecutionEngine;
+    }
+
+    /** Returns the failed engine exception, or null. Visible for testing only. */
+    Exception getFailedEngine() {
+        return failedEngine.get();
+    }
+
+    /** Returns the store. Visible for testing only. */
+    Store getStore() {
+        return store;
+    }
+
+    /**
+     * Explicitly freezes the engine for tiering. Called by {@code TransportPrepareTieringAction}
+     * after flush and remote sync are complete, just before the state transitions to HOT_TO_WARM.
+     * Idempotent and thread-safe — a no-op if already frozen. The atomic {@code compareAndSet}
+     * ensures only one caller wins the freeze transition under parallel tier/cancel.
+     * <p>
+     * After this call:
+     * <ul>
+     *   <li>No new merges will be registered (existing in-flight and pending merges drain to completion)</li>
+     *   <li>Primary indexing operations are rejected with "frozen for tiering"</li>
+     *   <li>{@link #triggerPossibleMerges()} becomes a no-op</li>
+     * </ul>
+     */
+    @Override
+    public void freezeForTiering() {
+        if (frozenForTiering.compareAndSet(false, true)) {
+            mergeScheduler.freeze();
+            logger.info("Engine explicitly frozen for tiering by prepare action");
+        }
+    }
 }

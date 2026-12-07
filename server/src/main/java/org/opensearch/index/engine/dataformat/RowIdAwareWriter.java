@@ -11,6 +11,7 @@ package org.opensearch.index.engine.dataformat;
 import org.opensearch.common.annotation.ExperimentalApi;
 
 import java.io.IOException;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -62,6 +63,17 @@ public class RowIdAwareWriter<P extends DocumentInput<?>> implements Writer<P> {
     }
 
     /**
+     * Returns the wrapped delegate writer.
+     * <p>
+     * <b>Test-only:</b> exposed solely so tests can reach a {@code MockWriter} held inside this
+     * decorator without relying on reflection (forbidden in test bytecode). Production code must
+     * not depend on this accessor.
+     */
+    public Writer<P> getDelegate() {
+        return delegate;
+    }
+
+    /**
      * Assigns a sequential row ID to the document input, then delegates to the
      * underlying writer. The row ID is set via {@link DocumentInput#setRowId}
      * using the standard {@link DocumentInput#ROW_ID_FIELD} field name.
@@ -72,8 +84,14 @@ public class RowIdAwareWriter<P extends DocumentInput<?>> implements Writer<P> {
      */
     @Override
     public WriteResult addDoc(P d) throws IOException {
+        ensureActive();
         d.setRowId(DocumentInput.ROW_ID_FIELD, rowIdCounter.getAndIncrement());
-        return delegate.addDoc(d);
+        WriteResult result = delegate.addDoc(d);
+        if (result instanceof WriteResult.Failure) {
+            // Move to older state, in case writes come to the writer
+            rowIdCounter.decrementAndGet();
+        }
+        return result;
     }
 
     /** {@inheritDoc} Delegates to the underlying writer. */
@@ -82,16 +100,28 @@ public class RowIdAwareWriter<P extends DocumentInput<?>> implements Writer<P> {
         return delegate.flush(flushInput);
     }
 
-    /** {@inheritDoc} Delegates to the underlying writer. */
-    @Override
-    public void sync() throws IOException {
-        delegate.sync();
-    }
-
     /** {@inheritDoc} Returns the generation of the underlying writer. */
     @Override
     public long generation() {
         return delegate.generation();
+    }
+
+    /** {@inheritDoc} Delegates to the underlying writer. */
+    @Override
+    public WriterState state() {
+        return delegate.state();
+    }
+
+    @Override
+    public void rollbackTo(long rowCount) {
+        throw new UnsupportedOperationException("RowIdAwareWriter.rollbackTo must not be called — composite drives rollback internally");
+    }
+
+    private void ensureActive() {
+        WriterState s = delegate.state();
+        if (s != WriterState.ACTIVE) {
+            throw new IllegalStateException("Writer is not ACTIVE: " + s);
+        }
     }
 
     /** {@inheritDoc} Delegates to the underlying writer. */
@@ -112,7 +142,12 @@ public class RowIdAwareWriter<P extends DocumentInput<?>> implements Writer<P> {
         delegate.updateMappingVersion(newVersion);
     }
 
-    /** {@inheritDoc} Closes the underlying writer. */
+    /** Delegates per-format lookup to the wrapped writer. */
+    @Override
+    public Optional<Writer<?>> getWriterForFormat(String formatName) {
+        return delegate.getWriterForFormat(formatName);
+    }
+
     @Override
     public void close() throws IOException {
         delegate.close();

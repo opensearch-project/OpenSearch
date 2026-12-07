@@ -17,6 +17,7 @@ import org.apache.lucene.search.Weight;
 import org.opensearch.search.internal.SearchContext;
 
 import java.io.IOException;
+import java.util.Objects;
 
 /**
  * Entry-point for the approximation framework.
@@ -49,15 +50,21 @@ public final class ApproximateScoreQuery extends Query {
             return originalQuery.rewrite(indexSearcher);
         }
         Query rewritten = resolvedQuery.rewrite(indexSearcher);
-        if (rewritten != resolvedQuery) {
-            resolvedQuery = rewritten;
+        if (rewritten == resolvedQuery) {
+            return this;
         }
-        return this;
+        // Don't mutate: concurrent segment search slices share this instance
+        ApproximateScoreQuery rewrittenQuery = new ApproximateScoreQuery(originalQuery, approximationQuery);
+        rewrittenQuery.resolvedQuery = rewritten;
+        return rewrittenQuery;
     }
 
     public void setContext(SearchContext context) {
-        resolvedQuery = approximationQuery.canApproximate(context) ? approximationQuery : originalQuery;
-    };
+        // Resolve once so a later call can't undo the rewrite
+        if (resolvedQuery == null) {
+            resolvedQuery = approximationQuery.canApproximate(context) ? approximationQuery : originalQuery;
+        }
+    }
 
     @Override
     public String toString(String s) {
@@ -77,10 +84,12 @@ public final class ApproximateScoreQuery extends Query {
 
     @Override
     public boolean equals(Object o) {
-        if (!sameClassAs(o)) {
-            return false;
-        }
-        return true;
+        return sameClassAs(o) && equalsTo((ApproximateScoreQuery) o);
+    }
+
+    private boolean equalsTo(ApproximateScoreQuery other) {
+        // resolvedQuery is rewrite-time state and must not participate in equality
+        return Objects.equals(originalQuery, other.originalQuery) && Objects.equals(approximationQuery, other.approximationQuery);
     }
 
     @Override

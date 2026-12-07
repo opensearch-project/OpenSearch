@@ -12,6 +12,8 @@ import org.bouncycastle.asn1.LocaleUtil;
 import org.bouncycastle.jcajce.provider.BouncyCastleFipsProvider;
 import org.opensearch.fips.FipsMode;
 
+import javax.net.ssl.KeyManagerFactory;
+
 import java.security.KeyStore;
 import java.security.cert.X509Certificate;
 import java.util.HashMap;
@@ -26,6 +28,7 @@ import io.netty.pkitesting.X509Bundle;
 public class KeyStoreUtils {
 
     public static final char[] KEYSTORE_PASSWORD = "keystore_password".toCharArray();
+    private static final String DEFAULT_SUBJECT = "CN=Test CA Certificate";
     public static final Map<String, List<String>> TYPE_TO_EXTENSION_MAP = new HashMap<>();
 
     static {
@@ -52,7 +55,18 @@ public class KeyStoreUtils {
     }
 
     public static KeyStore createServerKeyStore(Algorithm algorithm) throws Exception {
-        var serverCred = generateCert(algorithm);
+        return createServerKeyStore(algorithm, DEFAULT_SUBJECT);
+    }
+
+    /**
+     * Creates a key store with a self-signed certificate for the given subject and its private key, protected with
+     * {@link #KEYSTORE_PASSWORD}. The key store is BCFKS in FIPS mode and JKS otherwise.
+     *
+     * @param algorithm the key algorithm; in FIPS mode a FIPS-approved one such as {@link Algorithm#rsa2048} or {@link Algorithm#ecp256}
+     * @param subject the subject of the certificate, for example {@code CN=node.example.com}
+     */
+    public static KeyStore createServerKeyStore(Algorithm algorithm, String subject) throws Exception {
+        var serverCred = generateCert(algorithm, subject);
         var keyStore = KeyStore.getInstance(FipsMode.CHECK.isFipsEnabled() ? "BCFKS" : "JKS");
         keyStore.load(null, null);
         keyStore.setKeyEntry(
@@ -64,13 +78,30 @@ public class KeyStoreUtils {
         return keyStore;
     }
 
-    private static X509Bundle generateCert(Algorithm algorithm) throws Exception {
+    public static KeyManagerFactory createServerKeyManagerFactory(Algorithm algorithm) throws Exception {
+        return createServerKeyManagerFactory(algorithm, DEFAULT_SUBJECT);
+    }
+
+    /**
+     * Creates a key manager factory of the default algorithm ({@link KeyManagerFactory#getDefaultAlgorithm()}), as production code
+     * uses it, for the key store of {@link #createServerKeyStore(Algorithm, String)}.
+     *
+     * @param algorithm the key algorithm; in FIPS mode a FIPS-approved one such as {@link Algorithm#rsa2048} or {@link Algorithm#ecp256}
+     * @param subject the subject of the certificate, for example {@code CN=node.example.com}
+     */
+    public static KeyManagerFactory createServerKeyManagerFactory(Algorithm algorithm, String subject) throws Exception {
+        final KeyManagerFactory keyManagerFactory = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        keyManagerFactory.init(createServerKeyStore(algorithm, subject), KEYSTORE_PASSWORD);
+        return keyManagerFactory;
+    }
+
+    private static X509Bundle generateCert(Algorithm algorithm, String subject) throws Exception {
         final Locale locale = Locale.getDefault();
         try {
             Locale.setDefault(LocaleUtil.EN_Locale);
             // must use FIPS-approved algorithms like rsa2048, rsa3072, rsa4096, rsa8192, ecp256, ecp384
             // reference: https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/4943
-            return new CertificateBuilder().subject("CN=Test CA Certificate")
+            return new CertificateBuilder().subject(subject)
                 .setIsCertificateAuthority(true)
                 .algorithm(algorithm)
                 .provider(new BouncyCastleFipsProvider())

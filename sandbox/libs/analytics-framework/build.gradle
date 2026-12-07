@@ -53,10 +53,10 @@ dependencies {
   // Calcite's expression tree and Enumerable runtime — required by calcite-core API
   api "org.apache.calcite:calcite-linq4j:${patchedCalciteVersion}"
   // Calcite's JDBC abstraction layer — required by calcite-core internals
-  runtimeOnly 'org.apache.calcite.avatica:avatica-core:1.27.0'
+  runtimeOnly "org.apache.calcite.avatica:avatica-core:${versions.avatica}"
   // Guava — required by Calcite internally, forbidden on compile classpaths by OpenSearch policy
   runtimeOnly "com.google.guava:guava:${versions.guava}"
-  runtimeOnly 'com.google.guava:failureaccess:1.0.2'
+  runtimeOnly 'com.google.guava:failureaccess:1.0.3'
   // SLF4J — Calcite's logging facade
   runtimeOnly "org.slf4j:slf4j-api:${versions.slf4j}"
 
@@ -83,7 +83,7 @@ dependencies {
   testRuntimeOnly "com.fasterxml.jackson.core:jackson-databind:${versions.jackson_databind}"
   testRuntimeOnly "com.fasterxml.jackson.core:jackson-annotations:${versions.jackson_annotations}"
   testRuntimeOnly "com.fasterxml.jackson.datatype:jackson-datatype-jsr310:${versions.jackson}"
-  runtimeOnly 'com.jayway.jsonpath:json-path:2.9.0'
+  runtimeOnly "com.jayway.jsonpath:json-path:${versions.jsonpath}"
   runtimeOnly "com.fasterxml.jackson.core:jackson-core:${versions.jackson}"
   runtimeOnly "com.fasterxml.jackson.core:jackson-databind:${versions.jackson_databind}"
 
@@ -268,18 +268,14 @@ tasks.named('thirdPartyAudit').configure {
 
   // Guava internal Unsafe usage — standard for any module depending on Guava
   ignoreViolations(
-    'com.google.common.cache.Striped64',
-    'com.google.common.cache.Striped64$1',
-    'com.google.common.cache.Striped64$Cell',
     'com.google.common.hash.LittleEndianByteArray$UnsafeByteArray',
     'com.google.common.hash.LittleEndianByteArray$UnsafeByteArray$1',
     'com.google.common.hash.LittleEndianByteArray$UnsafeByteArray$2',
-    'com.google.common.hash.Striped64',
-    'com.google.common.hash.Striped64$1',
-    'com.google.common.hash.Striped64$Cell',
+    'com.google.common.util.concurrent.AbstractFutureState$UnsafeAtomicHelper',
     'com.google.common.primitives.UnsignedBytes$LexicographicalComparatorHolder$UnsafeComparator',
-    'com.google.common.primitives.UnsignedBytes$LexicographicalComparatorHolder$UnsafeComparator$1',
-    'com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper',
-    'com.google.common.util.concurrent.AbstractFuture$UnsafeAtomicHelper$1'
   )
+}
+
+tasks.named("dependencyLicenses").configure {
+    mapping from: /jackson-.*/, to: 'jackson'
 }

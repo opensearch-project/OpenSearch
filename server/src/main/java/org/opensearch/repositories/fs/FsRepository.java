@@ -41,6 +41,7 @@ import org.opensearch.common.blobstore.BlobStore;
 import org.opensearch.common.blobstore.fs.FsBlobStore;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Setting.Property;
+import org.opensearch.common.settings.Settings;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.common.unit.ByteSizeValue;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
@@ -51,6 +52,8 @@ import org.opensearch.repositories.NativeStoreRepository;
 import org.opensearch.repositories.RepositoryException;
 import org.opensearch.repositories.blobstore.BlobStoreRepository;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -102,7 +105,19 @@ public class FsRepository extends BlobStoreRepository {
         Property.Deprecated
     );
 
-    public static final Setting<String> BASE_PATH_SETTING = Setting.simpleString("base_path");
+    public static final Setting<String> BASE_PATH_SETTING = Setting.simpleString("base_path", value -> {
+        // CWE-22 hardening (string-only fail-fast; avoids constructing a Path from a raw user-supplied string):
+        // reject absolute base_path values (POSIX "/", Windows "\\"/UNC, drive-letter "C:..") and any parent-directory
+        // ("..") segment. An absolute base_path makes Path.resolve discard the path.repo-validated location, escaping
+        // containment; a ".." segment lets the resolved path climb above it. The authoritative, location-aware
+        // containment check is performed in validateBasePathWithinRepo().
+        if (Strings.hasLength(value)
+            && (value.startsWith("/") || value.startsWith("\\") || value.matches("^[A-Za-z]:.*") || value.contains(".."))) {
+            throw new IllegalArgumentException(
+                "[base_path] must be a relative path that does not contain '..' segments; got [" + value + "]"
+            );
+        }
+    });
 
     protected final Environment environment;
 
@@ -152,13 +167,45 @@ public class FsRepository extends BlobStoreRepository {
 
         // Initialize native store if provider is available (sandbox warm nodes only)
         if (nativeStoreProvider != null) {
-            final NativeStoreRepository store = nativeStoreProvider.createNativeStore(metadata, clusterService.getSettings());
+            final NativeStoreRepository store = nativeStoreProvider.createNativeStore(
+                metadataWithResolvedLocation(),
+                clusterService.getSettings()
+            );
             if (store != null && store.isLive()) {
                 this.nativeStore = store;
             } else if (store != null && store != NativeStoreRepository.EMPTY) {
                 store.close();
             }
         }
+    }
+
+    /**
+     * Returns the repository metadata with {@code location} replaced by the absolute path it resolves to under
+     * {@code path.repo}, as the Java blob store uses it. A native store resolves its root on its own and cannot
+     * resolve a relative {@code location} against {@code path.repo}. For a writable repository the directory is
+     * created first, as {@link FsBlobStore} does, since a native store needs its root to exist.
+     */
+    private RepositoryMetadata metadataWithResolvedLocation() {
+        final Path locationFile = environment.resolveRepoFile(REPOSITORIES_LOCATION_SETTING.get(metadata.settings()));
+        if (isReadOnly() == false) {
+            try {
+                Files.createDirectories(locationFile);
+            } catch (IOException e) {
+                throw new RepositoryException(metadata.name(), "failed to create location [" + locationFile + "]", e);
+            }
+        }
+        final Settings resolvedSettings = Settings.builder()
+            .put(metadata.settings())
+            .put(LOCATION_SETTING.getKey(), locationFile.toAbsolutePath().toString())
+            .build();
+        return new RepositoryMetadata(
+            metadata.name(),
+            metadata.type(),
+            resolvedSettings,
+            metadata.generation(),
+            metadata.pendingGeneration(),
+            metadata.cryptoMetadata()
+        );
     }
 
     protected void readMetadata() {
@@ -169,10 +216,41 @@ public class FsRepository extends BlobStoreRepository {
         }
         final String basePath = BASE_PATH_SETTING.get(metadata.settings());
         if (Strings.hasLength(basePath)) {
+            if (isUnderRepo(basePath) == false) {
+                throw new RepositoryException(
+                    metadata.name(),
+                    "base_path [" + basePath + "] resolves to a location outside of the repository paths specified by path.repo"
+                );
+            }
             this.basePath = new BlobPath().add(basePath);
         } else {
             this.basePath = BlobPath.cleanPath();
         }
+    }
+
+    /**
+     * Defense-in-depth containment check (CWE-22) that complements the {@link #BASE_PATH_SETTING} setting-level
+     * validator: ensures the user-supplied {@code base_path}, once resolved against the already-validated repository
+     * {@code location}, still falls within one of the operator-configured {@code path.repo} directories. The setting
+     * validator already rejects absolute and upward-escaping values; this location-aware check is the authoritative
+     * backstop. Without containment, an absolute {@code base_path} would cause {@link java.nio.file.Path#resolve} to
+     * discard the validated location entirely and redirect all blob-store operations to an arbitrary filesystem path
+     * (the {@code /_snapshot/<repo>/_cleanup} arbitrary-deletion vector).
+     */
+    private boolean isUnderRepo(String basePath) {
+        final String location = REPOSITORIES_LOCATION_SETTING.get(metadata.settings());
+        final Path locationFile = environment.resolveRepoFile(location);
+        if (locationFile == null) {
+            // location is already validated by validateLocation(); a null here is treated as a containment failure.
+            return false;
+        }
+        final Path resolved = locationFile.resolve(basePath).normalize();
+        for (Path repoPath : environment.repoFiles()) {
+            if (resolved.startsWith(repoPath)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     protected void validateLocation() {

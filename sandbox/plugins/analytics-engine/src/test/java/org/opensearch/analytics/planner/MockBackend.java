@@ -11,6 +11,7 @@ package org.opensearch.analytics.planner;
 import org.opensearch.analytics.spi.AggregateCapability;
 import org.opensearch.analytics.spi.AnalyticsSearchBackendPlugin;
 import org.opensearch.analytics.spi.BackendCapabilityProvider;
+import org.opensearch.analytics.spi.DataTransferCapability;
 import org.opensearch.analytics.spi.DelegatedExpression;
 import org.opensearch.analytics.spi.DelegatedPredicateSerializer;
 import org.opensearch.analytics.spi.DelegationType;
@@ -31,6 +32,8 @@ import org.opensearch.analytics.spi.ScanCapability;
 import org.opensearch.analytics.spi.ShardScanInstructionNode;
 import org.opensearch.analytics.spi.ShardScanWithDelegationInstructionNode;
 import org.opensearch.analytics.spi.WindowCapability;
+import org.opensearch.analytics.spi.WindowFunction;
+import org.opensearch.analytics.spi.WindowFunctionAdapter;
 
 import java.util.List;
 import java.util.Map;
@@ -86,6 +89,11 @@ abstract class MockBackend implements AnalyticsSearchBackendPlugin {
             }
 
             @Override
+            public Set<DataTransferCapability> dataTransferCapabilities() {
+                return self.dataTransferCapabilities();
+            }
+
+            @Override
             public Set<DelegationType> supportedDelegations() {
                 return self.supportedDelegations();
             }
@@ -98,6 +106,11 @@ abstract class MockBackend implements AnalyticsSearchBackendPlugin {
             @Override
             public Map<ScalarFunction, ScalarFunctionAdapter> scalarFunctionAdapters() {
                 return self.scalarFunctionAdapters();
+            }
+
+            @Override
+            public Map<WindowFunction, WindowFunctionAdapter> windowFunctionAdapters() {
+                return self.windowFunctionAdapters();
             }
 
             @Override
@@ -136,6 +149,10 @@ abstract class MockBackend implements AnalyticsSearchBackendPlugin {
         return Set.of();
     }
 
+    protected Set<DataTransferCapability> dataTransferCapabilities() {
+        return Set.of();
+    }
+
     protected Set<DelegationType> supportedDelegations() {
         return Set.of();
     }
@@ -148,7 +165,12 @@ abstract class MockBackend implements AnalyticsSearchBackendPlugin {
         return Map.of();
     }
 
-    protected Map<ScalarFunction, DelegatedPredicateSerializer> delegatedPredicateSerializers() {
+    protected Map<WindowFunction, WindowFunctionAdapter> windowFunctionAdapters() {
+        return Map.of();
+    }
+
+    @Override
+    public Map<ScalarFunction, DelegatedPredicateSerializer> delegatedPredicateSerializers() {
         return Map.of();
     }
 
@@ -156,8 +178,8 @@ abstract class MockBackend implements AnalyticsSearchBackendPlugin {
     public FragmentInstructionHandlerFactory getInstructionHandlerFactory() {
         return new FragmentInstructionHandlerFactory() {
             @Override
-            public Optional<InstructionNode> createShardScanNode() {
-                return Optional.of(new ShardScanInstructionNode());
+            public Optional<InstructionNode> createShardScanNode(boolean requestsRowIds, String logicalTableName) {
+                return Optional.of(new ShardScanInstructionNode(requestsRowIds, logicalTableName));
             }
 
             @Override
@@ -170,8 +192,15 @@ abstract class MockBackend implements AnalyticsSearchBackendPlugin {
             }
 
             @Override
-            public Optional<InstructionNode> createShardScanWithDelegationNode(FilterTreeShape treeShape, int delegatedPredicateCount) {
-                return Optional.of(new ShardScanWithDelegationInstructionNode(treeShape, delegatedPredicateCount));
+            public Optional<InstructionNode> createShardScanWithDelegationNode(
+                FilterTreeShape treeShape,
+                int delegatedPredicateCount,
+                boolean requestsRowIds,
+                String logicalTableName
+            ) {
+                return Optional.of(
+                    new ShardScanWithDelegationInstructionNode(treeShape, delegatedPredicateCount, requestsRowIds, logicalTableName)
+                );
             }
 
             @Override

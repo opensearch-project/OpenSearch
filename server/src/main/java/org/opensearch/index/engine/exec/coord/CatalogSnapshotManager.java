@@ -14,6 +14,7 @@ import org.opensearch.common.CheckedFunction;
 import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.concurrent.GatedCloseable;
 import org.opensearch.common.concurrent.GatedConditionalCloseable;
+import org.opensearch.index.engine.SafeCommitInfo;
 import org.opensearch.index.engine.dataformat.DataFormat;
 import org.opensearch.index.engine.dataformat.MergeResult;
 import org.opensearch.index.engine.dataformat.merge.OneMerge;
@@ -30,8 +31,10 @@ import org.opensearch.index.shard.ShardPath;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -143,6 +146,20 @@ public class CatalogSnapshotManager implements Closeable {
      * Applies the results of a completed merge to the latest catalog snapshot.
      * Replaces the merged segments with the new merged segment and commits a new snapshot.
      *
+     * <p>Sources are identified by <em>generation</em>, never by {@link Segment} identity. A
+     * {@code Segment} is a record whose {@code equals} covers its whole file set, and a refresh
+     * that applies deletes rewrites an existing generation's live-docs file — so that generation
+     * reappears as a different value while an in-flight merge still holds the record it selected.
+     * Generations come from a single monotonic counter and are never reused, so the number alone
+     * identifies a source unambiguously.
+     *
+     * <p>A source generation may also be gone entirely: a refresh that deletes every document in a
+     * generation drops it (see {@code RefreshResult.droppedGenerations}). Neither case invalidates
+     * the merge. Deletes landing mid-merge are carried onto the merged segment by Lucene's
+     * {@code commitMerge}, and its {@code .liv} is flushed before the merged file set is recorded,
+     * so the output already reflects them. Both cases therefore apply normally; a merge applied
+     * twice is still rejected by the generation-collision check below.
+     *
      * @param mergeResult the result of the merge containing the merged writer file set
      * @param oneMerge    the merge specification identifying which segments were merged
      * @return the newly created merged {@link Segment}
@@ -153,28 +170,58 @@ public class CatalogSnapshotManager implements Closeable {
         List<Segment> segmentList = new ArrayList<>(latestCatalogSnapshot.getSegments());
 
         Segment segmentToAdd = getSegment(mergeResult.getMergedWriterFileSet());
-        Set<Segment> segmentsToRemove = new HashSet<>(oneMerge.getSegmentsToMerge());
+        Set<Segment> sourceSegments = new HashSet<>(oneMerge.getSegmentsToMerge());
+        Set<Long> generationsToRemove = new HashSet<>();
+        for (Segment source : sourceSegments) {
+            generationsToRemove.add(source.generation());
+        }
 
-        // All source segments must exist in the current snapshot
-        assert segmentList.containsAll(segmentsToRemove) : "merge source segments must all exist in the current catalog snapshot";
+        // Not an error — see the method javadoc. Logged because it means this merge raced a
+        // delete-bearing refresh, which is worth seeing when reasoning about merge throughput.
+        if (logger.isDebugEnabled()) {
+            List<Long> absent = generationsToRemove.stream()
+                .filter(gen -> segmentList.stream().noneMatch(s -> s.generation() == gen))
+                .sorted()
+                .collect(java.util.stream.Collectors.toList());
+            if (absent.isEmpty() == false) {
+                logger.debug("merge sources no longer in the catalog (dropped by a concurrent refresh): gen={}", absent);
+            }
+        }
 
         // Merged segment generation must not collide with any segment that will be retained
-        assert segmentList.stream()
-            .filter(s -> segmentsToRemove.contains(s) == false)
-            .noneMatch(s -> s.generation() == segmentToAdd.generation()) : "merged segment generation ["
-                + segmentToAdd.generation()
-                + "] collides with a retained segment generation";
+        if (segmentList.stream()
+            .filter(s -> generationsToRemove.contains(s.generation()) == false)
+            .anyMatch(s -> s.generation() == segmentToAdd.generation())) {
+            throw new IllegalStateException(
+                "Merged segment generation [" + segmentToAdd.generation() + "] collides with a retained segment generation"
+            );
+        }
 
-        // Row count conservation: merged output must have the same total rows as the inputs
-        assert assertRowCountConservation(segmentsToRemove, segmentToAdd)
-            : "merged segment row count must equal sum of source segment row counts";
+        // Row count conservation: merged output must not exceed sum of input rows.
+        // Compaction with deletes may drop rows, so the merged total can be lower —
+        // only a merged count strictly greater than the source total is an invariant violation.
+        // Compared against the sources as the merge read them, which is what produced the output.
+        if (!assertRowCountConservation(sourceSegments, segmentToAdd)) {
+            long inputRows = sourceSegments.stream()
+                .flatMap(s -> s.dfGroupedSearchableFiles().values().stream())
+                .mapToLong(WriterFileSet::numRows)
+                .sum();
+            long outputRows = segmentToAdd.dfGroupedSearchableFiles().values().stream().mapToLong(WriterFileSet::numRows).sum();
+            throw new IllegalStateException(
+                "Merged segment row count mismatch: input segments have "
+                    + inputRows
+                    + " total rows but merged output has "
+                    + outputRows
+                    + " rows"
+            );
+        }
 
         boolean inserted = false;
         int newSegIdx = 0;
         for (int segIdx = 0, cnt = segmentList.size(); segIdx < cnt; segIdx++) {
             assert segIdx >= newSegIdx;
             Segment currSegment = segmentList.get(segIdx);
-            if (segmentsToRemove.contains(currSegment)) {
+            if (generationsToRemove.contains(currSegment.generation())) {
                 if (!inserted) {
                     segmentList.set(segIdx, segmentToAdd);
                     inserted = true;
@@ -249,11 +296,8 @@ public class CatalogSnapshotManager implements Closeable {
             throw e;
         }
 
-        // Segment generation uniqueness: a generation that appeared in a previous snapshot
-        // must not reappear with different files. This prevents generation overlap bugs
-        // where a merge output reuses a writer generation, causing file identity confusion.
         assert assertSegmentGenerationFileConsistency(refreshedSegments)
-            : "segment generation-to-file mapping is inconsistent with previous snapshots";
+            : "segment generation refers to an unrelated file set compared with a previous snapshot";
 
         // No duplicate generations within the same snapshot
         assert refreshedSegments.stream().map(Segment::generation).distinct().count() == refreshedSegments.size()
@@ -275,7 +319,7 @@ public class CatalogSnapshotManager implements Closeable {
         // one of the writers dropped or duplicated rows during a single refresh —
         // exactly the class of bug that silently produced different match/LIKE
         // counts at query time.
-        assert assertPerSegmentCrossFormatRowCountParity(refreshedSegments) : "per-segment row count must be equal across all formats";
+        verifyPerSegmentCrossFormatRowCountParity(refreshedSegments);
         installSnapshot(newSnapshot);
     }
 
@@ -339,6 +383,9 @@ public class CatalogSnapshotManager implements Closeable {
             latestCatalogSnapshot.getLastCommitGeneration(),
             latestCatalogSnapshot.getCommitDataFormatVersion()
         );
+
+        // Carry forward the primary's replicated SegmentInfos; same segment set, so it still applies.
+        newSnapshot.setReplicatingCommitData(latestCatalogSnapshot.getReplicatingCommitData());
 
         installSnapshot(newSnapshot);
     }
@@ -484,6 +531,9 @@ public class CatalogSnapshotManager implements Closeable {
     private CatalogSnapshot acquireLatestSnapshot() {
         CatalogSnapshot snapshot;
         do {
+            if (closed.get()) {
+                throw new IllegalStateException("CatalogSnapshotManager is closed");
+            }
             snapshot = latestCatalogSnapshot;
         } while (!snapshot.tryIncRef());
         return snapshot;
@@ -509,6 +559,13 @@ public class CatalogSnapshotManager implements Closeable {
                 throw new RuntimeException("Failed to release committed snapshot [gen=" + policyRef.get().getGeneration() + "]", e);
             }
         });
+    }
+
+    /**
+     * Returns information about the safe commit from the underlying deletion policy.
+     */
+    public SafeCommitInfo getSafeCommitInfo() {
+        return deletionPolicy.getSafeCommitInfo();
     }
 
     // ---- Internal ----
@@ -578,21 +635,41 @@ public class CatalogSnapshotManager implements Closeable {
     }
 
     /**
-     * Asserts that no segment generation in the new snapshot conflicts with a different
-     * file set in any existing tracked snapshot. This catches generation overlap bugs
-     * where a merge or writer reuses a generation number, causing the catalog to track
-     * two different file sets under the same generation — which would lead to data loss
-     * when the "wrong" files are deleted.
+     * Returns the number of unreferenced file cleanup operations performed.
+     */
+    public long getUnreferencedFileCleanUpsPerformed() {
+        return indexFileDeleter.getCleanUpsPerformed();
+    }
+
+    /**
+     * Increments the merge failure cleanup counter.
+     */
+    public void incrementUnreferencedFileCleanUps() {
+        indexFileDeleter.incrementCleanUpsPerformed();
+    }
+
+    /**
+     * Checks that reused generations retain an overlapping file set. Live-doc updates may change
+     * file names, but disjoint sets indicate generation reuse for unrelated data.
      */
     private boolean assertSegmentGenerationFileConsistency(List<Segment> newSegments) {
         for (Segment newSeg : newSegments) {
             for (CatalogSnapshot existing : catalogSnapshotMap.values()) {
                 for (Segment existingSeg : existing.getSegments()) {
                     if (existingSeg.generation() == newSeg.generation()) {
-                        // Same generation — files must be identical per format
+                        // Live-doc updates may change files, but the sets must still overlap.
                         for (Map.Entry<String, WriterFileSet> entry : newSeg.dfGroupedSearchableFiles().entrySet()) {
                             WriterFileSet existingWfs = existingSeg.dfGroupedSearchableFiles().get(entry.getKey());
-                            if (existingWfs != null && existingWfs.files().equals(entry.getValue().files()) == false) {
+                            if (existingWfs == null) {
+                                // New format for this generation; nothing to compare.
+                                continue;
+                            }
+                            Set<String> existingFiles = existingWfs.files();
+                            Set<String> newFiles = entry.getValue().files();
+                            if (existingFiles.isEmpty() && newFiles.isEmpty()) {
+                                continue;
+                            }
+                            if (existingFiles.isEmpty() || newFiles.isEmpty() || Collections.disjoint(existingFiles, newFiles)) {
                                 logger.error(
                                     "Generation {} has conflicting files for format [{}]: existing={}, new={}",
                                     newSeg.generation(),
@@ -611,9 +688,10 @@ public class CatalogSnapshotManager implements Closeable {
     }
 
     /**
-     * Asserts that the total row count across all formats in the merged segment equals
-     * the total row count across all formats in the source segments. This catches bugs
-     * where rows are silently dropped or duplicated during merge.
+     * Asserts that the total row count across all formats in the merged segment does not
+     * exceed the total row count across all formats in the source segments. Catches bugs
+     * where rows are duplicated during merge. Rows may be legitimately dropped when the
+     * merger compacts deleted rows (see {@code MergeInput#liveDocs}).
      */
     private boolean assertRowCountConservation(Set<Segment> sourceSegments, Segment mergedSegment) {
         long sourceRows = 0;
@@ -626,7 +704,7 @@ public class CatalogSnapshotManager implements Closeable {
         for (WriterFileSet wfs : mergedSegment.dfGroupedSearchableFiles().values()) {
             mergedRows += wfs.numRows();
         }
-        if (sourceRows != mergedRows) {
+        if (mergedRows > sourceRows) {
             logger.error("Row count mismatch: source segments have {} rows but merged segment has {} rows", sourceRows, mergedRows);
             return false;
         }
@@ -645,7 +723,7 @@ public class CatalogSnapshotManager implements Closeable {
      * single refresh — which produces silent correctness issues like different counts
      * from {@code match} vs {@code LIKE} over the same field.
      */
-    private boolean assertPerSegmentCrossFormatRowCountParity(List<Segment> segments) {
+    private void verifyPerSegmentCrossFormatRowCountParity(List<Segment> segments) {
         for (Segment seg : segments) {
             long expected = -1L;
             String referenceFormat = null;
@@ -655,18 +733,19 @@ public class CatalogSnapshotManager implements Closeable {
                     expected = rows;
                     referenceFormat = entry.getKey();
                 } else if (rows != expected) {
-                    logger.error(
-                        "Per-segment row count mismatch at generation {}: format [{}] has {} rows but format [{}] has {} rows",
-                        seg.generation(),
-                        referenceFormat,
-                        expected,
-                        entry.getKey(),
-                        rows
+                    throw new IllegalStateException(
+                        String.format(
+                            Locale.ROOT,
+                            "Per-segment row count mismatch at generation %s: format [%s] has %s rows but format [%s] has %s rows",
+                            seg.generation(),
+                            referenceFormat,
+                            expected,
+                            entry.getKey(),
+                            rows
+                        )
                     );
-                    return false;
                 }
             }
         }
-        return true;
     }
 }

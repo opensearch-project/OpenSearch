@@ -23,11 +23,17 @@ import org.apache.lucene.misc.store.HardlinkCopyDirectoryWrapper;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.MMapDirectory;
+import org.apache.lucene.store.NativeFSLockFactory;
 import org.opensearch.be.lucene.LuceneDataFormat;
 import org.opensearch.be.lucene.LuceneFieldFactoryRegistry;
 import org.opensearch.be.lucene.LuceneReader;
 import org.opensearch.be.lucene.merge.LuceneMerger;
+import org.opensearch.be.lucene.stats.LuceneShardStatsTracker;
+import org.opensearch.be.lucene.stats.LuceneStatsProvider;
+import org.opensearch.common.SuppressForbidden;
 import org.opensearch.common.annotation.ExperimentalApi;
+import org.opensearch.common.util.io.IOUtils;
+import org.opensearch.index.IndexSettings;
 import org.opensearch.index.engine.dataformat.DataFormat;
 import org.opensearch.index.engine.dataformat.DocumentInput;
 import org.opensearch.index.engine.dataformat.IndexingExecutionEngine;
@@ -41,17 +47,23 @@ import org.opensearch.index.engine.exec.WriterFileSet;
 import org.opensearch.index.engine.exec.commit.IndexStoreProvider;
 import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.store.Store;
+import org.opensearch.plugin.stats.DataFormatStatsProviderRegistry;
+import org.opensearch.plugin.stats.StatsRecorder;
 
 import java.io.IOException;
-import java.nio.file.FileAlreadyExistsException;
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Lucene-specific {@link IndexingExecutionEngine} that manages per-writer Lucene segments
@@ -78,9 +90,12 @@ public class LuceneIndexingExecutionEngine implements IndexingExecutionEngine<Lu
 
     private static final Logger logger = LogManager.getLogger(LuceneIndexingExecutionEngine.class);
 
+    private final LuceneShardStatsTracker stats = new LuceneShardStatsTracker();
     private final LuceneDataFormat dataFormat;
     private final MergeIndexWriter sharedWriter;
     private final MapperService mapperService;
+    /** Whether {@code _version} / {@code _seq_no} / {@code _primary_term} are mirrored into doc values. */
+    private final boolean metadataDocValuesEnabled;
     private final Map<Long, LuceneReader> readers;
     private final Sort userProvidedSort;
     private final Store store;
@@ -89,18 +104,23 @@ public class LuceneIndexingExecutionEngine implements IndexingExecutionEngine<Lu
     private final Codec codec;
     private final LuceneMerger luceneMerger;
     private final LuceneFieldFactoryRegistry fieldFactoryRegistry;
+    private final Set<LuceneWriter> activeWriters = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<Long, LuceneWriter> pendingCleanup = new ConcurrentHashMap<>();
 
     /**
-     * Creates a new LuceneIndexingExecutionEngine with a specific analyzer.
+     * Creates a Lucene indexing engine.
      *
      * @param dataFormat      the Lucene data format descriptor
      * @param luceneCommitter the committer that owns the shared IndexWriter
+     * @param mapperService   the shard's mapper service
+     * @param indexSettings   the shard's index settings, read to decide metadata doc-value mirroring
      * @param store           the shard's store
      */
     public LuceneIndexingExecutionEngine(
         LuceneDataFormat dataFormat,
         LuceneCommitter luceneCommitter,
         MapperService mapperService,
+        IndexSettings indexSettings,
         Store store
     ) {
         if (luceneCommitter == null) {
@@ -116,16 +136,44 @@ public class LuceneIndexingExecutionEngine implements IndexingExecutionEngine<Lu
         this.analyzer = sharedWriter.getAnalyzer();
         this.codec = sharedWriter.getConfig().getCodec();
         this.fieldFactoryRegistry = new LuceneFieldFactoryRegistry();
+        this.metadataDocValuesEnabled = indexSettings.getIndexMetadata().isAppendOnlyIndex() == false;
 
-        this.luceneMerger = new LuceneMerger(sharedWriter, dataFormat, store.shardPath().resolveIndex());
+        this.luceneMerger = new LuceneMerger(sharedWriter, dataFormat, store.shardPath().resolveIndex(), stats);
 
-        // Create the lucene subdirectory if it doesn't exist
+        // Create the lucene subdirectory if it doesn't exist, or clear stale contents
+        // from a prior engine lifecycle. Any data here is either already hardlinked into
+        // index/ (via addIndexes) or will be replayed from the translog on recovery.
+        // Before deleting, release any stale NativeFSLock entries left in Lucene's static
+        // LOCK_HELD set from a prior engine that failed to close its writers properly.
+        boolean registered = false;
+        LuceneStatsProvider provider = null;
         try {
-            Files.createDirectories(baseDirectory);
-        } catch (FileAlreadyExistsException ex) {
-            logger.warn("Directory already exists: {}", baseDirectory);
-        } catch (IOException e) {
-            throw new RuntimeException(e);
+            if (Files.isDirectory(baseDirectory)) {
+                clearStaleLocks(baseDirectory);
+                tryDeleteDirectory(baseDirectory);
+            }
+            try {
+                Files.createDirectories(baseDirectory);
+            } catch (IOException e) {
+                throw new RuntimeException("Failed to create lucene base directory: " + baseDirectory, e);
+            }
+            // Register this shard's tracker with the format-wide stats provider so the
+            // /_plugins/lucene/{index}/_stats and /_plugins/lucene/_nodes/{nodeId}/_stats
+            // REST endpoints can read live counters. Unregistered in close().
+            provider = (LuceneStatsProvider) DataFormatStatsProviderRegistry.INSTANCE.get(LuceneStatsProvider.FORMAT_NAME);
+            if (provider != null) {
+                provider.register(store.shardId(), stats);
+                registered = true;
+            }
+        } catch (Throwable t) {
+            if (registered && provider != null) {
+                try {
+                    provider.unregister(store.shardId());
+                } catch (Throwable rollbackErr) {
+                    logger.warn("Failed to unregister lucene stats tracker during constructor rollback", rollbackErr);
+                }
+            }
+            throw t;
         }
     }
 
@@ -168,18 +216,42 @@ public class LuceneIndexingExecutionEngine implements IndexingExecutionEngine<Lu
         assert sharedWriter.isOpen() : "Cannot create writer — shared IndexWriter is closed";
         try {
             long mappingVersion = mapperService.getIndexSettings().getIndexMetadata().getMappingVersion();
-            return new LuceneWriter(
+            LuceneWriter writer = buildLuceneWriter(
                 config.writerGeneration(),
                 mappingVersion,
                 dataFormat,
                 baseDirectory,
                 analyzer,
                 codec,
-                getChildWriterSortConfiguration()
+                getChildWriterSortConfiguration(),
+                activeWriters,
+                stats
             );
+            pendingCleanup.put(config.writerGeneration(), writer);
+            return writer;
         } catch (IOException e) {
             throw new RuntimeException("Failed to create LuceneWriter for generation " + config.writerGeneration(), e);
         }
+    }
+
+    /**
+     * Factory hook for tests: builds the per-generation {@link LuceneWriter}. Subclasses
+     * (notably test-only fault-injecting variants) override this to return a custom
+     * {@link LuceneWriter} subclass — e.g., one that wraps the {@code Directory} with a
+     * fault injector to exercise {@code IndexWriter.addDocument} failure paths.
+     */
+    protected LuceneWriter buildLuceneWriter(
+        long writerGeneration,
+        long mappingVersion,
+        LuceneDataFormat dataFormat,
+        Path baseDirectory,
+        Analyzer analyzer,
+        Codec codec,
+        Sort indexSort,
+        Set<LuceneWriter> registry,
+        LuceneShardStatsTracker stats
+    ) throws IOException {
+        return new LuceneWriter(writerGeneration, mappingVersion, dataFormat, baseDirectory, analyzer, codec, indexSort, registry, stats);
     }
 
     private Sort getChildWriterSortConfiguration() {
@@ -195,6 +267,21 @@ public class LuceneIndexingExecutionEngine implements IndexingExecutionEngine<Lu
         return sortConfig;
     }
 
+    @Override
+    public long getHeapBytesUsed() {
+        long total = 0;
+        for (LuceneWriter activeWriter : activeWriters) {
+            total += activeWriter.getHeapBytesUsed();
+        }
+        return total;
+    }
+
+    /** Lucene indexing uses only JVM heap for IndexWriter RAM buffers, no native memory. */
+    @Override
+    public long getNativeBytesUsed() {
+        return 0;
+    }
+
     /**
      * Creates a new empty {@link LuceneDocumentInput} using the default field factory registry.
      *
@@ -202,7 +289,7 @@ public class LuceneIndexingExecutionEngine implements IndexingExecutionEngine<Lu
      */
     @Override
     public LuceneDocumentInput newDocumentInput() {
-        return new LuceneDocumentInput(fieldFactoryRegistry);
+        return new LuceneDocumentInput(fieldFactoryRegistry, metadataDocValuesEnabled);
     }
 
     /** {@inheritDoc} Returns the {@link LuceneDataFormat} descriptor. */
@@ -231,91 +318,146 @@ public class LuceneIndexingExecutionEngine implements IndexingExecutionEngine<Lu
             return new RefreshResult(List.of());
         }
 
-        List<Segment> resultSegments = new ArrayList<>(refreshInput.existingSegments());
-
-        // Collect all source directories and their paths for a single batched addIndexes call
-        List<Directory> sourceDirectories = new ArrayList<>();
-        Set<Long> writerGenerations = new HashSet<>();
-
-        for (Segment segment : refreshInput.writerFiles()) {
-            WriterFileSet wfs = segment.dfGroupedSearchableFiles().get(LuceneDataFormat.LUCENE_FORMAT_NAME);
-            if (wfs == null) {
-                continue;
+        long refreshStart = System.nanoTime();
+        try {
+            // Preserve non-Lucene file sets while replacing one Lucene entry per generation.
+            Map<Long, Map<String, WriterFileSet>> segmentsByGeneration = new LinkedHashMap<>();
+            for (Segment existing : refreshInput.existingSegments()) {
+                segmentsByGeneration.put(existing.generation(), new HashMap<>(existing.dfGroupedSearchableFiles()));
             }
 
-            Path dirPath = Path.of(wfs.directory());
-            if (Files.isDirectory(dirPath) == false) {
-                logger.warn("Lucene writer directory does not exist: {}", dirPath);
-                continue;
+            // Collect all source directories and their paths for a single batched addIndexes call
+            List<Directory> sourceDirectories = new ArrayList<>();
+            Set<Long> writerGenerations = new HashSet<>();
+
+            for (Segment segment : refreshInput.writerFiles()) {
+                WriterFileSet wfs = segment.dfGroupedSearchableFiles().get(LuceneDataFormat.LUCENE_FORMAT_NAME);
+                if (wfs == null) {
+                    continue;
+                }
+
+                Path dirPath = Path.of(wfs.directory());
+                if (Files.isDirectory(dirPath) == false) {
+                    logger.warn("Lucene writer directory does not exist: {}", dirPath);
+                    continue;
+                }
+
+                sourceDirectories.add(new HardlinkCopyDirectoryWrapper(new MMapDirectory(dirPath)));
+                writerGenerations.add(wfs.writerGeneration());
             }
 
-            sourceDirectories.add(new HardlinkCopyDirectoryWrapper(new MMapDirectory(dirPath)));
-            writerGenerations.add(wfs.writerGeneration());
-        }
-
-        // Single batched addIndexes call for all source directories
-        if (sourceDirectories.isEmpty() == false) {
-            try {
-                sharedWriter.addIndexes(sourceDirectories.toArray(new Directory[0]));
-                logger.debug("Incorporated {} Lucene segments into shared writer in a single addIndexes call", sourceDirectories.size());
-            } finally {
-                // Close all source directories
-                for (Directory dir : sourceDirectories) {
-                    try {
-                        dir.close();
-                    } catch (IOException e) {
-                        logger.warn("Failed to close source directory after addIndexes", e);
+            // Single batched addIndexes call for all source directories
+            if (sourceDirectories.isEmpty() == false) {
+                try {
+                    StatsRecorder.recordTimeMillis(() -> {
+                        sharedWriter.addIndexes(sourceDirectories.toArray(new Directory[0]));
+                        logger.debug(
+                            "Incorporated {} Lucene segments into shared writer in a single addIndexes call",
+                            sourceDirectories.size()
+                        );
+                    }, stats::addRefreshAddIndexesTimeMillis);
+                } finally {
+                    // Close all source directories
+                    for (Directory dir : sourceDirectories) {
+                        try {
+                            dir.close();
+                        } catch (IOException e) {
+                            logger.warn("Failed to close source directory after addIndexes", e);
+                        }
                     }
                 }
             }
+            // Rebuild every live file set because addIndexes can rename files and drained deletes
+            // add .liv files. writeAllDeletes=true materializes liveDocs before catalog publication.
+            Set<Long> liveGenerations = new HashSet<>();
+            final boolean deletesApplied = refreshInput.deletesApplied();
+            if (sourceDirectories.isEmpty() == false || (deletesApplied && refreshInput.existingSegments().isEmpty() == false)) {
+                Path sharedDir = store.shardPath().resolveIndex();
+                try (DirectoryReader reader = DirectoryReader.open(sharedWriter, true, deletesApplied)) {
+                    for (LeafReaderContext ctx : reader.leaves()) {
+                        if (ctx.reader() instanceof SegmentReader segReader) {
+                            SegmentCommitInfo segInfo = segReader.getSegmentInfo();
+                            String genAttr = segInfo.info.getAttribute(LuceneWriter.WRITER_GENERATION_ATTRIBUTE);
+                            if (genAttr == null) {
+                                continue;
+                            }
+                            long writerGen = Long.parseLong(genAttr);
+                            if (deletesApplied == false && writerGenerations.contains(writerGen) == false) {
+                                continue;
+                            }
+                            liveGenerations.add(writerGen);
 
-            // After addIndexes, open an NRT reader to discover the actual file names
-            // for the newly added segments. Lucene renames files during addIndexes,
-            // so the original temp directory file names are no longer valid.
-            Path sharedDir = store.shardPath().resolveIndex();
+                            WriterFileSet.Builder wfsBuilder = WriterFileSet.builder()
+                                .directory(sharedDir)
+                                .writerGeneration(writerGen)
+                                .addNumRows(segReader.maxDoc());
 
-            try (DirectoryReader reader = DirectoryReader.open(sharedWriter)) {
-                List<LeafReaderContext> leaves = reader.leaves();
+                            for (String file : segInfo.files()) {
+                                wfsBuilder.addFile(file);
+                            }
 
-                for (int i = 0; i < leaves.size(); i++) {
-                    LeafReaderContext ctx = leaves.get(i);
-                    if (ctx.reader() instanceof SegmentReader segReader) {
-                        SegmentCommitInfo segInfo = segReader.getSegmentInfo();
-                        String genAttr = segInfo.info.getAttribute(LuceneWriter.WRITER_GENERATION_ATTRIBUTE);
-                        if (genAttr == null) {
-                            continue;
+                            // Replace this generation's entry; other formats' entries are untouched.
+                            WriterFileSet luceneFiles = wfsBuilder.build();
+                            segmentsByGeneration.computeIfAbsent(writerGen, gen -> new HashMap<>()).put(dataFormat.name(), luceneFiles);
+
+                            if (writerGenerations.remove(writerGen)) {
+                                stats.incRefreshSegmentsIncorporatedTotal();
+                            }
                         }
-
-                        long writerGen = Long.parseLong(genAttr);
-                        if (!writerGenerations.contains(writerGen)) {
-                            continue;
-                        }
-                        long numDocs = segInfo.info.maxDoc();
-
-                        WriterFileSet.Builder wfsBuilder = WriterFileSet.builder()
-                            .directory(sharedDir)
-                            .writerGeneration(writerGen)
-                            .addNumRows(numDocs);
-
-                        for (String file : segInfo.files()) {
-                            wfsBuilder.addFile(file);
-                        }
-
-                        resultSegments.add(Segment.builder(writerGen).addSearchableFiles(dataFormat, wfsBuilder.build()).build());
-                        writerGenerations.remove(writerGen);
                     }
                 }
             }
             assert writerGenerations.isEmpty() : "Could not get segments from all writers";
-        }
 
-        return new RefreshResult(List.copyOf(resultSegments));
+            // Clean up per-writer temp directories — addIndexes has hardlinked all files
+            // into the shared writer's directory, so the originals are no longer needed.
+            for (Segment segment : refreshInput.writerFiles()) {
+                WriterFileSet wfs = segment.dfGroupedSearchableFiles().get(LuceneDataFormat.LUCENE_FORMAT_NAME);
+                if (wfs != null) {
+                    LuceneWriter writer = pendingCleanup.remove(wfs.writerGeneration());
+                    if (writer != null) {
+                        writer.cleanupTempDirectory();
+                    }
+                }
+            }
+
+            Set<Long> droppedGenerations = new HashSet<>();
+            if (deletesApplied) {
+                for (Segment segment : refreshInput.existingSegments()) {
+                    if (liveGenerations.contains(segment.generation()) == false) {
+                        droppedGenerations.add(segment.generation());
+                    }
+                }
+            }
+
+            List<Segment> resultSegments = new ArrayList<>(segmentsByGeneration.size());
+            for (Map.Entry<Long, Map<String, WriterFileSet>> entry : segmentsByGeneration.entrySet()) {
+                resultSegments.add(new Segment(entry.getKey(), entry.getValue()));
+            }
+
+            return new RefreshResult(List.copyOf(resultSegments), droppedGenerations);
+        } finally {
+            stats.incRefreshTotal();
+            stats.addRefreshTimeMillis(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - refreshStart));
+        }
     }
 
-    /** Returns {@code null} — merge scheduling is not yet implemented for the Lucene format. */
     @Override
     public Merger getMerger() {
         return this.luceneMerger;
+    }
+
+    /**
+     * Surfaces the shared {@link org.apache.lucene.index.IndexWriter}'s tragic exception
+     * so DFAE can fail the engine. Wraps non-Exception throwables (e.g., Errors from
+     * background merges) in {@link RuntimeException} since the contract returns Exception.
+     */
+    @Override
+    public Exception getTragicException() {
+        if (sharedWriter == null) return null;
+        Throwable tragic = sharedWriter.getTragicException();
+        if (tragic == null) return null;
+        return tragic instanceof Exception ? (Exception) tragic : new RuntimeException(tragic);
     }
 
     /**
@@ -336,10 +478,94 @@ public class LuceneIndexingExecutionEngine implements IndexingExecutionEngine<Lu
         return Map.of();
     }
 
+    @Override
+    public long maxIndexableDocs() {
+        return IndexWriter.MAX_DOCS;
+    }
+
     /** No-op — the {@link LuceneCommitter} owns the shared IndexWriter lifecycle. */
     @Override
     public void close() throws IOException {
+        // Unregister this shard's tracker from the stats provider before tearing down.
+        LuceneStatsProvider provider = (LuceneStatsProvider) DataFormatStatsProviderRegistry.INSTANCE.get(LuceneStatsProvider.FORMAT_NAME);
+        if (provider != null) {
+            provider.unregister(store.shardId());
+        }
+        // Close any writers still tracked by this engine. This is the single safety net
+        // for all failure modes — regardless of whether a writer leaked from the pool,
+        // flushQueue, or any other DFAE path, closing it here releases its NativeFSLock
+        // from Lucene's static LOCK_HELD set.
+        for (LuceneWriter writer : activeWriters) {
+            IOUtils.closeWhileHandlingException(writer);
+        }
+        activeWriters.clear();
+        pendingCleanup.clear();
         // LuceneCommitter owns the shared IndexWriter lifecycle
+    }
+
+    /**
+     * Best-effort removal of stale NativeFSLock entries from Lucene's static LOCK_HELD set.
+     * A prior engine that failed to close its writers leaves paths in this JVM-level set.
+     * On engine restart the generation counter can produce the same value, causing
+     * LockObtainFailedException. This method removes any entries under this shard's
+     * lucene base directory so the new engine can reuse those generations.
+     */
+    /**
+     * Removes stale NativeFSLock entries from Lucene's static LOCK_HELD set.
+     * Uses reflection on {@code NativeFSLockFactory.LOCK_HELD} (a private static
+     * {@code Set<String>}) — tied to Lucene 10.x. If Lucene changes this field,
+     * reflection fails with a WARN log so the incompatibility is caught during testing.
+     */
+    @SuppressWarnings("unchecked")
+    @SuppressForbidden(reason = "Clear stale lock entries leaked by a prior engine lifecycle")
+    private static void clearStaleLocks(Path baseDirectory) {
+        Set<String> lockHeld;
+        try {
+            Field field = NativeFSLockFactory.class.getDeclaredField("LOCK_HELD");
+            field.setAccessible(true);
+            lockHeld = (Set<String>) field.get(null);
+        } catch (Exception e) {
+            logger.warn(
+                "Cannot access NativeFSLockFactory.LOCK_HELD via reflection — "
+                    + "stale lock cleanup disabled. Check Lucene version compatibility.",
+                e
+            );
+            return;
+        }
+        try {
+            Path realBase = baseDirectory.toRealPath();
+            int removed = 0;
+            synchronized (lockHeld) {
+                for (var it = lockHeld.iterator(); it.hasNext();) {
+                    Path lockPath = Path.of(it.next());
+                    if (lockPath.startsWith(realBase)) {
+                        it.remove();
+                        removed++;
+                    }
+                }
+            }
+            if (removed > 0) {
+                logger.warn(
+                    "Cleared {} stale NativeFSLock entries under [{}]. " + "A prior engine failed to close its LuceneWriters properly.",
+                    removed,
+                    realBase
+                );
+            }
+        } catch (IOException e) {
+            logger.warn("Failed to resolve base directory [{}] for stale lock cleanup: {}", baseDirectory, e.getMessage());
+        }
+    }
+
+    /**
+     * Best-effort deletion of a directory tree. Logs a warning on failure rather than
+     * propagating — stale temp files will be cleaned on the next engine restart.
+     */
+    private static void tryDeleteDirectory(Path dir) {
+        try {
+            IOUtils.rm(dir);
+        } catch (IOException e) {
+            logger.warn("Failed to delete lucene temp directory [{}]: {}", dir, e.getMessage());
+        }
     }
 
     /**

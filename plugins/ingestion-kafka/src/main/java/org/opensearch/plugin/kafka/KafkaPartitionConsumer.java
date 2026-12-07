@@ -18,14 +18,14 @@ import org.apache.kafka.clients.consumer.OffsetResetStrategy;
 import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
+import org.apache.kafka.common.utils.ConfigUtils;
+import org.apache.kafka.common.utils.Utils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.index.IngestionShardConsumer;
 import org.opensearch.index.IngestionShardPointer;
+import org.opensearch.secure_sm.AccessController;
 
-import java.io.IOException;
-import java.security.AccessController;
-import java.security.PrivilegedAction;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -37,7 +37,6 @@ import java.util.concurrent.TimeoutException;
 /**
  * Kafka consumer to read messages from a Kafka partition
  */
-@SuppressWarnings("removal")
 public class KafkaPartitionConsumer implements IngestionShardConsumer<KafkaOffset, KafkaMessage> {
     private static final Logger logger = LogManager.getLogger(KafkaPartitionConsumer.class);
 
@@ -47,9 +46,10 @@ public class KafkaPartitionConsumer implements IngestionShardConsumer<KafkaOffse
     protected final Consumer<byte[], byte[]> consumer;
 
     private long lastFetchedOffset = -1;
-    final String clientId;
-    final TopicPartition topicPartition;
-    final KafkaSourceConfig config;
+    private final String clientId;
+    private final int partitionId;
+    private final KafkaSourceConfig config;
+    private TopicPartition topicPartition;
 
     /**
      * Constructor
@@ -72,12 +72,13 @@ public class KafkaPartitionConsumer implements IngestionShardConsumer<KafkaOffse
         this.clientId = clientId;
         this.consumer = consumer;
         this.config = config;
+        this.partitionId = partitionId;
+    }
+
+    void initialize() throws Exception {
         String topic = config.getTopic();
         List<PartitionInfo> partitionInfos = AccessController.doPrivileged(
-            (PrivilegedAction<List<PartitionInfo>>) () -> consumer.partitionsFor(
-                topic,
-                Duration.ofMillis(config.getTopicMetadataFetchTimeoutMs())
-            )
+            () -> consumer.partitionsFor(topic, Duration.ofMillis(config.getTopicMetadataFetchTimeoutMs()))
         );
         if (partitionInfos == null) {
             throw new IllegalArgumentException("Topic " + topic + " does not exist");
@@ -109,8 +110,18 @@ public class KafkaPartitionConsumer implements IngestionShardConsumer<KafkaOffse
         // apply user provided overrides
         consumerProp.putAll(config.getConsumerConfigurations());
 
-        logger.info("Kafka consumer properties for topic {}: {}", config.getTopic(), consumerProp);
+        logger.info("Kafka consumer properties for topic {}: {}", config.getTopic(), toRedactedString(consumerProp));
         return consumerProp;
+    }
+
+    /**
+     * Render the consumer properties for logging. Values of sensitive properties, and of properties ConsumerConfig
+     * does not define (whose sensitivity is unknown), are redacted, as Kafka's own config log does.
+     * @param consumerProp the consumer properties
+     * @return a string that is safe to log
+     */
+    static String toRedactedString(Properties consumerProp) {
+        return ConfigUtils.configMapToRedactedString(Utils.propsToMap(consumerProp), ConsumerConfig.configDef());
     }
 
     /**
@@ -127,11 +138,7 @@ public class KafkaPartitionConsumer implements IngestionShardConsumer<KafkaOffse
         try {
             Thread.currentThread().setContextClassLoader(KafkaPlugin.class.getClassLoader());
             return AccessController.doPrivileged(
-                (PrivilegedAction<Consumer<byte[], byte[]>>) () -> new KafkaConsumer<>(
-                    consumerProp,
-                    new ByteArrayDeserializer(),
-                    new ByteArrayDeserializer()
-                )
+                () -> new KafkaConsumer<>(consumerProp, new ByteArrayDeserializer(), new ByteArrayDeserializer())
             );
         } finally {
             Thread.currentThread().setContextClassLoader(restore);
@@ -155,7 +162,7 @@ public class KafkaPartitionConsumer implements IngestionShardConsumer<KafkaOffse
         int timeoutMillis
     ) throws TimeoutException {
         List<ReadResult<KafkaOffset, KafkaMessage>> records = AccessController.doPrivileged(
-            (PrivilegedAction<List<ReadResult<KafkaOffset, KafkaMessage>>>) () -> fetch(offset.getOffset(), includeStart, timeoutMillis)
+            () -> fetch(offset.getOffset(), includeStart, timeoutMillis)
         );
         return records;
     }
@@ -170,7 +177,7 @@ public class KafkaPartitionConsumer implements IngestionShardConsumer<KafkaOffse
     @Override
     public synchronized List<ReadResult<KafkaOffset, KafkaMessage>> readNext(long maxMessages, int timeoutMillis) throws TimeoutException {
         List<ReadResult<KafkaOffset, KafkaMessage>> records = AccessController.doPrivileged(
-            (PrivilegedAction<List<ReadResult<KafkaOffset, KafkaMessage>>>) () -> fetch(lastFetchedOffset, false, timeoutMillis)
+            () -> fetch(lastFetchedOffset, false, timeoutMillis)
         );
         return records;
     }
@@ -178,8 +185,7 @@ public class KafkaPartitionConsumer implements IngestionShardConsumer<KafkaOffse
     @Override
     public synchronized IngestionShardPointer earliestPointer() {
         long startOffset = AccessController.doPrivileged(
-            (PrivilegedAction<Long>) () -> consumer.beginningOffsets(Collections.singletonList(topicPartition))
-                .getOrDefault(topicPartition, 0L)
+            () -> consumer.beginningOffsets(Collections.singletonList(topicPartition)).getOrDefault(topicPartition, 0L)
         );
         return new KafkaOffset(startOffset);
     }
@@ -187,14 +193,14 @@ public class KafkaPartitionConsumer implements IngestionShardConsumer<KafkaOffse
     @Override
     public synchronized IngestionShardPointer latestPointer() {
         long endOffset = AccessController.doPrivileged(
-            (PrivilegedAction<Long>) () -> consumer.endOffsets(Collections.singletonList(topicPartition)).getOrDefault(topicPartition, 0L)
+            () -> consumer.endOffsets(Collections.singletonList(topicPartition)).getOrDefault(topicPartition, 0L)
         );
         return new KafkaOffset(endOffset);
     }
 
     @Override
     public synchronized IngestionShardPointer pointerFromTimestampMillis(long timestampMillis) {
-        long offset = AccessController.doPrivileged((PrivilegedAction<Long>) () -> {
+        long offset = AccessController.doPrivileged(() -> {
             Map<TopicPartition, OffsetAndTimestamp> position = consumer.offsetsForTimes(
                 Collections.singletonMap(topicPartition, timestampMillis)
             );
@@ -289,7 +295,7 @@ public class KafkaPartitionConsumer implements IngestionShardConsumer<KafkaOffse
     }
 
     @Override
-    public synchronized void close() throws IOException {
+    public synchronized void close() {
         consumer.close();
     }
 

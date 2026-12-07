@@ -24,10 +24,16 @@ import org.opensearch.transport.InboundPipeline;
 import org.opensearch.transport.Transport;
 import org.opensearch.transport.stream.StreamException;
 
+import javax.net.ssl.SSLSession;
+
+import java.net.SocketAddress;
 import java.util.concurrent.ExecutorService;
 
 /**
  * FlightProducer implementation for handling Arrow Flight requests.
+ *
+ * <p>Each call constructs a {@link FlightServerChannel} that gates batch submission on
+ * gRPC's {@code isReady()} via the channel's {@link FlightServerChannel#awaitReadyOrThrow()}.
  */
 class ArrowFlightProducer extends NoOpFlightProducer {
     private final BufferAllocator allocator;
@@ -37,12 +43,14 @@ class ArrowFlightProducer extends NoOpFlightProducer {
     private final FlightServerMiddleware.Key<ServerHeaderMiddleware> middlewareKey;
     private final FlightStatsCollector statsCollector;
     private final ExecutorService executor;
+    private final long readyTimeoutMillis;
 
     public ArrowFlightProducer(
         FlightTransport flightTransport,
         BufferAllocator allocator,
         FlightServerMiddleware.Key<ServerHeaderMiddleware> middlewareKey,
-        FlightStatsCollector statsCollector
+        FlightStatsCollector statsCollector,
+        long readyTimeoutMillis
     ) {
         this.threadPool = flightTransport.getThreadPool();
         this.requestHandlers = flightTransport.getRequestHandlers();
@@ -51,11 +59,15 @@ class ArrowFlightProducer extends NoOpFlightProducer {
         this.allocator = allocator;
         this.statsCollector = statsCollector;
         this.executor = threadPool.executor(ServerConfig.FLIGHT_SERVER_THREAD_POOL_NAME);
+        this.readyTimeoutMillis = readyTimeoutMillis;
     }
 
     @Override
     public void getStream(CallContext context, Ticket ticket, ServerStreamListener listener) {
         ServerHeaderMiddleware middleware = context.getMiddleware(middlewareKey);
+        // capture peer info on the gRPC thread; the gRPC Context is not propagated across the executor switch below
+        SSLSession sslSession = PeerInfoServerInterceptor.SSL_SESSION.get();
+        SocketAddress remoteAddress = PeerInfoServerInterceptor.REMOTE_ADDRESS.get();
         // thread switch is needed to free up grpc thread without delegating it to request handler to do the thread switch.
         // It is also necessary for the cancellation from client to work correctly, the grpc thread which started it must be released
         // https://github.com/apache/arrow/issues/38668
@@ -66,7 +78,10 @@ class ArrowFlightProducer extends NoOpFlightProducer {
                 allocator,
                 middleware,
                 callTracker,
-                flightTransport.getNextFlightExecutor()
+                flightTransport.getNextFlightExecutor(),
+                readyTimeoutMillis,
+                sslSession,
+                remoteAddress
             );
             try {
                 BytesArray buf = new BytesArray(ticket.getBytes());

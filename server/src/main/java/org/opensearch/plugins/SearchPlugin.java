@@ -68,6 +68,7 @@ import org.opensearch.search.aggregations.support.ValuesSourceRegistry;
 import org.opensearch.search.deciders.ConcurrentSearchRequestDecider;
 import org.opensearch.search.fetch.FetchSubPhase;
 import org.opensearch.search.fetch.subphase.highlight.Highlighter;
+import org.opensearch.search.indexaware.IndexAwareSearchRequestProcessor;
 import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.profile.ProfileMetric;
 import org.opensearch.search.query.QueryCollectorContextSpecFactory;
@@ -241,6 +242,18 @@ public interface SearchPlugin {
     }
 
     default List<QueryCollectorContextSpecFactory> getCollectorContextSpecFactories() {
+        return emptyList();
+    }
+
+    /**
+     * The {@link IndexAwareSearchRequestProcessor}s added by this plugin. Each one can change a search
+     * request on the coordinating node before the coordinator query rewrite, knowing the concrete indices
+     * the request targets and their mappings. Processors run in the order plugins register them.
+     *
+     * @return the processors this plugin adds; empty by default
+     */
+    @ExperimentalApi
+    default List<IndexAwareSearchRequestProcessor> getIndexAwareSearchRequestProcessors() {
         return emptyList();
     }
 
@@ -870,7 +883,7 @@ public interface SearchPlugin {
         /**
          * Build the spec with a String.
          *
-         * @param name the name of the behavior. The parser and the reader are are registered under this name so be sure that that is the
+         * @param name the name of the behavior. The parser and the reader are registered under this name so be sure that is the
          *        name that W's {@link NamedWriteable#getWriteableName()} returns.  It is an error if this name conflicts with another
          *        registered name, including names from other plugins.
          * @param reader reader that reads the behavior from the internode protocol

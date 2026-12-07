@@ -25,7 +25,7 @@ java { sourceCompatibility = JavaVersion.toVersion(25); targetCompatibility = Ja
 // `./gradlew :ppl:publishUnifiedQueryPublicationToMavenLocal` from the sql repo first.
 // Override via `-PsqlUnifiedQueryVersion=<version>` for local development against an
 // out-of-tree SQL plugin checkout (e.g. feature/mustang-ppl-integration).
-def sqlUnifiedQueryVersion = providers.gradleProperty('sqlUnifiedQueryVersion').getOrElse('3.7.0.0-SNAPSHOT')
+def sqlUnifiedQueryVersion = providers.gradleProperty('sqlUnifiedQueryVersion').getOrElse('3.8.0.0-SNAPSHOT')
 
 opensearchplugin {
   description = 'Test PPL front-end: REST endpoint backed by the unified PPL pipeline.'
@@ -149,9 +149,10 @@ configurations.all {
   resolutionStrategy {
     // Align transitive versions with OpenSearch's managed versions
     force "com.google.guava:guava:${versions.guava}"
-    force 'com.google.guava:failureaccess:1.0.2'
+    force 'com.google.guava:failureaccess:1.0.3'
     force 'com.google.errorprone:error_prone_annotations:2.36.0'
     force 'org.checkerframework:checker-qual:3.43.0'
+    force 'org.jspecify:jspecify:1.0.1'
     force "com.fasterxml.jackson.core:jackson-core:${versions.jackson}"
     force "com.fasterxml.jackson.core:jackson-databind:${versions.jackson_databind}"
     force "com.fasterxml.jackson.core:jackson-annotations:${versions.jackson_annotations}"

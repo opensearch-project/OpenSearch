@@ -52,8 +52,12 @@ import java.util.Map;
  *       before substrait emission. The {@code bySpan} cases assert exact per-bucket rows.</li>
  *   <li>{@code streamstats dc / distinct_count / earliest / latest / percentile / median / mode}
  *       — not in {@link org.opensearch.analytics.spi.WindowFunction} enum.</li>
- *   <li>{@code testLeftJoinWithStreamstats} / {@code testWhereInWithStreamstatsSubquery} — test
- *       streamstats embedded in joins/subqueries, not exercised on the analytics-engine route.</li>
+ *   <li>{@code testLeftJoinWithStreamstats} — streamstats inside a left-join, not exercised on
+ *       the analytics-engine route yet.</li>
+ *   <li>{@code testWhereInWithStreamstatsSubquery} — reachable on the analytics-engine route via
+ *       PlannerImpl's subquery-remove phase, but the streamstats-inside-decorrelated-correlate
+ *       shape has a nondeterministic multi-node execution race today. Marked {@code @AwaitsFix}
+ *       until the downstream race is closed.</li>
  * </ul>
  *
  * <h2>Note on row order determinism</h2>
@@ -79,7 +83,8 @@ public class StreamstatsCommandIT extends AnalyticsRestTestCase {
     private static boolean dataProvisioned = false;
     private static boolean multiProvisioned = false;
 
-    private void ensureDataProvisioned() throws IOException {
+    @Override
+    protected void onBeforeQuery() throws IOException {
         if (dataProvisioned == false) {
             DatasetProvisioner.provision(client(), DATASET);
             dataProvisioned = true;
@@ -163,7 +168,6 @@ public class StreamstatsCommandIT extends AnalyticsRestTestCase {
      *  rows form their own running partition and accumulate normally. {@code str3} has 7 nulls
      *  + 10 'e' rows; companion to {@link #testStreamstatsByWithNullBucket}. */
     public void testStreamstatsByWithNull() throws IOException {
-        ensureDataProvisioned();
         Map<String, Object> response = executePpl(
             "source=" + DATASET.indexName + " | sort key"
                 + " | streamstats count() as cnt, avg(int0) as avg, min(int0) as mn, max(int0) as mx by str3"
@@ -195,7 +199,6 @@ public class StreamstatsCommandIT extends AnalyticsRestTestCase {
      *  the non-null partition's running count proceeds as usual. Same {@code by str3} as
      *  {@link #testStreamstatsByWithNull}; null-key rows now show NULL aggregates. */
     public void testStreamstatsByWithNullBucket() throws IOException {
-        ensureDataProvisioned();
         Map<String, Object> response = executePpl(
             "source=" + DATASET.indexName + " | sort key"
                 + " | streamstats bucket_nullable=false count() as cnt, avg(int0) as avg, min(int0) as mn, max(int0) as mx by str3"
@@ -567,7 +570,6 @@ public class StreamstatsCommandIT extends AnalyticsRestTestCase {
     /** sql IT: testStreamstatsWindowError. window=-1 must be a parse-time / argument-validation
      *  error. PPL parser rejects this before reaching analytics-engine planner. */
     public void testStreamstatsWindowError() throws IOException {
-        ensureDataProvisioned();
         assertErrorContains(
             "source=" + DATASET.indexName + " | streamstats window=-1 avg(int0) as avg",
             "Window size must be >= 0"
@@ -669,58 +671,134 @@ public class StreamstatsCommandIT extends AnalyticsRestTestCase {
         );
     }
 
-    /** sql IT: testStreamstatsGlobalWithNull. */
+    /** sql IT: testStreamstatsGlobalWithNull. {@code global=true} lowers to a self-join with a
+     *  BETWEEN frame predicate (non-equi) AND-ed with the group equality. The non-equi predicate
+     *  used to be rejected at the join marker rule until theta-join routing was restored, after
+     *  which {@code OpenSearchJoinSplitRule} sends both sides through coord-singleton ERs and
+     *  DataFusion's NestedLoopJoinExec evaluates the frame predicate.
+     *
+     *  <p>For our calcs dataset the {@code str0} groups (FURNITURE / OFFICE SUPPLIES /
+     *  TECHNOLOGY) are ingested contiguously, so each row's window of {seq−1, seq} naturally
+     *  stays inside one group — making the {@code global=true} output identical to {@code
+     *  global=false} on this data. Both null bucket variants behave the same here because no
+     *  row has a null {@code str0}. */
     public void testStreamstatsGlobalWithNull() throws IOException {
-        ensureDataProvisioned();
-        assertErrorAny(
-            "source=" + DATASET.indexName
+        Map<String, Object> response = executePpl(
+            "source=" + DATASET.indexName + " | sort key"
                 + " | streamstats window=2 global=true avg(int0) as avg by str0"
+                + " | fields key, str0, int0, avg"
         );
+        assertRowsEqualList(response, EXPECTED_GLOBAL_TRUE_ROWS);
     }
 
-    /** sql IT: testStreamstatsGlobalWithNullBucket. */
+    /** Same data shape as {@link #testStreamstatsGlobalWithNull} — see the comment there for the
+     *  reason this matches {@code testStreamstatsGlobal}. {@code bucket_nullable=false} only
+     *  changes the both-null group-key handling, and no row in calcs has a null {@code str0}. */
     public void testStreamstatsGlobalWithNullBucket() throws IOException {
-        ensureDataProvisioned();
-        assertErrorAny(
-            "source=" + DATASET.indexName
+        Map<String, Object> response = executePpl(
+            "source=" + DATASET.indexName + " | sort key"
                 + " | streamstats bucket_nullable=false window=2 global=true avg(int0) as avg by str0"
+                + " | fields key, str0, int0, avg"
         );
+        assertRowsEqualList(response, EXPECTED_GLOBAL_TRUE_ROWS);
     }
 
-    /** sql IT: testStreamstatsReset. {@code reset_before} / {@code reset_after} use
-     *  {@code buildStreamWindowJoinPlan} — Correlate + segment-id filter, not RexOver. */
+    /** Per-row {@code window=2} running average of {@code int0} over the calcs dataset, computed
+     *  by hand and shared by the two {@code global=true} cases. Frame is {@code rightSeq IN
+     *  {leftSeq−1, leftSeq}} AND {@code rightStr0 = leftStr0}; nulls in {@code int0} are dropped
+     *  by AVG; left-join semantics keep every left row even when the frame matches no right
+     *  rows that contribute a non-null value. */
+    private static final List<List<Object>> EXPECTED_GLOBAL_TRUE_ROWS = List.of(
+        row("key00", "FURNITURE",       1,    1.0),
+        row("key01", "FURNITURE",       null, 1.0),
+        row("key02", "OFFICE SUPPLIES", null, null),
+        row("key03", "OFFICE SUPPLIES", null, null),
+        row("key04", "OFFICE SUPPLIES", 7,    7.0),
+        row("key05", "OFFICE SUPPLIES", 3,    5.0),
+        row("key06", "OFFICE SUPPLIES", 8,    5.5),
+        row("key07", "OFFICE SUPPLIES", null, 8.0),
+        row("key08", "TECHNOLOGY",      null, null),
+        row("key09", "TECHNOLOGY",      8,    8.0),
+        row("key10", "TECHNOLOGY",      4,    6.0),
+        row("key11", "TECHNOLOGY",      10,   7.0),
+        row("key12", "TECHNOLOGY",      null, 10.0),
+        row("key13", "TECHNOLOGY",      4,    4.0),
+        row("key14", "TECHNOLOGY",      11,   7.5),
+        row("key15", "TECHNOLOGY",      4,    7.5),
+        row("key16", "TECHNOLOGY",      8,    6.0)
+    );
+
+    /**
+     * {@code streamstats reset_before=…} segments rows by seq position: each row where the
+     * predicate is true bumps a segment id, partitioning the running aggregate so windows do
+     * not span the boundary. Lowering: {@code buildStreamWindowJoinPlan} (Correlate +
+     * segment-id filter), which became reachable on the analytics-engine route after theta-join
+     * restoration — the correlate's join predicate is non-equi (range over the row-number seq
+     * column) and used to be rejected at the marker rule.
+     *
+     * <p>For {@code int0 > 5}: segId increments before rows {key04, key06, key09, key11, key14,
+     * key16}, producing 7 segments (id 0..6) over the 17-row dataset. Default {@code current=true}
+     * + {@code window=0} → running average over rows with the same {@code (str0, segId)} and
+     * {@code seq <= current_seq}. Nulls in {@code int0} are dropped by AVG.
+     */
     public void testStreamstatsReset() throws IOException {
-        ensureDataProvisioned();
-        assertErrorAny(
-            "source=" + DATASET.indexName
+        Map<String, Object> response = executePpl(
+            "source=" + DATASET.indexName + " | sort key"
                 + " | streamstats reset_before=(int0 > 5) avg(int0) as avg by str0"
+                + " | fields key, str0, int0, avg"
         );
+        assertRowsEqualList(response, EXPECTED_RESET_ROWS);
     }
 
-    /** sql IT: testStreamstatsResetWithNull. */
+    /** Same data, same query — same lowering. {@code bucket_nullable} only matters when
+     *  {@code str0} has null values, and calcs has none, so the output is identical. */
     public void testStreamstatsResetWithNull() throws IOException {
-        ensureDataProvisioned();
-        assertErrorAny(
-            "source=" + DATASET.indexName
+        Map<String, Object> response = executePpl(
+            "source=" + DATASET.indexName + " | sort key"
                 + " | streamstats reset_before=(int0 > 5) avg(int0) as avg by str0"
+                + " | fields key, str0, int0, avg"
         );
+        assertRowsEqualList(response, EXPECTED_RESET_ROWS);
     }
 
-    /** sql IT: testStreamstatsResetWithNullBucket. */
+    /** {@code bucket_nullable=false} excludes null group-keys from aggregation. Calcs has no
+     *  null in {@code str0} so the output matches the bucket-nullable variant exactly. */
     public void testStreamstatsResetWithNullBucket() throws IOException {
-        ensureDataProvisioned();
-        assertErrorAny(
-            "source=" + DATASET.indexName
+        Map<String, Object> response = executePpl(
+            "source=" + DATASET.indexName + " | sort key"
                 + " | streamstats bucket_nullable=false reset_before=(int0 > 5)"
                 + " avg(int0) as avg by str0"
+                + " | fields key, str0, int0, avg"
         );
+        assertRowsEqualList(response, EXPECTED_RESET_ROWS);
     }
+
+    /** Hand-computed running average for {@code reset_before=(int0 > 5)} over the calcs
+     *  dataset, sorted by key. See {@link #testStreamstatsReset} javadoc for the segId mapping. */
+    private static final List<List<Object>> EXPECTED_RESET_ROWS = List.of(
+        row("key00", "FURNITURE",       1,    1.0),
+        row("key01", "FURNITURE",       null, 1.0),
+        row("key02", "OFFICE SUPPLIES", null, null),
+        row("key03", "OFFICE SUPPLIES", null, null),
+        row("key04", "OFFICE SUPPLIES", 7,    7.0),
+        row("key05", "OFFICE SUPPLIES", 3,    5.0),
+        row("key06", "OFFICE SUPPLIES", 8,    8.0),
+        row("key07", "OFFICE SUPPLIES", null, 8.0),
+        row("key08", "TECHNOLOGY",      null, null),
+        row("key09", "TECHNOLOGY",      8,    8.0),
+        row("key10", "TECHNOLOGY",      4,    6.0),
+        row("key11", "TECHNOLOGY",      10,   10.0),
+        row("key12", "TECHNOLOGY",      null, 10.0),
+        row("key13", "TECHNOLOGY",      4,    7.0),
+        row("key14", "TECHNOLOGY",      11,   11.0),
+        row("key15", "TECHNOLOGY",      4,    7.5),
+        row("key16", "TECHNOLOGY",      8,    8.0)
+    );
 
     // ── Unsupported window functions ───────────────────────────────────────────
 
     /** sql IT: testUnsupportedWindowFunctions. */
     public void testUnsupportedWindowFunctions() throws IOException {
-        ensureDataProvisioned();
         assertErrorContains(
             "source=" + DATASET.indexName + " | streamstats percentile_approx(int0)",
             "percentile_approx"
@@ -908,7 +986,6 @@ public class StreamstatsCommandIT extends AnalyticsRestTestCase {
      *  may not flow through analytics-engine for the specific embedded shape; conservatively
      *  expect throw. */
     public void testLeftJoinWithStreamstats() throws IOException {
-        ensureDataProvisioned();
         // Test source uses BANK_TWO which we don't have. Use a self-join on calcs as a stand-in;
         // analytics-engine likely rejects the streamstats-in-subsearch shape.
         assertErrorAny(
@@ -919,15 +996,26 @@ public class StreamstatsCommandIT extends AnalyticsRestTestCase {
     }
 
     /** sql IT: testWhereInWithStreamstatsSubquery. WHERE-IN with streamstats subquery — uses
-     *  semi-join lowering inside the subquery. */
+     *  semi-join lowering inside the subquery. After PlannerImpl's subquery-remove phase the
+     *  RexSubQuery becomes a decorrelated correlate. This historically hit a nondeterministic
+     *  multi-node race ({@code Stage 0 sink feed failed: partition stream receiver dropped before
+     *  send}) so the assertion was the tolerant {@code assertErrorAny}. The decorrelated-correlate
+     *  execution path was fixed (multi-input backend selection in {@code PlanForker} and the
+     *  multi-leaf {@code OpenSearchStageInputScan} schema resolution in
+     *  {@code FragmentConversionDriver}); the query now executes deterministically.
+     *
+     *  <p>The subquery sorts by {@code key} before {@code streamstats count()} so the running
+     *  count is deterministic: rows with {@code cnt < 5} are the first four keys (key00..key03).
+     *  The outer query re-sorts by {@code key} so the IN-filtered result is pinned to an exact,
+     *  ordered row set — this asserts real content end-to-end, not just that the query ran. */
     public void testWhereInWithStreamstatsSubquery() throws IOException {
-        ensureDataProvisioned();
-        assertErrorAny(
+        Map<String, Object> response = executePpl(
             "source=" + DATASET.indexName + " | where key in"
-                + " [ source=" + DATASET.indexName + " | streamstats count() as cnt"
+                + " [ source=" + DATASET.indexName + " | sort key | streamstats count() as cnt"
                 + " | where cnt < 5 | fields key ]"
-                + " | head 1"
+                + " | sort key | fields key"
         );
+        assertRowsEqual(response, row("key00"), row("key01"), row("key02"), row("key03"));
     }
 
     /** sql IT: testMultipleStreamstatsWithEval. Streamstats running cnt → eval x=cnt+1 →
@@ -1025,10 +1113,10 @@ public class StreamstatsCommandIT extends AnalyticsRestTestCase {
                 + " | fields key, int0, sp, ss, vp, vs"
         );
         assertRowsEqual(response,
-            row("key00", 1,    0.0,                 Double.NaN,         0.0,                Double.NaN),
-            row("key01", null, 0.0,                 Double.NaN,         0.0,                Double.NaN),
-            row("key02", null, 0.0,                 Double.NaN,         0.0,                Double.NaN),
-            row("key03", null, 0.0,                 Double.NaN,         0.0,                Double.NaN),
+            row("key00", 1,    0.0,                 (Double) null,         0.0,                (Double) null),
+            row("key01", null, 0.0,                 (Double) null,         0.0,                (Double) null),
+            row("key02", null, 0.0,                 (Double) null,         0.0,                (Double) null),
+            row("key03", null, 0.0,                 (Double) null,         0.0,                (Double) null),
             row("key04", 7,    3.0,                 4.242640687119285,  9.0,                18.0),
             row("key05", 3,    2.494438257849294,   3.055050463303893,  6.222222222222221,  9.333333333333332),
             row("key06", 8,    2.8613807855648994,  3.304037933599835,  8.1875,             10.916666666666666),
@@ -1054,10 +1142,10 @@ public class StreamstatsCommandIT extends AnalyticsRestTestCase {
                 + " | fields key, int0, sp, ss, vp, vs"
         );
         assertRowsEqual(response,
-            row("key00", 1,    0.0,                 Double.NaN,         0.0,                Double.NaN),
-            row("key01", null, 0.0,                 Double.NaN,         0.0,                Double.NaN),
-            row("key02", null, 0.0,                 Double.NaN,         0.0,                Double.NaN),
-            row("key03", null, 0.0,                 Double.NaN,         0.0,                Double.NaN),
+            row("key00", 1,    0.0,                 (Double) null,         0.0,                (Double) null),
+            row("key01", null, 0.0,                 (Double) null,         0.0,                (Double) null),
+            row("key02", null, 0.0,                 (Double) null,         0.0,                (Double) null),
+            row("key03", null, 0.0,                 (Double) null,         0.0,                (Double) null),
             row("key04", 7,    3.0,                 4.242640687119285,  9.0,                18.0),
             row("key05", 3,    2.494438257849294,   3.055050463303893,  6.222222222222221,  9.333333333333332),
             row("key06", 8,    2.8613807855648994,  3.304037933599835,  8.1875,             10.916666666666666),
@@ -1083,16 +1171,16 @@ public class StreamstatsCommandIT extends AnalyticsRestTestCase {
                 + " | fields key, str0, int0, sp, ss, vp, vs"
         );
         assertRowsEqual(response,
-            row("key00", "FURNITURE",       1,    0.0,                 Double.NaN,         0.0,                Double.NaN),
-            row("key01", "FURNITURE",       null, 0.0,                 Double.NaN,         0.0,                Double.NaN),
+            row("key00", "FURNITURE",       1,    0.0,                 (Double) null,         0.0,                (Double) null),
+            row("key01", "FURNITURE",       null, 0.0,                 (Double) null,         0.0,                (Double) null),
             row("key02", "OFFICE SUPPLIES", null, null,                null,               null,               null),
             row("key03", "OFFICE SUPPLIES", null, null,                null,               null,               null),
-            row("key04", "OFFICE SUPPLIES", 7,    0.0,                 Double.NaN,         0.0,                Double.NaN),
+            row("key04", "OFFICE SUPPLIES", 7,    0.0,                 (Double) null,         0.0,                (Double) null),
             row("key05", "OFFICE SUPPLIES", 3,    2.0,                 2.8284271247461903, 4.0,                8.0),
             row("key06", "OFFICE SUPPLIES", 8,    2.160246899469287,   2.6457513110645907, 4.666666666666667,  7.0),
             row("key07", "OFFICE SUPPLIES", null, 2.160246899469287,   2.6457513110645907, 4.666666666666667,  7.0),
             row("key08", "TECHNOLOGY",      null, null,                null,               null,               null),
-            row("key09", "TECHNOLOGY",      8,    0.0,                 Double.NaN,         0.0,                Double.NaN),
+            row("key09", "TECHNOLOGY",      8,    0.0,                 (Double) null,         0.0,                (Double) null),
             row("key10", "TECHNOLOGY",      4,    2.0,                 2.8284271247461903, 4.0,                8.0),
             row("key11", "TECHNOLOGY",      10,   2.4944382578492936,  3.0550504633038926, 6.222222222222219,  9.333333333333329),
             row("key12", "TECHNOLOGY",      null, 2.4944382578492936,  3.0550504633038926, 6.222222222222219,  9.333333333333329),
@@ -1112,7 +1200,7 @@ public class StreamstatsCommandIT extends AnalyticsRestTestCase {
                 + " | fields key, int0, ss"
         );
         assertRowsEqual(response,
-            row("key00", 1,    Double.NaN),
+            row("key00", 1,    (Double) null),
             row("key01", null, null),
             row("key02", null, null),
             row("key03", null, null),
@@ -1123,7 +1211,7 @@ public class StreamstatsCommandIT extends AnalyticsRestTestCase {
             row("key08", null, null),
             row("key09", 8,    3.209361307176242),
             row("key10", 4,    2.926886855802026),
-            row("key11", 10,   Double.NaN),
+            row("key11", 10,   (Double) null),
             row("key12", null, null),
             row("key13", 4,    2.70801280154532),
             row("key14", 11,   0.7071067811865476),
@@ -1142,11 +1230,11 @@ public class StreamstatsCommandIT extends AnalyticsRestTestCase {
                 + " | fields key, str3, int0, sp, ss, vp, vs"
         );
         assertRowsEqual(response,
-            row("key00", "e",  1,    0.0,                Double.NaN,         0.0,                Double.NaN),
-            row("key01", "e",  null, 0.0,                Double.NaN,         0.0,                Double.NaN),
-            row("key02", "e",  null, 0.0,                Double.NaN,         0.0,                Double.NaN),
-            row("key03", "e",  null, 0.0,                Double.NaN,         0.0,                Double.NaN),
-            row("key04", null, 7,    0.0,                Double.NaN,         0.0,                Double.NaN),
+            row("key00", "e",  1,    0.0,                (Double) null,         0.0,                (Double) null),
+            row("key01", "e",  null, 0.0,                (Double) null,         0.0,                (Double) null),
+            row("key02", "e",  null, 0.0,                (Double) null,         0.0,                (Double) null),
+            row("key03", "e",  null, 0.0,                (Double) null,         0.0,                (Double) null),
+            row("key04", null, 7,    0.0,                (Double) null,         0.0,                (Double) null),
             row("key05", null, 3,    2.0,                2.8284271247461903, 4.0,                8.0),
             row("key06", "e",  8,    3.5,                4.949747468305833,  12.25,              24.5),
             row("key07", "e",  null, 3.5,                4.949747468305833,  12.25,              24.5),
@@ -1162,41 +1250,156 @@ public class StreamstatsCommandIT extends AnalyticsRestTestCase {
         );
     }
 
-    // ── distinct_count / dc — not in WindowFunction enum ──────────────────────
+    // ── distinct_count / dc ────────────────────────────────────────────────────
+    // BackendPlanAdapter rewrites RexOver(DISTINCT_COUNT_APPROX) → APPROX_COUNT_DISTINCT,
+    // and the DataFusion plugin's approx_count_distinct wrapper UDAF aliases that name to
+    // DataFusion's built-in approx_distinct (HyperLogLog). streamstats applies the aggregate
+    // over a UNBOUNDED PRECEDING / CURRENT ROW frame, so dc_* is a per-row running count of
+    // distinct non-null values seen so far in the partition. At calcs's scale (low cardinality)
+    // HLL is exact, so we can pin the exact running count.
+    //
+    // calcs.str3 is "e" on every non-null row → dc_str3 stays at 1 once the first non-null is
+    // seen. calcs.str0 has three values {FURNITURE, OFFICE SUPPLIES, TECHNOLOGY} appearing in
+    // that order (sorted by key), so dc_str0 walks 1 → 2 → 3.
 
     /** sql IT: testStreamstatsDistinctCount. */
     public void testStreamstatsDistinctCount() throws IOException {
-        ensureDataProvisioned();
-        assertErrorContains(
-            "source=" + DATASET.indexName + " | streamstats dc(str3) as dc_str3",
-            "DISTINCT_COUNT_APPROX"
+        Map<String, Object> response = executePpl(
+            "source=" + DATASET.indexName + " | sort key | streamstats dc(str3) as dc_str3 | fields key, str3, dc_str3"
+        );
+        // Running dc(str3): "e" on key00..03 → 1; nulls on key04..05 don't change count;
+        // "e" on key06..07 still 1; null on key08; "e" on key09..10; nulls on key11..13;
+        // "e" on key14..15; null on key16. Once the first non-null is seen, count is 1 forever.
+        assertRowsEqual(
+            response,
+            row("key00", "e",  1L),
+            row("key01", "e",  1L),
+            row("key02", "e",  1L),
+            row("key03", "e",  1L),
+            row("key04", null, 1L),
+            row("key05", null, 1L),
+            row("key06", "e",  1L),
+            row("key07", "e",  1L),
+            row("key08", null, 1L),
+            row("key09", "e",  1L),
+            row("key10", "e",  1L),
+            row("key11", null, 1L),
+            row("key12", null, 1L),
+            row("key13", null, 1L),
+            row("key14", "e",  1L),
+            row("key15", "e",  1L),
+            row("key16", null, 1L)
         );
     }
 
-    /** sql IT: testStreamstatsDistinctCountByCountry. */
+    /** sql IT: testStreamstatsDistinctCountByCountry. Per-partition running dc(str3).
+     *  FURNITURE (key00..01): "e" both → 1, 1.
+     *  OFFICE SUPPLIES (key02..07): "e","e","e",null,null,"e","e" → 1,1,1,1,1,1.
+     *  TECHNOLOGY (key08..16): null,"e","e",null,null,null,"e","e",null
+     *    → 0,1,1,1,1,1,1,1,1 (the leading null sees no non-null yet, so dc=0). */
     public void testStreamstatsDistinctCountByCountry() throws IOException {
-        ensureDataProvisioned();
-        assertErrorContains(
-            "source=" + DATASET.indexName + " | streamstats dc(str3) as dc_str3 by str0",
-            "DISTINCT_COUNT_APPROX"
+        Map<String, Object> response = executePpl(
+            "source=" + DATASET.indexName + " | sort key | streamstats dc(str3) as dc_str3 by str0 | fields key, str0, dc_str3"
+        );
+        assertRowsEqual(
+            response,
+            row("key00", "FURNITURE", 1L),
+            row("key01", "FURNITURE", 1L),
+            row("key02", "OFFICE SUPPLIES", 1L),
+            row("key03", "OFFICE SUPPLIES", 1L),
+            row("key04", "OFFICE SUPPLIES", 1L),
+            row("key05", "OFFICE SUPPLIES", 1L),
+            row("key06", "OFFICE SUPPLIES", 1L),
+            row("key07", "OFFICE SUPPLIES", 1L),
+            row("key08", "TECHNOLOGY", 0L),
+            row("key09", "TECHNOLOGY", 1L),
+            row("key10", "TECHNOLOGY", 1L),
+            row("key11", "TECHNOLOGY", 1L),
+            row("key12", "TECHNOLOGY", 1L),
+            row("key13", "TECHNOLOGY", 1L),
+            row("key14", "TECHNOLOGY", 1L),
+            row("key15", "TECHNOLOGY", 1L),
+            row("key16", "TECHNOLOGY", 1L)
         );
     }
 
-    /** sql IT: testStreamstatsDistinctCountFunction. */
+    /** sql IT: testStreamstatsDistinctCountFunction. {@code distinct_count()} alias for dc. */
     public void testStreamstatsDistinctCountFunction() throws IOException {
-        ensureDataProvisioned();
-        assertErrorContains(
-            "source=" + DATASET.indexName + " | streamstats distinct_count(str0) as dc_str0",
-            "DISTINCT_COUNT_APPROX"
+        Map<String, Object> response = executePpl(
+            "source=" + DATASET.indexName + " | sort key | streamstats distinct_count(str0) as dc_str0 | fields key, str0, dc_str0"
+        );
+        // Running dc(str0): FURNITURE×2 → 1,1; OFFICE×6 → 2,2,2,2,2,2; TECHNOLOGY×9 → 3,3,...
+        assertRowsEqual(
+            response,
+            row("key00", "FURNITURE", 1L),
+            row("key01", "FURNITURE", 1L),
+            row("key02", "OFFICE SUPPLIES", 2L),
+            row("key03", "OFFICE SUPPLIES", 2L),
+            row("key04", "OFFICE SUPPLIES", 2L),
+            row("key05", "OFFICE SUPPLIES", 2L),
+            row("key06", "OFFICE SUPPLIES", 2L),
+            row("key07", "OFFICE SUPPLIES", 2L),
+            row("key08", "TECHNOLOGY", 3L),
+            row("key09", "TECHNOLOGY", 3L),
+            row("key10", "TECHNOLOGY", 3L),
+            row("key11", "TECHNOLOGY", 3L),
+            row("key12", "TECHNOLOGY", 3L),
+            row("key13", "TECHNOLOGY", 3L),
+            row("key14", "TECHNOLOGY", 3L),
+            row("key15", "TECHNOLOGY", 3L),
+            row("key16", "TECHNOLOGY", 3L)
         );
     }
 
-    /** sql IT: testStreamstatsDistinctCountWithNull. */
+    /** sql IT: testStreamstatsDistinctCountWithNull. Same shape as
+     *  {@link #testStreamstatsDistinctCount} — sql-plugin's variant uses STATE_COUNTRY_WITH_NULL,
+     *  but this QA module only ships the {@code calcs} dataset (whose {@code str3} already has
+     *  7 nulls). */
     public void testStreamstatsDistinctCountWithNull() throws IOException {
-        ensureDataProvisioned();
-        assertErrorContains(
-            "source=" + DATASET.indexName + " | streamstats dc(str3) as dc_str3",
-            "DISTINCT_COUNT_APPROX"
+        Map<String, Object> response = executePpl(
+            "source=" + DATASET.indexName + " | sort key | streamstats dc(str3) as dc_str3 | fields key, str3, dc_str3"
+        );
+        assertRowsEqual(
+            response,
+            row("key00", "e",  1L),
+            row("key01", "e",  1L),
+            row("key02", "e",  1L),
+            row("key03", "e",  1L),
+            row("key04", null, 1L),
+            row("key05", null, 1L),
+            row("key06", "e",  1L),
+            row("key07", "e",  1L),
+            row("key08", null, 1L),
+            row("key09", "e",  1L),
+            row("key10", "e",  1L),
+            row("key11", null, 1L),
+            row("key12", null, 1L),
+            row("key13", null, 1L),
+            row("key14", "e",  1L),
+            row("key15", "e",  1L),
+            row("key16", null, 1L)
+        );
+    }
+
+    /** Multi-shard variant for streamstats dc by partition. Streamstats running aggregates
+     *  depend on input row-order; under multi-shard parallelism rows arrive at the
+     *  coordinator out of key order, so per-row running values are not deterministic.
+     *  Collapse the running stream to per-partition finals via {@code stats max(dc_str3) by str0}
+     *  — same shape as {@link #testStreamstatsBy_3shard}. The final dc per partition is 1
+     *  (each {@code str0} group has only the value "e" or null in {@code str3}; null is
+     *  skipped). HLL is exact at calcs's scale so {@code max(dc_str3)} matches single-shard. */
+    public void testStreamstatsDistinctCountByCountry_3shard() throws IOException {
+        ensureMultiShardProvisioned();
+        Map<String, Object> response = executePpl(
+            "source=" + DATASET_MULTI.indexName
+                + " | sort key | streamstats dc(str3) as dc_str3 by str0"
+                + " | stats max(dc_str3) as final_dc by str0 | sort str0"
+        );
+        assertRowsEqual(
+            response,
+            row(1L, "FURNITURE"),
+            row(1L, "OFFICE SUPPLIES"),
+            row(1L, "TECHNOLOGY")
         );
     }
 
@@ -1204,7 +1407,6 @@ public class StreamstatsCommandIT extends AnalyticsRestTestCase {
      *  default-{@code @timestamp} check — calcs has no @timestamp column. Either way the
      *  path is not yet reachable on analytics-engine — assert the failure. */
     public void testStreamstatsEarliestAndLatest() throws IOException {
-        ensureDataProvisioned();
         assertErrorAny(
             "source=" + DATASET.indexName + " | streamstats earliest(str0), latest(str0) by str3"
         );
@@ -1219,11 +1421,16 @@ public class StreamstatsCommandIT extends AnalyticsRestTestCase {
     @SafeVarargs
     @SuppressWarnings({"unchecked", "varargs"})
     private final void assertRowsEqual(Map<String, Object> response, List<Object>... expected) {
-        List<List<Object>> actualRows = (List<List<Object>>) response.get("rows");
+        assertRowsEqualList(response, Arrays.asList(expected));
+    }
+
+    @SuppressWarnings("unchecked")
+    private void assertRowsEqualList(Map<String, Object> response, List<List<Object>> expected) {
+        List<List<Object>> actualRows = (List<List<Object>>) response.get("datarows");
         assertNotNull("Response missing 'rows'", actualRows);
-        assertEquals("Row count mismatch", expected.length, actualRows.size());
-        for (int i = 0; i < expected.length; i++) {
-            List<Object> want = expected[i];
+        assertEquals("Row count mismatch", expected.size(), actualRows.size());
+        for (int i = 0; i < expected.size(); i++) {
+            List<Object> want = expected.get(i);
             List<Object> got = actualRows.get(i);
             assertEquals("Column count mismatch at row " + i, want.size(), got.size());
             for (int j = 0; j < want.size(); j++) {
@@ -1234,7 +1441,7 @@ public class StreamstatsCommandIT extends AnalyticsRestTestCase {
 
     @SuppressWarnings("unchecked")
     private static void assertScalarRow(Map<String, Object> response, Object... expected) {
-        List<List<Object>> rows = (List<List<Object>>) response.get("rows");
+        List<List<Object>> rows = (List<List<Object>>) response.get("datarows");
         assertNotNull("Response missing 'rows'", rows);
         assertEquals("Expected exactly one row", 1, rows.size());
         List<Object> got = rows.get(0);
@@ -1246,13 +1453,13 @@ public class StreamstatsCommandIT extends AnalyticsRestTestCase {
 
     @SuppressWarnings("unchecked")
     private static void assertRowCount(Map<String, Object> response, int expected) {
-        List<List<Object>> rows = (List<List<Object>>) response.get("rows");
+        List<List<Object>> rows = (List<List<Object>>) response.get("datarows");
         assertNotNull("Response missing 'rows'", rows);
         assertEquals("Row count mismatch", expected, rows.size());
     }
 
     /** Numeric-tolerant cell comparator (Jackson returns Integer/Long/Double interchangeably).
-     *  NaN-aware: Double.NaN matches both Double.NaN and the string "NaN" (Jackson encodes
+     *  NaN-aware: (Double) null matches both (Double) null and the string "NaN" (Jackson encodes
      *  NaN as a string in JSON arrays). */
     private static void assertCellEquals(String message, Object expected, Object actual) {
         if (expected == null || actual == null) {
@@ -1275,17 +1482,10 @@ public class StreamstatsCommandIT extends AnalyticsRestTestCase {
         assertEquals(message, expected, actual);
     }
 
-    private Map<String, Object> executePpl(String ppl) throws IOException {
-        ensureDataProvisioned();
-        Request request = new Request("POST", "/_analytics/ppl");
-        request.setJsonEntity("{\"query\": \"" + escapeJson(ppl) + "\"}");
-        Response response = client().performRequest(request);
-        return assertOkAndParse(response, "PPL: " + ppl);
-    }
 
     /** Send a PPL query and assert response body contains {@code expectedSubstring}. */
     private void assertErrorContains(String ppl, String expectedSubstring) throws IOException {
-        Request request = new Request("POST", "/_analytics/ppl");
+        Request request = new Request("POST", "/_plugins/_ppl");
         request.setJsonEntity("{\"query\": \"" + escapeJson(ppl) + "\"}");
         try {
             Response response = client().performRequest(request);
@@ -1294,8 +1494,8 @@ public class StreamstatsCommandIT extends AnalyticsRestTestCase {
         } catch (ResponseException e) {
             String body;
             try {
-                body = entityAsMap(e.getResponse()).toString();
-            } catch (IOException ioe) {
+                body = org.apache.hc.core5.http.io.entity.EntityUtils.toString(e.getResponse().getEntity());
+            } catch (Exception ioe) {
                 body = e.getMessage();
             }
             assertTrue(
@@ -1310,7 +1510,7 @@ public class StreamstatsCommandIT extends AnalyticsRestTestCase {
      *  may change as more analytics-engine functionality lands). The contract here is just
      *  "this PPL form is not yet supported". */
     private void assertErrorAny(String ppl) throws IOException {
-        Request request = new Request("POST", "/_analytics/ppl");
+        Request request = new Request("POST", "/_plugins/_ppl");
         request.setJsonEntity("{\"query\": \"" + escapeJson(ppl) + "\"}");
         try {
             Response response = client().performRequest(request);

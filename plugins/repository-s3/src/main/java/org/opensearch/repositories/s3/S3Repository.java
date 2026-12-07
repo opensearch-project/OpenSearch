@@ -132,7 +132,7 @@ class S3Repository extends MeteredBlobStoreRepository {
 
     /**
      * The type of S3 Server Side Encryption to use.
-     * Defaults to AES256.
+     * Defaults to bucket_default (no SSE header sent, lets bucket decide).
      * Supports: AES256, aws:kms
      */
     static final Setting<String> SERVER_SIDE_ENCRYPTION_TYPE_SETTING = Setting.simpleString(
@@ -596,8 +596,9 @@ class S3Repository extends MeteredBlobStoreRepository {
         s3AsyncService.releaseCachedClients();
 
         // Reload configs for S3BlobStore
-        BlobStore blobStore = getBlobStore();
-        blobStore.reload(metadata);
+        if (blobStoreProvider.get() != null) {
+            blobStoreProvider.get().reloadBlobStore(newRepositoryMetadata);
+        }
     }
 
     /**

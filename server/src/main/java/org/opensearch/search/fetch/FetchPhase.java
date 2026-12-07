@@ -48,9 +48,11 @@ import org.opensearch.common.collect.Tuple;
 import org.opensearch.common.document.DocumentField;
 import org.opensearch.common.lucene.index.SequentialStoredFieldsLeafReader;
 import org.opensearch.common.lucene.search.Queries;
+import org.opensearch.common.regex.Regex;
 import org.opensearch.common.xcontent.XContentHelper;
 import org.opensearch.common.xcontent.XContentType;
 import org.opensearch.common.xcontent.support.XContentMapValues;
+import org.opensearch.core.common.util.CollectionUtils;
 import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.core.xcontent.MediaType;
 import org.opensearch.index.fieldvisitor.CustomFieldsVisitor;
@@ -65,6 +67,7 @@ import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
 import org.opensearch.search.SearchShardTarget;
 import org.opensearch.search.fetch.FetchSubPhase.HitContext;
+import org.opensearch.search.fetch.subphase.FetchFieldsContext;
 import org.opensearch.search.fetch.subphase.FetchSourceContext;
 import org.opensearch.search.fetch.subphase.InnerHitsContext;
 import org.opensearch.search.fetch.subphase.InnerHitsPhase;
@@ -85,8 +88,10 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
 import static java.util.Collections.emptyMap;
 
@@ -112,6 +117,17 @@ public class FetchPhase {
     }
 
     public void execute(SearchContext context, String profileDescription) {
+        // Reads the hits of each segment in one batch where the segment's reader supports it, and closes the last
+        // batch however the fetch ends.
+        BatchedFetch batchedFetch = new BatchedFetch(context);
+        try {
+            doExecute(context, profileDescription, batchedFetch);
+        } finally {
+            batchedFetch.close();
+        }
+    }
+
+    private void doExecute(SearchContext context, String profileDescription, BatchedFetch batchedFetch) {
         FetchProfileBreakdown breakdown = null;
         FetchProfiler fetchProfiler = null;
         if (context.getProfilers() != null) {
@@ -149,6 +165,7 @@ public class FetchPhase {
             FetchTimingType.CREATE_STORED_FIELDS_VISITOR,
             () -> createStoredFieldsVisitor(context, storedToRequestedFields)
         );
+        batchedFetch.start(fieldsVisitor != null && sourceRequired(context), breakdown);
 
         FetchContext fetchContext = new FetchContext(context);
 
@@ -190,6 +207,8 @@ public class FetchPhase {
                         () -> context.searcher().getIndexReader().leaves().get(readerIndex)
                     );
                     currentReaderIndex = readerIndex;
+                    // Closes the previous segment's batch and, where the segment's reader can batch, reads its hits.
+                    batchedFetch.onSegment(currentReaderContext, docs, index);
                     if (currentReaderContext.reader() instanceof SequentialStoredFieldsLeafReader lf
                         && hasSequentialDocs
                         && docs.length >= 10) {
@@ -291,17 +310,21 @@ public class FetchPhase {
 
     protected FieldsVisitor createStoredFieldsVisitor(SearchContext context, Map<String, Set<String>> storedToRequestedFields) {
         StoredFieldsContext storedFieldsContext = context.storedFieldsContext();
+        boolean hasFetchContext = context.hasFetchSourceContext();
+        String[] requestSourceIncludes = hasFetchContext ? context.fetchSourceContext().includes() : null;
+        String[] requestSourceExcludes = hasFetchContext ? context.fetchSourceContext().excludes() : null;
 
         if (storedFieldsContext == null) {
             // no fields specified, default to return source if no explicit indication
-            if (!context.hasScriptFields() && !context.hasFetchSourceContext()) {
+            if (!context.hasScriptFields() && !hasFetchContext) {
                 context.fetchSourceContext(FetchSourceContext.FETCH_SOURCE);
             }
             boolean loadSource = sourceRequired(context);
             return new FieldsVisitor(
                 loadSource,
-                context.hasFetchSourceContext() ? context.fetchSourceContext().includes() : null,
-                context.hasFetchSourceContext() ? context.fetchSourceContext().excludes() : null
+                requestSourceIncludes,
+                requestSourceExcludes,
+                codecSourceExcludes(context, requestSourceExcludes)
             );
         } else if (storedFieldsContext.fetchFields() == false) {
             // disable stored fields entirely
@@ -320,7 +343,7 @@ public class FetchPhase {
                 for (String fieldName : fieldNames) {
                     MappedFieldType fieldType = context.fieldType(fieldName);
                     if (fieldType == null) {
-                        // Only fail if we know it is a object field, missing paths / fields shouldn't fail.
+                        // Only fail if we know it is an object field, missing paths / fields shouldn't fail.
                         if (context.getObjectMapper(fieldName) != null) {
                             throw new IllegalArgumentException("field [" + fieldName + "] isn't a leaf field");
                         }
@@ -332,21 +355,116 @@ public class FetchPhase {
                 }
             }
             boolean loadSource = sourceRequired(context);
+            String[] codecSourceExcludes = codecSourceExcludes(context, requestSourceExcludes);
+
             if (storedToRequestedFields.isEmpty()) {
                 // empty list specified, default to disable _source if no explicit indication
-                return new FieldsVisitor(
-                    loadSource,
-                    context.hasFetchSourceContext() ? context.fetchSourceContext().includes() : null,
-                    context.hasFetchSourceContext() ? context.fetchSourceContext().excludes() : null
-                );
+                return new FieldsVisitor(loadSource, requestSourceIncludes, requestSourceExcludes, codecSourceExcludes);
             } else {
                 return new CustomFieldsVisitor(
                     storedToRequestedFields.keySet(),
                     loadSource,
-                    context.hasFetchSourceContext() ? context.fetchSourceContext().includes() : null,
-                    context.hasFetchSourceContext() ? context.fetchSourceContext().excludes() : null
+                    requestSourceIncludes,
+                    requestSourceExcludes,
+                    codecSourceExcludes
                 );
             }
+        }
+    }
+
+    private String[] codecSourceExcludes(SearchContext context, String[] requestExcludes) {
+        if (CollectionUtils.isEmpty(requestExcludes)) {
+            return null;
+        }
+
+        final Set<String> requestIncludes = new HashSet<>();
+        // The fields API reads values from the loaded _source, so top-level fetch fields must stay
+        // available at the codec level even when the returned _source excludes them.
+        collectFetchFields(context.fetchFieldsContext(), requestIncludes);
+
+        // context.innerHits won't throw NPE as it creates an empty innerhitscontext if its null
+        final Map<String, InnerHitsContext.InnerHitSubContext> innerHits = context.innerHits().getInnerHits();
+        // Inner hits (including nested ones) read from the root document's _source, so any field they
+        // request must stay available at the codec level. If any inner hit fetches the whole source,
+        // every field must remain, so no codec excludes apply.
+        if (innerHits.isEmpty() == false && collectInnerHitIncludes(innerHits, requestIncludes)) {
+            return null;
+        }
+
+        if (requestIncludes.isEmpty()) {
+            return requestExcludes;
+        }
+
+        final Set<String> codecExcludes = new HashSet<>(Arrays.asList(requestExcludes));
+        for (String reqInclude : requestIncludes) {
+            codecExcludes.removeIf(userExclude -> sourcePathOverlap(userExclude, reqInclude));
+        }
+
+        return codecExcludes.toArray(new String[0]);
+    }
+
+    /**
+     * Determine whether a source exclude pattern and a requested include pattern (an inner-hit source
+     * include or a fetch field) can affect a common field. Source include/exclude semantics are
+     * hierarchical: excluding {@code obj} also removes {@code obj.field}, and including {@code obj} pulls
+     * in the whole {@code obj} subtree. Both patterns are therefore compared segment by segment (splitting
+     * on {@code .}); they overlap when every segment up to the shorter path overlaps, i.e. when one path is
+     * an ancestor of (or equal to) the other. When they overlap the exclude must not be applied at the
+     * codec level, otherwise the inner hit or fields API would read empty values for the field it
+     * requested. Comparing per segment also keeps {@code *} from spanning a {@code .} boundary, matching
+     * how {@link org.opensearch.common.xcontent.support.XContentMapValues} applies these patterns.
+     */
+    private static boolean sourcePathOverlap(String exclude, String include) {
+        final String[] excludeSegments = exclude.split("\\.");
+        final String[] includeSegments = include.split("\\.");
+        final int common = Math.min(excludeSegments.length, includeSegments.length);
+        for (int i = 0; i < common; i++) {
+            if (Regex.simpleMatchOverlap(excludeSegments[i], includeSegments[i]) == false) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Recursively collects the source fields requested by the given inner hits and their nested
+     * children into {@code requestIncludes}.
+     *
+     * @return true if any inner hit fetches the whole source (empty includes), meaning no codec
+     *         excludes should be applied
+     */
+    private boolean collectInnerHitIncludes(Map<String, InnerHitsContext.InnerHitSubContext> innerHits, Set<String> requestIncludes) {
+        for (InnerHitsContext.InnerHitSubContext innerHit : innerHits.values()) {
+            final FetchSourceContext innerSource = innerHit.fetchSourceContext();
+            if (innerSource != null && innerSource.fetchSource()) {
+                // Empty includes means "fetch the whole source", so every field must remain available.
+                if (innerSource.includes().length == 0) {
+                    return true;
+                }
+                requestIncludes.addAll(Arrays.asList(innerSource.includes()));
+            }
+            collectFetchFields(innerHit.fetchFieldsContext(), requestIncludes);
+            // Nested inner hits read from the same root _source, so descend into their children too.
+            if (innerHit.innerHits() != null && collectInnerHitIncludes(innerHit.innerHits().getInnerHits(), requestIncludes)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Adds the field names (or patterns) requested through the fields API in {@code fetchFieldsContext}
+     * to {@code requestIncludes}. A null context or null field list adds nothing.
+     */
+    private static void collectFetchFields(FetchFieldsContext fetchFieldsContext, Set<String> requestIncludes) {
+        if (fetchFieldsContext != null && fetchFieldsContext.fields() != null) {
+            requestIncludes.addAll(
+                fetchFieldsContext.fields()
+                    .stream()
+                    .map(fieldAndFormat -> fieldAndFormat.field)
+                    .filter(Objects::nonNull)
+                    .collect(Collectors.toSet())
+            );
         }
     }
 

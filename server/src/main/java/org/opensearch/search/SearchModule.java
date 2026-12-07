@@ -205,6 +205,7 @@ import org.opensearch.search.aggregations.metrics.InternalWeightedAvg;
 import org.opensearch.search.aggregations.metrics.MaxAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.MedianAbsoluteDeviationAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.MinAggregationBuilder;
+import org.opensearch.search.aggregations.metrics.MultiValueDocCountAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.PercentileRanksAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.PercentilesAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.ScriptedMetricAggregationBuilder;
@@ -260,6 +261,7 @@ import org.opensearch.search.fetch.subphase.highlight.HighlightPhase;
 import org.opensearch.search.fetch.subphase.highlight.Highlighter;
 import org.opensearch.search.fetch.subphase.highlight.PlainHighlighter;
 import org.opensearch.search.fetch.subphase.highlight.UnifiedHighlighter;
+import org.opensearch.search.indexaware.IndexAwareSearchRequestProcessor;
 import org.opensearch.search.query.QueryCollectorContextSpecRegistry;
 import org.opensearch.search.query.QueryPhase;
 import org.opensearch.search.query.QueryPhaseSearcher;
@@ -328,6 +330,8 @@ public class SearchModule {
 
     private final List<SearchPlugin.ProfileMetricsProvider> pluginProfilerProviders;
 
+    private final List<IndexAwareSearchRequestProcessor> indexAwareSearchRequestProcessors;
+
     /**
      * Constructs a new SearchModule object
      * <p>
@@ -359,6 +363,7 @@ public class SearchModule {
         concurrentSearchDeciderFactories = registerConcurrentSearchDeciderFactories(plugins);
         registerQueryCollectorContextSpec(plugins);
         pluginProfilerProviders = registerProfilerProviders(plugins);
+        indexAwareSearchRequestProcessors = registerIndexAwareSearchRequestProcessors(plugins);
     }
 
     private Collection<ConcurrentSearchRequestDecider.Factory> registerConcurrentSearchDeciderFactories(List<SearchPlugin> plugins) {
@@ -684,6 +689,14 @@ public class SearchModule {
             new AggregationSpec(MultiTermsAggregationBuilder.NAME, MultiTermsAggregationBuilder::new, MultiTermsAggregationBuilder.PARSER)
                 .addResultReader(InternalMultiTerms::new)
                 .setAggregatorRegistrar(MultiTermsAggregationFactory::registerAggregators),
+            builder
+        );
+        registerAggregation(
+            new AggregationSpec(
+                MultiValueDocCountAggregationBuilder.NAME,
+                MultiValueDocCountAggregationBuilder::new,
+                MultiValueDocCountAggregationBuilder.PARSER
+            ).addResultReader(InternalValueCount::new).setAggregatorRegistrar(MultiValueDocCountAggregationBuilder::registerAggregators),
             builder
         );
         registerFromPlugin(plugins, SearchPlugin::getAggregations, (agg) -> this.registerAggregation(agg, builder));
@@ -1321,6 +1334,23 @@ public class SearchModule {
 
     private List<SearchPlugin.ProfileMetricsProvider> registerProfilerProviders(List<SearchPlugin> plugins) {
         return plugins.stream().map(SearchPlugin::getQueryProfileMetricsProvider).filter(Optional::isPresent).map(Optional::get).toList();
+    }
+
+    private List<IndexAwareSearchRequestProcessor> registerIndexAwareSearchRequestProcessors(List<SearchPlugin> plugins) {
+        List<IndexAwareSearchRequestProcessor> processors = new ArrayList<>();
+        for (SearchPlugin plugin : plugins) {
+            processors.addAll(plugin.getIndexAwareSearchRequestProcessors());
+        }
+        return List.copyOf(processors);
+    }
+
+    /**
+     * The {@link IndexAwareSearchRequestProcessor}s registered by installed plugins, in registration
+     * order. {@code SearchService#getIndexAwareSearchRequestProcessors()} is the one callers use; this is
+     * its unfiltered source list.
+     */
+    public List<IndexAwareSearchRequestProcessor> getIndexAwareSearchRequestProcessors() {
+        return indexAwareSearchRequestProcessors;
     }
 
     public FetchPhase getFetchPhase() {

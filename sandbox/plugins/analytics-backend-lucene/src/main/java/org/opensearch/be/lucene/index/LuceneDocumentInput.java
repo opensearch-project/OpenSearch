@@ -14,9 +14,15 @@ import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.index.DocValuesType;
 import org.opensearch.be.lucene.LuceneFieldFactory;
 import org.opensearch.be.lucene.LuceneFieldFactoryRegistry;
+import org.opensearch.be.lucene.LucenePlugin;
 import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.index.engine.dataformat.DocumentInput;
+import org.opensearch.index.engine.dataformat.FieldTypeCapabilities;
 import org.opensearch.index.mapper.MappedFieldType;
+import org.opensearch.index.mapper.SeqNoFieldMapper;
+import org.opensearch.index.mapper.VersionFieldMapper;
+
+import java.util.Set;
 
 /**
  * Lucene-specific {@link DocumentInput} that builds a Lucene {@link Document}.
@@ -37,14 +43,25 @@ import org.opensearch.index.mapper.MappedFieldType;
 @ExperimentalApi
 public class LuceneDocumentInput implements DocumentInput<Document> {
 
+    /**
+     * Metadata fields mirrored together into Lucene doc values to prevent partial version metadata.
+     */
+    private static final Set<String> METADATA_DOC_VALUE_TYPES = Set.of(
+        VersionFieldMapper.CONTENT_TYPE,
+        SeqNoFieldMapper.CONTENT_TYPE,
+        SeqNoFieldMapper.PRIMARY_TERM_NAME
+    );
+
     private final Document document;
     private final LuceneFieldFactoryRegistry fieldFactoryRegistry;
+    private final boolean metadataDocValuesEnabled;
+    private long rowId = -1L;
 
     /**
      * Creates a new LuceneDocumentInput with the default field factory registry.
      */
     public LuceneDocumentInput() {
-        this(new LuceneFieldFactoryRegistry());
+        this(new LuceneFieldFactoryRegistry(), true);
     }
 
     /**
@@ -53,8 +70,19 @@ public class LuceneDocumentInput implements DocumentInput<Document> {
      * @param fieldFactoryRegistry the registry to use for field creation
      */
     public LuceneDocumentInput(LuceneFieldFactoryRegistry fieldFactoryRegistry) {
+        this(fieldFactoryRegistry, true);
+    }
+
+    /**
+     * Creates a new LuceneDocumentInput.
+     *
+     * @param fieldFactoryRegistry     the registry to use for field creation
+     * @param metadataDocValuesEnabled whether to mirror {@link #METADATA_DOC_VALUE_TYPES} into doc values
+     */
+    public LuceneDocumentInput(LuceneFieldFactoryRegistry fieldFactoryRegistry, boolean metadataDocValuesEnabled) {
         this.document = new Document();
         this.fieldFactoryRegistry = fieldFactoryRegistry;
+        this.metadataDocValuesEnabled = metadataDocValuesEnabled;
     }
 
     /**
@@ -70,27 +98,66 @@ public class LuceneDocumentInput implements DocumentInput<Document> {
     /**
      * Adds a field to the underlying Lucene document by looking up the appropriate
      * {@link LuceneFieldFactory} from the registry based on the field's type name.
-     * Silently skips null values, null field types, and unregistered type names.
+     * <p>
+     * The field is accepted when Lucene owns at least one requested capability. Metadata fields in
+     * {@link #METADATA_DOC_VALUE_TYPES} are also mirrored when enabled, even if their capability map is
+     * empty. Other unsupported fields are skipped.
      *
      * @param fieldType the OpenSearch mapped field type
      * @param value     the field value
      */
     @Override
     public void addField(MappedFieldType fieldType, Object value) {
-        assert value != null : "Field value must not be null";
-        LuceneFieldFactory factory = fieldFactory(fieldType);
-        if (factory == null) {
+        if (metadataDocValuesEnabled == false && METADATA_DOC_VALUE_TYPES.contains(fieldType.typeName())) {
+            // Skip all mirrored metadata fields when disabled.
             return;
         }
-        FieldType luceneFieldType;
+        Set<FieldTypeCapabilities.Capability> capabilities = fieldType.getCapabilityMap().getOrDefault(LucenePlugin.DATA_FORMAT, Set.of());
+        if (capabilities.isEmpty()) {
+            // Metadata fields may request no capabilities, but lookup and recovery still require their
+            // doc values.
+            if (METADATA_DOC_VALUE_TYPES.contains(fieldType.typeName())) {
+                requireNonNullValue(fieldType, value);
+                LuceneFieldFactory factory = fieldFactory(fieldType);
+                if (factory != null) {
+                    factory.addField(document, fieldType, value, null);
+                }
+            }
+            return;
+        }
+        requireNonNullValue(fieldType, value);
+        LuceneFieldFactory factory = fieldFactory(fieldType);
+        if (factory == null) {
+            // capabilities need to be supported but actual implementation to support lucene field type does not exist.
+            throw new IllegalArgumentException(
+                "Field: " + fieldType.name() + " requests capability: " + capabilities + " but does not have any factory to support"
+            );
+        }
+        FieldType luceneFieldType = getFieldType(fieldType, capabilities);
+        factory.addField(document, fieldType, value, luceneFieldType);
+    }
+
+    private static void requireNonNullValue(MappedFieldType fieldType, Object value) {
+        if (value == null) {
+            throw new IllegalArgumentException(
+                "Field value must not be null for: " + fieldType.name() + " of type: " + fieldType.typeName()
+            );
+        }
+    }
+
+    private static FieldType getFieldType(MappedFieldType fieldType, Set<FieldTypeCapabilities.Capability> capabilities) {
+        FieldType luceneFieldType = null;
         if (fieldType.getTextSearchInfo() != null && fieldType.getTextSearchInfo().getLuceneFieldType() != null) {
             luceneFieldType = new FieldType(fieldType.getTextSearchInfo().getLuceneFieldType());
-            luceneFieldType.setDocValuesType(DocValuesType.NONE);
+            if (!capabilities.contains(FieldTypeCapabilities.Capability.COLUMNAR_STORAGE)) {
+                // Disable doc values even if core mappers have set it on lucene fields
+                // once we introduce more frontend params, we can remove this check.
+                luceneFieldType.setDocValuesType(DocValuesType.NONE);
+            }
             luceneFieldType.setStored(false);
-        } else {
-            luceneFieldType = null;
+            luceneFieldType.setOmitNorms(true);
         }
-        factory.addField(document, fieldType, value, luceneFieldType);
+        return luceneFieldType;
     }
 
     private LuceneFieldFactory fieldFactory(MappedFieldType fieldType) {
@@ -110,6 +177,12 @@ public class LuceneDocumentInput implements DocumentInput<Document> {
     @Override
     public void setRowId(String rowIdFieldName, long rowId) {
         document.add(new SortedNumericDocValuesField(rowIdFieldName, rowId));
+        this.rowId = rowId;
+    }
+
+    /** Returns the row ID assigned via {@link #setRowId}, or {@code -1} if none. */
+    public long getRowId() {
+        return rowId;
     }
 
     @Override

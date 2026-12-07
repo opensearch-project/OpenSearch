@@ -18,6 +18,7 @@ import org.apache.arrow.flight.OSFlightServer;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.logging.log4j.message.ParameterizedMessage;
 import org.opensearch.Version;
 import org.opensearch.arrow.allocator.ArrowNativeAllocator;
 import org.opensearch.arrow.flight.bootstrap.ServerConfig;
@@ -25,6 +26,8 @@ import org.opensearch.arrow.flight.bootstrap.tls.SslContextProvider;
 import org.opensearch.arrow.flight.stats.FlightStatsCollector;
 import org.opensearch.arrow.spi.NativeAllocatorPoolConfig;
 import org.opensearch.cluster.node.DiscoveryNode;
+import org.opensearch.common.CheckedRunnable;
+import org.opensearch.common.network.CloseableChannel;
 import org.opensearch.common.network.NetworkAddress;
 import org.opensearch.common.network.NetworkService;
 import org.opensearch.common.settings.Settings;
@@ -51,13 +54,14 @@ import org.opensearch.transport.TcpTransport;
 import org.opensearch.transport.Transport;
 import org.opensearch.transport.TransportHandshaker;
 import org.opensearch.transport.TransportKeepAlive;
+import org.opensearch.transport.TransportRequestOptions;
 
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -65,8 +69,10 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
+import io.grpc.netty.NettyServerBuilder;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.nio.NioIoHandler;
@@ -163,7 +169,13 @@ class FlightTransport extends TcpTransport {
                 statsCollector.setBufferAllocator(flightPool);
                 statsCollector.setThreadPool(threadPool);
             }
-            flightProducer = new ArrowFlightProducer(this, flightPool, SERVER_HEADER_KEY, statsCollector);
+            flightProducer = new ArrowFlightProducer(
+                this,
+                flightPool,
+                SERVER_HEADER_KEY,
+                statsCollector,
+                ServerConfig.FLIGHT_READY_TIMEOUT.get(settings).millis()
+            );
             bindServer();
             success = true;
             if (statsCollector != null) {
@@ -242,7 +254,20 @@ class FlightTransport extends TcpTransport {
                     .bossEventLoopGroup(bossEventLoopGroup)
                     .workerEventLoopGroup(workerEventLoopGroup)
                     .executor(serverExecutor)
+                    .backpressureThreshold((int) ServerConfig.FLIGHT_OUTBOUND_BUFFER_THRESHOLD.get(settings).getBytes())
                     .middleware(SERVER_HEADER_KEY, factory);
+
+                // Server-side gRPC keepalive (see ServerConfig.FLIGHT_KEEPALIVE_TIME). NOTE: only the
+                // server pings today; adding a client keepalive also requires
+                // permitKeepAliveTime/permitKeepAliveWithoutCalls here, else the server GOAWAYs the
+                // client with "too_many_pings".
+                final long keepAliveTimeMs = ServerConfig.getGrpcKeepAliveTime().millis();
+                final long keepAliveTimeoutMs = ServerConfig.getGrpcKeepAliveTimeout().millis();
+                builder.transportHint("grpc.builderConsumer", (Consumer<NettyServerBuilder>) b -> {
+                    b.intercept(new PeerInfoServerInterceptor());
+                    b.keepAliveTime(keepAliveTimeMs, TimeUnit.MILLISECONDS);
+                    b.keepAliveTimeout(keepAliveTimeoutMs, TimeUnit.MILLISECONDS);
+                });
 
                 builder.location(locations.get(0));
                 for (int i = 1; i < locations.size(); i++) {
@@ -269,19 +294,22 @@ class FlightTransport extends TcpTransport {
 
     @Override
     protected void stopInternal() {
-        try {
-
+        // Each step is isolated so a failure (e.g. an allocator reporting leaked buffers) cannot
+        // skip the remaining teardown — most importantly the event-loop-group shutdowns, whose
+        // threads would otherwise leak.
+        safeStop("flight server", () -> {
             if (flightServer != null) {
                 flightServer.shutdown();
                 flightServer.awaitTermination();
                 flightServer.close();
                 flightServer = null;
             }
-            serverAllocator.close();
-            clientAllocator.close();
-            gracefullyShutdownELG(bossEventLoopGroup, "os-grpc-boss-ELG");
-            gracefullyShutdownELG(workerEventLoopGroup, "os-grpc-worker-ELG");
-
+        });
+        safeStop("server allocator", () -> serverAllocator.close());
+        safeStop("client allocator", () -> clientAllocator.close());
+        safeStop("boss event loop group", () -> gracefullyShutdownELG(bossEventLoopGroup, "os-grpc-boss-ELG"));
+        safeStop("worker event loop group", () -> gracefullyShutdownELG(workerEventLoopGroup, "os-grpc-worker-ELG"));
+        safeStop("flight event loops", () -> {
             for (ExecutorService executor : flightEventLoopGroup) {
                 executor.shutdown();
                 try {
@@ -293,11 +321,17 @@ class FlightTransport extends TcpTransport {
                     Thread.currentThread().interrupt();
                 }
             }
-            if (statsCollector != null) {
-                statsCollector.decrementServerChannelsActive();
-            }
+        });
+        if (statsCollector != null) {
+            safeStop("server channel stats", () -> statsCollector.decrementServerChannelsActive());
+        }
+    }
+
+    private void safeStop(String what, CheckedRunnable<Exception> action) {
+        try {
+            action.run();
         } catch (Exception e) {
-            logger.error("Error stopping FlightTransport", e);
+            logger.error(() -> new ParameterizedMessage("Error stopping FlightTransport: failed to stop {}", what), e);
         }
     }
 
@@ -314,6 +348,11 @@ class FlightTransport extends TcpTransport {
     @Override
     protected TcpChannel initiateChannel(DiscoveryNode node) throws IOException {
         TransportAddress publishAddress = node.getStreamAddress();
+        // A node that predates the stream transport, or has it disabled, publishes no stream address.
+        // Fail cleanly instead of NPEing on the address below.
+        if (publishAddress == null) {
+            throw new ConnectTransportException(node, "node does not publish a stream (Flight) address");
+        }
         String address = publishAddress.getAddress();
         int flightPort = publishAddress.address().getPort();
         Location location = sslContextProvider != null
@@ -330,6 +369,7 @@ class FlightTransport extends TcpTransport {
             .sslContext(sslContextProvider != null ? sslContextProvider.getClientSslContext() : null)
             .executor(clientExecutor)
             .intercept(factory)
+            .grpcIntercept(new BufferReleasingClientInterceptor())
             .build();
 
         try {
@@ -365,15 +405,40 @@ class FlightTransport extends TcpTransport {
 
     @Override
     public void openConnection(DiscoveryNode node, ConnectionProfile profile, ActionListener<Transport.Connection> listener) {
+        // One channel per profile connection. Each channel is its own FlightClient, i.e. its own gRPC channel and
+        // TCP connection with independent flow-control windows; NodeChannels round-robins requests across them.
+        final int numConnections = profile.getNumConnections();
+        if (numConnections < 1 || profile.getNumConnectionsPerType(TransportRequestOptions.Type.STREAM) != numConnections) {
+            listener.onFailure(
+                new IllegalArgumentException("Flight transport only opens STREAM connections, but the profile was: " + profile)
+            );
+            return;
+        }
+        final List<TcpChannel> channels = new ArrayList<>(numConnections);
+        final NodeChannels nodeChannels;
         try {
             ensureOpen();
-            TcpChannel channel = initiateChannel(node);
-            List<TcpChannel> channels = Collections.singletonList(channel);
-            NodeChannels nodeChannels = new NodeChannels(node, channels, profile, getVersion());
-            listener.onResponse(nodeChannels);
+            for (int i = 0; i < numConnections; i++) {
+                channels.add(initiateChannel(node));
+            }
+            nodeChannels = new NodeChannels(node, channels, perConnectionProfile(profile), getVersion());
+            final List<FlightClientChannel> flightChannels = new ArrayList<>(numConnections);
+            for (TcpChannel channel : channels) {
+                flightChannels.add((FlightClientChannel) channel);
+            }
+            final FlightClientChannel.Group group = new FlightClientChannel.Group(flightChannels);
+            for (FlightClientChannel channel : flightChannels) {
+                channel.setGroup(group);
+                // As in TcpTransport: losing any channel closes the whole connection, so the connection manager
+                // reconnects instead of routing a share of requests to a closed channel.
+                channel.addCloseListener(ActionListener.wrap(nodeChannels::close));
+            }
         } catch (Exception e) {
+            CloseableChannel.closeChannels(channels, false);
             listener.onFailure(new ConnectTransportException(node, "Failed to open Flight connection", e));
+            return;
         }
+        listener.onResponse(nodeChannels);
     }
 
     @Override
@@ -407,6 +472,32 @@ class FlightTransport extends TcpTransport {
             responseHandlers,
             tracer
         );
+    }
+
+    /**
+     * A copy of {@code profile} with its own channel-selection state. {@link NodeChannels} round-robins over its
+     * channels with a position held in the profile, and the connection manager hands every node the same default
+     * profile, so without a copy all node connections would share one position. Requests that visit nodes in a
+     * fixed order would then keep landing on the same subset of each node's channels.
+     */
+    private static ConnectionProfile perConnectionProfile(ConnectionProfile profile) {
+        ConnectionProfile.Builder builder = new ConnectionProfile.Builder();
+        builder.addConnections(profile.getNumConnectionsPerType(TransportRequestOptions.Type.STREAM), TransportRequestOptions.Type.STREAM);
+        EnumSet<TransportRequestOptions.Type> others = EnumSet.complementOf(EnumSet.of(TransportRequestOptions.Type.STREAM));
+        builder.addConnections(0, others.toArray(new TransportRequestOptions.Type[0]));
+        if (profile.getConnectTimeout() != null) {
+            builder.setConnectTimeout(profile.getConnectTimeout());
+        }
+        if (profile.getHandshakeTimeout() != null) {
+            builder.setHandshakeTimeout(profile.getHandshakeTimeout());
+        }
+        if (profile.getPingInterval() != null) {
+            builder.setPingInterval(profile.getPingInterval());
+        }
+        if (profile.getCompressionEnabled() != null) {
+            builder.setCompressionEnabled(profile.getCompressionEnabled());
+        }
+        return builder.build();
     }
 
     private EventLoopGroup createEventLoopGroup(String name, int threads) {

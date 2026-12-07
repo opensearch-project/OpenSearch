@@ -11,6 +11,7 @@ package org.opensearch.be.datafusion;
 import org.opensearch.analytics.backend.ShardScanExecutionContext;
 import org.opensearch.analytics.spi.BackendExecutionContext;
 import org.opensearch.analytics.spi.CommonExecutionContext;
+import org.opensearch.analytics.spi.FilterTreeShape;
 import org.opensearch.analytics.spi.FragmentInstructionHandler;
 import org.opensearch.analytics.spi.ShardScanInstructionNode;
 import org.opensearch.be.datafusion.nativelib.NativeBridge;
@@ -54,18 +55,52 @@ public class ShardScanInstructionHandler implements FragmentInstructionHandler<S
         long readerPtr = dfReader.getReaderHandle().getPointer();
         long runtimePtr = dataFusionService.getNativeRuntime().get();
         long contextId = context.getTask() != null ? context.getTask().getId() : 0L;
+        // The coordinator captured the logical table name (alias / index pattern / index the query
+        // referenced) from the plan's table-scan leaf. Register the shard's table under it so the
+        // Substrait plan's NamedTable binds. Fall back to the concrete shard index name when absent.
+        String tableName = node.getLogicalTableName() != null ? node.getLogicalTableName() : context.getTableName();
 
         WireConfigSnapshot snapshot = plugin.getDatafusionSettings().getSnapshot();
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment segment = arena.allocate(WireConfigSnapshot.BYTE_SIZE);
             snapshot.writeTo(segment);
-            SessionContextHandle sessionCtxHandle = NativeBridge.createSessionContext(
-                readerPtr,
-                runtimePtr,
-                context.getTableName(),
-                contextId,
-                segment.address()
-            );
+            boolean requestsRowIds = node.requestsRowIds();
+            // Per-shard hasDeletions signal (stamped by AnalyticsSearchService). Deletions force the
+            // indexed SingleCollector path (CONJUNCTIVE) so the synthetic live-docs collector filters
+            // deleted docs from candidates; row-ids then index into the live-only bitmap.
+            boolean requiresLiveDocs = context.hasDeletedDocs();
+            SessionContextHandle sessionCtxHandle;
+            // Indexed execution is required either for QTF row IDs or for liveDocs masking. No
+            // delegated predicates here (delegation goes through ShardScanWithDelegationHandler), so
+            // delegatedPredicateCount=0. Otherwise the vanilla ListingTable path runs with zero extra
+            // work (its plan bytes let Rust widen the schema for multi-index queries).
+            if (requestsRowIds || requiresLiveDocs) {
+                int treeShape = requiresLiveDocs ? FilterTreeShape.CONJUNCTIVE.ordinal() : FilterTreeShape.NO_DELEGATION.ordinal();
+                sessionCtxHandle = NativeBridge.createSessionContextForIndexedExecution(
+                    readerPtr,
+                    runtimePtr,
+                    tableName,
+                    contextId,
+                    treeShape,
+                    0,
+                    requestsRowIds,
+                    requiresLiveDocs,
+                    context.hasPartialAggregate(),
+                    segment.address(),
+                    context.getFragmentBytes()
+                );
+            } else {
+                sessionCtxHandle = NativeBridge.createSessionContext(
+                    readerPtr,
+                    runtimePtr,
+                    tableName,
+                    contextId,
+                    false,
+                    context.hasPartialAggregate(),
+                    segment.address(),
+                    context.getFragmentBytes()
+                );
+            }
             return new DataFusionSessionState(sessionCtxHandle);
         }
     }

@@ -79,6 +79,7 @@ import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.indices.breaker.CircuitBreakerService;
+import org.opensearch.core.tasks.TaskId;
 import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.index.IndexService;
 import org.opensearch.index.IndexSettings;
@@ -124,6 +125,9 @@ import org.opensearch.search.fetch.subphase.FetchDocValuesContext;
 import org.opensearch.search.fetch.subphase.FetchFieldsContext;
 import org.opensearch.search.fetch.subphase.ScriptFieldsContext.ScriptField;
 import org.opensearch.search.fetch.subphase.highlight.HighlightBuilder;
+import org.opensearch.search.indexaware.IndexAwareContext;
+import org.opensearch.search.indexaware.IndexAwareSearchRequestProcessor;
+import org.opensearch.search.indexaware.IndexMappingSourceCache;
 import org.opensearch.search.internal.AliasFilter;
 import org.opensearch.search.internal.InternalScrollSearchRequest;
 import org.opensearch.search.internal.LegacyReaderContext;
@@ -158,6 +162,7 @@ import org.opensearch.threadpool.Scheduler.Cancellable;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.threadpool.ThreadPool.Names;
 import org.opensearch.transport.TransportRequest;
+import org.opensearch.wlm.WorkloadGroupService;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -419,6 +424,15 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         Setting.Property.Dynamic
     );
 
+    public static final Setting<Integer> SEARCH_MAX_QUERY_NESTING_DEPTH = Setting.intSetting(
+        "search.query.max_query_nesting_depth",
+        200,
+        1,
+        Integer.MAX_VALUE,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
     public static final Setting<Boolean> CLUSTER_ALLOW_DERIVED_FIELD_SETTING = Setting.boolSetting(
         "search.derived_field.enabled",
         true,
@@ -516,6 +530,10 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
 
     private final List<SearchPlugin.ProfileMetricsProvider> pluginProfilers;
 
+    private final List<IndexAwareSearchRequestProcessor> indexAwareSearchRequestProcessors;
+
+    private final IndexMappingSourceCache indexMappingSourceCache;
+
     public SearchService(
         ClusterService clusterService,
         IndicesService indicesService,
@@ -529,7 +547,9 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         Executor indexSearcherExecutor,
         TaskResourceTrackingService taskResourceTrackingService,
         Collection<ConcurrentSearchRequestDecider.Factory> concurrentSearchDeciderFactories,
-        List<SearchPlugin.ProfileMetricsProvider> pluginProfilers
+        List<SearchPlugin.ProfileMetricsProvider> pluginProfilers,
+        WorkloadGroupService workloadGroupService,
+        List<IndexAwareSearchRequestProcessor> indexAwareSearchRequestProcessors
     ) {
         Settings settings = clusterService.getSettings();
         this.threadPool = threadPool;
@@ -543,7 +563,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         this.multiBucketConsumerService = new MultiBucketConsumerService(
             clusterService,
             settings,
-            circuitBreakerService.getBreaker(CircuitBreaker.REQUEST)
+            circuitBreakerService.getBreaker(CircuitBreaker.REQUEST),
+            workloadGroupService
         );
         this.indexSearcherExecutor = indexSearcherExecutor;
         this.taskResourceTrackingService = taskResourceTrackingService;
@@ -592,6 +613,10 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 QueryStringQueryParser::setMaxQueryStringLengthMonitorMode
             );
 
+        QueryStringQueryParser.setMaxQueryNestingDepth(SEARCH_MAX_QUERY_NESTING_DEPTH.get(settings));
+        clusterService.getClusterSettings()
+            .addSettingsUpdateConsumer(SEARCH_MAX_QUERY_NESTING_DEPTH, QueryStringQueryParser::setMaxQueryNestingDepth);
+
         allowDerivedField = CLUSTER_ALLOW_DERIVED_FIELD_SETTING.get(settings);
         clusterService.getClusterSettings().addSettingsUpdateConsumer(CLUSTER_ALLOW_DERIVED_FIELD_SETTING, this::setAllowDerivedField);
 
@@ -599,9 +624,37 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
 
         this.pluginProfilers = pluginProfilers;
 
+        this.indexAwareSearchRequestProcessors = indexAwareSearchRequestProcessors;
+        this.indexMappingSourceCache = new IndexMappingSourceCache(settings);
+        if (indexAwareSearchRequestProcessors.isEmpty() == false) {
+            // The mapping cache keeps one entry per index it has been asked about, until its size bound evicts
+            // it. Drop the entry of a deleted index right away rather than leave it to the bound.
+            clusterService.addListener(event -> {
+                for (Index deleted : event.indicesDeleted()) {
+                    indexMappingSourceCache.remove(deleted);
+                }
+            });
+        }
+
         // Initialize QueryRewriterRegistry with cluster settings so TermsMergingRewriter
         // can register its settings update consumer
         QueryRewriterRegistry.INSTANCE.initialize(settings, clusterService.getClusterSettings());
+    }
+
+    /**
+     * The {@link IndexAwareSearchRequestProcessor}s registered by installed plugins, in registration
+     * order. A search therefore finds out with one call whether there is anything to run.
+     */
+    public List<IndexAwareSearchRequestProcessor> getIndexAwareSearchRequestProcessors() {
+        return indexAwareSearchRequestProcessors;
+    }
+
+    /**
+     * The node's cache of parsed index field mappings, which backs
+     * {@link IndexAwareContext#getFieldMappings} for every search this node coordinates.
+     */
+    public IndexMappingSourceCache getIndexMappingSourceCache() {
+        return indexMappingSourceCache;
     }
 
     private void validateKeepAlives(TimeValue defaultKeepAlive, TimeValue maxKeepAlive) {
@@ -1063,7 +1116,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         final ShardSearchRequest shardSearchRequest = readerContext.getShardSearchRequest(request.getShardSearchRequest());
         final Releasable markAsUsed = readerContext.markAsUsed(getKeepAlive(shardSearchRequest));
         runAsync(getExecutor(executorName, readerContext.indexShard()), () -> {
-            try (SearchContext searchContext = createContext(readerContext, shardSearchRequest, task, false)) {
+            try (SearchContext searchContext = createFetchContext(readerContext, shardSearchRequest, task)) {
                 if (request.lastEmittedDoc() != null) {
                     searchContext.scrollContext().lastEmittedDoc = request.lastEmittedDoc();
                 }
@@ -1293,7 +1346,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         SearchShardTask task,
         boolean includeAggregations
     ) throws IOException {
-        return createContext(readerContext, request, task, includeAggregations, false);
+        return createContext(readerContext, request, task, includeAggregations, false, true);
     }
 
     private SearchContext createContext(
@@ -1302,6 +1355,23 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         SearchShardTask task,
         boolean includeAggregations,
         boolean isStreamSearch
+    ) throws IOException {
+        return createContext(readerContext, request, task, includeAggregations, isStreamSearch, true);
+    }
+
+    private SearchContext createFetchContext(ReaderContext readerContext, ShardSearchRequest request, SearchShardTask task)
+        throws IOException {
+        // Query-dependent fetch subphases rewrite the query when they need it.
+        return createContext(readerContext, request, task, false, false, false);
+    }
+
+    private SearchContext createContext(
+        ReaderContext readerContext,
+        ShardSearchRequest request,
+        SearchShardTask task,
+        boolean includeAggregations,
+        boolean isStreamSearch,
+        boolean rewriteQuery
     ) throws IOException {
         final DefaultSearchContext context = createSearchContext(readerContext, request, defaultSearchTimeout, false, isStreamSearch);
         try {
@@ -1320,7 +1390,11 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             context.setTask(task);
 
             // pre process
-            queryPhase.preProcess(context);
+            if (rewriteQuery) {
+                queryPhase.preProcess(context);
+            } else {
+                context.preProcess(false);
+            }
         } catch (Exception e) {
             context.close();
             throw e;
@@ -1751,7 +1825,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             }
             if (context.searchAfter() != null) {
                 SortField[] sort = context.sort().sort.getSort();
-                if (sort.length != 1 || !sort[0].getField().equals(source.collapse().getField())) {
+                // SCORE/DOC sorts have a null field name; compare null-safely so this is a SearchException, not an NPE
+                if (sort.length != 1 || Objects.equals(sort[0].getField(), source.collapse().getField()) == false) {
                     throw new SearchException(
                         shardTarget,
                         "collapse field and sort field must be the same when use `collapse` in conjunction with `search_after`"
@@ -1764,6 +1839,14 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             final CollapseContext collapseContext = source.collapse().build(queryShardContext);
             context.collapse(collapseContext);
         }
+        // Set before the intra-segment search decision: each partition would pre-compute the whole segment
+        if (context.getStarTreeIndexEnabled() && StarTreeQueryHelper.isStarTreeSupported(context)) {
+            StarTreeQueryContext starTreeQueryContext = new StarTreeQueryContext(context, source.query());
+            boolean consolidated = starTreeQueryContext.consolidateAllFilters(context);
+            if (consolidated) {
+                queryShardContext.setStarTreeQueryContext(starTreeQueryContext);
+            }
+        }
         context.evaluateRequestShouldUseConcurrentSearch();
         context.evaluateRequestShouldUseIntraSegmentSearch();
         if (source.profile()) {
@@ -1772,14 +1855,6 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 .toList();
             Profilers profilers = new Profilers(context.searcher(), context.shouldUseConcurrentSearch(), pluginProfileMetricsSupplier);
             context.setProfilers(profilers);
-        }
-
-        if (context.getStarTreeIndexEnabled() && StarTreeQueryHelper.isStarTreeSupported(context)) {
-            StarTreeQueryContext starTreeQueryContext = new StarTreeQueryContext(context, source.query());
-            boolean consolidated = starTreeQueryContext.consolidateAllFilters(context);
-            if (consolidated) {
-                queryShardContext.setStarTreeQueryContext(starTreeQueryContext);
-            }
         }
     }
 
@@ -2002,6 +2077,15 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
      */
     public QueryRewriteContext getRewriteContext(LongSupplier nowInMillis, IndicesRequest searchRequest) {
         return new QueryCoordinatorContext(indicesService.getRewriteContext(nowInMillis), searchRequest);
+    }
+
+    /**
+     * Returns a new {@link QueryCoordinatorContext} whose async rewrite actions issue their requests as children of
+     * {@code parentTaskId}. Query rewriting can issue real requests (a terms lookup with a subquery runs a search), and
+     * parenting them lets per-request admission control tell a nested request from a fresh one.
+     */
+    public QueryRewriteContext getRewriteContext(LongSupplier nowInMillis, IndicesRequest searchRequest, TaskId parentTaskId) {
+        return new QueryCoordinatorContext(indicesService.getRewriteContext(nowInMillis, parentTaskId), searchRequest);
     }
 
     /**

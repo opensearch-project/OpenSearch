@@ -85,7 +85,10 @@ ${error.file}
 23:-XX:CompileCommand=dontinline,java/lang/invoke/MethodHandle.asTypeUncached
 
 21-:-javaagent:agent/opensearch-agent.jar
-21-:--add-opens=java.base/java.nio=org.apache.arrow.memory.core,ALL-UNNAMED
+21-:--add-opens=java.base/java.nio=ALL-UNNAMED
+
+# libraries on the class path (for example JNA and bc-fips) load native code
+21-:--enable-native-access=ALL-UNNAMED
 
 # For cases with high memory-mapped file counts, a lower value can improve stability and
 # prevent issues like "leaked" maps or performance degradation. A value of 1 effectively
@@ -93,3 +96,11 @@ ${error.file}
 -Dorg.apache.lucene.store.MMapDirectory.sharedArenaMaxPermits=1
 
 25-:-XX:+UseCompactObjectHeaders
+
+# Uncomment to route java.util.logging (JUL) through log4j2 from launch on.
+# LogConfigurator sets the same property at runtime, but that is too late for
+# code that uses JUL earlier; its logs then reach System.err and are logged as
+# [WARN][stderr]. One example is the BouncyCastle JSSE provider (declared in
+# FIPS mode), which logs every TLS handshake at INFO. Requires log4j-jul on the
+# classpath (in lib/).
+#-Djava.util.logging.manager=org.apache.logging.log4j.jul.LogManager

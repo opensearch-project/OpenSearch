@@ -12,6 +12,7 @@ import org.apache.lucene.analysis.core.WhitespaceAnalyzer;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.index.MultiReader;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.PointRangeQuery;
 import org.apache.lucene.search.Query;
@@ -20,6 +21,7 @@ import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
+import org.opensearch.index.query.DateRangeIncludingNowQuery;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.io.IOException;
@@ -27,6 +29,30 @@ import java.io.IOException;
 import static org.apache.lucene.document.LongPoint.pack;
 
 public class ApproximateScoreQueryTests extends OpenSearchTestCase {
+
+    public void testEqualsAndHashCode() {
+        Query original = LongPoint.newRangeQuery("ts", 0L, 10L);
+        ApproximateQuery approximation = approximateRange("ts", 0L, 10L);
+        ApproximateScoreQuery query = new ApproximateScoreQuery(original, approximation);
+
+        ApproximateScoreQuery same = new ApproximateScoreQuery(LongPoint.newRangeQuery("ts", 0L, 10L), approximateRange("ts", 0L, 10L));
+        assertEquals(query, same);
+        assertEquals(query.hashCode(), same.hashCode());
+
+        // resolvedQuery is mutable rewrite state and must not change identity
+        same.resolvedQuery = approximation;
+        assertEquals(query, same);
+        assertEquals(query.hashCode(), same.hashCode());
+
+        ApproximateScoreQuery differentOriginal = new ApproximateScoreQuery(LongPoint.newRangeQuery("ts", 0L, 20L), approximation);
+        assertFalse(query.equals(differentOriginal));
+
+        ApproximateScoreQuery differentApproximation = new ApproximateScoreQuery(original, approximateRange("ts", 0L, 20L));
+        assertFalse(query.equals(differentApproximation));
+
+        assertFalse(query.equals(null));
+        assertFalse(query.equals(original));
+    }
 
     public void testApproximationScoreSupplier() throws IOException {
         long l = Long.MIN_VALUE;
@@ -76,5 +102,42 @@ public class ApproximateScoreQueryTests extends OpenSearchTestCase {
                 }
             }
         }
+    }
+
+    // Concurrent segment search slices rewrite the same filter aggregation query; see #23104
+    public void testRewriteIsNotUndoneBySetContextOnSharedQuery() throws IOException {
+        Query original = new DateRangeIncludingNowQuery(LongPoint.newRangeQuery("ts", 0L, 10L));
+        ApproximateScoreQuery shared = new ApproximateScoreQuery(original, approximateRange("ts", 0L, 10L));
+        IndexSearcher searcher = new IndexSearcher(new MultiReader());
+
+        shared.setContext(null);
+        Query rewritten = searcher.rewrite(shared);
+        // another slice starting its rewrite of the shared query
+        shared.setContext(null);
+
+        assertNotNull(searcher.createWeight(rewritten, ScoreMode.COMPLETE_NO_SCORES, 1f));
+    }
+
+    public void testRewriteIsIdempotentWhenContextIsSetAgain() throws IOException {
+        Query original = new DateRangeIncludingNowQuery(LongPoint.newRangeQuery("ts", 0L, 10L));
+        ApproximateScoreQuery query = new ApproximateScoreQuery(original, approximateRange("ts", 0L, 10L));
+        IndexSearcher searcher = new IndexSearcher(new MultiReader());
+
+        query.setContext(null);
+        Query rewritten = searcher.rewrite(query);
+        // ContextIndexSearcher sets the context on every rewrite, including QueryPhase's already-rewritten assertion
+        ((ApproximateScoreQuery) rewritten).setContext(null);
+
+        assertSame(rewritten, searcher.rewrite(rewritten));
+    }
+
+    private static ApproximateQuery approximateRange(String field, long lower, long upper) {
+        return new ApproximatePointRangeQuery(
+            field,
+            pack(new long[] { lower }).bytes,
+            pack(new long[] { upper }).bytes,
+            1,
+            ApproximatePointRangeQuery.LONG_FORMAT
+        );
     }
 }

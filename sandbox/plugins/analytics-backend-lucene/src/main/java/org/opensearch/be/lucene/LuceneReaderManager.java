@@ -8,6 +8,8 @@
 
 package org.opensearch.be.lucene;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SegmentCommitInfo;
@@ -17,8 +19,13 @@ import org.opensearch.be.lucene.index.LuceneReplicaCommitter;
 import org.opensearch.common.CheckedBiFunction;
 import org.opensearch.common.SuppressForbidden;
 import org.opensearch.common.annotation.ExperimentalApi;
+import org.opensearch.common.lucene.Lucene;
+import org.opensearch.common.lucene.index.OpenSearchDirectoryReader;
+import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.engine.dataformat.DataFormat;
+import org.opensearch.index.engine.exec.DocCounts;
 import org.opensearch.index.engine.exec.EngineReaderManager;
+import org.opensearch.index.engine.exec.LiveDocsSource;
 import org.opensearch.index.engine.exec.Segment;
 import org.opensearch.index.engine.exec.WriterFileSet;
 import org.opensearch.index.engine.exec.coord.CatalogSnapshot;
@@ -26,11 +33,9 @@ import org.opensearch.index.engine.exec.coord.CatalogSnapshot;
 import java.io.IOException;
 import java.util.Collection;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 
 import static org.opensearch.be.lucene.index.LuceneWriter.WRITER_GENERATION_ATTRIBUTE;
 
@@ -44,17 +49,23 @@ import static org.opensearch.be.lucene.index.LuceneWriter.WRITER_GENERATION_ATTR
  * refreshed via {@link DirectoryReader#openIfChanged} and paired with a
  * {@code writer_generation → leaf index} map built by matching the catalog's
  * {@link WriterFileSet#files()} against each leaf's {@code SegmentCommitInfo.files()}.
+ * <p>
+ * Lucene is where a shard records which rows are still reachable(live docs), so this manager is also a
+ * {@link LiveDocsSource}.
  *
  * @opensearch.experimental
  */
 @ExperimentalApi
 @SuppressForbidden(reason = "reference counting is required here")
-public class LuceneReaderManager implements EngineReaderManager<LuceneReader> {
+public class LuceneReaderManager implements EngineReaderManager<LuceneReader>, LiveDocsSource {
+    private static final Logger logger = LogManager.getLogger(LuceneReaderManager.class);
 
     private final DataFormat dataFormat;
+    private final ShardId shardId;
     private final Map<Long, LuceneReader> readers;
-    private volatile DirectoryReader initialReader;
     private volatile DirectoryReader currentReader;
+    private volatile DirectoryReader currentWrappedReader;
+    private volatile DirectoryReader initialWrappedReader;
     private final CheckedBiFunction<DirectoryReader, SegmentInfos, DirectoryReader, IOException> readerRefresher;
 
     /**
@@ -65,18 +76,23 @@ public class LuceneReaderManager implements EngineReaderManager<LuceneReader> {
      * @param readers         shared map of generation to DirectoryReader for segment-level reader reuse
      * @param readerRefresher function that opens a refreshed reader given the current reader and new
      *                        {@link SegmentInfos}; returns {@code null} if no refresh is needed
-     * @throws NullPointerException if initialReader is null
+     * @param shardId         shard id for wrapping readers with OpenSearchDirectoryReader
+     * @throws NullPointerException if initialReader or shardId is null
      */
     public LuceneReaderManager(
         DataFormat dataFormat,
         DirectoryReader initialReader,
         Map<Long, LuceneReader> readers,
-        CheckedBiFunction<DirectoryReader, SegmentInfos, DirectoryReader, IOException> readerRefresher
-    ) {
+        CheckedBiFunction<DirectoryReader, SegmentInfos, DirectoryReader, IOException> readerRefresher,
+        ShardId shardId
+    ) throws IOException {
         this.dataFormat = dataFormat;
+        this.shardId = Objects.requireNonNull(shardId, "shardId must not be null");
         Objects.requireNonNull(initialReader, "initialReader must not be null");
-        this.initialReader = initialReader;
         this.currentReader = initialReader;
+        DirectoryReader wrapped = OpenSearchDirectoryReader.wrap(initialReader, shardId);
+        this.currentWrappedReader = wrapped;
+        this.initialWrappedReader = wrapped;
         this.readers = readers;
         this.readerRefresher = readerRefresher;
     }
@@ -90,6 +106,31 @@ public class LuceneReaderManager implements EngineReaderManager<LuceneReader> {
         return reader;
     }
 
+    /**
+     * Reads live and deleted counts straight off the reader registered for this snapshot.
+     */
+    @Override
+    public Map<Long, DocCounts> docCountsByGeneration(CatalogSnapshot catalogSnapshot) throws IOException {
+        LuceneReader reader = readers.get(catalogSnapshot.getId());
+        if (reader == null) {
+            // no live doc reader fallback to all the docs marked as live docs
+            logger.warn("No reader registered for catalog snapshot [version={}]; reporting no counts", catalogSnapshot.getId());
+            return Map.of();
+        }
+        List<LeafReaderContext> leaves = reader.directoryReader().leaves();
+        Map<Long, DocCounts> counts = new HashMap<>(leaves.size());
+        for (LeafReaderContext lrc : leaves) {
+            SegmentCommitInfo sci = Lucene.segmentReader(lrc.reader()).getSegmentInfo();
+            String genAttr = sci.info.getAttribute(WRITER_GENERATION_ATTRIBUTE);
+            if (genAttr == null) {
+                // Not written by LuceneWriter, so it cannot be attributed to a catalog generation.
+                continue;
+            }
+            counts.put(Long.parseLong(genAttr), new DocCounts(lrc.reader().numDocs(), lrc.reader().numDeletedDocs()));
+        }
+        return counts;
+    }
+
     @Override
     public void beforeRefresh() throws IOException {
         // no-op
@@ -101,46 +142,56 @@ public class LuceneReaderManager implements EngineReaderManager<LuceneReader> {
             return;
         }
         DirectoryReader refreshed = readerRefresher.apply(currentReader, LuceneReplicaCommitter.getSegmentInfos(catalogSnapshot));
+        DirectoryReader readerForSnapshot;
         if (refreshed != null) {
-            // Guard against refresh/merge-apply races: a prior IT regression surfaced when
-            // overlapping threads produced a refreshed reader whose leaves disagreed with the
-            // catalog snapshot being registered, effectively pairing the snapshot with a stale
-            // reader. This assert catches that drift in test builds before the mismatched pair
-            // is published to readers.
             currentReader = refreshed;
+            // New wrapper — its creation ref (refCount=1) serves as the snapshot's ref.
+            currentWrappedReader = OpenSearchDirectoryReader.wrap(currentReader, shardId);
+            readerForSnapshot = currentWrappedReader;
         } else {
-            // If same reader is used, assert that calalog snapshot is same.
-            currentReader.incRef();
+            // Same reader reused — incRef for this snapshot.
+            currentWrappedReader.incRef();
+            readerForSnapshot = currentWrappedReader;
         }
+        // Catches refresh/merge-apply races where the refreshed reader's leaves disagree
+        // with the catalog snapshot being registered.
         assert readersAreSame(catalogSnapshot, currentReader);
+        assert OpenSearchDirectoryReader.unwrap(currentWrappedReader) == currentReader;
 
         Map<Long, String> generationToSegmentName = buildGenerationToSegmentName(catalogSnapshot, currentReader.leaves());
-        readers.put(catalogSnapshot.getId(), new LuceneReader(currentReader, generationToSegmentName));
+        readers.put(catalogSnapshot.getId(), new LuceneReader(readerForSnapshot, generationToSegmentName));
     }
 
     private static Map<Long, String> buildGenerationToSegmentName(CatalogSnapshot catalogSnapshot, List<LeafReaderContext> leaves) {
-        // Index leaves by their file set → segment name
-        Map<Set<String>, String> filesToSegName = new HashMap<>(leaves.size());
-        for (int i = 0; i < leaves.size(); i++) {
-            SegmentReader sr = (SegmentReader) leaves.get(i).reader();
-            try {
-                filesToSegName.put(new HashSet<>(sr.getSegmentInfo().files()), sr.getSegmentInfo().info.name);
-            } catch (IOException e) {
-                throw new IllegalStateException("Failed to read files for leaf " + i, e);
+        // Index leaves by writer generation → segment name.
+        Map<Long, String> generationToLeafSegment = new HashMap<>(leaves.size());
+        for (LeafReaderContext lrc : leaves) {
+            SegmentReader sr = (SegmentReader) lrc.reader();
+            SegmentCommitInfo sci = sr.getSegmentInfo();
+            String genAttr = sci.info.getAttribute(WRITER_GENERATION_ATTRIBUTE);
+            if (genAttr == null) {
+                throw new IllegalStateException(
+                    "Lucene leaf segment=" + sci.info.name + " is missing the " + WRITER_GENERATION_ATTRIBUTE + " attribute"
+                );
             }
+            generationToLeafSegment.put(Long.parseLong(genAttr), sci.info.name);
         }
 
-        // Match catalog segments to leaves via file sets
+        // Resolve each catalog segment carrying Lucene data to its leaf's segment name by generation.
         Map<Long, String> out = new HashMap<>();
         for (Segment seg : catalogSnapshot.getSegments()) {
             WriterFileSet wfs = seg.dfGroupedSearchableFiles().get(LuceneDataFormat.LUCENE_FORMAT_NAME);
             if (wfs == null) {
                 continue;
             }
-            String segName = filesToSegName.get(wfs.files());
+            String segName = generationToLeafSegment.get(seg.generation());
             if (segName == null) {
                 throw new IllegalStateException(
-                    "Catalog segment gen=" + seg.generation() + " files=" + wfs.files() + " has no matching Lucene leaf"
+                    "Catalog segment gen="
+                        + seg.generation()
+                        + " has no matching Lucene leaf (leaf generations="
+                        + generationToLeafSegment.keySet()
+                        + ")"
                 );
             }
             out.put(seg.generation(), segName);
@@ -220,20 +271,13 @@ public class LuceneReaderManager implements EngineReaderManager<LuceneReader> {
     }
 
     /**
-     * Releases the initial {@link DirectoryReader} opened by
-     * {@link LuceneSearchBackEnd#createReaderManager} and nulls out the field. The check
-     * makes the operation idempotent so it is safe to invoke from both {@link #close()}
-     * and {@link #onDeleted(CatalogSnapshot)} without double-freeing.
-     * <p>
-     * The initial reader is owned by the manager (not the {@link #readers} map), so it is
-     * not covered by the per-snapshot decRef loop in {@code close()}. Without this release,
-     * the {@link java.nio.channels.FileChannel}s held by its {@link SegmentReader}s would
-     * leak until JVM exit (detected by Lucene's {@code LeakFS} at suite teardown).
+     * Releases the initial wrapped reader's creation ref. Idempotent — safe to invoke
+     * from both {@link #close()} and {@link #onDeleted(CatalogSnapshot)}.
      */
     private void releaseInitialReader() throws IOException {
-        if (initialReader != null) {
-            initialReader.decRef();
-            initialReader = null;
+        if (initialWrappedReader != null) {
+            initialWrappedReader.decRef();
+            initialWrappedReader = null;
         }
     }
 }

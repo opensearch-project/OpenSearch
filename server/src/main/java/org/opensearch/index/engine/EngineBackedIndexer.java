@@ -31,6 +31,9 @@ import org.opensearch.search.suggest.completion.CompletionStats;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.List;
+import java.util.function.BiFunction;
+import java.util.function.Function;
 
 /**
  * An indexer implementation that uses an engine to perform indexing operations.
@@ -38,7 +41,7 @@ import java.io.IOException;
  * @opensearch.experimental
  */
 @ExperimentalApi
-public class EngineBackedIndexer implements Indexer {
+public class EngineBackedIndexer implements Indexer, SearcherSupplierProvider {
 
     private final Engine engine;
 
@@ -87,7 +90,7 @@ public class EngineBackedIndexer implements Indexer {
     }
 
     @Override
-    public long getIndexBufferRAMBytesUsed() {
+    public long getHeapBytesUsed() {
         return engine.getIndexBufferRAMBytesUsed();
     }
 
@@ -119,6 +122,25 @@ public class EngineBackedIndexer implements Indexer {
     @Override
     public int fillSeqNoGaps(long primaryTerm) throws IOException {
         return engine.fillSeqNoGaps(primaryTerm);
+    }
+
+    @Override
+    public void refreshPrimaryOperationPolicy() {
+        engine.refreshPrimaryOperationPolicy();
+    }
+
+    /**
+     * {@link org.opensearch.index.shard.IndexShard} reaches engines only through this indexer, so the engine's batching
+     * decision must be forwarded here; the {@link Indexer} default would silently keep every operation inline.
+     */
+    @Override
+    public Engine.TranslogBatch beginTranslogBatch() {
+        return engine.beginTranslogBatch();
+    }
+
+    @Override
+    public PrimaryOperationPolicy getPrimaryOperationPolicy() {
+        return engine.getPrimaryOperationPolicy();
     }
 
     @Override
@@ -248,6 +270,21 @@ public class EngineBackedIndexer implements Indexer {
     }
 
     @Override
+    public Engine.Delete prepareDelete(
+        String id,
+        String routing,
+        long seqNo,
+        long primaryTerm,
+        long version,
+        VersionType versionType,
+        Engine.Operation.Origin origin,
+        long ifSeqNo,
+        long ifPrimaryTerm
+    ) {
+        return engine.prepareDelete(id, routing, seqNo, primaryTerm, version, versionType, origin, ifSeqNo, ifPrimaryTerm);
+    }
+
+    @Override
     public GatedCloseable<IndexCommit> acquireSafeIndexCommit() throws EngineException {
         return engine.acquireSafeIndexCommit();
     }
@@ -303,6 +340,11 @@ public class EngineBackedIndexer implements Indexer {
     }
 
     @Override
+    public List<Segment> segments(boolean verbose) {
+        return engine.segments(verbose);
+    }
+
+    @Override
     public CompletionStats completionStats(String... fieldNamePatterns) {
         return engine.completionStats(fieldNamePatterns);
     }
@@ -315,6 +357,16 @@ public class EngineBackedIndexer implements Indexer {
     @Override
     public MergeStats getMergeStats() {
         return engine.getMergeStats();
+    }
+
+    @Override
+    public boolean hasPendingMerges() {
+        return engine.hasPendingMerges();
+    }
+
+    @Override
+    public int getActiveMergeCount() {
+        return engine.getActiveMergeCount();
     }
 
     @Override
@@ -393,9 +445,10 @@ public class EngineBackedIndexer implements Indexer {
         return Indexer.super.currentOngoingRefreshCheckpoint();
     }
 
+    /** Engine-backed indexer uses only JVM heap for indexing buffers, no native memory. */
     @Override
     public long getNativeBytesUsed() {
-        return Indexer.super.getNativeBytesUsed();
+        return 0;
     }
 
     /**
@@ -450,5 +503,19 @@ public class EngineBackedIndexer implements Indexer {
 
     public Engine getEngine() {
         return engine;
+    }
+
+    /** Engine-backed get-by-id: delegates to {@link Engine#get(Engine.Get, BiFunction)} with {@code searcherFactory}. */
+    @Override
+    public Engine.GetResult getById(Engine.Get get, BiFunction<String, Engine.SearcherScope, Engine.Searcher> searcherFactory)
+        throws IOException {
+        return engine.get(get, searcherFactory);
+    }
+
+    /** Delegates to {@link Engine#acquireSearcherSupplier(Function, Engine.SearcherScope)} on the wrapped engine. */
+    @Override
+    public Engine.SearcherSupplier acquireSearcherSupplier(Function<Engine.Searcher, Engine.Searcher> wrapper, Engine.SearcherScope scope)
+        throws EngineException {
+        return engine.acquireSearcherSupplier(wrapper, scope);
     }
 }
