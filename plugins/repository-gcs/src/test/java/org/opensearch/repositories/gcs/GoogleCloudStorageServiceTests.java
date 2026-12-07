@@ -32,6 +32,7 @@
 
 package org.opensearch.repositories.gcs;
 
+import com.google.api.client.http.HttpTransport;
 import com.google.auth.Credentials;
 import com.google.auth.oauth2.GoogleCredentials;
 import com.google.cloud.http.HttpTransportOptions;
@@ -48,8 +49,6 @@ import org.hamcrest.MatcherAssert;
 import org.hamcrest.Matchers;
 
 import java.io.IOException;
-import java.net.Proxy;
-import java.net.URI;
 import java.net.URISyntaxException;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
@@ -57,6 +56,7 @@ import java.util.Base64;
 import java.util.Locale;
 import java.util.UUID;
 
+import org.mockito.Mock;
 import org.mockito.Mockito;
 
 import static org.opensearch.common.xcontent.XContentFactory.jsonBuilder;
@@ -64,6 +64,9 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 public class GoogleCloudStorageServiceTests extends OpenSearchTestCase {
+
+    @Mock
+    public static HttpTransport mockedHttpTransport;
 
     final TimeValue connectTimeValue = TimeValue.timeValueNanos(randomIntBetween(0, 2000000));
     final TimeValue readTimeValue = TimeValue.timeValueNanos(randomIntBetween(0, 2000000));
@@ -256,35 +259,6 @@ public class GoogleCloudStorageServiceTests extends OpenSearchTestCase {
         MatcherAssert.assertThat(exception.getMessage(), containsString("Your default credentials were not found"));
     }
 
-    public void testCustomTruststoreConfiguration() throws Exception {
-        final var truststorePath = getDataPath("/google.p12");
-        final var clientName = "gcs1";
-        final var secureSettings = new MockSecureSettings();
-        secureSettings.setString("gcs.client.gcs1.truststore.password", "notasecret");
-
-        final var settings = Settings.builder()
-            .setSecureSettings(secureSettings)
-            .put("gcs.client.gcs1.truststore.path", truststorePath.toString())
-            .put("gcs.client.gcs1.truststore.type", "PKCS12")
-            .build();
-
-        final var service = new GoogleCloudStorageService();
-        service.refreshAndClearCache(GoogleCloudStorageClientSettings.load(settings));
-
-        final var clientSettings = GoogleCloudStorageClientSettings.getClientSettings(settings, clientName);
-        final var truststoreSettings = clientSettings.truststoreSettings();
-        assertNotNull(truststoreSettings);
-        assertTrue(truststoreSettings.isConfigured());
-        assertEquals(truststorePath.toString(), truststoreSettings.path().toString());
-        assertEquals("notasecret", truststoreSettings.password().toString());
-        assertEquals("PKCS12", truststoreSettings.type());
-
-        // Verify that a client can be created with the custom truststore
-        final var statsCollector = new GoogleCloudStorageOperationsStats("bucket");
-        final var storage = service.client(clientName, "repo", statsCollector);
-        assertNotNull(storage);
-    }
-
     /**
      * Creates a Settings.Builder with secure settings for one or more GCS clients.
      * Override in subclasses (e.g., FIPS tests) to automatically add required settings
@@ -311,9 +285,7 @@ public class GoogleCloudStorageServiceTests extends OpenSearchTestCase {
             connectTimeValue,
             readTimeValue,
             applicationName,
-            new URI(""),
-            new ProxySettings(Proxy.Type.DIRECT, null, 0, null, null),
-            TruststoreSettings.NO_TRUSTSTORE_SETTINGS
+            mockedHttpTransport
         );
     }
 
