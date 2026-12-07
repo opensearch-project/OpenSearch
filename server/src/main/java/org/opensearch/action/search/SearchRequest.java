@@ -129,6 +129,30 @@ public class SearchRequest extends ActionRequest implements IndicesRequest.Repla
 
     private Boolean phaseTook = null;
 
+    /**
+     * Whether index-aware search request processors leave this request, and every request copied from
+     * it, alone.
+     * <p>
+     * A request's processors run once, the first time this node dispatches it, right before the
+     * coordinator query rewrite. A request this node later derives from that one -- for example
+     * {@link ExpandSearchPhase}'s per-collapse-group search, built with this class's own copy
+     * constructor and sent through a fresh {@code multi_search} -- re-enters {@code
+     * TransportSearchAction} from scratch: a brand-new {@code SearchRequestContext} is built for it,
+     * with no link back to the parent request's. The source the processors already rewrote is the only
+     * thing that actually travels to the derived request (it is built from the parent's source after the
+     * rewrite); this flag travels alongside it, on the {@link SearchRequest} instance itself, for the
+     * same reason {@code cancelAfterTimeInterval} and {@code phaseTook} do -- it is the one thing
+     * guaranteed to survive a hop through code that builds a new top-level request rather than reusing
+     * the current one's context.
+     * <p>
+     * Without it, a derived request would have its already-processed source run through the processors
+     * again: at best redundant work, at worst a second rewrite of a query a processor does not expect to
+     * see twice (for example, one that looks up an external model and embeds the response once).
+     * <p>
+     * Only the coordinating node sets and reads it, so it is not serialized.
+     */
+    private boolean skipIndexAwareProcessors;
+
     public SearchRequest() {
         this.localClusterAlias = null;
         this.absoluteStartMillis = DEFAULT_ABSOLUTE_START_MILLIS;
@@ -234,6 +258,7 @@ public class SearchRequest extends ActionRequest implements IndicesRequest.Repla
         this.finalReduce = finalReduce;
         this.cancelAfterTimeInterval = searchRequest.cancelAfterTimeInterval;
         this.phaseTook = searchRequest.phaseTook;
+        this.skipIndexAwareProcessors = searchRequest.skipIndexAwareProcessors;
     }
 
     /**
@@ -799,6 +824,23 @@ public class SearchRequest extends ActionRequest implements IndicesRequest.Repla
             sb.append("source[]");
         }
         return sb.toString();
+    }
+
+    /**
+     * Makes index-aware search request processors leave this request, and every request copied from it,
+     * alone (see the {@code skipIndexAwareProcessors} field's own javadoc for why a derived request
+     * needs its own copy of this rather than relying on the current request's context). The coordinating
+     * node calls this once a request's source is no longer open to the processors: either because they
+     * already ran on it, or because the request carries no query of the caller's for them to act on in
+     * the first place (for example, one created only to open a point in time).
+     */
+    void skipIndexAwareProcessors() {
+        this.skipIndexAwareProcessors = true;
+    }
+
+    /** Whether {@link #skipIndexAwareProcessors()} was called on this request or on one it was copied from. */
+    boolean indexAwareProcessorsSkipped() {
+        return skipIndexAwareProcessors;
     }
 
     @Override
