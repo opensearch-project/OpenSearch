@@ -743,3 +743,12 @@ allprojects { project ->
     }
   }
 }
+
+allprojects {
+  configurations.all {
+    resolutionStrategy {
+      force 'org.apache.kerby:kerb-server:2.1.2'
+      force 'org.apache.kerby:kerby-asn1:2.1.2'
+    }
+  }
+}
