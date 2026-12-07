@@ -72,7 +72,6 @@ public class DiskUsageBalanceIT extends OpenSearchIntegTestCase {
                 .setPersistentSettings(
                     Settings.builder()
                         .putNull(BalancedShardsAllocator.DISK_USAGE_BALANCE_FACTOR_SETTING.getKey())
-                        .putNull(BalancedShardsAllocator.BALANCE_MODE_SETTING.getKey())
                         .putNull(BalancedShardsAllocator.THRESHOLD_SETTING.getKey())
                         .putNull(BalancedShardsAllocator.INDEX_BALANCE_FACTOR_SETTING.getKey())
                         .putNull(BalancedShardsAllocator.SHARD_BALANCE_FACTOR_SETTING.getKey())
@@ -174,7 +173,7 @@ public class DiskUsageBalanceIT extends OpenSearchIntegTestCase {
         return nodeIds;
     }
 
-    private void assertDiskBalancingReducesByteSpread(String balanceMode) throws Exception {
+    public void testDiskUsageBalanceRebalancesByBytes() throws Exception {
         final MockInternalClusterInfoService clusterInfoService = getMockInternalClusterInfoService();
         clusterInfoService.setUpdateFrequency(TimeValue.timeValueMillis(200));
         clusterInfoService.setShardSizeFunctionAndRefresh(DiskUsageBalanceIT::fakeShardSize);
@@ -205,11 +204,9 @@ public class DiskUsageBalanceIT extends OpenSearchIntegTestCase {
                 .setPersistentSettings(
                     Settings.builder()
                         .put(EnableAllocationDecider.CLUSTER_ROUTING_REBALANCE_ENABLE_SETTING.getKey(), "all")
-                        .put(BalancedShardsAllocator.BALANCE_MODE_SETTING.getKey(), balanceMode)
                         .put(BalancedShardsAllocator.DISK_USAGE_BALANCE_FACTOR_SETTING.getKey(), 1.0f)
                         .put(BalancedShardsAllocator.INDEX_BALANCE_FACTOR_SETTING.getKey(), 0.0f)
                         .put(BalancedShardsAllocator.SHARD_BALANCE_FACTOR_SETTING.getKey(), 0.0f)
-                        .put(BalancedShardsAllocator.THRESHOLD_SETTING.getKey(), 0.1f)
                 )
         );
         clusterInfoService.refresh();
@@ -222,15 +219,6 @@ public class DiskUsageBalanceIT extends OpenSearchIntegTestCase {
             logger.info("--> byte spread before={} after={}", spreadBefore, spreadAfter);
             assertThat("each node should hold about the same bytes", spreadAfter, lessThanOrEqualTo(3 * SMALL_SHARD_SIZE));
         }, 30, java.util.concurrent.TimeUnit.SECONDS);
-    }
-
-    /**
-     * In the default {@code count} mode, dynamically enabling
-     * {@code cluster.routing.allocation.balance.disk_usage} must move bytes off the overloaded node
-     * of a count-balanced, byte-skewed cluster.
-     */
-    public void testDiskUsageBalanceRebalancesByBytes() throws Exception {
-        assertDiskBalancingReducesByteSpread("count");
     }
 
     /**
@@ -271,57 +259,4 @@ public class DiskUsageBalanceIT extends OpenSearchIntegTestCase {
         assertThat("disk_usage factor must be unset (default 0.0f) for this test", persistent.get(key, "0.0"), equalTo("0.0"));
     }
 
-    public void testRatioModeRebalancesByBytes() throws Exception {
-        assertDiskBalancingReducesByteSpread("ratio");
-    }
-
-    /**
-     * Toggle {@code balance.mode} between {@code count} and {@code ratio} at runtime and
-     * verify the dynamic settings-update consumer rebuilds the weight function without
-     * losing shards or turning the cluster red.
-     */
-    public void testBalanceModeDynamicToggle() throws Exception {
-        final MockInternalClusterInfoService clusterInfoService = getMockInternalClusterInfoService();
-        clusterInfoService.setUpdateFrequency(TimeValue.timeValueMillis(200));
-        clusterInfoService.setShardSizeFunctionAndRefresh(DiskUsageBalanceIT::fakeShardSize);
-
-        assertAcked(prepareCreate(INDEX_SMALL).setSettings(Settings.builder().put("number_of_shards", 6).put("number_of_replicas", 0)));
-        assertAcked(prepareCreate(INDEX_LARGE).setSettings(Settings.builder().put("number_of_shards", 6).put("number_of_replicas", 0)));
-        ensureGreen(INDEX_SMALL, INDEX_LARGE);
-
-        for (String mode : new String[] { "ratio", "count", "ratio", "count" }) {
-            assertAcked(
-                client().admin()
-                    .cluster()
-                    .prepareUpdateSettings()
-                    .setPersistentSettings(
-                        Settings.builder()
-                            .put(BalancedShardsAllocator.BALANCE_MODE_SETTING.getKey(), mode)
-                            .put(BalancedShardsAllocator.DISK_USAGE_BALANCE_FACTOR_SETTING.getKey(), 1.0f)
-                            // threshold has different semantics per mode; pick a permissive value
-                            // that is sensible in both (0.1 is a lower bound in count mode and a
-                            // reasonable fraction in ratio mode).
-                            .put(BalancedShardsAllocator.THRESHOLD_SETTING.getKey(), 0.1f)
-                    )
-            );
-            clusterInfoService.refresh();
-            assertAcked(client().admin().cluster().prepareReroute());
-            assertBusy(() -> {
-                ensureGreen(INDEX_SMALL, INDEX_LARGE);
-                assertThat("no unassigned shards after toggling balance.mode=" + mode, totalUnassigned(), equalTo(0));
-            }, 30, java.util.concurrent.TimeUnit.SECONDS);
-        }
-
-        // Reject an invalid enum value; the setting must refuse and surface a clear error.
-        try {
-            client().admin()
-                .cluster()
-                .prepareUpdateSettings()
-                .setPersistentSettings(Settings.builder().put(BalancedShardsAllocator.BALANCE_MODE_SETTING.getKey(), "bogus"))
-                .get();
-            fail("expected IllegalArgumentException for balance.mode=bogus");
-        } catch (IllegalArgumentException expected) {
-            assertThat(expected.getMessage(), org.hamcrest.Matchers.containsString("bogus"));
-        }
-    }
 }

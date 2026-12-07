@@ -12,6 +12,7 @@ import org.apache.logging.log4j.Logger;
 import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.IntroSorter;
 import org.opensearch.cluster.ClusterInfo;
+import org.opensearch.cluster.DiskUsage;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.routing.RecoverySource;
@@ -34,6 +35,7 @@ import org.opensearch.common.collect.Tuple;
 import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.gateway.PriorityComparator;
 
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -73,12 +75,6 @@ public class LocalShardsBalancer extends ShardsBalancer {
      * term; otherwise no size is ever requested and {@link #totalDiskUsageInBytes} stays zero.
      */
     private final boolean trackDiskUsage;
-    /**
-     * Whether a relocation is judged by recomputing the weights of the two nodes with the candidate shard moved
-     * ({@code true}) or by the historical assumption that it shifts both weights by exactly {@code 1.0}.
-     */
-    private final boolean relocationSpecificWeights;
-
     private final float threshold;
     private final Metadata metadata;
 
@@ -88,6 +84,7 @@ public class LocalShardsBalancer extends ShardsBalancer {
     private final Set<RoutingNode> inEligibleTargetNode;
     private final Supplier<Boolean> timedOutFunc;
     private final Set<String> clusterExcludedNodeIds;
+    private final DiskCapacity diskCapacity;
     private int totalShardCount = 0;
     /**
      * Sum of {@link BalancedShardsAllocator.ModelNode#diskUsageInBytes()} over all model nodes. Like
@@ -112,7 +109,6 @@ public class LocalShardsBalancer extends ShardsBalancer {
         this.allocation = allocation;
         this.weight = weight;
         this.trackDiskUsage = weight.tracksDiskUsage();
-        this.relocationSpecificWeights = weight.usesRelocationSpecificWeights();
         this.threshold = threshold;
         this.routingNodes = allocation.routingNodes();
         this.metadata = allocation.metadata();
@@ -140,6 +136,7 @@ public class LocalShardsBalancer extends ShardsBalancer {
         }
         this.clusterExcludedNodeIds = Collections.unmodifiableSet(excludedNodeIds);
         this.balanceNodeCount = balanceNodeCount;
+        this.diskCapacity = trackDiskUsage ? readDiskCapacity() : DiskCapacity.EQUAL_SHARES;
         avgPrimaryShardsPerNode = ((float) primaryShardCount) / this.balanceNodeCount;
         nodes = Collections.unmodifiableMap(buildModelFromAssigned());
         sorter = newNodeSorter();
@@ -184,21 +181,91 @@ public class LocalShardsBalancer extends ShardsBalancer {
         return ((float) totalShardCount) / balanceNodeCount;
     }
 
-    /**
-     * Returns the whole bytes of the average disk usage per node: the bytes of all shards in the model divided by
-     * the number of nodes shards are balanced across, which is the same divisor as for {@link #avgShardsPerNode()}.
-     */
-    @Override
-    public long avgDiskUsageInBytesPerNode() {
-        return balanceNodeCount > 0 ? totalDiskUsageInBytes / balanceNodeCount : 0L;
+    private DiskCapacity readDiskCapacity() {
+        final ClusterInfo info = allocation.clusterInfo();
+        if (info == null) {
+            return DiskCapacity.EQUAL_SHARES;
+        }
+        // Use the same path capacity that the disk decider uses for allocation.
+        final Map<String, DiskUsage> usages = info.getNodeMostAvailableDiskUsages();
+        final Map<String, DiskTarget> targets = new HashMap<>();
+        long totalCapacity = 0L;
+        long firstCapacity = 0L;
+        boolean differentCapacities = false;
+        for (RoutingNode node : routingNodes) {
+            if (clusterExcludedNodeIds.contains(node.nodeId())) {
+                continue;
+            }
+            final DiskUsage usage = usages.get(node.nodeId());
+            final long capacity = usage == null ? 0L : usage.getTotalBytes();
+            if (capacity <= 0L || capacity > Long.MAX_VALUE - totalCapacity) {
+                return DiskCapacity.EQUAL_SHARES;
+            }
+            if (firstCapacity == 0L) {
+                firstCapacity = capacity;
+            }
+            differentCapacities |= capacity != firstCapacity;
+            totalCapacity += capacity;
+            targets.put(node.nodeId(), new DiskTarget(capacity));
+        }
+        return differentCapacities ? new DiskCapacity(totalCapacity, targets) : DiskCapacity.EQUAL_SHARES;
     }
 
-    /**
-     * Returns the fraction of a byte that {@link #avgDiskUsageInBytesPerNode()} rounds away.
-     */
     @Override
-    public double avgDiskUsageFractionalBytesPerNode() {
-        return balanceNodeCount > 0 ? (double) (totalDiskUsageInBytes % balanceNodeCount) / balanceNodeCount : 0.0;
+    double diskUsageWeight(BalancedShardsAllocator.ModelNode node) {
+        if (totalDiskUsageInBytes <= 0L || totalShardCount == 0) {
+            return 0.0;
+        }
+        final long nodeBytes = node.diskUsageInBytes();
+        final double excessBytes;
+        if (clusterExcludedNodeIds.contains(node.getNodeId())) {
+            excessBytes = nodeBytes;
+        } else if (diskCapacity.totalBytes() == 0L) {
+            excessBytes = diskUsageAboveTarget(nodeBytes, totalDiskUsageInBytes, balanceNodeCount);
+        } else {
+            excessBytes = diskCapacity.targets()
+                .get(node.getNodeId())
+                .excessBytes(nodeBytes, totalDiskUsageInBytes, diskCapacity.totalBytes());
+        }
+        return excessBytes / ((double) totalDiskUsageInBytes / totalShardCount);
+    }
+
+    static double diskUsageAboveTarget(long nodeBytes, long numerator, long denominator) {
+        return (nodeBytes - numerator / denominator) - (double) (numerator % denominator) / denominator;
+    }
+
+    private record DiskCapacity(long totalBytes, Map<String, DiskTarget> targets) {
+        private static final DiskCapacity EQUAL_SHARES = new DiskCapacity(0L, Map.of());
+    }
+
+    static final class DiskTarget {
+        private final long capacity;
+        private long lastTotalBytes;
+        private long wholeBytes;
+        private double fractionalBytes;
+
+        DiskTarget(long capacity) {
+            this.capacity = capacity;
+        }
+
+        double excessBytes(long nodeBytes, long totalBytes, long totalCapacity) {
+            // A relocation preserves modeled bytes, so sorting and candidate checks reuse the same target.
+            if (lastTotalBytes != totalBytes) {
+                if (totalBytes <= Long.MAX_VALUE / capacity) {
+                    final long product = totalBytes * capacity;
+                    wholeBytes = product / totalCapacity;
+                    fractionalBytes = (double) (product % totalCapacity) / totalCapacity;
+                } else {
+                    final BigInteger[] parts = BigInteger.valueOf(totalBytes)
+                        .multiply(BigInteger.valueOf(capacity))
+                        .divideAndRemainder(BigInteger.valueOf(totalCapacity));
+                    wholeBytes = parts[0].longValueExact();
+                    fractionalBytes = parts[1].doubleValue() / totalCapacity;
+                }
+                lastTotalBytes = totalBytes;
+            }
+            return (nodeBytes - wholeBytes) - fractionalBytes;
+        }
     }
 
     /**
@@ -402,7 +469,7 @@ public class LocalShardsBalancer extends ShardsBalancer {
                 // the gains make it worth it, as defined by the threshold
                 boolean deltaAboveThreshold = lessThan(currentDelta, threshold) == false;
                 final boolean betterWeightWithShardAdded;
-                if (relocationSpecificWeights) {
+                if (trackDiskUsage) {
                     // the test tryRelocateShard() applies to this shard before relocating it
                     betterWeightWithShardAdded = deltaAboveThreshold && relocationImprovesBalance(currentNode, node, shard);
                 } else {
@@ -578,19 +645,8 @@ public class LocalShardsBalancer extends ShardsBalancer {
                             delta
                         );
                     }
-                    if (relocationSpecificWeights == false && delta <= 1.0f) {
-                        /*
-                         * prevent relocations that only swap the weights of the two nodes. a relocation must bring us closer to the
-                         * balance if we only achieve the same delta the relocation is useless
-                         *
-                         * NB this comment above was preserved from an earlier version but doesn't obviously describe the code today. We
-                         * already know that lessThan(delta, threshold) == false and threshold defaults to 1.0, so by default we never
-                         * hit this case anyway.
-                         *
-                         * The fixed 1.0 is the amount by which one relocation shifts each of the two weights, which only holds while
-                         * the weight is made of shard counts. In ratio mode or with a disk-usage term the shift depends on the shard,
-                         * so tryRelocateShard() applies the equivalent test to each candidate instead.
-                         */
+                    if (trackDiskUsage == false && delta <= 1.0f) {
+                        // A count-only move shifts each weight by one. Disk balancing checks each candidate's actual shift.
                         logger.trace(
                             "Couldn't find shard to relocate from node [{}] to node [{}]",
                             maxNode.getNodeId(),
@@ -1228,7 +1284,7 @@ public class LocalShardsBalancer extends ShardsBalancer {
                 routingStream = routingStream.sorted(PRIMARY_FIRST);
             }
             // Candidate scoring temporarily changes the model index, so snapshot it when scoring is enabled.
-            final Iterable<ShardRouting> shardRoutings = relocationSpecificWeights ? routingStream.toList() : routingStream::iterator;
+            final Iterable<ShardRouting> shardRoutings = trackDiskUsage ? routingStream.toList() : routingStream::iterator;
             final AllocationDeciders deciders = allocation.deciders();
             for (ShardRouting shard : shardRoutings) {
                 final Decision rebalanceDecision = deciders.canRebalance(shard, allocation);
@@ -1242,7 +1298,7 @@ public class LocalShardsBalancer extends ShardsBalancer {
                 if (isFutilePrimaryRelocation(maxNode, minNode, shard)) {
                     continue;
                 }
-                if (relocationSpecificWeights && relocationNarrowsWeightDelta(maxNode, minNode, shard) == false) {
+                if (trackDiskUsage && relocationNarrowsWeightDelta(maxNode, minNode, shard) == false) {
                     // a smaller or larger shard of this index may still fit, so keep looking
                     continue;
                 }

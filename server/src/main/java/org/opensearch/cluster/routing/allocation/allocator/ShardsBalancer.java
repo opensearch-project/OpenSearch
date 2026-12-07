@@ -87,25 +87,8 @@ public abstract class ShardsBalancer {
         return Float.MAX_VALUE;
     }
 
-    /**
-     * Returns the whole-byte part of the average disk usage per node, i.e. the tracked byte total divided by the
-     * number of nodes shards are balanced across, rounded down. It is an integer so that
-     * {@link BalancedShardsAllocator.WeightFunction#weight} can subtract it from a node's byte count exactly and
-     * only convert to floating point for the final ratio. The default returns {@code 0}, which disables the
-     * disk-usage term for balancers that do not track shard sizes.
-     */
-    public long avgDiskUsageInBytesPerNode() {
-        return 0L;
-    }
-
-    /**
-     * Returns the sub-byte remainder, in {@code [0, 1)}, that the integer division behind
-     * {@link #avgDiskUsageInBytesPerNode()} discards. The exact average is the sum of both values. The remainder
-     * only matters when the average is a handful of bytes, but keeping it lets the disk-usage term stay exact
-     * (and non-zero) for totals smaller than the node count.
-     */
-    public double avgDiskUsageFractionalBytesPerNode() {
+    /** The node's disk usage above its target, measured in average shards. */
+    double diskUsageWeight(BalancedShardsAllocator.ModelNode node) {
         return 0.0;
     }
-
 }
