@@ -56,7 +56,6 @@ import org.opensearch.telemetry.tracing.Tracer;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.NettyAllocator;
 import org.opensearch.transport.NettyByteBufSizer;
-import org.opensearch.transport.NettyEventLoopStats;
 import org.opensearch.transport.SharedGroupFactory;
 import org.opensearch.transport.netty4.Netty4Utils;
 
@@ -368,7 +367,7 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
         if (group == null) {
             return null;
         }
-        return NettyEventLoopStats.collect(group.getLowLevelGroup());
+        return Netty4Utils.collectPendingTasks(group.getLowLevelGroup());
     }
 
     @Override
