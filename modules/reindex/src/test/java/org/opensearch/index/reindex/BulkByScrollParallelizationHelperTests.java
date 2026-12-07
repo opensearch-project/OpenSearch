@@ -71,4 +71,12 @@ public class BulkByScrollParallelizationHelperTests extends OpenSearchTestCase {
             currentSliceId++;
         }
     }
+
+    // Every slice of a sliced reindex reads the shard copies the source preference selects.
+    public void testSliceIntoSubRequestsKeepsPreference() {
+        SearchRequest searchRequest = new SearchRequest("source").source(new SearchSourceBuilder()).preference("_primary");
+        for (SearchRequest slice : sliceIntoSubRequests(searchRequest, IdFieldMapper.NAME, 3)) {
+            assertEquals("_primary", slice.preference());
+        }
+    }
 }

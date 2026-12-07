@@ -220,6 +220,17 @@ public class RemoteRequestBuildersTests extends OpenSearchTestCase {
         assertThat(params.keySet(), not(contains(allowPartialParamName)));
     }
 
+    public void testInitialSearchForwardsPreference() {
+        BytesReference query = new BytesArray("{}");
+        SearchRequest searchRequest = new SearchRequest().source(new SearchSourceBuilder());
+        RemoteVersion remoteVersion = RemoteVersion.ELASTICSEARCH_6_3_0;
+
+        assertThat(initialSearch(searchRequest, query, remoteVersion).getParameters(), not(hasKey("preference")));
+
+        searchRequest.preference("_primary");
+        assertThat(initialSearch(searchRequest, query, remoteVersion).getParameters(), hasEntry("preference", "_primary"));
+    }
+
     private void assertScroll(RemoteVersion remoteVersion, Map<String, String> params, TimeValue requested) {
         if (remoteVersion.before(RemoteVersion.ELASTICSEARCH_5_0_0)) {
             // Versions of Elasticsearch prior to 5.0 can't parse nanos or micros in TimeValue.

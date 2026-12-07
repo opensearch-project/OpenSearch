@@ -310,6 +310,9 @@ public class ReindexRequest extends AbstractBulkIndexByScrollRequest<ReindexRequ
                 builder.rawField("query", remoteInfo.getQuery().streamInput(), RemoteInfo.QUERY_CONTENT_TYPE.mediaType());
             }
             builder.array("index", getSearchRequest().indices());
+            if (getSearchRequest().preference() != null) {
+                builder.field("preference", getSearchRequest().preference());
+            }
             getSearchRequest().source().innerToXContent(builder, params);
             builder.endObject();
         }
@@ -354,6 +357,11 @@ public class ReindexRequest extends AbstractBulkIndexByScrollRequest<ReindexRequ
             String[] indices = extractStringArray(source, "index");
             if (indices != null) {
                 request.getSearchRequest().indices(indices);
+            }
+            // The search source parser does not accept preference, so it is a field of its own.
+            String preference = extractString(source, "preference");
+            if (preference != null) {
+                request.getSearchRequest().preference(preference);
             }
             request.setRemoteInfo(buildRemoteInfo(source));
             XContentBuilder builder = MediaTypeRegistry.contentBuilder(parser.contentType());
