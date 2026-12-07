@@ -36,6 +36,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static org.opensearch.gateway.remote.RemoteStateRequestRateLimiter.Operation.DELETE;
 import static org.opensearch.gateway.remote.RemoteStateRequestRateLimiter.Operation.GET;
@@ -179,10 +180,22 @@ public class RateLimitedRemoteStateBlobStoreTests extends OpenSearchTestCase {
             BlobContainer stale = new RateLimitedRemoteStateBlobStore(store, limiter, Runnable::run).blobContainer(
                 BlobPath.cleanPath().add("stale")
             );
+            Path stalePath = repo.resolve("stale");
+            // The randomized filesystem may create additional files alongside the test blobs.
+            long originalCount = countRegularFiles(stalePath);
+            assertTrue(originalCount >= 2);
             expectThrows(IOException.class, stale::delete);
-            assertEquals(1, stale.delete().blobsDeleted());
+            long remainingCount = countRegularFiles(stalePath);
+            assertEquals(originalCount - 1, remainingCount);
+            assertEquals(remainingCount, stale.delete().blobsDeleted());
             assertFalse(Files.exists(repo.resolve("stale")));
             assertTrue(Files.exists(segment));
+        }
+    }
+
+    private static long countRegularFiles(Path path) throws IOException {
+        try (Stream<Path> entries = Files.walk(path)) {
+            return entries.filter(Files::isRegularFile).count();
         }
     }
 
