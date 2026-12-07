@@ -93,32 +93,6 @@ public final class ReadAccessPolicyService implements ReadAccessPolicyProvider {
     }
 
     /**
-     * Records with the installed provider that the document-level policy is applied for {@code concreteIndex}. Does nothing
-     * when no provider is installed. See {@link ReadAccessPolicyProvider#setDocumentLevelPolicyApplied}.
-     */
-    @Override
-    public void setDocumentLevelPolicyApplied(String concreteIndex, IndexReadAccessPolicy.DocumentLevel policy) {
-        if (initialized == false) {
-            throw new IllegalStateException("ReadAccessPolicyService is not initialized");
-        }
-        if (provider != null) {
-            provider.setDocumentLevelPolicyApplied(concreteIndex, policy);
-        }
-    }
-
-    /**
-     * Returns whether the document-level policy is recorded as applied for {@code concreteIndex}. Returns {@code false}
-     * when no provider is installed. See {@link ReadAccessPolicyProvider#isDocumentLevelPolicyApplied}.
-     */
-    @Override
-    public boolean isDocumentLevelPolicyApplied(String concreteIndex) {
-        if (initialized == false) {
-            throw new IllegalStateException("ReadAccessPolicyService is not initialized");
-        }
-        return provider != null && provider.isDocumentLevelPolicyApplied(concreteIndex);
-    }
-
-    /**
      * Returns the effective field-level policy for {@code concreteIndices}, or an unrestricted policy when no provider
      * is installed.
      *
@@ -164,32 +138,6 @@ public final class ReadAccessPolicyService implements ReadAccessPolicyProvider {
     }
 
     /**
-     * Records with the installed provider that the field-level policy is applied for {@code concreteIndex}. Does nothing
-     * when no provider is installed. See {@link ReadAccessPolicyProvider#setFieldLevelPolicyApplied}.
-     */
-    @Override
-    public void setFieldLevelPolicyApplied(String concreteIndex, IndexReadAccessPolicy.FieldLevel policy) {
-        if (initialized == false) {
-            throw new IllegalStateException("ReadAccessPolicyService is not initialized");
-        }
-        if (provider != null) {
-            provider.setFieldLevelPolicyApplied(concreteIndex, policy);
-        }
-    }
-
-    /**
-     * Returns whether the field-level policy is recorded as applied for {@code concreteIndex}. Returns {@code false}
-     * when no provider is installed. See {@link ReadAccessPolicyProvider#isFieldLevelPolicyApplied}.
-     */
-    @Override
-    public boolean isFieldLevelPolicyApplied(String concreteIndex) {
-        if (initialized == false) {
-            throw new IllegalStateException("ReadAccessPolicyService is not initialized");
-        }
-        return provider != null && provider.isFieldLevelPolicyApplied(concreteIndex);
-    }
-
-    /**
      * Returns the effective field-value transformation policy for {@code concreteIndices}, or an unrestricted policy
      * when no provider is installed.
      *
@@ -232,32 +180,6 @@ public final class ReadAccessPolicyService implements ReadAccessPolicyProvider {
             throw new IllegalStateException("ReadAccessPolicyService is not initialized");
         }
         return provider != null && provider.hasAnyFieldValueTransformationPolicyRestrictions();
-    }
-
-    /**
-     * Records with the installed provider that the field-value transformation policy is applied for {@code concreteIndex}. Does nothing
-     * when no provider is installed. See {@link ReadAccessPolicyProvider#setFieldValueTransformationPolicyApplied}.
-     */
-    @Override
-    public void setFieldValueTransformationPolicyApplied(String concreteIndex, IndexReadAccessPolicy.FieldValueTransformations policy) {
-        if (initialized == false) {
-            throw new IllegalStateException("ReadAccessPolicyService is not initialized");
-        }
-        if (provider != null) {
-            provider.setFieldValueTransformationPolicyApplied(concreteIndex, policy);
-        }
-    }
-
-    /**
-     * Returns whether the field-value transformation policy is recorded as applied for {@code concreteIndex}. Returns {@code false}
-     * when no provider is installed. See {@link ReadAccessPolicyProvider#isFieldValueTransformationPolicyApplied}.
-     */
-    @Override
-    public boolean isFieldValueTransformationPolicyApplied(String concreteIndex) {
-        if (initialized == false) {
-            throw new IllegalStateException("ReadAccessPolicyService is not initialized");
-        }
-        return provider != null && provider.isFieldValueTransformationPolicyApplied(concreteIndex);
     }
 
     /**

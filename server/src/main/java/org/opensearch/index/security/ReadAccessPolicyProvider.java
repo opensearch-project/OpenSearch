@@ -81,27 +81,6 @@ public interface ReadAccessPolicyProvider {
     boolean hasAnyDocumentLevelAccessPolicyRestrictions();
 
     /**
-     * Records that the engine applies the document-level restriction of {@code policy} for {@code concreteIndex} to all
-     * reads of the index in the current read request.
-     *
-     * <ul>
-     *   <li>Engines call this only if every component that reads the index in the current read request applies the
-     *       restriction. If only some of them do, for example only one of several backends, they must not call it.</li>
-     *   <li>Implementations make the record visible to all parts of the current read request that run afterwards,
-     *       also on other nodes. They may use it to avoid applying the restriction a second time, for example in an
-     *       index reader wrapper.</li>
-     *   <li>The caller requirements of {@link #getDocumentLevelReadAccessPolicy(List)} apply.</li>
-     * </ul>
-     */
-    void setDocumentLevelPolicyApplied(String concreteIndex, IndexReadAccessPolicy.DocumentLevel policy);
-
-    /**
-     * Returns whether {@link #setDocumentLevelPolicyApplied} was called for {@code concreteIndex} in the current read
-     * request.
-     */
-    boolean isDocumentLevelPolicyApplied(String concreteIndex);
-
-    /**
      * Returns the effective field-level policy for {@code concreteIndices} and the current read request.
      *
      * <p>The caller and implementation requirements of {@link #getDocumentLevelReadAccessPolicy(List)}
@@ -131,18 +110,6 @@ public interface ReadAccessPolicyProvider {
      * <p>The caller requirements of {@link #getDocumentLevelReadAccessPolicy(List)} apply.
      */
     boolean hasAnyFieldLevelAccessPolicyRestrictions();
-
-    /**
-     * Records that the engine applies the field-level restriction of {@code policy} for {@code concreteIndex} to all
-     * reads of the index in the current read request. The requirements of {@link #setDocumentLevelPolicyApplied} apply.
-     */
-    void setFieldLevelPolicyApplied(String concreteIndex, IndexReadAccessPolicy.FieldLevel policy);
-
-    /**
-     * Returns whether {@link #setFieldLevelPolicyApplied} was called for {@code concreteIndex} in the current read
-     * request.
-     */
-    boolean isFieldLevelPolicyApplied(String concreteIndex);
 
     /**
      * Returns the effective field-value transformation policy, which defines field masking, for {@code concreteIndices}
@@ -176,19 +143,6 @@ public interface ReadAccessPolicyProvider {
     boolean hasAnyFieldValueTransformationPolicyRestrictions();
 
     /**
-     * Records that the engine applies the field-value transformations of {@code policy} for {@code concreteIndex} to
-     * all reads of the index in the current read request. The requirements of {@link #setDocumentLevelPolicyApplied}
-     * apply.
-     */
-    void setFieldValueTransformationPolicyApplied(String concreteIndex, IndexReadAccessPolicy.FieldValueTransformations policy);
-
-    /**
-     * Returns whether {@link #setFieldValueTransformationPolicyApplied} was called for {@code concreteIndex} in the
-     * current read request.
-     */
-    boolean isFieldValueTransformationPolicyApplied(String concreteIndex);
-
-    /**
      * Returns the effective policies of all types for a read of a single concrete index, such as a get by id, and the
      * current read request.
      *
@@ -218,14 +172,6 @@ final class UnrestrictedReadAccessPolicyProvider implements ReadAccessPolicyProv
     }
 
     @Override
-    public void setDocumentLevelPolicyApplied(String concreteIndex, IndexReadAccessPolicy.DocumentLevel policy) {}
-
-    @Override
-    public boolean isDocumentLevelPolicyApplied(String concreteIndex) {
-        return false;
-    }
-
-    @Override
     public IndexReadAccessPolicy.FieldLevel getFieldLevelReadAccessPolicy(List<String> concreteIndices) {
         return IndexReadAccessPolicy.FieldLevel.unrestricted();
     }
@@ -241,14 +187,6 @@ final class UnrestrictedReadAccessPolicyProvider implements ReadAccessPolicyProv
     }
 
     @Override
-    public void setFieldLevelPolicyApplied(String concreteIndex, IndexReadAccessPolicy.FieldLevel policy) {}
-
-    @Override
-    public boolean isFieldLevelPolicyApplied(String concreteIndex) {
-        return false;
-    }
-
-    @Override
     public IndexReadAccessPolicy.FieldValueTransformations getFieldValueTransformationPolicy(List<String> concreteIndices) {
         return IndexReadAccessPolicy.FieldValueTransformations.unrestricted();
     }
@@ -261,14 +199,6 @@ final class UnrestrictedReadAccessPolicyProvider implements ReadAccessPolicyProv
     @Override
     public IndexReadAccessPolicy.FieldValueTransformations getFieldValueTransformationPolicy(String concreteIndex) {
         return IndexReadAccessPolicy.FieldValueTransformations.unrestricted();
-    }
-
-    @Override
-    public void setFieldValueTransformationPolicyApplied(String concreteIndex, IndexReadAccessPolicy.FieldValueTransformations policy) {}
-
-    @Override
-    public boolean isFieldValueTransformationPolicyApplied(String concreteIndex) {
-        return false;
     }
 
     @Override
