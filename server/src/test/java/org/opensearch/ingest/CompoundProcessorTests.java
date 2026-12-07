@@ -1073,6 +1073,33 @@ public class CompoundProcessorTests extends OpenSearchTestCase {
         assertThat(ingestDocument.getIngestMetadata().isEmpty(), is(true));
     }
 
+    public void testOnFailureProcessorDropsTheDocumentWhileARequestIsPending() {
+        // the request that was pending before the failed processor ran is put back on the document that the on_failure processors hand
+        // back, but there is no document when one of them drops it: the document stays dropped, and the remaining ones do not run
+        ingestDocument.terminatePipeline();
+        TestProcessor failing = new TestProcessor(new RuntimeException("boom"));
+        TestProcessor dropper = new TestProcessor("", "drop", null, doc -> null);
+        TestProcessor onFailureLast = new TestProcessor(doc -> {});
+        CompoundProcessor wrapped = new CompoundProcessor(false, singletonList(failing), Arrays.asList(dropper, onFailureLast), ZERO_CLOCK);
+
+        IngestDocument[] result = new IngestDocument[] { ingestDocument };
+        Exception[] failure = new Exception[1];
+        int[] handlerCalls = new int[1];
+        wrapped.execute(ingestDocument, (r, e) -> {
+            handlerCalls[0]++;
+            result[0] = r;
+            failure[0] = e;
+        });
+
+        assertThat(handlerCalls[0], equalTo(1));
+        assertThat(failure[0], nullValue());
+        assertThat(result[0], nullValue());
+        assertThat(failing.getInvokedCounter(), equalTo(1));
+        assertThat(dropper.getInvokedCounter(), equalTo(1));
+        assertThat(onFailureLast.getInvokedCounter(), equalTo(0));
+        assertThat(ingestDocument.getIngestMetadata().isEmpty(), is(true));
+    }
+
     public void testBatchExecute_onFailureProcessorsRunInFullWhenTheFailedProcessorAskedForTermination() {
         List<IngestDocumentWrapper> wrapperList = Arrays.asList(
             IngestDocumentPreparer.createIngestDocumentWrapper(1),
