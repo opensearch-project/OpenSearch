@@ -1,4 +1,3 @@
-import org.opensearch.gradle.info.BuildParams
 import org.opensearch.gradle.info.FipsBuildParams
 
 // Configure FIPS dependencies for full Java projects
@@ -72,7 +71,10 @@ plugins.withId('java-base') {
 
 plugins.withId('opensearch.testclusters') {
   testClusters.all { cluster ->
-    if (BuildParams.isInFipsJvm()) {
+    if (FipsBuildParams.isFipsModeEnabled()) {
+      // Test cluster nodes do not inherit the environment of the build, so they get the variable that turns FIPS mode on in
+      // a distribution, like the test JVMs.
+      cluster.environment 'OPENSEARCH_FIPS_MODE', 'true'
       keystorePassword 'notarealpasswordphrase'
       extraConfigFile 'opensearch-fips-truststore.bcfks',
           file("${project.rootDir}/buildSrc/src/main/resources/opensearch-fips-truststore.bcfks")
