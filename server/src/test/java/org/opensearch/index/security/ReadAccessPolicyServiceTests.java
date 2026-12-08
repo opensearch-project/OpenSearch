@@ -16,8 +16,6 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
 
 public class ReadAccessPolicyServiceTests extends OpenSearchTestCase {
 
@@ -251,69 +249,6 @@ public class ReadAccessPolicyServiceTests extends OpenSearchTestCase {
         assertEquals(List.of("logs-1"), requestedFieldLevelIndices.get());
     }
 
-    /** The document-level applied marks are passed to the installed provider; without one they record nothing. */
-    public void testDocumentLevelAppliedMarkIsDelegatedToInstalledProvider() {
-        IndexReadAccessPolicy.DocumentLevel policy = mock(IndexReadAccessPolicy.DocumentLevel.class);
-        ReadAccessPolicyProvider provider = mock(ReadAccessPolicyProvider.class);
-        when(provider.isDocumentLevelPolicyApplied("logs")).thenReturn(true);
-        ReadAccessPolicyService service = new ReadAccessPolicyService(List.of(() -> provider));
-        service.initialize();
-
-        service.setDocumentLevelPolicyApplied("logs", policy);
-
-        verify(provider).setDocumentLevelPolicyApplied("logs", policy);
-        assertTrue(service.isDocumentLevelPolicyApplied("logs"));
-        assertFalse(service.isDocumentLevelPolicyApplied("other"));
-
-        ReadAccessPolicyService withoutPlugin = new ReadAccessPolicyService(List.of());
-        withoutPlugin.initialize();
-        withoutPlugin.setDocumentLevelPolicyApplied("logs", policy);
-        assertFalse(withoutPlugin.isDocumentLevelPolicyApplied("logs"));
-        assertFalse(ReadAccessPolicyProvider.unrestricted().isDocumentLevelPolicyApplied("logs"));
-    }
-
-    /** The field-level applied marks are passed to the installed provider; without one they record nothing. */
-    public void testFieldLevelAppliedMarkIsDelegatedToInstalledProvider() {
-        IndexReadAccessPolicy.FieldLevel policy = mock(IndexReadAccessPolicy.FieldLevel.class);
-        ReadAccessPolicyProvider provider = mock(ReadAccessPolicyProvider.class);
-        when(provider.isFieldLevelPolicyApplied("logs")).thenReturn(true);
-        ReadAccessPolicyService service = new ReadAccessPolicyService(List.of(() -> provider));
-        service.initialize();
-
-        service.setFieldLevelPolicyApplied("logs", policy);
-
-        verify(provider).setFieldLevelPolicyApplied("logs", policy);
-        assertTrue(service.isFieldLevelPolicyApplied("logs"));
-        assertFalse(service.isFieldLevelPolicyApplied("other"));
-
-        ReadAccessPolicyService withoutPlugin = new ReadAccessPolicyService(List.of());
-        withoutPlugin.initialize();
-        withoutPlugin.setFieldLevelPolicyApplied("logs", policy);
-        assertFalse(withoutPlugin.isFieldLevelPolicyApplied("logs"));
-        assertFalse(ReadAccessPolicyProvider.unrestricted().isFieldLevelPolicyApplied("logs"));
-    }
-
-    /** The field-value transformation applied marks are passed to the installed provider; without one they record nothing. */
-    public void testFieldValueTransformationAppliedMarkIsDelegatedToInstalledProvider() {
-        IndexReadAccessPolicy.FieldValueTransformations policy = mock(IndexReadAccessPolicy.FieldValueTransformations.class);
-        ReadAccessPolicyProvider provider = mock(ReadAccessPolicyProvider.class);
-        when(provider.isFieldValueTransformationPolicyApplied("logs")).thenReturn(true);
-        ReadAccessPolicyService service = new ReadAccessPolicyService(List.of(() -> provider));
-        service.initialize();
-
-        service.setFieldValueTransformationPolicyApplied("logs", policy);
-
-        verify(provider).setFieldValueTransformationPolicyApplied("logs", policy);
-        assertTrue(service.isFieldValueTransformationPolicyApplied("logs"));
-        assertFalse(service.isFieldValueTransformationPolicyApplied("other"));
-
-        ReadAccessPolicyService withoutPlugin = new ReadAccessPolicyService(List.of());
-        withoutPlugin.initialize();
-        withoutPlugin.setFieldValueTransformationPolicyApplied("logs", policy);
-        assertFalse(withoutPlugin.isFieldValueTransformationPolicyApplied("logs"));
-        assertFalse(ReadAccessPolicyProvider.unrestricted().isFieldValueTransformationPolicyApplied("logs"));
-    }
-
     public void testProviderIsResolvedAfterComponentCreation() {
         IndexReadAccessPolicy.DocumentLevel expected = mock(IndexReadAccessPolicy.DocumentLevel.class);
         AtomicReference<ReadAccessPolicyProvider> availableProvider = new AtomicReference<>();
@@ -455,40 +390,13 @@ public class ReadAccessPolicyServiceTests extends OpenSearchTestCase {
         }
 
         @Override
-        public void setDocumentLevelPolicyApplied(String concreteIndex, IndexReadAccessPolicy.DocumentLevel policy) {}
-
-        @Override
-        public boolean isDocumentLevelPolicyApplied(String concreteIndex) {
-            return false;
-        }
-
-        @Override
         public IndexReadAccessPolicy.FieldLevel getFieldLevelReadAccessPolicy(String concreteIndex) {
             return getFieldLevelReadAccessPolicy(List.of(concreteIndex));
         }
 
         @Override
-        public void setFieldLevelPolicyApplied(String concreteIndex, IndexReadAccessPolicy.FieldLevel policy) {}
-
-        @Override
-        public boolean isFieldLevelPolicyApplied(String concreteIndex) {
-            return false;
-        }
-
-        @Override
         public IndexReadAccessPolicy.FieldValueTransformations getFieldValueTransformationPolicy(String concreteIndex) {
             return getFieldValueTransformationPolicy(List.of(concreteIndex));
-        }
-
-        @Override
-        public void setFieldValueTransformationPolicyApplied(
-            String concreteIndex,
-            IndexReadAccessPolicy.FieldValueTransformations policy
-        ) {}
-
-        @Override
-        public boolean isFieldValueTransformationPolicyApplied(String concreteIndex) {
-            return false;
         }
 
         @Override
