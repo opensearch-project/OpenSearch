@@ -1572,9 +1572,17 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
          * Returns true for per-segment files that carry a generation, i.e. field infos and doc values updates such as
          * {@code _x_N.fnm} or {@code _x_N_Lucene90_0.dvd}. Lucene writes these for every doc values update, including
          * the soft-deletes marker written on each update or delete, while the rest of the segment stays unchanged.
+         * A name whose suffix is not a generation, such as a codec file {@code _x_my-field.bin}, is not generational.
          */
         private static boolean isGenerationalSegmentFile(String fileName) {
-            return fileName.startsWith("_") && isPerCommitFile(fileName) == false && IndexFileNames.parseGeneration(fileName) > 0;
+            if (fileName.startsWith("_") == false || isPerCommitFile(fileName)) {
+                return false;
+            }
+            try {
+                return IndexFileNames.parseGeneration(fileName) > 0;
+            } catch (NumberFormatException e) {
+                return false;
+            }
         }
 
         /**

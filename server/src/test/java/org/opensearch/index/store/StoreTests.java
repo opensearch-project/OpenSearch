@@ -758,6 +758,35 @@ public class StoreTests extends OpenSearchTestCase {
         assertThat(diff.missing, containsInAnyOrder(docValues));
     }
 
+    public void testRecoveryDiffRecoversWholeSegmentWhenABaseFileDiffers() {
+        final StoreFileMetadata si = new StoreFileMetadata("_0.si", 10, "si", Version.LATEST, new BytesRef("si"));
+        final StoreFileMetadata cfs = new StoreFileMetadata("_0.cfs", 100, "cfs", Version.LATEST);
+        final StoreFileMetadata fieldInfos = new StoreFileMetadata("_0_1.fnm", 5, "fnm", Version.LATEST);
+        final StoreFileMetadata docValues = new StoreFileMetadata("_0_1_Lucene90_0.dvd", 5, "dvd", Version.LATEST);
+        final StoreFileMetadata otherCfs = new StoreFileMetadata("_0.cfs", 100, "other", Version.LATEST);
+        final Store.MetadataSnapshot source = metadataSnapshot(si, cfs, fieldInfos, docValues);
+
+        // the .si is identical but another non-generational file differs: the whole segment is recovered
+        final Store.RecoveryDiff diff = source.recoveryDiff(metadataSnapshot(si, otherCfs, fieldInfos, docValues));
+        assertThat(diff.identical, empty());
+        assertThat(diff.different, containsInAnyOrder(si, cfs, fieldInfos, docValues));
+        assertThat(diff.missing, empty());
+    }
+
+    public void testRecoveryDiffTreatsANonGenerationSuffixAsNonGenerational() {
+        // codec-legal names whose first suffix token isn't a base-36 generation
+        for (String name : List.of("_0_my-field.bin", "_0_averyveryverylongtoken.bin", "_0_my-field_x_y.bin")) {
+            assertTrue(name, IndexFileNames.CODEC_FILE_PATTERN.matcher(name).matches());
+            final StoreFileMetadata si = new StoreFileMetadata("_0.si", 10, "si", Version.LATEST, new BytesRef("si"));
+            final StoreFileMetadata cfs = new StoreFileMetadata("_0.cfs", 100, "cfs", Version.LATEST);
+            final StoreFileMetadata codecFile = new StoreFileMetadata(name, 5, "codec", Version.LATEST);
+            final Store.RecoveryDiff diff = metadataSnapshot(si, cfs, codecFile).recoveryDiff(metadataSnapshot(si, cfs));
+            assertThat(name, diff.identical, empty());
+            assertThat(name, diff.different, containsInAnyOrder(si, cfs));
+            assertThat(name, diff.missing, containsInAnyOrder(codecFile));
+        }
+    }
+
     private static Store.MetadataSnapshot metadataSnapshot(StoreFileMetadata... files) {
         final Map<String, StoreFileMetadata> metadata = new HashMap<>();
         for (StoreFileMetadata file : files) {
