@@ -35,6 +35,7 @@ import org.opensearch.Version;
 import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.ClusterStateTaskExecutor;
+import org.opensearch.cluster.OpenSearchAllocationTestCase;
 import org.opensearch.cluster.decommission.DecommissionAttribute;
 import org.opensearch.cluster.decommission.DecommissionAttributeMetadata;
 import org.opensearch.cluster.decommission.DecommissionStatus;
@@ -48,11 +49,17 @@ import org.opensearch.cluster.metadata.ViewMetadata;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodeRole;
 import org.opensearch.cluster.node.DiscoveryNodes;
+import org.opensearch.cluster.routing.IndexRoutingTable;
 import org.opensearch.cluster.routing.RerouteService;
+import org.opensearch.cluster.routing.RoutingTable;
+import org.opensearch.cluster.routing.ShardRouting;
+import org.opensearch.cluster.routing.ShardRoutingState;
+import org.opensearch.cluster.routing.TestShardRouting;
 import org.opensearch.cluster.routing.allocation.AllocationService;
 import org.opensearch.common.SetOnce;
 import org.opensearch.common.UUIDs;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.node.remotestore.RemoteStoreNodeService;
 import org.opensearch.repositories.RepositoriesService;
 import org.opensearch.repositories.RepositoryMissingException;
@@ -92,8 +99,6 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.mockito.Mockito.any;
-import static org.mockito.Mockito.anyString;
-import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -373,40 +378,49 @@ public class JoinTaskExecutorTests extends OpenSearchTestCase {
     }
 
     public void testPreservesPrimaryTermsWhenBecomingClusterManager() throws Exception {
-        final AllocationService allocationService = mock(AllocationService.class);
-        when(allocationService.disassociateDeadNodes(any(), eq(false), anyString())).thenAnswer(invocation -> {
-            final ClusterState state = invocation.getArgument(0);
-            final IndexMetadata indexMetadata = IndexMetadata.builder(state.metadata().index("test")).primaryTerm(0, 2L).build();
-            return ClusterState.builder(state).metadata(Metadata.builder(state.metadata()).put(indexMetadata, false)).build();
-        });
-        when(allocationService.adaptAutoExpandReplicas(any())).then(invocation -> invocation.getArgument(0));
+        final DiscoveryNode nodeA = new DiscoveryNode("node-a", buildNewFakeTransportAddress(), Version.CURRENT);
+        final DiscoveryNode nodeB = new DiscoveryNode("node-b", buildNewFakeTransportAddress(), Version.CURRENT);
+        final DiscoveryNode restartedA = new DiscoveryNode(nodeA.getId(), nodeA.getAddress(), Version.CURRENT);
+        assertNotEquals(nodeA.getEphemeralId(), restartedA.getEphemeralId());
+
+        final ShardId shardId = new ShardId("test", UUIDs.base64UUID(), 0);
+        final ShardRouting primary = TestShardRouting.newShardRouting(shardId, nodeA.getId(), true, ShardRoutingState.STARTED);
+        final ShardRouting replica = TestShardRouting.newShardRouting(shardId, nodeB.getId(), false, ShardRoutingState.STARTED);
+        final IndexMetadata indexMetadata = IndexMetadata.builder(shardId.getIndexName())
+            .settings(settings(Version.CURRENT).put(IndexMetadata.SETTING_INDEX_UUID, shardId.getIndex().getUUID()))
+            .numberOfShards(1)
+            .numberOfReplicas(1)
+            .primaryTerm(0, 1L)
+            .putInSyncAllocationIds(0, Set.of(primary.allocationId().getId(), replica.allocationId().getId()))
+            .build();
+        final ClusterState currentState = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(DiscoveryNodes.builder().add(nodeA).add(nodeB).localNodeId(nodeB.getId()))
+            .metadata(Metadata.builder().put(indexMetadata, false))
+            .routingTable(
+                RoutingTable.builder().add(IndexRoutingTable.builder(shardId.getIndex()).addShard(primary).addShard(replica)).build()
+            )
+            .build();
 
         final RerouteService rerouteService = (reason, priority, listener) -> listener.onResponse(null);
         final JoinTaskExecutor joinTaskExecutor = new JoinTaskExecutor(
             Settings.EMPTY,
-            allocationService,
+            OpenSearchAllocationTestCase.createAllocationService(Settings.EMPTY),
             logger,
             rerouteService,
-            mock(RemoteStoreNodeService.class),
+            new RemoteStoreNodeService(() -> null, null),
             node -> true
         );
-        final DiscoveryNode localNode = new DiscoveryNode(UUIDs.base64UUID(), buildNewFakeTransportAddress(), Version.CURRENT);
-        final IndexMetadata indexMetadata = IndexMetadata.builder("test")
-            .settings(settings(Version.CURRENT))
-            .numberOfShards(1)
-            .numberOfReplicas(0)
-            .primaryTerm(0, 1L)
-            .build();
-        final ClusterState currentState = ClusterState.builder(ClusterName.DEFAULT)
-            .nodes(DiscoveryNodes.builder().add(localNode).localNodeId(localNode.getId()))
-            .metadata(Metadata.builder().put(indexMetadata, false))
-            .build();
-
+        final JoinTaskExecutor.Task join = new JoinTaskExecutor.Task(restartedA, "node A restarted");
         final ClusterStateTaskExecutor.ClusterTasksResult<JoinTaskExecutor.Task> result = joinTaskExecutor.execute(
             currentState,
-            List.of(JoinTaskExecutor.newBecomeClusterManagerTask(), JoinTaskExecutor.newFinishElectionTask())
+            List.of(JoinTaskExecutor.newBecomeClusterManagerTask(), join, JoinTaskExecutor.newFinishElectionTask())
         );
 
+        assertTrue(result.executionResults.get(join).isSuccess());
+        final ShardRouting promotedPrimary = result.resultingState.routingTable().shardRoutingTable(shardId).primaryShard();
+        assertTrue(promotedPrimary.started());
+        assertEquals(nodeB.getId(), promotedPrimary.currentNodeId());
+        assertEquals(replica.allocationId(), promotedPrimary.allocationId());
         assertEquals(2L, result.resultingState.metadata().index("test").primaryTerm(0));
     }
 
