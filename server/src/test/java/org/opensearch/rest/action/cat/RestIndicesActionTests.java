@@ -33,9 +33,17 @@
 package org.opensearch.rest.action.cat;
 
 import org.opensearch.Version;
+import org.opensearch.action.ActionRequest;
+import org.opensearch.action.ActionType;
+import org.opensearch.action.admin.cluster.health.ClusterHealthRequest;
+import org.opensearch.action.admin.cluster.state.ClusterStateAction;
 import org.opensearch.action.admin.cluster.state.ClusterStateResponse;
+import org.opensearch.action.admin.indices.settings.get.GetSettingsAction;
+import org.opensearch.action.admin.indices.settings.get.GetSettingsResponse;
 import org.opensearch.action.admin.indices.stats.CommonStats;
 import org.opensearch.action.admin.indices.stats.IndexStats;
+import org.opensearch.action.admin.indices.stats.IndicesStatsAction;
+import org.opensearch.action.admin.indices.stats.IndicesStatsResponse;
 import org.opensearch.action.pagination.PageToken;
 import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.cluster.ClusterName;
@@ -52,7 +60,9 @@ import org.opensearch.common.UUIDs;
 import org.opensearch.common.breaker.ResponseLimitSettings;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.action.ActionResponse;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
@@ -61,6 +71,8 @@ import org.opensearch.indices.SystemIndexDescriptor;
 import org.opensearch.indices.SystemIndices;
 import org.opensearch.rest.action.list.RestIndicesListAction;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.test.client.NoOpNodeClient;
+import org.opensearch.test.rest.FakeRestChannel;
 import org.opensearch.test.rest.FakeRestRequest;
 import org.opensearch.transport.client.node.NodeClient;
 import org.junit.Before;
@@ -73,9 +85,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -515,6 +529,46 @@ public class RestIndicesActionTests extends OpenSearchTestCase {
         } catch (DateTimeParseException e) {
             fail("Timestamp string is not a valid ISO-8601 date: " + timestampString);
         }
+    }
+
+    public void testClusterHealthSubRequestDoesNotWaitForMissingIndices() throws Exception {
+        final String clusterManagerTimeout = randomTimeValue();
+        final FakeRestRequest request = new FakeRestRequest.Builder(NamedXContentRegistry.EMPTY).withParams(
+            Map.of("index", "missing-index", "ignore_unavailable", "true", "cluster_manager_timeout", clusterManagerTimeout)
+        ).build();
+        final AtomicReference<ClusterHealthRequest> healthRequest = new AtomicReference<>();
+        try (NoOpNodeClient client = new NoOpNodeClient(getTestName()) {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request actionRequest,
+                ActionListener<Response> listener
+            ) {
+                if (actionRequest instanceof ClusterHealthRequest) {
+                    healthRequest.set((ClusterHealthRequest) actionRequest);
+                } else if (action == GetSettingsAction.INSTANCE) {
+                    listener.onResponse((Response) new GetSettingsResponse(Map.of(), Map.of()));
+                } else if (action == ClusterStateAction.INSTANCE) {
+                    listener.onResponse((Response) new ClusterStateResponse(ClusterName.DEFAULT, ClusterState.EMPTY_STATE, false));
+                } else if (action == IndicesStatsAction.INSTANCE) {
+                    listener.onResponse((Response) IndicesStatsResponse.getEmptyResponse());
+                } else {
+                    throw new AssertionError("unexpected action [" + action.name() + "]");
+                }
+            }
+        }) {
+            newAction(systemIndices()).handleRequest(request, new FakeRestChannel(request, false, 1), client);
+        }
+
+        // The get settings request already resolved the indices to return, so the cluster health sub-request mustn't wait for
+        // the requested indices to exist: waiting would hold the response until the health timeout expires
+        assertThat(healthRequest.get(), notNullValue());
+        assertThat(healthRequest.get().timeout(), equalTo(TimeValue.ZERO));
+        assertThat(
+            healthRequest.get().clusterManagerNodeTimeout(),
+            equalTo(TimeValue.parseTimeValue(clusterManagerTimeout, "cluster_manager_timeout"))
+        );
     }
 
     private RestIndicesAction newAction(SystemIndices systemIndices) {

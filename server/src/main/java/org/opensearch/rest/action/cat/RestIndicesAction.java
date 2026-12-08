@@ -355,6 +355,10 @@ public class RestIndicesAction extends AbstractListAction {
         final ClusterHealthRequest request = new ClusterHealthRequest();
         request.indices(indices);
         request.indicesOptions(indicesOptions);
+        // The get settings request already resolved the indices to return, so this request reads their current health and nothing
+        // more. Don't let it wait for named indices that don't exist (for example with ignore_unavailable=true): waiting would hold
+        // the whole response until the health timeout expires.
+        request.timeout(TimeValue.ZERO);
         request.local(local);
         request.clusterManagerNodeTimeout(clusterManagerNodeTimeout);
 
