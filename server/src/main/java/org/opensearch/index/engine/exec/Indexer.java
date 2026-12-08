@@ -202,11 +202,20 @@ public interface Indexer
     GatedCloseable<CatalogSnapshot> acquireLastCommittedSnapshot(boolean flushFirst) throws EngineException, IOException;
 
     /**
-     * Resolves a document by id. Engine-backed indexers delegate to
-     * {@link Engine#get(Engine.Get, java.util.function.BiFunction)} with {@code searcherFactory};
-     * row-store indexers acquire their own reader and ignore the factory.
+     * Resolves a document by id.
+     *
+     * <ul>
+     *   <li>Row-store indexers acquire their own reader, ignore {@code searcherFactory} and pass the read-access policy
+     *       carried by {@code get} to the pluggable lookup provider.</li>
+     *   <li>Engine-backed indexers delegate to {@link Engine#get(Engine.Get, java.util.function.BiFunction)} with
+     *       {@code searcherFactory}.</li>
+     * </ul>
+     *
+     * @param get the get request including its effective read-access policy
+     * @param searcherFactory searcher factory used by engine-backed indexers
      */
-    Engine.GetResult getById(Engine.Get get, BiFunction<String, Engine.SearcherScope, Engine.Searcher> searcherFactory) throws IOException;
+    Engine.GetResult getById(PolicyAwareGet get, BiFunction<String, Engine.SearcherScope, Engine.Searcher> searcherFactory)
+        throws IOException;
 
     /**
      * Returns {@code true} if there are merges queued but not yet started.

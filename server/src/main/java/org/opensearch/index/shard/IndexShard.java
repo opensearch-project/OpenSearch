@@ -155,6 +155,7 @@ import org.opensearch.index.engine.dataformat.DataFormatRegistry;
 import org.opensearch.index.engine.exec.IndexReaderProvider;
 import org.opensearch.index.engine.exec.Indexer;
 import org.opensearch.index.engine.exec.IndexerFactory;
+import org.opensearch.index.engine.exec.PolicyAwareGet;
 import org.opensearch.index.engine.exec.coord.CatalogSnapshot;
 import org.opensearch.index.engine.exec.coord.SegmentInfosCatalogSnapshot;
 import org.opensearch.index.fielddata.FieldDataStats;
@@ -181,6 +182,7 @@ import org.opensearch.index.remote.RemoteStoreStatsTrackerFactory;
 import org.opensearch.index.remote.RemoteStoreUtils;
 import org.opensearch.index.search.stats.SearchStats;
 import org.opensearch.index.search.stats.ShardSearchStats;
+import org.opensearch.index.security.IndexReadAccessPolicy;
 import org.opensearch.index.security.ReadAccessPolicyProvider;
 import org.opensearch.index.seqno.ReplicationTracker;
 import org.opensearch.index.seqno.RetentionLease;
@@ -1810,7 +1812,25 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         return result;
     }
 
+    /**
+     * Returns the read-access policy of the current request for this shard's index, as returned by the
+     * {@link ReadAccessPolicyProvider} of this shard. Call with the authorization context of the request on the current
+     * thread, as required by the provider.
+     */
+    public IndexReadAccessPolicy.Combined getReadAccessPolicy() {
+        return readAccessPolicyProvider.getReadAccessPolicy(shardId.getIndexName());
+    }
+
+    /**
+     * Resolves a get of the current read request, subject to its read-access policy, see {@link #getReadAccessPolicy()}.
+     * Pluggable document lookups enforce the policy. Engines that read through the Lucene searcher rely on the searcher
+     * wrapper instead.
+     */
     public Engine.GetResult get(Engine.Get get) {
+        return getById(PolicyAwareGet.of(get, getReadAccessPolicy()));
+    }
+
+    private Engine.GetResult getById(PolicyAwareGet get) {
         readAllowed();
         DocumentMapper mapper = mapperService.documentMapper();
         if (mapper == null) {
