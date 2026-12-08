@@ -23,6 +23,7 @@ import org.opensearch.common.blobstore.support.PlainBlobMetadata;
 import org.opensearch.common.collect.Tuple;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.remote.RemoteStoreUtils;
@@ -1491,6 +1492,56 @@ public class TranslogTransferManagerTests extends OpenSearchTestCase {
 
         assertThrows(IOException.class, () -> translogTransferManager.readMetadata(3000L));
         assertNoDownloadStats(true);
+    }
+
+    /**
+     * When one primary-term deletion is accepted and the next submission is rejected, completion must still be
+     * reported exactly once, after the accepted deletion has finished.
+     */
+    public void testDeletePrimaryTermsAsyncCompletesOnceWhenASubmissionIsRejected() {
+        doAnswer(invocation -> {
+            ActionListener<Set<String>> listener = invocation.getArgument(2);
+            listener.onResponse(Set.of("1", "2", "3"));
+            return null;
+        }).when(transferService).listFoldersAsync(eq(ThreadPool.Names.REMOTE_PURGE), any(), any());
+
+        List<ActionListener<Void>> accepted = new ArrayList<>();
+        doAnswer(invocation -> {
+            BlobPath path = invocation.getArgument(1);
+            if (path.buildAsString().endsWith("/2/")) {
+                throw new OpenSearchRejectedExecutionException("remote_purge is shutting down", true);
+            }
+            accepted.add(invocation.getArgument(2));
+            return null;
+        }).when(transferService).deleteAsync(eq(ThreadPool.Names.REMOTE_PURGE), any(), any());
+
+        AtomicInteger completions = new AtomicInteger();
+        translogTransferManager.deletePrimaryTermsAsync(3L, completions::incrementAndGet);
+
+        assertEquals("terms 1 and 2 are below 3; term 1 accepted, term 2 rejected", 1, accepted.size());
+        assertEquals("the accepted deletion is still in flight", 0, completions.get());
+        accepted.get(0).onResponse(null);
+        assertEquals(1, completions.get());
+    }
+
+    /** Same for {@link TranslogTransferManager#delete(Runnable)}: the second path's submission is rejected. */
+    public void testDeleteCompletesOnceWhenASubmissionIsRejected() {
+        List<ActionListener<Void>> accepted = new ArrayList<>();
+        doAnswer(invocation -> {
+            if (accepted.isEmpty() == false) {
+                throw new OpenSearchRejectedExecutionException("remote_purge is shutting down", true);
+            }
+            accepted.add(invocation.getArgument(2));
+            return null;
+        }).when(transferService).deleteAsync(eq(ThreadPool.Names.REMOTE_PURGE), any(), any());
+
+        AtomicInteger completions = new AtomicInteger();
+        translogTransferManager.delete(completions::incrementAndGet);
+
+        assertEquals(1, accepted.size());
+        assertEquals(0, completions.get());
+        accepted.get(0).onFailure(new IOException("boom"));
+        assertEquals(1, completions.get());
     }
 
     public void testPopulateFileTrackerWithLocalStateNoReaders() {
