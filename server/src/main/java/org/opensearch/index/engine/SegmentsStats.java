@@ -175,6 +175,10 @@ public class SegmentsStats implements Writeable, ToXContentFragment {
     }
 
     public void add(SegmentsStats mergeStats) {
+        add(mergeStats, true);
+    }
+
+    void add(SegmentsStats mergeStats, boolean includeFileSizes) {
         if (mergeStats == null) {
             return;
         }
@@ -183,7 +187,9 @@ public class SegmentsStats implements Writeable, ToXContentFragment {
         addIndexWriterMemoryInBytes(mergeStats.indexWriterMemoryInBytes);
         addVersionMapMemoryInBytes(mergeStats.versionMapMemoryInBytes);
         addBitsetMemoryInBytes(mergeStats.bitsetMemoryInBytes);
-        addFileSizes(mergeStats.fileSizes);
+        if (includeFileSizes) {
+            addFileSizes(mergeStats.fileSizes);
+        }
         addRemoteSegmentStats(mergeStats.remoteSegmentStats);
         addReplicationStats(mergeStats.replicationStats);
     }
