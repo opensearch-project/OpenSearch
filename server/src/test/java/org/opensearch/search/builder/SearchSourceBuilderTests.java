@@ -62,6 +62,7 @@ import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.tools.jackson.core.JsonParseException;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Map;
 
 import static org.hamcrest.CoreMatchers.containsString;
@@ -157,6 +158,51 @@ public class SearchSourceBuilderTests extends AbstractSearchTestCase {
             SearchSourceBuilder copy = original.shallowCopy();
             assertEquals(original, copy);
         }
+    }
+
+    // copyForRewrite() exists because shallowCopy() does not protect against this: appending to one of
+    // these lists on a plain shallowCopy() appends to the original's own list, since shallowCopy()
+    // assigns it by reference. See TransportSearchAction's own use of this for an index-aware search
+    // request processor, which may legitimately call any of these additive setters on its copy.
+    public void testCopyForRewriteIsolatesAdditiveSetters() {
+        SearchSourceBuilder original = new SearchSourceBuilder().query(QueryBuilders.matchAllQuery());
+        SearchSourceBuilder copy = SearchSourceBuilder.copyForRewrite(original);
+        assertEquals(original, copy);
+
+        copy.sort("a_field");
+        copy.addRescorer(new QueryRescorerBuilder(QueryBuilders.matchAllQuery()));
+        copy.indexBoost("an_index", 2.0f);
+        copy.fetchField("a_fetch_field");
+        copy.docValueField("a_doc_value_field");
+        copy.scriptField("a_script_field", new Script("1"));
+        copy.derivedField("a_derived_field", "keyword", new Script("'x'"));
+        copy.ext(List.of());
+        copy.stats(List.of("a_stats_group"));
+
+        assertNull(original.sorts());
+        assertNull(original.rescores());
+        assertEquals(List.of(), original.indexBoosts());
+        assertNull(original.fetchFields());
+        assertNull(original.docValueFields());
+        assertNull(original.scriptFields());
+        assertNull(original.getDerivedFields());
+        assertEquals(List.of(), original.ext());
+        assertNull(original.stats());
+    }
+
+    // The elements lists hold, and the top-level query/postFilter/aggregations/slice, are still the
+    // original's own instances: copyForRewrite() isolates the lists themselves, not what is in them.
+    public void testCopyForRewriteSharesBuilderInstances() {
+        SearchSourceBuilder original = new SearchSourceBuilder().query(QueryBuilders.matchAllQuery())
+            .postFilter(QueryBuilders.matchAllQuery())
+            .sort("a_field");
+
+        SearchSourceBuilder copy = SearchSourceBuilder.copyForRewrite(original);
+
+        assertSame(original.query(), copy.query());
+        assertSame(original.postFilter(), copy.postFilter());
+        assertSame(original.sorts().get(0), copy.sorts().get(0));
+        assertNotSame(original.sorts(), copy.sorts());
     }
 
     public void testEqualsAndHashcode() throws IOException {
