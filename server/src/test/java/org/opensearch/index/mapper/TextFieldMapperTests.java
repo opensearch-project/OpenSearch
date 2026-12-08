@@ -404,31 +404,32 @@ public class TextFieldMapperTests extends MapperTestCase {
     }
 
     public void testGeneratedFieldOwners() throws IOException {
-        MapperService mapperService = createMapperService(mapping(b -> {
-            b.startObject("details").startObject("properties");
-            b.startObject("title")
-                .field("type", "text")
-                .startObject("index_prefixes")
-                .endObject()
-                .field("index_phrases", true)
-                .field("copy_to", "copied")
-                .startObject("fields")
-                .startObject("raw")
-                .field("type", "keyword")
-                .endObject()
-                .endObject()
-                .endObject();
-            b.endObject().endObject();
-            b.startObject("copied").field("type", "keyword").endObject();
-            b.startObject("ordinary")
-                .field("type", "text")
-                .startObject("fields")
-                .startObject("_index_prefix")
-                .field("type", "keyword")
-                .endObject()
-                .endObject()
-                .endObject();
-        }));
+        MapperService mapperService = createMapperService("_doc", """
+            {
+              "properties": {
+                "details": {
+                  "properties": {
+                    "title": {
+                      "type": "text",
+                      "index_prefixes": {},
+                      "index_phrases": true,
+                      "copy_to": "copied",
+                      "fields": {
+                        "raw": { "type": "keyword" }
+                      }
+                    }
+                  }
+                },
+                "copied": { "type": "keyword" },
+                "ordinary": {
+                  "type": "text",
+                  "fields": {
+                    "_index_prefix": { "type": "keyword" }
+                  }
+                }
+              }
+            }
+            """);
         assertEquals("details.title", mapperService.fieldType("details.title._index_prefix").generatedFieldOwner());
         assertEquals("details.title", mapperService.fieldType("details.title._index_phrase").generatedFieldOwner());
         assertNull(mapperService.fieldType("details.title").generatedFieldOwner());
