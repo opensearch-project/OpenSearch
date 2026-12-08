@@ -109,6 +109,7 @@ import org.opensearch.core.util.BytesRefUtils;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.core.xcontent.XContentParser;
+import org.opensearch.index.engine.exec.coord.CatalogSnapshot;
 import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.remote.RemoteStoreEnums.PathHashAlgorithm;
 import org.opensearch.index.remote.RemoteStoreEnums.PathType;
@@ -184,6 +185,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -2335,7 +2337,8 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
      * @param remoteSegmentStoreDirectoryFactory RemoteSegmentStoreDirectoryFactory to be used for cleaning up remote
      *                                          store segments
      */
-    private void cleanRemoteStoreDirectoryIfNeeded(
+    // package-private for testing
+    void cleanRemoteStoreDirectoryIfNeeded(
         Collection<SnapshotId> deletedSnapshots,
         String indexSnId,
         RepositoryData oldRepoData,
@@ -2346,6 +2349,11 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
 
         IndexId indexId = null;
         List<SnapshotId> snapshotIds = Collections.emptyList();
+        // Force clean deletes everything under the index UUID and must be submitted once per index, however many of
+        // the deleted snapshots reference it. Without this, deleting the last two snapshots of an index in one request
+        // would submit two concurrent full deletions of every shard. Different snapshots may reference different
+        // incarnations (UUIDs) of the same index name, which is why the key is the UUID and not indexSnId.
+        final Set<String> forceCleanSubmittedForIndexUUIDs = new HashSet<>();
         try {
             for (Map.Entry<IndexId, List<SnapshotId>> entry : oldRepoData.getIndexSnapshots().entrySet()) {
                 indexId = entry.getKey();
@@ -2366,6 +2374,13 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                     }
                     IndexMetadata prevIndexMetadata = this.getSnapshotIndexMetaData(oldRepoData, snapshotId, indexId);
                     if (prevIndexMetadata != null && !isIndexPresent(clusterService, prevIndexMetadata.getIndexUUID())) {
+                        if (forceClean && forceCleanSubmittedForIndexUUIDs.add(prevIndexMetadata.getIndexUUID()) == false) {
+                            logger.debug(
+                                "Force clean of index [{}] already submitted for another deleted snapshot in this request, skipping",
+                                prevIndexMetadata.getIndexUUID()
+                            );
+                            continue;
+                        }
                         String remoteStoreRepository = IndexMetadata.INDEX_REMOTE_SEGMENT_STORE_REPOSITORY_SETTING.get(
                             prevIndexMetadata.getSettings()
                         );
@@ -2383,25 +2398,31 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                             prevIndexMetadata
                         );
 
+                        // A non-force cleanup recomputes the unreferenced blobs when it runs, so a second copy
+                        // queued behind the first does no extra work. Every snapshot deletion re-submits this for
+                        // each deleted index the snapshot still references; without coalescing the remote_purge
+                        // queue (and the heap it holds) grows without bound on high-churn clusters. A deletion that
+                        // arrives while the task is already running gets a single follow-up pass instead.
+                        final boolean coalesce = forceClean == false && remoteStoreSettings.isSnapshotCleanupCoalesceEnabled();
+                        final String indexUUID = prevIndexMetadata.getIndexUUID();
                         for (int shardId = 0; shardId < prevIndexMetadata.getNumberOfShards(); shardId++) {
-                            ShardId shard = new ShardId(Index.UNKNOWN_INDEX_NAME, prevIndexMetadata.getIndexUUID(), shardId);
-                            remoteDirectoryCleanupAsync(
+                            ShardId shard = new ShardId(Index.UNKNOWN_INDEX_NAME, indexUUID, shardId);
+                            submitRemoteSegmentCleanup(
                                 remoteSegmentStoreDirectoryFactory,
-                                threadPool,
                                 remoteStoreRepository,
-                                prevIndexMetadata.getIndexUUID(),
                                 shard,
-                                ThreadPool.Names.REMOTE_PURGE,
                                 remoteStorePathStrategy,
                                 forceClean,
-                                prevIndexMetadata    // ← carries DFA flag through factory → DataFormatAwareRemoteDirectory
+                                prevIndexMetadata,
+                                coalesce
                             );
-                            remoteTranslogCleanupAsync(
+                            submitRemoteTranslogCleanup(
                                 remoteTranslogRepository,
                                 shard,
                                 remoteStorePathStrategy,
                                 prevIndexMetadata,
-                                forceClean
+                                forceClean,
+                                coalesce
                             );
                         }
                     }
@@ -2422,19 +2443,75 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
 
     }
 
-    private void remoteTranslogCleanupAsync(
-        Repository remoteTranslogRepository,
+    /**
+     * Submits remote segment cleanup for one shard of a deleted index to the {@code remote_purge} pool. When
+     * {@code coalesce} is set, the submission is skipped if an identical task is already queued.
+     * <p>
+     * Force clean (the index is referenced by no snapshot) runs exactly once and is submitted as a plain task so
+     * that it can neither be coalesced nor skipped by {@link RemoteStoreShardCleanupTask}'s ongoing check. Only the
+     * repeatable non-force cleanup goes through the wrapper.
+     */
+    private void submitRemoteSegmentCleanup(
+        RemoteSegmentStoreDirectoryFactory remoteSegmentStoreDirectoryFactory,
+        String remoteStoreRepository,
+        ShardId shard,
+        RemoteStorePathStrategy remoteStorePathStrategy,
+        boolean forceClean,
+        IndexMetadata prevIndexMetadata,
+        boolean coalesce
+    ) {
+        final String indexUUID = prevIndexMetadata.getIndexUUID();
+        final RemoteStoreShardCleanupTask.Kind kind = RemoteStoreShardCleanupTask.Kind.SEGMENT;
+        if (coalesce && RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shard, kind) == false) {
+            logger.debug(
+                "Skipping remote segment cleanup for shard {}: an identical task is already queued or running "
+                    + "(if running, a follow-up pass has been requested)",
+                shard
+            );
+            return;
+        }
+        boolean submitted = false;
+        try {
+            final Runnable cleanup = () -> RemoteSegmentStoreDirectory.remoteDirectoryCleanup(
+                remoteSegmentStoreDirectoryFactory,
+                remoteStoreRepository,
+                indexUUID,
+                shard,
+                remoteStorePathStrategy,
+                forceClean,
+                prevIndexMetadata    // carries DFA flag through factory -> DataFormatAwareRemoteDirectory
+            );
+            final ExecutorService executor = threadPool.executor(ThreadPool.Names.REMOTE_PURGE);
+            executor.execute(
+                forceClean ? cleanup : new RemoteStoreShardCleanupTask(cleanup, indexUUID, shard, kind, coalesce ? executor : null)
+            );
+            submitted = true;
+        } finally {
+            // Invariant: a reserved slot is released by exactly one party. If execute() accepted the task, the task
+            // releases the slot when it completes; if execute() threw (for any reason), nobody else will, so release
+            // it here.
+            if (coalesce && submitted == false) {
+                RemoteStoreShardCleanupTask.clearPending(indexUUID, shard, kind);
+            }
+        }
+    }
+
+    /**
+     * Builds the {@link TranslogTransferManager} (and the trackers it needs) that a deleted-index translog cleanup task
+     * uses. Called from inside the task, when it runs, never when it is queued. Cleanup records no transfer statistics,
+     * so the tracker is built with the smallest moving-average window.
+     */
+    // protected so tests can override it and observe when construction happens
+    protected TranslogTransferManager buildCleanupTranslogTransferManager(
+        BlobStoreRepository remoteTranslogRepository,
         ShardId shardId,
         RemoteStorePathStrategy remoteStorePathStrategy,
-        IndexMetadata prevIndexMetadata,
-        boolean forceClean
+        boolean indexMetadataEnabled
     ) {
-        assert remoteTranslogRepository instanceof BlobStoreRepository;
-        boolean indexMetadataEnabled = RemoteStoreUtils.determineTranslogMetadataEnabled(prevIndexMetadata);
-        RemoteTranslogTransferTracker remoteTranslogTransferTracker = new RemoteTranslogTransferTracker(shardId, 1000);
+        RemoteTranslogTransferTracker remoteTranslogTransferTracker = new RemoteTranslogTransferTracker(shardId, 1);
         FileTransferTracker fileTransferTracker = new FileTransferTracker(shardId, remoteTranslogTransferTracker);
-        TranslogTransferManager translogTransferManager = RemoteFsTranslog.buildTranslogTransferManager(
-            (BlobStoreRepository) remoteTranslogRepository,
+        return RemoteFsTranslog.buildTranslogTransferManager(
+            remoteTranslogRepository,
             threadPool,
             shardId,
             fileTransferTracker,
@@ -2444,10 +2521,84 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
             indexMetadataEnabled,
             false
         );
+    }
+
+    /**
+     * Submits remote translog cleanup for one shard of a deleted index to the {@code remote_purge} pool.
+     * <p>
+     * The {@link TranslogTransferManager} and its trackers are built inside the task rather than here. A tracker
+     * built up front holds several {@code long[]} moving-average windows for the whole time the task waits in the
+     * queue; with a deep queue that memory is what exhausts the cluster-manager heap. Cleanup records no transfer
+     * statistics, so the smallest window is used.
+     * <p>
+     * Force clean (the index is referenced by no snapshot) runs exactly once and is submitted as a plain task so
+     * that it can neither be coalesced nor skipped by {@link RemoteStoreShardCleanupTask}'s ongoing check. Only the
+     * repeatable non-force cleanup goes through the wrapper.
+     * <p>
+     * {@link RemoteFsTimestampAwareTranslog#cleanupOfDeletedIndex} only schedules its listing and deletes on the
+     * {@code remote_purge} pool and returns at once, so the task is handed a completion callback and the wrapper
+     * keeps the shard marked as pending and ongoing until that callback fires. Releasing on return instead would let
+     * a second cleanup for the shard be queued, and later run concurrently, before the first one had even listed.
+     */
+    private void submitRemoteTranslogCleanup(
+        Repository remoteTranslogRepository,
+        ShardId shardId,
+        RemoteStorePathStrategy remoteStorePathStrategy,
+        IndexMetadata prevIndexMetadata,
+        boolean forceClean,
+        boolean coalesce
+    ) {
+        assert remoteTranslogRepository instanceof BlobStoreRepository;
+        final String indexUUID = prevIndexMetadata.getIndexUUID();
+        final RemoteStoreShardCleanupTask.Kind kind = RemoteStoreShardCleanupTask.Kind.TRANSLOG;
+        if (coalesce && RemoteStoreShardCleanupTask.tryMarkPending(indexUUID, shardId, kind) == false) {
+            logger.debug(
+                "Skipping remote translog cleanup for shard {}: an identical task is already queued or running "
+                    + "(if running, a follow-up pass has been requested)",
+                shardId
+            );
+            return;
+        }
+        boolean submitted = false;
         try {
-            RemoteFsTimestampAwareTranslog.cleanupOfDeletedIndex(translogTransferManager, forceClean);
-        } catch (IOException e) {
-            logger.error("Exception while cleaning up remote translog for shard: " + shardId, e);
+            final boolean indexMetadataEnabled = RemoteStoreUtils.determineTranslogMetadataEnabled(prevIndexMetadata);
+            final Consumer<Runnable> cleanup = onCompletion -> {
+                try {
+                    TranslogTransferManager translogTransferManager = buildCleanupTranslogTransferManager(
+                        (BlobStoreRepository) remoteTranslogRepository,
+                        shardId,
+                        remoteStorePathStrategy,
+                        indexMetadataEnabled
+                    );
+                    RemoteFsTimestampAwareTranslog.cleanupOfDeletedIndex(translogTransferManager, forceClean, onCompletion);
+                } catch (Exception e) {
+                    logger.error(
+                        new ParameterizedMessage(
+                            "Exception while cleaning up remote translog for shard [{}] of deleted index [{}] (forceClean={})",
+                            shardId,
+                            indexUUID,
+                            forceClean
+                        ),
+                        e
+                    );
+                    // Nothing was scheduled (or cleanupOfDeletedIndex threw before handing the callback off).
+                    onCompletion.run();
+                }
+            };
+            final ExecutorService executor = threadPool.executor(ThreadPool.Names.REMOTE_PURGE);
+            executor.execute(
+                forceClean
+                    ? () -> cleanup.accept(() -> {})
+                    : new RemoteStoreShardCleanupTask(cleanup, indexUUID, shardId, kind, coalesce ? executor : null)
+            );
+            submitted = true;
+        } finally {
+            // Invariant: a reserved slot is released by exactly one party. If execute() accepted the task, the task
+            // releases the slot when it completes; if execute() threw (for any reason), nobody else will, so release
+            // it here.
+            if (coalesce && submitted == false) {
+                RemoteStoreShardCleanupTask.clearPending(indexUUID, shardId, kind);
+            }
         }
     }
 
@@ -3858,12 +4009,51 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
         );
     }
 
+    /**
+     * Adapts the deprecated {@link IndexCommit}-based entry point onto the catalog-based implementation.
+     */
     @Override
     public void snapshotRemoteStoreIndexShard(
         Store store,
         SnapshotId snapshotId,
         IndexId indexId,
         IndexCommit snapshotIndexCommit,
+        String shardStateIdentifier,
+        IndexShardSnapshotStatus snapshotStatus,
+        long primaryTerm,
+        long commitGeneration,
+        long startTime,
+        Map<String, Long> indexFilesToFileLengthMap,
+        ActionListener<String> listener
+    ) {
+        final CatalogSnapshot catalogSnapshot;
+        try {
+            catalogSnapshot = snapshotIndexCommit == null ? null : store.toCatalogSnapshot(snapshotIndexCommit);
+        } catch (IOException e) {
+            listener.onFailure(new IndexShardSnapshotFailedException(store.shardId(), "Failed to read commit point", e));
+            return;
+        }
+        snapshotRemoteStoreIndexShard(
+            store,
+            snapshotId,
+            indexId,
+            catalogSnapshot,
+            shardStateIdentifier,
+            snapshotStatus,
+            primaryTerm,
+            commitGeneration,
+            startTime,
+            indexFilesToFileLengthMap,
+            listener
+        );
+    }
+
+    @Override
+    public void snapshotRemoteStoreIndexShard(
+        Store store,
+        SnapshotId snapshotId,
+        IndexId indexId,
+        CatalogSnapshot catalogSnapshot,
         String shardStateIdentifier,
         IndexShardSnapshotStatus snapshotStatus,
         long primaryTerm,
@@ -3886,11 +4076,11 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
             long indexTotalFileSize = 0;
             List<String> fileNames;
 
-            if (snapshotIndexCommit != null) {
+            if (catalogSnapshot != null) {
                 // local store is being used here to fetch the files metadata instead of remote store as currently
                 // remote store is mirroring the local store.
-                fileNames = new ArrayList<>(snapshotIndexCommit.getFileNames());
-                Store.MetadataSnapshot commitSnapshotMetadata = store.getMetadata(snapshotIndexCommit);
+                fileNames = new ArrayList<>(catalogSnapshot.getFiles(true));
+                Store.MetadataSnapshot commitSnapshotMetadata = store.getMetadata(catalogSnapshot);
                 for (String fileName : fileNames) {
                     indexTotalFileSize += commitSnapshotMetadata.get(fileName).length();
                 }
@@ -3951,6 +4141,11 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
         }
     }
 
+    /**
+     * Adapts the deprecated {@link IndexCommit}-based entry point onto the catalog-based implementation.
+     * Retained for repository callers that have not been converted to
+     * {@link org.opensearch.index.engine.exec.coord.CatalogSnapshot}.
+     */
     @Override
     public void snapshotShard(
         Store store,
@@ -3958,6 +4153,42 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
         SnapshotId snapshotId,
         IndexId indexId,
         IndexCommit snapshotIndexCommit,
+        String shardStateIdentifier,
+        IndexShardSnapshotStatus snapshotStatus,
+        Version repositoryMetaVersion,
+        Map<String, Object> userMetadata,
+        ActionListener<String> listener,
+        IndexMetadata indexMetadata
+    ) {
+        final CatalogSnapshot catalogSnapshot;
+        try {
+            catalogSnapshot = store.toCatalogSnapshot(snapshotIndexCommit);
+        } catch (IOException e) {
+            listener.onFailure(new IndexShardSnapshotFailedException(store.shardId(), "Failed to read commit point", e));
+            return;
+        }
+        snapshotShard(
+            store,
+            mapperService,
+            snapshotId,
+            indexId,
+            catalogSnapshot,
+            shardStateIdentifier,
+            snapshotStatus,
+            repositoryMetaVersion,
+            userMetadata,
+            listener,
+            indexMetadata
+        );
+    }
+
+    @Override
+    public void snapshotShard(
+        Store store,
+        MapperService mapperService,
+        SnapshotId snapshotId,
+        IndexId indexId,
+        CatalogSnapshot catalogSnapshot,
         String shardStateIdentifier,
         IndexShardSnapshotStatus snapshotStatus,
         Version repositoryMetaVersion,
@@ -4024,9 +4255,14 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                 try (Releasable ignored = incrementStoreRef(store, snapshotStatus, shardId)) {
                     // TODO apparently we don't use the MetadataSnapshot#.recoveryDiff(...) here but we should
                     try {
-                        logger.trace("[{}] [{}] Loading store metadata using index commit [{}]", shardId, snapshotId, snapshotIndexCommit);
-                        metadataFromStore = store.getMetadata(snapshotIndexCommit);
-                        fileNames = snapshotIndexCommit.getFileNames();
+                        logger.trace(
+                            "[{}] [{}] Loading store metadata using catalog snapshot generation [{}]",
+                            shardId,
+                            snapshotId,
+                            catalogSnapshot.getGeneration()
+                        );
+                        metadataFromStore = store.getMetadata(catalogSnapshot);
+                        fileNames = catalogSnapshot.getFiles(true);
                     } catch (IOException e) {
                         throw new IndexShardSnapshotFailedException(shardId, "Failed to get store file metadata", e);
                     }
@@ -4119,7 +4355,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
             }
             final StepListener<Collection<Void>> allFilesUploadedListener = new StepListener<>();
             allFilesUploadedListener.whenComplete(v -> {
-                final IndexShardSnapshotStatus.Copy lastSnapshotStatus = snapshotStatus.moveToFinalize(snapshotIndexCommit.getGeneration());
+                final IndexShardSnapshotStatus.Copy lastSnapshotStatus = snapshotStatus.moveToFinalize(catalogSnapshot.getGeneration());
 
                 // now create and write the commit point
                 logger.trace("[{}] [{}] writing shard snapshot file", shardId, snapshotId);
