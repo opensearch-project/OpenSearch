@@ -188,10 +188,13 @@ public final class ReadAccessPolicyService implements ReadAccessPolicyProvider {
      */
     @Override
     public IndexReadAccessPolicy.Combined getReadAccessPolicy(String concreteIndex) {
-        return IndexReadAccessPolicy.Combined.of(
-            getDocumentLevelReadAccessPolicy(concreteIndex),
-            getFieldLevelReadAccessPolicy(concreteIndex),
-            getFieldValueTransformationPolicy(concreteIndex)
-        );
+        if (initialized == false) {
+            throw new IllegalStateException("ReadAccessPolicyService is not initialized");
+        }
+        if (provider == null) {
+            return IndexReadAccessPolicy.Combined.unrestricted();
+        } else {
+            return Objects.requireNonNull(provider.getReadAccessPolicy(concreteIndex), "ReadAccessPolicyProvider returned null");
+        }
     }
 }
