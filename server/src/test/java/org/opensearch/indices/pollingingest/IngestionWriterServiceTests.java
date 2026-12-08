@@ -34,6 +34,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
@@ -262,7 +263,7 @@ public class IngestionWriterServiceTests extends OpenSearchTestCase {
         throws Exception {
         CountDownLatch creating = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
-        factory.beforeCreate = () -> {
+        factory.beforeCreate = metadata -> {
             creating.countDown();
             try {
                 assertTrue(release.await(10, TimeUnit.SECONDS));
@@ -292,11 +293,55 @@ public class IngestionWriterServiceTests extends OpenSearchTestCase {
             assertThat(failure.get(), instanceOf(expected));
             assertEquals(1, factory.writers.size());
             assertTrue("the writer built from the old state is closed", factory.writers.get(0).closed.get());
-            factory.beforeCreate = () -> {};
+            factory.beforeCreate = metadata -> {};
             // and it is not handed out later
             expectThrows(expected, () -> service.getWriter(index));
             assertEquals(1, factory.writers.size());
         }
+    }
+
+    public void testCreatingAWriterDoesNotBlockOtherIndices() throws Exception {
+        // the same String.hashCode, so the same bin of the writers map
+        IndexMetadata slow = index("slow", "AaAa", 1, Settings.EMPTY);
+        IndexMetadata other = index("other", "BBBB", 1, Settings.EMPTY);
+        IndexMetadata dropped = index("dropped", "AaBB", 1, Settings.EMPTY);
+        publish(slow, other, dropped);
+        CountDownLatch creating = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        try (IngestionWriterService service = service()) {
+            service.getWriter(dropped);
+            factory.beforeCreate = metadata -> {
+                if (metadata.getIndex().getName().equals("slow")) {
+                    creating.countDown();
+                    try {
+                        assertTrue(release.await(10, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        throw new AssertionError(e);
+                    }
+                }
+            };
+            Thread request = new Thread(() -> service.getWriter(slow));
+            request.start();
+            try {
+                assertTrue(creating.await(10, TimeUnit.SECONDS));
+                // while the slow writer is being created, a first write to another index and a cluster change do not wait
+                assertCompletes(() -> service.getWriter(other));
+                assertCompletes(() -> apply(service, List.of(slow, other)));
+                assertTrue("the dropped index's writer is closed", factory.writers.get(0).closed.get());
+            } finally {
+                release.countDown();
+                request.join(10_000);
+            }
+            assertFalse(request.isAlive());
+            assertEquals(3, factory.writers.size());
+        }
+    }
+
+    private static void assertCompletes(Runnable runnable) throws InterruptedException {
+        Thread thread = new Thread(runnable);
+        thread.start();
+        thread.join(2_000);
+        assertFalse("blocked while another index's writer was being created", thread.isAlive());
     }
 
     public void testClusterChangesCloseWritersThatAreNoLongerValid() {
@@ -404,13 +449,13 @@ public class IngestionWriterServiceTests extends OpenSearchTestCase {
         final List<CountingWriter> writers = Collections.synchronizedList(new ArrayList<>());
         final AtomicBoolean failNext = new AtomicBoolean();
         volatile IndexMetadata lastMetadata;
-        volatile Runnable beforeCreate = () -> {};
+        volatile Consumer<IndexMetadata> beforeCreate = metadata -> {};
         final AtomicInteger attempts = new AtomicInteger();
 
         @Override
         public IngestionWriter createWriter(IndexMetadata indexMetadata) {
             attempts.incrementAndGet();
-            beforeCreate.run();
+            beforeCreate.accept(indexMetadata);
             lastMetadata = indexMetadata;
             if (failNext.getAndSet(false)) {
                 throw new IllegalStateException("cannot create writer");

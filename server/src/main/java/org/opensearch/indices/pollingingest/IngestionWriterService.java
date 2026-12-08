@@ -47,9 +47,7 @@ public class IngestionWriterService implements ClusterStateListener, Closeable {
     // closing can wait for pending writes, so it must not run on the cluster applier thread
     private final Executor closeExecutor;
     // keyed by index UUID, so a recreated index never gets the old index's writer
-    private final Map<String, IndexWriter> writers = ConcurrentCollections.newConcurrentMap();
-    // the last failed creation per index UUID, so requests right after it fail fast instead of each waiting for the stream
-    private final Map<String, CreateFailure> failures = ConcurrentCollections.newConcurrentMap();
+    private final Map<String, WriterHolder> writers = ConcurrentCollections.newConcurrentMap();
     private final LongSupplier nanoTime;
     private volatile boolean closed;
 
@@ -90,15 +88,18 @@ public class IngestionWriterService implements ClusterStateListener, Closeable {
      */
     public IngestionWriter getWriter(IndexMetadata indexMetadata) {
         Index index = indexMetadata.getIndex();
-        // most writes find a cached writer for the current settings, without taking the lock compute holds per index
-        IndexWriter cached = writers.get(index.getUUID());
-        if (cached != null && closed == false) {
-            IndexMetadata current = clusterState.get().metadata().index(index);
-            if (current != null && current.getIngestionSource() != null && cached.config.sameWriter(WriterConfig.of(current))) {
-                return cached.writer;
+        while (true) {
+            IngestionWriter writer = holder(index).writer();
+            if (writer != null) {
+                return writer;
             }
+            // a cluster change dropped the holder while its writer was being created; check the current state again
         }
-        IndexWriter result = writers.compute(index.getUUID(), (uuid, existing) -> {
+    }
+
+    /** Returns the holder for the index's current writer settings, adding it if needed. */
+    private WriterHolder holder(Index index) {
+        while (true) {
             if (closed) {
                 throw new IllegalStateException("ingestion writer service is closed");
             }
@@ -108,44 +109,34 @@ public class IngestionWriterService implements ClusterStateListener, Closeable {
             }
             IngestionWriterFactory factory = factory(current);
             WriterConfig config = WriterConfig.of(current);
-            if (existing != null && existing.config.sameWriter(config)) {
-                return existing;
+            WriterHolder holder = writers.get(index.getUUID());
+            if (holder != null && holder.config.equals(config)) {
+                return holder;
             }
-            CreateFailure failure = failures.get(uuid);
-            if (failure != null
-                && failure.config.sameWriter(config)
-                && nanoTime.getAsLong() - failure.atNanos < CREATE_RETRY_DELAY.nanos()) {
-                throw failure.exception;
+            // only adds the holder; the writer is created outside the map, so a slow stream never blocks other indices
+            WriterHolder added = new WriterHolder(index, config, current, factory);
+            holder = writers.compute(index.getUUID(), (uuid, existing) -> {
+                if (closed) {
+                    throw new IllegalStateException("ingestion writer service is closed");
+                }
+                if (existing != null && existing.config.equals(config)) {
+                    return existing;
+                }
+                if (existing != null) {
+                    closeAsync(existing);
+                }
+                return added;
+            });
+            // clusterChanged may have run between reading the state and adding the holder, and missed it, so check the
+            // current state again; a change applied after this check runs clusterChanged, which then sees the holder
+            IndexMetadata latest = clusterState.get().metadata().index(index);
+            if (latest != null && holder.config.equals(WriterConfig.of(latest))) {
+                return holder;
             }
-            // a failed creation caches no writer; requests within the retry delay get the same error
-            IndexWriter created;
-            try {
-                created = new IndexWriter(index, config, factory.createWriter(current));
-            } catch (RuntimeException e) {
-                failures.put(uuid, new CreateFailure(index, config, e, nanoTime.getAsLong()));
-                throw e;
+            if (writers.remove(index.getUUID(), holder)) {
+                closeAsync(holder);
             }
-            failures.remove(uuid);
-            if (existing != null) {
-                closeAsync(existing);
-            }
-            return created;
-        });
-        // clusterChanged may have run while compute was creating the writer and missed it, so check against the current
-        // state again; a change applied after this check runs clusterChanged, which then sees the writer
-        IndexMetadata current = clusterState.get().metadata().index(index);
-        if (current == null || result.config.sameWriter(WriterConfig.of(current)) == false) {
-            if (writers.remove(index.getUUID(), result)) {
-                closeAsync(result);
-            }
-            if (current == null) {
-                throw new IndexNotFoundException(index);
-            }
-            // throws if the index no longer accepts writes; otherwise build a writer for its new settings
-            factory(current);
-            return getWriter(indexMetadata);
         }
-        return result.writer;
     }
 
     /**
@@ -184,29 +175,28 @@ public class IngestionWriterService implements ClusterStateListener, Closeable {
 
     @Override
     public void clusterChanged(ClusterChangedEvent event) {
-        if ((writers.isEmpty() && failures.isEmpty()) || event.metadataChanged() == false) {
+        if (writers.isEmpty() || event.metadataChanged() == false) {
             return;
         }
-        failures.values().removeIf(failure -> event.state().metadata().index(failure.index) == null);
-        for (IndexWriter indexWriter : writers.values()) {
+        for (WriterHolder holder : writers.values()) {
             // null if the index was deleted, or recreated with a new UUID
-            IndexMetadata current = event.state().metadata().index(indexWriter.index);
-            boolean valid = current != null && indexWriter.config.sameWriter(WriterConfig.of(current));
-            if (valid == false && writers.remove(indexWriter.index.getUUID(), indexWriter)) {
-                closeAsync(indexWriter);
+            IndexMetadata current = event.state().metadata().index(holder.index);
+            boolean valid = current != null && holder.config.equals(WriterConfig.of(current));
+            if (valid == false && writers.remove(holder.index.getUUID(), holder)) {
+                closeAsync(holder);
             }
         }
     }
 
-    private void closeAsync(IndexWriter indexWriter) {
-        closeExecutor.execute(() -> closeQuietly(indexWriter));
+    private void closeAsync(WriterHolder holder) {
+        closeExecutor.execute(holder::close);
     }
 
-    private static void closeQuietly(IndexWriter indexWriter) {
+    private static void closeQuietly(Index index, IngestionWriter writer) {
         try {
-            indexWriter.writer.close();
+            writer.close();
         } catch (Exception e) {
-            logger.warn(new ParameterizedMessage("failed to close the ingestion writer of index {}", indexWriter.index), e);
+            logger.warn(new ParameterizedMessage("failed to close the ingestion writer of index {}", index), e);
         }
     }
 
@@ -214,17 +204,87 @@ public class IngestionWriterService implements ClusterStateListener, Closeable {
     public void close() {
         closed = true;
         for (String uuid : writers.keySet()) {
-            IndexWriter indexWriter = writers.remove(uuid);
-            if (indexWriter != null) {
-                closeQuietly(indexWriter);
+            WriterHolder holder = writers.remove(uuid);
+            if (holder != null) {
+                holder.close();
             }
         }
     }
 
-    private record IndexWriter(Index index, WriterConfig config, IngestionWriter writer) {
+    /**
+     * Holds the writer of one index for one writer config. The first request creates the writer; requests for the same
+     * index wait for it, while closing only marks the holder closed, so it never waits for a creation in progress.
+     */
+    private final class WriterHolder {
+        private final Index index;
+        private final WriterConfig config;
+        private final IndexMetadata indexMetadata;
+        private final IngestionWriterFactory factory;
+        private final Object creating = new Object();
+        private volatile IngestionWriter writer;
+        // guarded by this
+        private boolean closed;
+        // the last failed creation, so requests right after it fail fast instead of each waiting for the stream
+        private CreateFailure failure;
+
+        WriterHolder(Index index, WriterConfig config, IndexMetadata indexMetadata, IngestionWriterFactory factory) {
+            this.index = index;
+            this.config = config;
+            this.indexMetadata = indexMetadata;
+            this.factory = factory;
+        }
+
+        /** Returns the writer, creating it on first use, or {@code null} if the holder was closed. */
+        IngestionWriter writer() {
+            IngestionWriter current = writer;
+            if (current != null) {
+                return current;
+            }
+            synchronized (creating) {
+                synchronized (this) {
+                    if (closed || writer != null) {
+                        return writer;
+                    }
+                    if (failure != null && nanoTime.getAsLong() - failure.atNanos < CREATE_RETRY_DELAY.nanos()) {
+                        throw failure.exception;
+                    }
+                }
+                IngestionWriter created;
+                try {
+                    created = factory.createWriter(indexMetadata);
+                } catch (RuntimeException e) {
+                    synchronized (this) {
+                        failure = new CreateFailure(e, nanoTime.getAsLong());
+                    }
+                    throw e;
+                }
+                synchronized (this) {
+                    if (closed == false) {
+                        writer = created;
+                        failure = null;
+                        return created;
+                    }
+                }
+                // closed while the writer was being created; it has no pending writes, so closing it is quick
+                closeQuietly(index, created);
+                return null;
+            }
+        }
+
+        void close() {
+            IngestionWriter toClose;
+            synchronized (this) {
+                closed = true;
+                toClose = writer;
+                writer = null;
+            }
+            if (toClose != null) {
+                closeQuietly(index, toClose);
+            }
+        }
     }
 
-    private record CreateFailure(Index index, WriterConfig config, RuntimeException exception, long atNanos) {
+    private record CreateFailure(RuntimeException exception, long atNanos) {
     }
 
     /** What a writer is built from: a change to any of these needs a new writer. */
@@ -236,10 +296,6 @@ public class IngestionWriterService implements ClusterStateListener, Closeable {
                 return new WriterConfig(null, false, Map.of());
             }
             return new WriterConfig(source.getType().toUpperCase(Locale.ROOT), source.isWriteEnabled(), source.getWriterParams());
-        }
-
-        boolean sameWriter(WriterConfig other) {
-            return writeEnabled == other.writeEnabled && type.equals(other.type) && writerParams.equals(other.writerParams);
         }
     }
 }
