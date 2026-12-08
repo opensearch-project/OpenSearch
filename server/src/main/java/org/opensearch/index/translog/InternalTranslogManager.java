@@ -320,6 +320,21 @@ public class InternalTranslogManager implements TranslogManager, RemoteStoreFenc
         return translog.drainSync();
     }
 
+    @Override
+    public Releasable syncAndDrainForRelocation() throws IOException {
+        Releasable releasable = translog.syncAndDrainForRelocation();
+        boolean success = false;
+        try {
+            translogEventListener.onAfterTranslogSync();
+            success = true;
+            return releasable;
+        } finally {
+            if (success == false) {
+                releasable.close();
+            }
+        }
+    }
+
     /*
      * Fence operations, delegated when this translog has a fence. The absent case is answered here, beside the reason
      * for each answer, rather than by defaults on the shared Translog base. IndexShard additionally gates these on the

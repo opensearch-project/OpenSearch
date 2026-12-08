@@ -2040,6 +2040,14 @@ public abstract class Translog extends AbstractIndexShardComponent implements In
     abstract Releasable drainSync();
 
     /**
+     * Syncs pending operations and drains further syncs for a primary relocation hand-off.
+     */
+    Releasable syncAndDrainForRelocation() throws IOException {
+        sync();
+        return drainSync();
+    }
+
+    /**
      * deletes all files associated with a reader. package-private to be able to simulate node failures at this point
      */
     void deleteReaderFiles(TranslogReader reader) {

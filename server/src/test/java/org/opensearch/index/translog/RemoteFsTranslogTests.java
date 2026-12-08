@@ -101,6 +101,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -890,6 +891,80 @@ public class RemoteFsTranslogTests extends OpenSearchTestCase {
         } catch (Exception e) {
             // Ignoring this exception for now. Once the download flow populates FileTracker,
             // we can remove this try-catch block
+        }
+    }
+
+    public void testSyncAndDrainForRelocationUploadsPendingOperationsAndPausesUploads() throws Exception {
+        final Translog.Location pending = translog.add(new Translog.Index("0", 0, primaryTerm.get(), new byte[] { 1 }));
+        final long pendingGeneration = pending.generation;
+        assertFalse(translog.allUploaded().contains(Translog.getFilename(pendingGeneration)));
+
+        final Translog.Location whileDrained;
+        try (Releasable ignored = translog.syncAndDrainForRelocation()) {
+            assertTrue(translog.allUploaded().contains(Translog.getFilename(pendingGeneration)));
+            assertEquals(0, translog.availablePermits());
+
+            whileDrained = translog.add(new Translog.Index("1", 1, primaryTerm.get(), new byte[] { 1 }));
+            assertFalse(translog.ensureSynced(whileDrained));
+            assertFalse(translog.allUploaded().contains(Translog.getFilename(whileDrained.generation)));
+        }
+
+        assertTrue(translog.ensureSynced(whileDrained));
+        assertTrue(translog.allUploaded().contains(Translog.getFilename(whileDrained.generation)));
+    }
+
+    public void testSyncAndDrainForRelocationWaitsForHeldPermitThenUploadsPendingOperations() throws Exception {
+        Releasable permitHolder = translog.drainSync();
+        final AtomicReference<Releasable> relocationDrain = new AtomicReference<>();
+        final AtomicReference<Exception> relocationFailure = new AtomicReference<>();
+        final CountDownLatch relocationStarted = new CountDownLatch(1);
+        final Thread relocationThread = new Thread(() -> {
+            relocationStarted.countDown();
+            try {
+                relocationDrain.set(translog.syncAndDrainForRelocation());
+            } catch (Exception e) {
+                relocationFailure.set(e);
+            }
+        }, "test-relocation-translog-upload");
+        try {
+            final Translog.Location pending = translog.add(new Translog.Index("0", 0, primaryTerm.get(), new byte[] { 1 }));
+            relocationThread.start();
+            assertTrue(relocationStarted.await(30, TimeUnit.SECONDS));
+            assertBusy(() -> assertTrue("relocation should wait for the held permit", relocationThread.isAlive()));
+
+            permitHolder.close();
+            permitHolder = null;
+            relocationThread.join(TimeUnit.SECONDS.toMillis(30));
+            assertFalse("relocation upload did not finish", relocationThread.isAlive());
+            assertNull(relocationFailure.get());
+            assertNotNull(relocationDrain.get());
+            assertTrue(translog.allUploaded().contains(Translog.getFilename(pending.generation)));
+            assertEquals(0, translog.availablePermits());
+        } finally {
+            if (permitHolder != null) {
+                permitHolder.close();
+            }
+            relocationThread.join(TimeUnit.SECONDS.toMillis(30));
+            if (relocationDrain.get() != null) {
+                relocationDrain.get().close();
+            }
+        }
+        assertEquals(1, translog.availablePermits());
+    }
+
+    public void testSyncAndDrainForRelocationFailureReleasesPermitAndDoesNotPauseUploads() throws Exception {
+        final Translog.Location pending = translog.add(new Translog.Index("0", 0, primaryTerm.get(), new byte[] { 1 }));
+        fail.failAlways();
+
+        expectThrows(TranslogUploadFailedException.class, translog::syncAndDrainForRelocation);
+        assertEquals(1, translog.availablePermits());
+        assertFalse(translog.pauseSync.get());
+        assertTrue(translog.isOpen());
+
+        fail.failNever();
+        try (Releasable ignored = translog.syncAndDrainForRelocation()) {
+            assertTrue(translog.allUploaded().contains(Translog.getFilename(pending.generation)));
+            assertEquals(0, translog.availablePermits());
         }
     }
 

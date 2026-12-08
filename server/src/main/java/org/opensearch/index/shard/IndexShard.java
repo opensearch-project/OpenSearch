@@ -1137,18 +1137,19 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             indexShardOperationPermits.blockOperations(30, TimeUnit.MINUTES, () -> {
                 forceRefreshes.close();
 
-                // Force a final translog upload to remote for ALL remote-backed indexes before draining uploads below,
-                // regardless of durability: under REQUEST the freshest acked ops may still be in the buffered upload path
-                // and not yet on remote. If we drained without this sync, the pending upload would hit the drained
-                // syncPermit, no-op (TLOG-SKIP), and those acked ops would never reach remote, silently lost on handoff
-                // since the target recovers from remote.
-                boolean syncTranslog = isRemoteTranslogEnabled() || this.isMigratingToRemote();
+                // Upload all pending translog operations and pause further syncs atomically before handing the primary to the target.
+                // Under REQUEST durability an acknowledged operation may still be pending in the local writer. Releasing the sync permit
+                // between the final upload and the drain would allow a background upload to enter that window, so relocation owns the
+                // permit continuously across both steps.
+                boolean syncTranslog = isRemoteTranslogEnabled()
+                    || this.isMigratingToRemote()
+                    || indexSettings.isPluggableDataFormatEnabled();
                 if (syncTranslog) {
-                    // The sync below acquires the permit non-blocking and no-ops if an upload (e.g. a generation roll) is in
-                    // flight. Wait for that upload to finish first. Any upload that takes the permit after this point
-                    // rolls and uploads the current generation, which holds every pending op since indexing is blocked.
-                    getIndexer().translogManager().drainSync().close();
-                    maybeSync();
+                    try {
+                        releasablesOnHandoffFailures.add(getIndexer().translogManager().syncAndDrainForRelocation());
+                    } catch (IOException e) {
+                        throw new IllegalStateException("failed to sync translog before relocation hand-off", e);
+                    }
                 }
 
                 // Ensures all in-flight remote store refreshes drain, before we perform the performSegRep.
@@ -1158,8 +1159,11 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                     }
                 }
 
-                // Ensure all in-flight remote store translog upload drains, before we perform the performSegRep.
-                releasablesOnHandoffFailures.add(getIndexer().translogManager().drainSync());
+                // Non-remote translogs retain the existing drain behavior. Remote-backed and pluggable translogs were already
+                // uploaded and drained atomically above.
+                if (syncTranslog == false) {
+                    releasablesOnHandoffFailures.add(getIndexer().translogManager().drainSync());
+                }
                 if (syncTranslog) {
                     // The upload above may have advanced this shard's persisted local checkpoint; the replication tracker
                     // only learns it from the write path. Refresh it, as the primary context handed to the target is built
@@ -1331,16 +1335,6 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             }
         } catch (Exception e) {
             handoffFailure.addSuppressed(e);
-        }
-    }
-
-    private void maybeSync() {
-        try {
-            if (isSyncNeeded()) {
-                sync();
-            }
-        } catch (IOException e) {
-            logger.warn("failed to sync translog", e);
         }
     }
 
