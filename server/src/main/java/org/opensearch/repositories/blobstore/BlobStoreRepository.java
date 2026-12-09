@@ -4349,7 +4349,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                     if (filesToRecover.isEmpty()) {
                         listener.onResponse(null);
                     } else {
-                        final int workers = Math.min(threadPool.info(poolName).getMax(), snapshotFiles.indexFiles().size());
+                        final int workers = Math.min(threadPool.info(poolName).getMax(), filesToRecover.size());
                         final BlockingQueue<BlobStoreIndexShardSnapshot.FileInfo> files = new LinkedBlockingQueue<>(filesToRecover);
                         final ActionListener<Void> allFilesListener = fileQueueListener(
                             files,
