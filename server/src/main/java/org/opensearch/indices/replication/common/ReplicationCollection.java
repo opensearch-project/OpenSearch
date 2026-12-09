@@ -146,7 +146,16 @@ public class ReplicationCollection<T extends ReplicationTarget> {
                     newTarget.description(),
                     oldTarget.getId()
                 );
-                cancel(newTarget.getId(), "cancelled during reset");
+                // The previous attempt already finished (cancelled/failed) while this reset was racing it. Fail the
+                // replacement target instead of silently dropping it: a silent cancel here never notifies the
+                // ReplicationListener (which is the only channel that reports the outcome to the master), so the
+                // retry would not be scheduled, no activity monitor would be left behind and the shard would stay
+                // INITIALIZING forever with no way to recover.
+                fail(
+                    newTarget.getId(),
+                    new ReplicationFailedException("recovery target cancelled during reset of [" + oldTarget.description() + "]"),
+                    true // be safe, we don't know what got stuck
+                );
                 return null;
             }
         } catch (Exception e) {
