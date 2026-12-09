@@ -170,6 +170,8 @@ public interface BlobContainer {
      * Reads blob content from the input stream and writes it to the container in a new blob with the given name, and metadata.
      * This method assumes the container does not already contain a blob of the same blobName. If a blob by the
      * same name already exists, the operation will fail and an {@link IOException} will be thrown.
+     * <p>
+     * Overrides must throw {@link IOException} before writing if they cannot store the supplied non-empty {@code metadata}.
      *
      * @param   blobName
      *          The name of the blob to write the contents of the input stream to.
@@ -205,6 +207,9 @@ public interface BlobContainer {
      * and optional encryption settings for index-level encryption override.
      * This method assumes the container does not already contain a blob of the same blobName. If a blob by the
      * same name already exists, the operation will fail and an {@link IOException} will be thrown.
+     * <p>
+     * Overrides must throw {@link IOException} before writing if they cannot store the supplied non-empty {@code metadata}
+     * or apply the supplied non-null {@code cryptoMetadata}.
      *
      * @param   blobName
      *          The name of the blob to write the contents of the input stream to.
