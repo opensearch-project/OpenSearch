@@ -8,6 +8,10 @@
 
 package org.opensearch.search.startree;
 
+import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.search.Query;
+import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.FixedBitSet;
 import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.index.codec.composite.CompositeIndexFieldInfo;
@@ -26,6 +30,7 @@ import org.opensearch.search.aggregations.bucket.range.RangeAggregatorFactory;
 import org.opensearch.search.aggregations.bucket.terms.MultiTermsAggregationFactory;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregatorFactory;
 import org.opensearch.search.aggregations.metrics.MetricAggregatorFactory;
+import org.opensearch.search.internal.ContextIndexSearcher;
 import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.startree.filter.StarTreeFilter;
 import org.opensearch.search.startree.filter.provider.StarTreeFilterProvider;
@@ -34,6 +39,7 @@ import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.stream.Collectors;
 
 /**
@@ -52,8 +58,15 @@ public class StarTreeQueryContext {
     // TODO : Change caching to be based on aggregation specific filters.
     private final FixedBitSet[] perSegmentNodeIdsCache;
 
+    static final int LEAF_DECISION_UNDECIDED = 0;
+    static final int LEAF_DECISION_STAR_TREE = 1;
+    static final int LEAF_DECISION_LUCENE = -1;
+
     private final QueryBuilder baseQueryBuilder;
     private StarTreeFilter baseStarTreeFilter;
+    private volatile AtomicIntegerArray perSegmentUseStarTreeDecision;
+    private volatile Weight cachedLuceneWeight;
+    private final Object weightLock = new Object();
 
     // TODO : Implement storing and aggregating aggregation specific filters.
 
@@ -97,6 +110,80 @@ public class StarTreeQueryContext {
     public void maybeSetCachedNodeIdsForSegment(int key, FixedBitSet values) {
         if (perSegmentNodeIdsCache != null) {
             perSegmentNodeIdsCache[key] = values;
+        }
+    }
+
+    /**
+     * Evaluates (once per segment) and caches whether leaf {@code ctx} should use star-tree
+     * precomputation or fall back to normal Lucene execution.
+     */
+    public boolean shouldUseStarTreeForLeaf(SearchContext context, LeafReaderContext ctx) throws IOException {
+        int ord = ctx.ord;
+        AtomicIntegerArray decisions = getOrCreateLeafDecisions(context, ord);
+        if (ord >= 0 && ord < decisions.length()) {
+            int cached = decisions.get(ord);
+            if (cached != LEAF_DECISION_UNDECIDED) {
+                return cached == LEAF_DECISION_STAR_TREE;
+            }
+        }
+
+        boolean useStarTree = StarTreeLeafExecutionPlanner.shouldUseStarTreeForLeaf(context, ctx, getStarTree(), this);
+        if (ord >= 0 && ord < decisions.length()) {
+            decisions.compareAndSet(ord, LEAF_DECISION_UNDECIDED, useStarTree ? LEAF_DECISION_STAR_TREE : LEAF_DECISION_LUCENE);
+        }
+        return useStarTree;
+    }
+
+    int getCachedLeafDecision(int segmentOrdinal) {
+        AtomicIntegerArray decisions = perSegmentUseStarTreeDecision;
+        if (decisions == null || segmentOrdinal < 0 || segmentOrdinal >= decisions.length()) {
+            return LEAF_DECISION_UNDECIDED;
+        }
+        return decisions.get(segmentOrdinal);
+    }
+
+    Weight getOrCreateLuceneWeight(SearchContext context) throws IOException {
+        Weight weight = cachedLuceneWeight;
+        if (weight != null) {
+            return weight;
+        }
+        synchronized (weightLock) {
+            weight = cachedLuceneWeight;
+            if (weight != null) {
+                return weight;
+            }
+            ContextIndexSearcher searcher = context.searcher();
+            Query query = context.query();
+            if (searcher == null || query == null) {
+                return null;
+            }
+            Query rewritten = searcher.rewrite(query);
+            weight = searcher.createWeight(rewritten, ScoreMode.COMPLETE_NO_SCORES, 1.0f);
+            cachedLuceneWeight = weight;
+            return weight;
+        }
+    }
+
+    private AtomicIntegerArray getOrCreateLeafDecisions(SearchContext context, int ord) {
+        AtomicIntegerArray decisions = perSegmentUseStarTreeDecision;
+        if (decisions != null && ord < decisions.length()) {
+            return decisions;
+        }
+        synchronized (this) {
+            decisions = perSegmentUseStarTreeDecision;
+            if (decisions != null && ord < decisions.length()) {
+                return decisions;
+            }
+            int leafCount = context.searcher() != null ? context.searcher().getIndexReader().leaves().size() : ord + 1;
+            int size = Math.max(leafCount, ord + 1);
+            AtomicIntegerArray updated = new AtomicIntegerArray(size);
+            if (decisions != null) {
+                for (int i = 0; i < decisions.length(); i++) {
+                    updated.set(i, decisions.get(i));
+                }
+            }
+            perSegmentUseStarTreeDecision = updated;
+            return updated;
         }
     }
 

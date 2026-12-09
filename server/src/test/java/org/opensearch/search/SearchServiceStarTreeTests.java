@@ -1633,4 +1633,144 @@ public class SearchServiceStarTreeTests extends OpenSearchSingleNodeTestCase {
 
         setStarTreeIndexSetting(null);
     }
+
+    public void testPerSegmentHybridExecutionMatchesExactLuceneResults() throws Exception {
+        setStarTreeIndexSetting("true");
+        try {
+            Settings indexSettings = Settings.builder()
+                .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+                .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                .put(StarTreeIndexSettings.IS_COMPOSITE_INDEX_SETTING.getKey(), true)
+                .put(IndexMetadata.INDEX_APPEND_ONLY_ENABLED_SETTING.getKey(), true)
+                .build();
+
+            String mapping = """
+                {
+                  "composite": {
+                    "st_hybrid": {
+                      "type": "star_tree",
+                      "config": {
+                        "max_leaf_docs": 100,
+                        "ordered_dimensions": [
+                          { "name": "region" },
+                          { "name": "status" }
+                        ],
+                        "metrics": [
+                          { "name": "size", "stats": ["sum", "value_count"] }
+                        ]
+                      }
+                    }
+                  },
+                  "properties": {
+                    "region": { "type": "keyword" },
+                    "status": { "type": "integer" },
+                    "size": { "type": "long" }
+                  }
+                }
+                """;
+
+            CreateIndexRequestBuilder createBuilder = client().admin()
+                .indices()
+                .prepareCreate("hybrid_st_idx")
+                .setSettings(indexSettings)
+                .setMapping(mapping);
+            createIndex("hybrid_st_idx", createBuilder);
+
+            // Segment 0: 200 docs with status=200 (broad) + 1 doc with status=999 (ultra-selective).
+            BulkRequestBuilder seg0Bulk = client().prepareBulk();
+            for (int i = 0; i < 200; i++) {
+                seg0Bulk.add(
+                    client().prepareIndex("hybrid_st_idx").setSource("region", i % 2 == 0 ? "us" : "eu", "status", 200, "size", 10L)
+                );
+            }
+            seg0Bulk.add(client().prepareIndex("hybrid_st_idx").setSource("region", "us", "status", 999, "size", 77L));
+            assertFalse(seg0Bulk.get().hasFailures());
+            client().admin().indices().prepareRefresh("hybrid_st_idx").get();
+            client().admin().indices().prepareFlush("hybrid_st_idx").get();
+
+            // Segment 1: 200 docs with status=404 (0 matches for status=200) + 1 doc with status=999 (ultra-selective).
+            BulkRequestBuilder seg1Bulk = client().prepareBulk();
+            for (int i = 0; i < 200; i++) {
+                seg1Bulk.add(
+                    client().prepareIndex("hybrid_st_idx").setSource("region", i % 2 == 0 ? "us" : "eu", "status", 404, "size", 20L)
+                );
+            }
+            seg1Bulk.add(client().prepareIndex("hybrid_st_idx").setSource("region", "eu", "status", 999, "size", 33L));
+            assertFalse(seg1Bulk.get().hasFailures());
+            client().admin().indices().prepareRefresh("hybrid_st_idx").get();
+            client().admin().indices().prepareFlush("hybrid_st_idx").get();
+
+            // 1. Ultra-selective query (status=999: 1/201 per segment -> Lucene on both leaves) with top-level & nested aggs.
+            SearchSourceBuilder selectiveQuery = new SearchSourceBuilder().size(0)
+                .query(new TermQueryBuilder("status", 999))
+                .aggregation(sum("total_size").field("size"))
+                .aggregation(terms("by_region").field("region").subAggregation(sum("region_size").field("size")));
+
+            // 2. Mixed-segment query (status=200: broad on Seg 0 -> Star-Tree; 0 matches on Seg 1 -> Lucene O(1) skip).
+            SearchSourceBuilder mixedQuery = new SearchSourceBuilder().size(0)
+                .query(new TermQueryBuilder("status", 200))
+                .aggregation(sum("total_size").field("size"))
+                .aggregation(terms("by_region").field("region").subAggregation(sum("region_size").field("size")));
+
+            // Execute with hybrid planning enabled (default true) and verify exact results.
+            var selectiveHybrid = client().prepareSearch("hybrid_st_idx").setSource(selectiveQuery).get();
+            org.opensearch.search.aggregations.metrics.Sum selSum = selectiveHybrid.getAggregations().get("total_size");
+            assertEquals(110.0, selSum.getValue(), 0.001);
+            org.opensearch.search.aggregations.bucket.terms.Terms selTerms = selectiveHybrid.getAggregations().get("by_region");
+            assertEquals(2, selTerms.getBuckets().size());
+            assertEquals(
+                77.0,
+                ((org.opensearch.search.aggregations.metrics.Sum) selTerms.getBucketByKey("us").getAggregations().get("region_size"))
+                    .getValue(),
+                0.001
+            );
+            assertEquals(
+                33.0,
+                ((org.opensearch.search.aggregations.metrics.Sum) selTerms.getBucketByKey("eu").getAggregations().get("region_size"))
+                    .getValue(),
+                0.001
+            );
+
+            var mixedHybrid = client().prepareSearch("hybrid_st_idx").setSource(mixedQuery).get();
+            org.opensearch.search.aggregations.metrics.Sum mixedSum = mixedHybrid.getAggregations().get("total_size");
+            assertEquals(2000.0, mixedSum.getValue(), 0.001);
+            org.opensearch.search.aggregations.bucket.terms.Terms mixedTerms = mixedHybrid.getAggregations().get("by_region");
+            assertEquals(
+                1000.0,
+                ((org.opensearch.search.aggregations.metrics.Sum) mixedTerms.getBucketByKey("us").getAggregations().get("region_size"))
+                    .getValue(),
+                0.001
+            );
+            assertEquals(
+                1000.0,
+                ((org.opensearch.search.aggregations.metrics.Sum) mixedTerms.getBucketByKey("eu").getAggregations().get("region_size"))
+                    .getValue(),
+                0.001
+            );
+
+            // Disable hybrid planning dynamically and verify identical results.
+            client().admin()
+                .cluster()
+                .prepareUpdateSettings()
+                .setTransientSettings(
+                    Settings.builder().put(CompositeIndexSettings.STAR_TREE_HYBRID_COST_PLANNING_ENABLED_SETTING.getKey(), false)
+                )
+                .get();
+            var selectiveNonHybrid = client().prepareSearch("hybrid_st_idx").setSource(selectiveQuery).get();
+            assertEquals(
+                110.0,
+                ((org.opensearch.search.aggregations.metrics.Sum) selectiveNonHybrid.getAggregations().get("total_size")).getValue(),
+                0.001
+            );
+        } finally {
+            client().admin()
+                .cluster()
+                .prepareUpdateSettings()
+                .setTransientSettings(
+                    Settings.builder().putNull(CompositeIndexSettings.STAR_TREE_HYBRID_COST_PLANNING_ENABLED_SETTING.getKey())
+                )
+                .get();
+            setStarTreeIndexSetting(null);
+        }
+    }
 }

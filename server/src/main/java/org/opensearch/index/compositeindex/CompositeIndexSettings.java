@@ -30,6 +30,30 @@ public class CompositeIndexSettings {
     );
 
     /**
+     * Enables per-segment cost-based hybrid execution that switches selective segments from
+     * star-tree precomputation to Lucene execution when Lucene is estimated to visit fewer documents.
+     */
+    public static final Setting<Boolean> STAR_TREE_HYBRID_COST_PLANNING_ENABLED_SETTING = Setting.boolSetting(
+        "indices.composite_index.star_tree.hybrid_cost_planning.enabled",
+        true,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
+     * Maximum segment selectivity ratio (estimated matching docs / segment live docs) below which
+     * per-segment hybrid cost planning may fall back to Lucene instead of star-tree traversal.
+     */
+    public static final Setting<Double> STAR_TREE_HYBRID_SELECTIVITY_THRESHOLD_SETTING = Setting.doubleSetting(
+        "indices.composite_index.star_tree.hybrid_cost_planning.selectivity_threshold",
+        0.01,
+        0.0,
+        1.0,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
      * This sets the max flush threshold size for composite index
      */
     public static final Setting<ByteSizeValue> COMPOSITE_INDEX_MAX_TRANSLOG_FLUSH_THRESHOLD_SIZE_SETTING = Setting.byteSizeSetting(

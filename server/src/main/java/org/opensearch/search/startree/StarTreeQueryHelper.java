@@ -81,6 +81,21 @@ public class StarTreeQueryHelper {
         return (starTreeQueryContext != null) ? starTreeQueryContext.getStarTree() : null;
     }
 
+    /**
+     * Returns the supported star-tree for leaf {@code ctx}, or {@code null} if no star-tree is
+     * active or if per-segment hybrid cost planning selects Lucene execution for this leaf.
+     */
+    public static CompositeIndexFieldInfo getSupportedStarTree(SearchContext context, LeafReaderContext ctx) throws IOException {
+        StarTreeQueryContext starTreeQueryContext = context.getQueryShardContext().getStarTreeQueryContext();
+        if (starTreeQueryContext == null) {
+            return null;
+        }
+        if (ctx == null || context.isStarTreeHybridCostPlanningEnabled() == false) {
+            return starTreeQueryContext.getStarTree();
+        }
+        return starTreeQueryContext.shouldUseStarTreeForLeaf(context, ctx) ? starTreeQueryContext.getStarTree() : null;
+    }
+
     public static StarTreeValues getStarTreeValues(LeafReaderContext context, CompositeIndexFieldInfo starTree) throws IOException {
         SegmentReader reader = Lucene.segmentReader(context.reader());
         if (!(reader.getDocValuesReader() instanceof CompositeIndexReader starTreeDocValuesReader)) {

@@ -547,6 +547,16 @@ public abstract class SearchContext implements Releasable {
         return false;
     }
 
+    @ExperimentalApi
+    public boolean isStarTreeHybridCostPlanningEnabled() {
+        return false;
+    }
+
+    @ExperimentalApi
+    public double getStarTreeHybridSelectivityThreshold() {
+        return 0.01;
+    }
+
     public int maxAggRewriteFilters() {
         return 0;
     }

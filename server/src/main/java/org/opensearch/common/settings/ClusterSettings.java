@@ -904,6 +904,8 @@ public final class ClusterSettings extends AbstractScopedSettings {
 
                 // Composite index settings
                 CompositeIndexSettings.STAR_TREE_INDEX_ENABLED_SETTING,
+                CompositeIndexSettings.STAR_TREE_HYBRID_COST_PLANNING_ENABLED_SETTING,
+                CompositeIndexSettings.STAR_TREE_HYBRID_SELECTIVITY_THRESHOLD_SETTING,
                 CompositeIndexSettings.COMPOSITE_INDEX_MAX_TRANSLOG_FLUSH_THRESHOLD_SIZE_SETTING,
 
                 // Pluggable dataformat cluster defaults

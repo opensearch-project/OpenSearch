@@ -1257,6 +1257,20 @@ final class DefaultSearchContext extends SearchContext {
     }
 
     @Override
+    public boolean isStarTreeHybridCostPlanningEnabled() {
+        return clusterService != null
+            && clusterService.getClusterSettings().get(CompositeIndexSettings.STAR_TREE_HYBRID_COST_PLANNING_ENABLED_SETTING);
+    }
+
+    @Override
+    public double getStarTreeHybridSelectivityThreshold() {
+        if (clusterService != null) {
+            return clusterService.getClusterSettings().get(CompositeIndexSettings.STAR_TREE_HYBRID_SELECTIVITY_THRESHOLD_SETTING);
+        }
+        return CompositeIndexSettings.STAR_TREE_HYBRID_SELECTIVITY_THRESHOLD_SETTING.getDefault(Settings.EMPTY);
+    }
+
+    @Override
     public int maxAggRewriteFilters() {
         return maxAggRewriteFilters;
     }

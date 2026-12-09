@@ -589,6 +589,16 @@ public abstract class FilteredSearchContext extends SearchContext {
     }
 
     @Override
+    public boolean isStarTreeHybridCostPlanningEnabled() {
+        return in.isStarTreeHybridCostPlanningEnabled();
+    }
+
+    @Override
+    public double getStarTreeHybridSelectivityThreshold() {
+        return in.getStarTreeHybridSelectivityThreshold();
+    }
+
+    @Override
     public String getPartitionStrategy() {
         return in.getPartitionStrategy();
     }
