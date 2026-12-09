@@ -484,7 +484,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
     );
 
     public static final Setting<Boolean> USE_DEDICATED_RESTORE_POOL = Setting.boolSetting(
-        "cluster.routing.allocation.snapshot.use_dedicated_restore_pool",
+        "cluster.snapshot.use_dedicated_restore_pool",
         false,
         Setting.Property.Dynamic,
         Setting.Property.NodeScope
