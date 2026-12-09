@@ -53,6 +53,7 @@ import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.AggregatorFactories;
+import org.opensearch.search.aggregations.InternalAggregation;
 import org.opensearch.search.aggregations.MultiBucketConsumerService.MultiBucketConsumer;
 import org.opensearch.search.aggregations.SearchContextAggregations;
 import org.opensearch.search.aggregations.bucket.MultiBucketsAggregation;
@@ -746,5 +747,30 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         Map<String, Long> docCounts = new LinkedHashMap<>();
         aggregation.getBuckets().forEach(bucket -> docCounts.put(bucket.getKeyAsString(), bucket.getDocCount()));
         return docCounts;
+    }
+
+    /**
+     * Searches as a search does: from the star-tree if {@link StarTreeQueryContext#consolidateAllFilters} accepts the request,
+     * else from the documents.
+     */
+    private InternalAggregation search(StarTreeSegment segment, Query query, AggregationBuilder aggregation) throws IOException {
+        boolean starTree = searchUsesStarTree(segment, query, null, aggregation);
+        return searchAndReduceStarTree(
+            createIndexSettings(),
+            segment.searcher(),
+            query,
+            null,
+            aggregation,
+            starTree ? segment.starTree() : null,
+            starTree ? segment.dimensions() : null,
+            null,
+            DEFAULT_MAX_BUCKETS,
+            false,
+            null,
+            starTree,
+            TIMESTAMP_FIELD_TYPE,
+            NUMBER_FIELD_TYPE,
+            SIZE_FIELD_TYPE
+        );
     }
 }
