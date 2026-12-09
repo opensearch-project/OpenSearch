@@ -265,6 +265,33 @@ public class Netty4Http3ServerTransportTests extends OpenSearchTestCase {
         }
     }
 
+    public void testStatsReportEventLoopPendingTasks() {
+        assumeThat("HTTP/3 is not available on this arch/platform", Http3Utils.isHttp3Available(), is(true));
+
+        final Settings settings = createSettings();
+        try (
+            Netty4Http3ServerTransport transport = new Netty4Http3ServerTransport(
+                settings,
+                networkService,
+                bigArrays,
+                threadPool,
+                xContentRegistry(),
+                new NullDispatcher(),
+                clusterSettings,
+                new SharedGroupFactory(settings),
+                secureHttpTransportSettingsProvider,
+                NoopTracer.INSTANCE
+            )
+        ) {
+            // there is no event loop before the transport has started
+            assertNull(transport.stats().getEventLoopPendingTasks());
+
+            transport.start();
+            // a running task is not pending, so an idle transport reports an empty array
+            assertArrayEquals(new int[0], transport.stats().getEventLoopPendingTasks());
+        }
+    }
+
     public void testBindUnavailableAddress() {
         assumeThat("HTTP/3 is not available on this arch/platform", Http3Utils.isHttp3Available(), is(true));
 
