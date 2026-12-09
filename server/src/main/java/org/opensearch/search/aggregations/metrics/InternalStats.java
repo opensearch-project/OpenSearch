@@ -226,10 +226,10 @@ public class InternalStats extends InternalNumericMetricsAggregation.MultiValue 
             builder.field(Fields.AVG, getAvg());
             builder.field(Fields.SUM, sum);
             if (format != DocValueFormat.RAW) {
-                builder.field(Fields.MIN_AS_STRING, format.format(min));
-                builder.field(Fields.MAX_AS_STRING, format.format(max));
-                builder.field(Fields.AVG_AS_STRING, format.format(getAvg()));
-                builder.field(Fields.SUM_AS_STRING, format.format(sum));
+                builder.field(Fields.MIN_AS_STRING, format.format(min).toString());
+                builder.field(Fields.MAX_AS_STRING, format.format(max).toString());
+                builder.field(Fields.AVG_AS_STRING, format.format(getAvg()).toString());
+                builder.field(Fields.SUM_AS_STRING, format.format(sum).toString());
             }
         } else {
             builder.nullField(Fields.MIN);

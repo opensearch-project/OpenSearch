@@ -32,12 +32,19 @@
 
 package org.opensearch.search.aggregations.metrics;
 
+import org.opensearch.common.xcontent.XContentHelper;
+import org.opensearch.common.xcontent.XContentType;
+import org.opensearch.common.xcontent.json.JsonXContent;
+import org.opensearch.core.common.bytes.BytesReference;
+import org.opensearch.core.xcontent.ToXContent;
+import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.aggregations.InternalAggregation;
 import org.opensearch.search.aggregations.ParsedAggregation;
 import org.opensearch.search.aggregations.metrics.ExtendedStats.Bounds;
 import org.opensearch.test.InternalAggregationTestCase;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -284,5 +291,25 @@ public class InternalExtendedStatsTests extends InternalAggregationTestCase<Inte
         InternalExtendedStats stats = new InternalExtendedStats("dummy", 1, 0.0, 0.0, 0.0, 0.0, sigma, null, null);
         InternalExtendedStats reduced = stats.reduce(aggregations, null);
         assertEquals(expectedSumOfSqrs, reduced.getSumOfSquares(), delta);
+    }
+
+    public void testAsStringFieldsSerializedAsStrings() throws IOException {
+        for (DocValueFormat testFormat : new DocValueFormat[] { DocValueFormat.BOOLEAN, DocValueFormat.UNSIGNED_LONG }) {
+            InternalExtendedStats stats = createInstance("ext_stats", 3, 22.0, 3.0, 12.0, 202.0, 2.0, testFormat, null);
+            XContentBuilder builder = JsonXContent.contentBuilder();
+            builder.startObject();
+            stats.doXContentBody(builder, ToXContent.EMPTY_PARAMS);
+            builder.endObject();
+            Map<String, Object> parsed = XContentHelper.convertToMap(BytesReference.bytes(builder), false, XContentType.JSON).v2();
+            assertEquals(testFormat.format(stats.getMin()).toString(), parsed.get("min_as_string"));
+            assertEquals(testFormat.format(stats.getMax()).toString(), parsed.get("max_as_string"));
+            assertEquals(testFormat.format(stats.getAvg()).toString(), parsed.get("avg_as_string"));
+            assertEquals(testFormat.format(stats.getSum()).toString(), parsed.get("sum_as_string"));
+            assertEquals(testFormat.format(stats.getSumOfSquares()).toString(), parsed.get("sum_of_squares_as_string"));
+            assertEquals(testFormat.format(stats.getVariance()).toString(), parsed.get("variance_as_string"));
+            assertEquals(testFormat.format(stats.getVariancePopulation()).toString(), parsed.get("variance_population_as_string"));
+            assertEquals(testFormat.format(stats.getVarianceSampling()).toString(), parsed.get("variance_sampling_as_string"));
+            assertEquals(testFormat.format(stats.getStdDeviation()).toString(), parsed.get("std_deviation_as_string"));
+        }
     }
 }
