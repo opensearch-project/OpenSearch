@@ -35,6 +35,8 @@ package org.opensearch.search.aggregations.bucket.adjacency;
 import org.opensearch.Version;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.xcontent.json.JsonXContent;
+import org.opensearch.core.xcontent.XContentParser;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryShardContext;
@@ -45,10 +47,12 @@ import org.opensearch.search.internal.SearchContext;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.TestSearchContext;
 
+import java.io.IOException;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
 import static org.mockito.Mockito.mock;
@@ -122,5 +126,23 @@ public class AdjacencyMatrixAggregationBuilderTests extends OpenSearchTestCase {
 
         builder = new AdjacencyMatrixAggregationBuilder("dummy", filters, false);
         assertFalse(builder.isShowOnlyIntersecting());
+    }
+
+    public void testParseWithEmptyFilters() throws IOException {
+        XContentParser parser = createParser(JsonXContent.jsonXContent, "{ \"filters\": {} }");
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> AdjacencyMatrixAggregationBuilder.parse(parser, "my_agg")
+        );
+        assertThat(e.getMessage(), containsString("filters parameter"));
+    }
+
+    public void testParseWithoutFilters() throws IOException {
+        XContentParser parser = createParser(JsonXContent.jsonXContent, "{}");
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> AdjacencyMatrixAggregationBuilder.parse(parser, "my_agg")
+        );
+        assertThat(e.getMessage(), containsString("filters parameter"));
     }
 }
