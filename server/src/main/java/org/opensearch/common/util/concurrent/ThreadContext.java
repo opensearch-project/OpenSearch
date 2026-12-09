@@ -245,37 +245,6 @@ public final class ThreadContext implements Writeable {
     }
 
     /**
-     * Installs a copy of the current context with a single request header replaced, or removed when {@code value} is
-     * {@code null}. Transients, persistent headers, other request headers, response headers and the system-context flag
-     * stay the same. Closing the returned {@link StoredContext} restores the previous context, keeping any response
-     * headers added in the meantime, as {@link #newStoredContext(boolean)} does when preserving response headers.
-     *
-     * @param key the request header to replace or remove
-     * @param value the new value for the header, or {@code null} to remove it
-     * @return a stored context that restores the previous context when closed
-     */
-    public StoredContext stashWithReplacedRequestHeader(String key, String value) {
-        final ThreadContextStruct originalContext = threadLocal.get();
-        final Map<String, String> newRequestHeaders = new HashMap<>(originalContext.requestHeaders);
-        if (value == null) {
-            newRequestHeaders.remove(key);
-        } else {
-            newRequestHeaders.put(key, value);
-        }
-        threadLocal.set(
-            new ThreadContextStruct(
-                newRequestHeaders,
-                originalContext.responseHeaders,
-                originalContext.transientHeaders,
-                originalContext.persistentHeaders,
-                originalContext.isSystemContext,
-                originalContext.warningHeadersSize
-            )
-        );
-        return () -> threadLocal.set(originalContext.putResponseHeaders(threadLocal.get().responseHeaders));
-    }
-
-    /**
      * Just like {@link #stashContext()} but no default context is set.
      * @param preserveResponseHeaders if set to <code>true</code> the response headers of the restore thread will be preserved.
      */

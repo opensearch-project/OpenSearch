@@ -332,41 +332,6 @@ public class ThreadContextTests extends OpenSearchTestCase {
         assertEquals("baaaam", threadContext.getResponseHeaders().get("resp.header").get(0));
     }
 
-    public void testStashWithReplacedRequestHeader() {
-        Settings build = Settings.builder().put("request.headers.default", "1").build();
-        ThreadContext threadContext = new ThreadContext(build);
-        threadContext.putHeader("foo", "bar");
-        threadContext.putHeader("other", "kept");
-        threadContext.putTransient("ctx.foo", 1);
-        threadContext.putPersistent("persist.foo", "p");
-        threadContext.addResponseHeader("resp.header", "before");
-
-        // Replacing one header leaves everything else untouched.
-        try (ThreadContext.StoredContext ignored = threadContext.stashWithReplacedRequestHeader("foo", "replaced")) {
-            assertEquals("replaced", threadContext.getHeader("foo"));
-            assertEquals("kept", threadContext.getHeader("other"));
-            assertEquals(Integer.valueOf(1), threadContext.getTransient("ctx.foo"));
-            assertEquals("p", threadContext.getPersistent("persist.foo"));
-            assertEquals("1", threadContext.getHeader("default"));
-            // Response headers added while the replacement is installed survive the restore.
-            threadContext.addResponseHeader("resp.header", "during");
-        }
-        assertEquals("bar", threadContext.getHeader("foo"));
-        assertEquals("kept", threadContext.getHeader("other"));
-        assertEquals(Integer.valueOf(1), threadContext.getTransient("ctx.foo"));
-        assertEquals("p", threadContext.getPersistent("persist.foo"));
-        assertEquals(2, threadContext.getResponseHeaders().get("resp.header").size());
-        assertEquals("before", threadContext.getResponseHeaders().get("resp.header").get(0));
-        assertEquals("during", threadContext.getResponseHeaders().get("resp.header").get(1));
-
-        // A null value removes the header.
-        try (ThreadContext.StoredContext ignored = threadContext.stashWithReplacedRequestHeader("foo", null)) {
-            assertNull(threadContext.getHeader("foo"));
-            assertEquals("kept", threadContext.getHeader("other"));
-        }
-        assertEquals("bar", threadContext.getHeader("foo"));
-    }
-
     public void testResponseHeaders() {
         final boolean expectThird = randomBoolean();
 

@@ -179,10 +179,11 @@ public class AutoTaggingActionFilter implements ActionFilter {
             // calling thread and they must not inherit the resolved id.
             final Supplier<ThreadContext.StoredContext> originalContext = threadContext.newRestorableContext(true);
             listenerToUse = new ContextPreservingActionListener<>(originalContext, listener);
-            replacedHeaderContext = threadContext.stashWithReplacedRequestHeader(
-                WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER,
-                resolvedGroupId
-            );
+            // newStoredContext(true) captures the current context and restores it on close, preserving
+            // response headers added in the meantime; putHeader then replaces the header in the current
+            // thread, which is all the removed helper did for this call site.
+            replacedHeaderContext = threadContext.newStoredContext(true);
+            threadContext.putHeader(WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER, resolvedGroupId);
         }
         // Carried on the task, not the thread context; see WorkloadGroupTask#setThrottlePrincipal.
         if (principalValues != null && task instanceof WorkloadGroupTask) {
