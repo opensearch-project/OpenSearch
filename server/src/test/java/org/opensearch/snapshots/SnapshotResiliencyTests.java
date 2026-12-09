@@ -91,6 +91,8 @@ import org.opensearch.action.bulk.TransportShardBulkAction;
 import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.resync.TransportResyncReplicationAction;
 import org.opensearch.action.search.SearchAction;
+import org.opensearch.action.search.SearchCancelAfterTimeIntervalResolver;
+import org.opensearch.action.search.SearchExecutionGate;
 import org.opensearch.action.search.SearchExecutionStatsCollector;
 import org.opensearch.action.search.SearchPhaseController;
 import org.opensearch.action.search.SearchRequest;
@@ -251,7 +253,6 @@ import org.opensearch.transport.TransportRequestHandler;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.AdminClient;
 import org.opensearch.transport.client.node.NodeClient;
-import org.opensearch.wlm.WorkloadGroupService;
 import org.junit.After;
 import org.junit.Before;
 
@@ -2329,7 +2330,9 @@ public class SnapshotResiliencyTests extends OpenSearchTestCase {
                     shardLimitValidator,
                     indicesService,
                     clusterInfoService::getClusterInfo,
-                    () -> 5.0
+                    () -> 5.0,
+                    threadPool,
+                    Collections.emptyList()
                 );
                 actions.put(
                     PutMappingAction.INSTANCE,
@@ -2374,7 +2377,8 @@ public class SnapshotResiliencyTests extends OpenSearchTestCase {
                     new TaskResourceTrackingService(settings, clusterSettings, threadPool),
                     Collections.emptyList(),
                     Collections.emptyList(),
-                    null
+                    null,
+                    Collections.emptyList()
                 );
                 SearchPhaseController searchPhaseController = new SearchPhaseController(
                     writableRegistry(),
@@ -2412,7 +2416,8 @@ public class SnapshotResiliencyTests extends OpenSearchTestCase {
                         NoopTracer.INSTANCE,
                         new TaskResourceTrackingService(settings, clusterSettings, threadPool),
                         mockIndicesService,
-                        mock(WorkloadGroupService.class)
+                        SearchExecutionGate.NOOP,
+                        SearchCancelAfterTimeIntervalResolver.NOOP
                     )
                 );
                 actions.put(
