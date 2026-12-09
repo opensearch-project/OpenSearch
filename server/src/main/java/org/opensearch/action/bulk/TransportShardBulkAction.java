@@ -500,6 +500,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
                 final Engine.TranslogBatch translogBatch = beginResult != null ? beginResult : Engine.NO_OP_TRANSLOG_BATCH;
                 context.setTranslogBatch(translogBatch);
                 Exception bodyFailure = null;
+                boolean yielded = false;
                 try {
                     while (context.hasMoreOperationsToExecute()) {
                         final DocWriteRequest<?> current = context.getCurrent();
@@ -515,10 +516,11 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
                             waitForMappingUpdate,
                             ActionListener.wrap(v -> executor.execute(this), this::onRejection)
                         ) == false) {
-                            // We are waiting for a mapping update on another thread, that will invoke this action again
-                            // once its done so we just break out here. executeBulkItemRequest finished the batch before
-                            // requesting the mapping update, so the scope is closed and its location merged before any
-                            // continuation can run; the finally below is then a no-op.
+                            // We are waiting for a mapping update on another thread, which will invoke this action
+                            // again once it is done. executeBulkItemRequest already finished this scope before
+                            // requesting the update, and the resumed thread may already have registered its own scope
+                            // before this frame unwinds, so skip finishTranslogBatch in finally.
+                            yielded = true;
                             return;
                         }
                         assert context.isInitial(); // either completed and moved to next or reset
@@ -527,7 +529,9 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
                     bodyFailure = e;
                     throw e;
                 } finally {
-                    finishTranslogBatch(bodyFailure);
+                    if (yielded == false) {
+                        finishTranslogBatch(bodyFailure);
+                    }
                 }
                 // We're done, there's no more operations to execute so we resolve the wrapped listener
                 long serviceTimeNanos = System.nanoTime() - startTime;
