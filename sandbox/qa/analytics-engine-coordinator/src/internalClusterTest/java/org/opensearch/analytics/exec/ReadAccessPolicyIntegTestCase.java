@@ -10,6 +10,8 @@ package org.opensearch.analytics.exec;
 
 import org.opensearch.Version;
 import org.opensearch.action.admin.indices.create.CreateIndexResponse;
+import org.opensearch.action.search.SearchRequest;
+import org.opensearch.action.search.SearchResponse;
 import org.opensearch.analytics.AnalyticsPlugin;
 import org.opensearch.arrow.allocator.ArrowBasePlugin;
 import org.opensearch.arrow.flight.transport.FlightStreamPlugin;
@@ -19,11 +21,18 @@ import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.composite.CompositeDataFormatPlugin;
+import org.opensearch.dsl.DslQueryExecutorPlugin;
 import org.opensearch.index.security.IndexReadAccessPolicy;
 import org.opensearch.index.security.ReadAccessPolicyProvider;
 import org.opensearch.parquet.ParquetDataFormatPlugin;
 import org.opensearch.plugins.Plugin;
 import org.opensearch.plugins.PluginInfo;
+import org.opensearch.ppl.TestPPLPlugin;
+import org.opensearch.ppl.action.PPLRequest;
+import org.opensearch.ppl.action.PPLResponse;
+import org.opensearch.ppl.action.UnifiedPPLExecuteAction;
+import org.opensearch.search.SearchHit;
+import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.test.OpenSearchIntegTestCase;
 
 import java.util.Collection;
@@ -48,6 +57,8 @@ public abstract class ReadAccessPolicyIntegTestCase extends OpenSearchIntegTestC
             ArrowBasePlugin.class,
             CompositeDataFormatPlugin.class,
             LucenePlugin.class,
+            TestPPLPlugin.class,
+            DslQueryExecutorPlugin.class,
             accessPolicyProviderPlugin()
         );
     }
@@ -112,6 +123,26 @@ public abstract class ReadAccessPolicyIntegTestCase extends OpenSearchIntegTestC
     protected void refreshAndFlush(String index) {
         refresh(index);
         client().admin().indices().prepareFlush(index).get();
+    }
+
+    protected PPLResponse executePpl(String query) {
+        return client().execute(UnifiedPPLExecuteAction.INSTANCE, new PPLRequest(query)).actionGet();
+    }
+
+    /** Executes a search that must find exactly one hit, and returns it. */
+    protected SearchHit executeSearch(String index, SearchSourceBuilder source) {
+        SearchResponse response = client().search(new SearchRequest(index).source(source)).actionGet();
+        assertEquals(1, response.getHits().getHits().length);
+        return response.getHits().getAt(0);
+    }
+
+    /** Asserts that {@code query} fails with {@code expectedMessage} in its exception chain. */
+    protected void assertPplFailure(String query, String expectedMessage) {
+        String message = exceptionChainMessages(expectThrows(Exception.class, () -> executePpl(query)));
+        assertTrue(
+            "expected error [" + expectedMessage + "] for query [" + query + "], but exception chain was: " + message,
+            message.contains(expectedMessage)
+        );
     }
 
     /** Returns the messages of {@code exception} and its causes, one per line. */
