@@ -385,6 +385,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
     );
 
     private final CheckedFunction<DirectoryReader, DirectoryReader, IOException> readerWrapper;
+    private final CheckedFunction<DirectoryReader, DirectoryReader, IOException> indexReaderWrapper;
 
     /**
      * True if this shard is still indexing (recently) and false if we've been idle for long enough (as periodically checked by {@link
@@ -572,6 +573,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             cachingPolicy = new IndicesQueryCache.OpenseachUsageTrackingQueryCachingPolicy(clusterApplierService.clusterSettings());
         }
         indexShardOperationPermits = new IndexShardOperationPermits(shardId, threadPool);
+        this.indexReaderWrapper = indexReaderWrapper;
         if (indexSettings.isDerivedSourceEnabled()) {
             readerWrapper = reader -> {
                 final DirectoryReader wrappedReader = indexReaderWrapper == null ? reader : indexReaderWrapper.apply(reader);
@@ -2890,6 +2892,49 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
     }
 
     /**
+     * Wraps {@code reader}, a reader of this shard, with the index reader wrapper registered by a plugin, for example
+     * the one of a security plugin, as {@link #acquireSearcher(String)} does for its searchers. Unlike
+     * {@link #acquireSearcher(String)}, it does not add the reader for derived source. Returns {@code reader} itself if
+     * no wrapper is registered or the wrapper does not change it.
+     *
+     * <p>Closing the returned reader closes the wrappers only, not {@code reader}.
+     */
+    public DirectoryReader wrapReader(DirectoryReader reader) throws IOException {
+        return indexReaderWrapper == null ? reader : wrapDirectoryReader(reader, indexReaderWrapper);
+    }
+
+    /**
+     * Applies {@code readerWrapper} to {@code reader}, which must be an {@link OpenSearchDirectoryReader}, and checks that
+     * the result still delegates to it. Returns {@code reader} itself if the wrapper does not change it.
+     */
+    private static DirectoryReader wrapDirectoryReader(
+        DirectoryReader reader,
+        CheckedFunction<DirectoryReader, DirectoryReader, IOException> readerWrapper
+    ) throws IOException {
+        final OpenSearchDirectoryReader openSearchDirectoryReader = OpenSearchDirectoryReader.getOpenSearchDirectoryReader(reader);
+        if (openSearchDirectoryReader == null) {
+            throw new IllegalStateException("Can't wrap non opensearch directory reader");
+        }
+        NonClosingReaderWrapper nonClosingReaderWrapper = new NonClosingReaderWrapper(reader);
+        DirectoryReader wrapped = readerWrapper.apply(nonClosingReaderWrapper);
+        if (wrapped == nonClosingReaderWrapper) {
+            return reader;
+        }
+        if (wrapped.getReaderCacheHelper() != openSearchDirectoryReader.getReaderCacheHelper()) {
+            throw new IllegalStateException(
+                "wrapped directory reader doesn't delegate IndexReader#getCoreCacheKey,"
+                    + " wrappers must override this method and delegate to the original readers core cache key. Wrapped readers can't be "
+                    + "used as cache keys since their are used only per request which would lead to subtle bugs"
+            );
+        }
+        if (OpenSearchDirectoryReader.getOpenSearchDirectoryReader(wrapped) != openSearchDirectoryReader) {
+            // prevent that somebody wraps with a non-filter reader
+            throw new IllegalStateException("wrapped directory reader hides actual OpenSearchDirectoryReader but shouldn't");
+        }
+        return wrapped;
+    }
+
+    /**
      * TODO: Mark this as deprecated once new searcher interface is integrated into the IndexShard
      */
     public static Engine.Searcher wrapSearcher(
@@ -2897,29 +2942,9 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         CheckedFunction<DirectoryReader, DirectoryReader, IOException> readerWrapper
     ) throws IOException {
         assert readerWrapper != null;
-        final OpenSearchDirectoryReader openSearchDirectoryReader = OpenSearchDirectoryReader.getOpenSearchDirectoryReader(
-            engineSearcher.getDirectoryReader()
-        );
-        if (openSearchDirectoryReader == null) {
-            throw new IllegalStateException("Can't wrap non opensearch directory reader");
-        }
-        NonClosingReaderWrapper nonClosingReaderWrapper = new NonClosingReaderWrapper(engineSearcher.getDirectoryReader());
-        DirectoryReader reader = readerWrapper.apply(nonClosingReaderWrapper);
-        if (reader != nonClosingReaderWrapper) {
-            if (reader.getReaderCacheHelper() != openSearchDirectoryReader.getReaderCacheHelper()) {
-                throw new IllegalStateException(
-                    "wrapped directory reader doesn't delegate IndexReader#getCoreCacheKey,"
-                        + " wrappers must override this method and delegate to the original readers core cache key. Wrapped readers can't be "
-                        + "used as cache keys since their are used only per request which would lead to subtle bugs"
-                );
-            }
-            if (OpenSearchDirectoryReader.getOpenSearchDirectoryReader(reader) != openSearchDirectoryReader) {
-                // prevent that somebody wraps with a non-filter reader
-                throw new IllegalStateException("wrapped directory reader hides actual OpenSearchDirectoryReader but shouldn't");
-            }
-        }
+        DirectoryReader reader = wrapDirectoryReader(engineSearcher.getDirectoryReader(), readerWrapper);
 
-        if (reader == nonClosingReaderWrapper) {
+        if (reader == engineSearcher.getDirectoryReader()) {
             return engineSearcher;
         } else {
             // we close the reader to make sure wrappers can release resources if needed....

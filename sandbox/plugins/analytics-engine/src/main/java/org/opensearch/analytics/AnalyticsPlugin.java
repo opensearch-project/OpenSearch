@@ -62,6 +62,8 @@ import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.env.Environment;
 import org.opensearch.env.NodeEnvironment;
 import org.opensearch.index.search.stats.SearchStats;
+import org.opensearch.index.security.ReadAccessPolicyProvider;
+import org.opensearch.index.security.ReadAccessPolicyService;
 import org.opensearch.plugins.ActionPlugin;
 import org.opensearch.plugins.ExtensiblePlugin;
 import org.opensearch.plugins.Plugin;
@@ -181,6 +183,8 @@ public class AnalyticsPlugin extends Plugin implements ExtensiblePlugin, ActionP
     ) {
         ArrowNativeAllocator nativeAllocator = pluginComponentRegistry.getComponent(ArrowNativeAllocator.class)
             .orElseThrow(() -> new IllegalStateException("ArrowNativeAllocator not available; arrow-base plugin must be installed"));
+        ReadAccessPolicyService readAccessPolicyService = pluginComponentRegistry.getComponent(ReadAccessPolicyService.class)
+            .orElseThrow(() -> new IllegalStateException("ReadAccessPolicyService not available; it must be provided by the node"));
 
         CapabilityRegistry capabilityRegistry = new CapabilityRegistry(backEnds, FieldStorageResolver::new);
 
@@ -220,7 +224,12 @@ public class AnalyticsPlugin extends Plugin implements ExtensiblePlugin, ActionP
         cs.addSettingsUpdateConsumer(AnalyticsSettings.MPP_SHUFFLE_SPILL_DIRECTORY, dir -> applyShuffleSpillConfig(cs));
         cs.addSettingsUpdateConsumer(AnalyticsSettings.MPP_SHUFFLE_SPILL_MAX_BYTES, max -> applyShuffleSpillConfig(cs));
         searchService.setShuffleSenderDeps(client, threadPool, clusterService);
-        DefaultEngineContextProvider ctx = new DefaultEngineContextProvider(clusterService, indexNameExpressionResolver, backEndsByName);
+        DefaultEngineContextProvider ctx = new DefaultEngineContextProvider(
+            clusterService,
+            indexNameExpressionResolver,
+            readAccessPolicyService,
+            backEndsByName
+        );
         // Build the coordinator allocator under POOL_QUERY here, in the plugin, so that the
         // plugin's lifecycle owns its lifetime. The Guice-bound DefaultPlanExecutor consumes
         // it via the handle without taking on close responsibility — mirroring how
@@ -408,13 +417,14 @@ public class AnalyticsPlugin extends Plugin implements ExtensiblePlugin, ActionP
      * system-index access checks, and ThreadContext threading. Building schemas with a fresh
      * resolver would silently bypass those checks.
      */
-    record DefaultEngineContextProvider(ClusterService clusterService, IndexNameExpressionResolver indexNameExpressionResolver, Map<
-        String,
-        AnalyticsSearchBackendPlugin> backends) implements EngineContextProvider {
+    record DefaultEngineContextProvider(ClusterService clusterService, IndexNameExpressionResolver indexNameExpressionResolver,
+        ReadAccessPolicyProvider readAccessPolicyProvider, Map<String, AnalyticsSearchBackendPlugin> backends)
+        implements
+            EngineContextProvider {
 
         @Override
         public QueryRequestContext getContext(ClusterState clusterState) {
-            SchemaPlus schema = OpenSearchSchemaBuilder.buildSchema(clusterState, indexNameExpressionResolver);
+            SchemaPlus schema = OpenSearchSchemaBuilder.buildSchema(clusterState, indexNameExpressionResolver, readAccessPolicyProvider);
             return new QueryRequestContext(clusterState, schema);
         }
 
