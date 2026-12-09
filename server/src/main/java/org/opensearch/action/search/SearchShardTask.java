@@ -34,6 +34,7 @@ package org.opensearch.action.search;
 
 import org.opensearch.common.MemoizedSupplier;
 import org.opensearch.common.annotation.PublicApi;
+import org.opensearch.common.lease.Releasable;
 import org.opensearch.core.tasks.TaskId;
 import org.opensearch.search.fetch.ShardFetchSearchRequest;
 import org.opensearch.search.internal.ShardSearchRequest;
@@ -41,7 +42,10 @@ import org.opensearch.tasks.SearchBackpressureTask;
 import org.opensearch.wlm.WorkloadGroupTask;
 
 import java.util.Map;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
+
+import static org.opensearch.search.SearchService.NO_TIMEOUT;
 
 /**
  * Task storing information about a currently running search shard request.
@@ -53,6 +57,10 @@ import java.util.function.Supplier;
 public class SearchShardTask extends WorkloadGroupTask implements SearchBackpressureTask {
     // generating metadata in a lazy way since source can be quite big
     private final MemoizedSupplier<String> metadataSupplier;
+
+    // Volatile because the slow log and profile consumers are not guaranteed to run on the worker thread that
+    // wrote the value.
+    private volatile long queueWaitNanos = -1;
 
     public SearchShardTask(long id, String type, String action, String description, TaskId parentTaskId, Map<String, String> headers) {
         this(id, type, action, description, parentTaskId, headers, () -> "");
@@ -71,8 +79,39 @@ public class SearchShardTask extends WorkloadGroupTask implements SearchBackpres
         this.metadataSupplier = new MemoizedSupplier<>(metadataSupplier);
     }
 
+    public SearchShardTask(
+        long id,
+        String type,
+        String action,
+        String description,
+        TaskId parentTaskId,
+        Map<String, String> headers,
+        Supplier<String> metadataSupplier,
+        LongSupplier nanoTimeSupplier
+    ) {
+        super(id, type, action, description, parentTaskId, headers, NO_TIMEOUT, nanoTimeSupplier);
+        this.metadataSupplier = new MemoizedSupplier<>(metadataSupplier);
+    }
+
     public String getTaskMetadata() {
         return metadataSupplier.get();
+    }
+
+    /**
+     * Time spent waiting in the search thread pool queue, or -1 if the task was never dispatched through a
+     * queueing executor (for example when it runs inline on the calling thread).
+     */
+    public long getQueueWaitNanos() {
+        return queueWaitNanos;
+    }
+
+    /**
+     * Starts measuring how long this task waits before a worker picks it up. Call on the dispatching thread and
+     * release on the worker thread, since the interval being measured is the handoff between the two.
+     */
+    public Releasable createQueueTimer() {
+        final long dispatchedAt = getElapsedTime();
+        return () -> queueWaitNanos = Math.max(0, getElapsedTime() - dispatchedAt);
     }
 
     @Override

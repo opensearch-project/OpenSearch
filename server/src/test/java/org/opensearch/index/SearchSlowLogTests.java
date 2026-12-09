@@ -69,6 +69,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.containsString;
@@ -286,6 +288,39 @@ public class SearchSlowLogTests extends OpenSearchSingleNodeTestCase {
         assertThat(p.getValueFor("search_type"), Matchers.nullValue());
         assertThat(p.getValueFor("total_shards"), equalTo("1"));
         assertThat(p.getValueFor("source"), equalTo("{\\\"query\\\":{\\\"match_all\\\":{\\\"boost\\\":1.0}}}"));
+        // no dispatch through a queueing executor in this test, so queue wait is reported as unknown
+        assertThat(p.getValueFor("queue_wait"), equalTo("-1"));
+        assertThat(p.getValueFor("queue_wait_millis"), equalTo("-1"));
+    }
+
+    public void testSlowLogReportsQueueWait() throws IOException {
+        IndexService index = createIndex("foo");
+        SearchContext searchContext = createSearchContext(index);
+        searchContext.request().source(SearchSourceBuilder.searchSource().query(QueryBuilders.matchAllQuery()));
+
+        // a clock that advances by exactly 250ms between the dispatch and the dequeue reading
+        AtomicLong clock = new AtomicLong(0);
+        searchContext.setTask(
+            new SearchShardTask(
+                0,
+                "n/a",
+                "n/a",
+                "test",
+                null,
+                Map.of(Task.X_OPAQUE_ID, "my_id", Task.X_REQUEST_ID, "sample_request_id"),
+                () -> "",
+                () -> clock.getAndAdd(TimeUnit.MILLISECONDS.toNanos(250))
+            )
+        );
+        searchContext.getTask().createQueueTimer().close();
+
+        SearchSlowLog.SearchSlowLogMessage p = new SearchSlowLog.SearchSlowLogMessage(searchContext, 10);
+
+        assertThat(p.getValueFor("queue_wait"), equalTo("250ms"));
+        assertThat(p.getValueFor("queue_wait_millis"), equalTo("250"));
+        // queue wait is independent of took, which only covers execution after the task was dequeued
+        assertThat(p.getValueFor("took_millis"), equalTo("0"));
+        assertThat(p.getFormattedMessage(), containsString("queue_wait_millis[250]"));
     }
 
     public void testSlowLogsWithStats() throws IOException {
