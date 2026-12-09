@@ -317,4 +317,20 @@ public class SignificantLongTermsTests extends InternalSignificantTermsTestCase 
             assertFalse(parsed.containsKey("key_as_string"));
         }
     }
+
+    public void testParsedBucketWithNullKeyReturnsNullKeyAsString() throws IOException {
+        ParsedSignificantLongTerms.ParsedBucket emptyBucket = new ParsedSignificantLongTerms.ParsedBucket();
+        assertNull(emptyBucket.getKey());
+        assertNull(emptyBucket.getKeyAsNumber());
+        assertNull(emptyBucket.getKeyAsString());
+
+        String json = "{\"doc_count\": 1, \"score\": 1.0, \"bg_count\": 2}";
+        try (XContentParser parser = createParser(JsonXContent.jsonXContent, json)) {
+            assertEquals(XContentParser.Token.START_OBJECT, parser.nextToken());
+            ParsedSignificantLongTerms.ParsedBucket parsedBucket = ParsedSignificantLongTerms.ParsedBucket.fromXContent(parser);
+            assertNull(parsedBucket.getKey());
+            assertNull(parsedBucket.getKeyAsNumber());
+            assertNull(parsedBucket.getKeyAsString());
+        }
+    }
 }

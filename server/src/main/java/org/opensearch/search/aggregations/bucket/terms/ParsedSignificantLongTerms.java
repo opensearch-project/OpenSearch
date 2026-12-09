@@ -83,7 +83,10 @@ public class ParsedSignificantLongTerms extends ParsedSignificantTerms {
             if (keyAsString != null) {
                 return keyAsString;
             }
-            return key.toString();
+            if (key != null) {
+                return key.toString();
+            }
+            return null;
         }
 
         public Number getKeyAsNumber() {
