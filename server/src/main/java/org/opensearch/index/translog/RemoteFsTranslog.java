@@ -821,8 +821,8 @@ public class RemoteFsTranslog extends Translog implements RemoteStoreFenceOwners
             return Releasables.releaseOnce(() -> {
                 boolean wasSyncPaused = pauseSync.getAndSet(false);
                 assert wasSyncPaused : "RemoteFsTranslog sync was not paused before re-enabling it";
+                assert syncPermit.availablePermits() == 0 : "Available permits is " + syncPermit.availablePermits();
                 syncPermit.release(SYNC_PERMIT);
-                assert syncPermit.availablePermits() == SYNC_PERMIT : "Available permits is " + syncPermit.availablePermits();
                 logger.info("Resumed remote translog sync back on relocation failure");
             });
         } finally {
@@ -850,8 +850,8 @@ public class RemoteFsTranslog extends Translog implements RemoteStoreFenceOwners
                 return Releasables.releaseOnce(() -> {
                     boolean wasSyncPaused = pauseSync.getAndSet(false);
                     assert wasSyncPaused : "RemoteFsTranslog sync was not paused before re-enabling it";
+                    assert syncPermit.availablePermits() == 0 : "Available permits is " + syncPermit.availablePermits();
                     syncPermit.release(SYNC_PERMIT);
-                    assert syncPermit.availablePermits() == SYNC_PERMIT : "Available permits is " + syncPermit.availablePermits();
                     logger.info("Resumed remote translog sync back on relocation failure");
                 });
             } else {

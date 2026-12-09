@@ -155,11 +155,6 @@ public class NoOpTranslogManager implements TranslogManager {
     }
 
     @Override
-    public Releasable syncAndDrainForRelocation() {
-        return () -> {};
-    }
-
-    @Override
     public Translog.TranslogGeneration getTranslogGeneration() {
         return new Translog.TranslogGeneration(translogUUID, 0);
     }

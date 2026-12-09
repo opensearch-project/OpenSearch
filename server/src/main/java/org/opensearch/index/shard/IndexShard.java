@@ -1150,6 +1150,13 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                     } catch (IOException e) {
                         throw new IllegalStateException("failed to sync translog before relocation hand-off", e);
                     }
+                    // The upload above may have advanced this shard's persisted local checkpoint; the replication tracker
+                    // only learns it from the write path. Refresh it, as the primary context handed to the target is built
+                    // from it and the target verifies its own checkpoint against it.
+                    updateLocalCheckpointForShard(shardRouting.allocationId().getId(), getLocalCheckpoint());
+                } else {
+                    // Non-remote translogs retain the existing drain behavior.
+                    releasablesOnHandoffFailures.add(getIndexer().translogManager().drainSync());
                 }
 
                 // Ensures all in-flight remote store refreshes drain, before we perform the performSegRep.
@@ -1157,18 +1164,6 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                     if (refreshListener instanceof ReleasableRetryableRefreshListener releasableListener) {
                         releasablesOnHandoffFailures.add(releasableListener.drainRefreshes());
                     }
-                }
-
-                // Non-remote translogs retain the existing drain behavior. Remote-backed and pluggable translogs were already
-                // uploaded and drained atomically above.
-                if (syncTranslog == false) {
-                    releasablesOnHandoffFailures.add(getIndexer().translogManager().drainSync());
-                }
-                if (syncTranslog) {
-                    // The upload above may have advanced this shard's persisted local checkpoint; the replication tracker
-                    // only learns it from the write path. Refresh it, as the primary context handed to the target is built
-                    // from it and the target verifies its own checkpoint against it.
-                    updateLocalCheckpointForShard(shardRouting.allocationId().getId(), getLocalCheckpoint());
                 }
 
                 // no shard operation permits are being held here, move state from started to relocated
