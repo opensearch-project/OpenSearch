@@ -32,6 +32,7 @@
 
 package org.opensearch.action.fieldcaps;
 
+import org.opensearch.Version;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.ActionRequestValidationException;
 import org.opensearch.action.IndicesRequest;
@@ -64,6 +65,7 @@ public final class FieldCapabilitiesRequest extends ActionRequest implements Ind
     private IndicesOptions indicesOptions = IndicesOptions.strictExpandOpen();
     private String[] fields = Strings.EMPTY_ARRAY;
     private boolean includeUnmapped = false;
+    private boolean includeDynamicProperties = false;
     // pkg private API mainly for cross cluster search to signal that we do multiple reductions ie. the results should not be merged
     private boolean mergeResults = true;
     private QueryBuilder indexFilter;
@@ -78,6 +80,9 @@ public final class FieldCapabilitiesRequest extends ActionRequest implements Ind
         includeUnmapped = in.readBoolean();
         indexFilter = in.readOptionalNamedWriteable(QueryBuilder.class);
         nowInMillis = in.readOptionalLong();
+        if (in.getVersion().onOrAfter(Version.V_3_11_0)) {
+            includeDynamicProperties = in.readBoolean();
+        }
     }
 
     public FieldCapabilitiesRequest() {}
@@ -103,6 +108,9 @@ public final class FieldCapabilitiesRequest extends ActionRequest implements Ind
 
     @Override
     public void writeTo(StreamOutput out) throws IOException {
+        if (includeDynamicProperties && out.getVersion().before(Version.V_3_11_0)) {
+            throw new IllegalArgumentException("include_dynamic_properties requires version [3.11.0] or later");
+        }
         super.writeTo(out);
         out.writeStringArray(fields);
         out.writeStringArray(indices);
@@ -111,6 +119,9 @@ public final class FieldCapabilitiesRequest extends ActionRequest implements Ind
         out.writeBoolean(includeUnmapped);
         out.writeOptionalNamedWriteable(indexFilter);
         out.writeOptionalLong(nowInMillis);
+        if (out.getVersion().onOrAfter(Version.V_3_11_0)) {
+            out.writeBoolean(includeDynamicProperties);
+        }
     }
 
     @Override
@@ -155,6 +166,21 @@ public final class FieldCapabilitiesRequest extends ActionRequest implements Ind
     public FieldCapabilitiesRequest includeUnmapped(boolean includeUnmapped) {
         this.includeUnmapped = includeUnmapped;
         return this;
+    }
+
+    /**
+     * Whether wildcard field requests also discover concrete {@code dynamic_properties} names from refreshed shard readers.
+     * Defaults to {@code false}; exact-name lookups retain their mapping-based behavior. Discovery is index-wide,
+     * uses current mapping rules, and fails if no active copy of any shard can be read. Reader metadata may retain
+     * names after document deletion and does not include source-only fields that produced no Lucene field.
+     */
+    public FieldCapabilitiesRequest includeDynamicProperties(boolean includeDynamicProperties) {
+        this.includeDynamicProperties = includeDynamicProperties;
+        return this;
+    }
+
+    public boolean includeDynamicProperties() {
+        return includeDynamicProperties;
     }
 
     @Override
@@ -211,6 +237,7 @@ public final class FieldCapabilitiesRequest extends ActionRequest implements Ind
         if (o == null || getClass() != o.getClass()) return false;
         FieldCapabilitiesRequest that = (FieldCapabilitiesRequest) o;
         return includeUnmapped == that.includeUnmapped
+            && includeDynamicProperties == that.includeDynamicProperties
             && mergeResults == that.mergeResults
             && Arrays.equals(indices, that.indices)
             && indicesOptions.equals(that.indicesOptions)
@@ -221,7 +248,7 @@ public final class FieldCapabilitiesRequest extends ActionRequest implements Ind
 
     @Override
     public int hashCode() {
-        int result = Objects.hash(indicesOptions, includeUnmapped, mergeResults, indexFilter, nowInMillis);
+        int result = Objects.hash(indicesOptions, includeUnmapped, includeDynamicProperties, mergeResults, indexFilter, nowInMillis);
         result = 31 * result + Arrays.hashCode(indices);
         result = 31 * result + Arrays.hashCode(fields);
         return result;
