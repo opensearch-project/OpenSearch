@@ -388,6 +388,12 @@ public class MoreLikeThisQueryBuilder extends AbstractQueryBuilder<MoreLikeThisQ
                         if (token == XContentParser.Token.START_ARRAY) {
                             List<String> fields = new ArrayList<>();
                             while (parser.nextToken() != XContentParser.Token.END_ARRAY) {
+                                if (parser.currentToken() == XContentParser.Token.VALUE_NULL) {
+                                    throw new ParsingException(
+                                        parser.getTokenLocation(),
+                                        "[" + NAME + "] field name in [" + currentFieldName + "] cannot be null"
+                                    );
+                                }
                                 fields.add(parser.text());
                             }
                             item.fields(fields.toArray(new String[0]));
@@ -863,6 +869,12 @@ public class MoreLikeThisQueryBuilder extends AbstractQueryBuilder<MoreLikeThisQ
                 if (FIELDS.match(currentFieldName, parser.getDeprecationHandler())) {
                     fields = new ArrayList<>();
                     while ((token = parser.nextToken()) != XContentParser.Token.END_ARRAY) {
+                        if (token == XContentParser.Token.VALUE_NULL) {
+                            throw new ParsingException(
+                                parser.getTokenLocation(),
+                                "[" + NAME + "] field name in [" + currentFieldName + "] cannot be null"
+                            );
+                        }
                         fields.add(parser.text());
                     }
                 } else if (LIKE.match(currentFieldName, parser.getDeprecationHandler())) {
@@ -876,6 +888,12 @@ public class MoreLikeThisQueryBuilder extends AbstractQueryBuilder<MoreLikeThisQ
                 } else if (STOP_WORDS.match(currentFieldName, parser.getDeprecationHandler())) {
                     stopWords = new ArrayList<>();
                     while ((token = parser.nextToken()) != XContentParser.Token.END_ARRAY) {
+                        if (token == XContentParser.Token.VALUE_NULL) {
+                            throw new ParsingException(
+                                parser.getTokenLocation(),
+                                "[" + NAME + "] stop word in [" + currentFieldName + "] cannot be null"
+                            );
+                        }
                         stopWords.add(parser.text());
                     }
                 } else {

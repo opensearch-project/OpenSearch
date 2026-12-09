@@ -50,6 +50,7 @@ import org.opensearch.common.lucene.search.MoreLikeThisQuery;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.common.xcontent.json.JsonXContent;
+import org.opensearch.core.common.ParsingException;
 import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.common.util.CollectionUtils;
 import org.opensearch.core.xcontent.ToXContent;
@@ -474,5 +475,40 @@ public class MoreLikeThisQueryBuilderTests extends AbstractQueryTestCase<MoreLik
     private static IndexMetadata newIndexMeta(String name, Settings oldIndexSettings, Settings indexSettings) {
         Settings build = Settings.builder().put(oldIndexSettings).put(indexSettings).build();
         return IndexMetadata.builder(name).settings(build).build();
+    }
+
+    public void testNullFieldInFieldsArray() {
+        String json = "{\n"
+            + "  \"more_like_this\" : {\n"
+            + "    \"like\" : \"test\",\n"
+            + "    \"fields\" : [ \"field1\", null, \"field2\" ]\n"
+            + "  }\n"
+            + "}";
+
+        ParsingException e = expectThrows(ParsingException.class, () -> parseQuery(json));
+        assertEquals("[more_like_this] field name in [fields] cannot be null", e.getMessage());
+    }
+
+    public void testNullFieldInItemFieldsArray() {
+        String json = "{\n"
+            + "  \"more_like_this\" : {\n"
+            + "    \"like\" : [ { \"_index\" : \"index\", \"_id\" : \"1\", \"fields\" : [ \"field1\", null ] } ]\n"
+            + "  }\n"
+            + "}";
+
+        ParsingException e = expectThrows(ParsingException.class, () -> parseQuery(json));
+        assertEquals("[more_like_this] field name in [fields] cannot be null", e.getMessage());
+    }
+
+    public void testNullStopWord() {
+        String json = "{\n"
+            + "  \"more_like_this\" : {\n"
+            + "    \"like\" : \"test\",\n"
+            + "    \"stop_words\" : [ \"a\", null ]\n"
+            + "  }\n"
+            + "}";
+
+        ParsingException e = expectThrows(ParsingException.class, () -> parseQuery(json));
+        assertEquals("[more_like_this] stop word in [stop_words] cannot be null", e.getMessage());
     }
 }
