@@ -124,6 +124,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.doAnswer;
@@ -891,6 +892,73 @@ public class RemoteFsTranslogTests extends OpenSearchTestCase {
         } catch (Exception e) {
             // Ignoring this exception for now. Once the download flow populates FileTracker,
             // we can remove this try-catch block
+        }
+    }
+
+    public void testSyncAndDrainForRelocationFailsWhenPermitWaitIsInterrupted() throws Exception {
+        final Releasable permitHolder = translog.drainSync();
+        final AtomicReference<Exception> failure = new AtomicReference<>();
+        final AtomicBoolean interrupted = new AtomicBoolean();
+        final Thread relocation = new Thread(() -> {
+            try {
+                translog.syncAndDrainForRelocation();
+            } catch (Exception e) {
+                failure.set(e);
+                interrupted.set(Thread.currentThread().isInterrupted());
+            }
+        }, "test-interrupted-relocation-drain");
+        try {
+            relocation.start();
+            assertBusy(() -> assertThat(relocation.getState(), anyOf(equalTo(Thread.State.WAITING), equalTo(Thread.State.TIMED_WAITING))));
+            relocation.interrupt();
+            relocation.join(TimeUnit.SECONDS.toMillis(30));
+            assertFalse("relocation drain did not finish", relocation.isAlive());
+            assertThat(failure.get(), instanceOf(TranslogUploadFailedException.class));
+            assertThat(failure.get().getMessage(), containsString("Interrupted while waiting"));
+            assertTrue(interrupted.get());
+            assertEquals(0, translog.availablePermits());
+        } finally {
+            permitHolder.close();
+            relocation.join(TimeUnit.SECONDS.toMillis(30));
+        }
+        assertEquals(1, translog.availablePermits());
+        assertFalse(translog.pauseSync.get());
+    }
+
+    public void testSyncAndDrainForRelocationFailsWhenShardIsNotStartedPrimary() throws Exception {
+        primaryMode.set(false);
+        try {
+            TranslogUploadFailedException failure = expectThrows(TranslogUploadFailedException.class, translog::syncAndDrainForRelocation);
+            assertThat(failure.getMessage(), containsString("not the started primary"));
+            assertEquals(1, translog.availablePermits());
+            assertFalse(translog.pauseSync.get());
+        } finally {
+            primaryMode.set(true);
+        }
+    }
+
+    public void testSyncAndDrainForRelocationWithNoPendingOperations() throws Exception {
+        translog.sync();
+        assertFalse(translog.syncNeeded());
+        try (Releasable ignored = translog.syncAndDrainForRelocation()) {
+            assertEquals(0, translog.availablePermits());
+            assertTrue(translog.pauseSync.get());
+        }
+        assertEquals(1, translog.availablePermits());
+        assertFalse(translog.pauseSync.get());
+    }
+
+    public void testSyncAndDrainForRelocationRetriesPreviouslyFailedGeneration() throws Exception {
+        final Translog.Location pending = translog.add(new Translog.Index("0", 0, primaryTerm.get(), new byte[] { 1 }));
+        fail.failAlways();
+        expectThrows(TranslogUploadFailedException.class, () -> translog.ensureSynced(pending));
+        fail.failNever();
+        assertFalse(translog.allUploaded().contains(Translog.getFilename(pending.generation)));
+        assertTrue(translog.currentFileGeneration() > pending.generation);
+
+        try (Releasable ignored = translog.syncAndDrainForRelocation()) {
+            assertTrue(translog.allUploaded().contains(Translog.getFilename(pending.generation)));
+            assertEquals(0, translog.availablePermits());
         }
     }
 
