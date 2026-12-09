@@ -99,6 +99,14 @@ public final class IndexAwareContext {
      * <p>
      * These are all of the index's fields, with no field-level-security reduction: see
      * {@link org.opensearch.plugins.FieldFilterProvider}.
+     * <p>
+     * <b>A key may contain dots.</b> Where
+     * <a href="https://docs.opensearch.org/latest/mappings/mapping-parameters/disable-objects/">{@code disable_objects}</a>
+     * is in force, a key is a literal field name rather than one segment of a path. A dotted key is always
+     * the former: a level of a mapping either holds object fields, whose keys are single path segments, or
+     * literal flat names, so a caller walking this map can read a key that contains a dot as a whole field
+     * name. To resolve one field name, call {@link #getFieldMapping(String, String)}, which already accounts
+     * for this.
      *
      * @param indexName the name of one of {@link #getTargetIndices()}
      * @return the field mappings, or an empty map if {@code indexName} is not a target index or its mapping
@@ -119,6 +127,16 @@ public final class IndexAwareContext {
      * the {@code fields} of a multi-field, and a field alias ({@code "type": "alias"}) is followed to the
      * field its {@code path} names.
      * <p>
+     * Where
+     * <a href="https://docs.opensearch.org/latest/mappings/mapping-parameters/disable-objects/">{@code disable_objects}</a>
+     * is in force, on the mapping root or on an object field, a dotted name is not a path: the whole of it is
+     * one field's name. Both are resolved here, in either arrangement, so
+     * {@code getFieldMapping(index, "a.b.c")} finds the field whether the mapping holds an object {@code a}
+     * holding an object {@code b} holding {@code c}, a flat field literally named {@code a.b.c}, or an object
+     * {@code a} with {@code disable_objects} holding a flat field named {@code b.c}. A name resolves to at
+     * most one field however it is read, because a mapping cannot define two fields with the same full name
+     * ({@link org.opensearch.index.mapper.MappingLookup}).
+     * <p>
      * {@link #getFieldMappings(String)} has only the top-level entries of the mapping; this method is the
      * one to call with a field name a caller wrote in a query, which may be dotted or an alias.
      *
@@ -135,24 +153,7 @@ public final class IndexAwareContext {
         if (aliasHops > MAX_ALIAS_HOPS) {
             return Collections.emptyMap();
         }
-        Map<String, Object> siblings = topLevelFields;
-        Map<String, Object> fieldMapping = null;
-        for (String segment : fieldName.split("\\.")) {
-            if (siblings == null) {
-                return Collections.emptyMap();
-            }
-            final Object next = siblings.get(segment);
-            if ((next instanceof Map<?, ?>) == false) {
-                return Collections.emptyMap();
-            }
-            @SuppressWarnings("unchecked")
-            final Map<String, Object> nextMapping = (Map<String, Object>) next;
-            fieldMapping = nextMapping;
-            // An object or nested field nests its sub-fields under "properties"; a multi-field (for
-            // example "title.keyword" on a text field) nests them under "fields".
-            final Object nested = nextMapping.get("properties");
-            siblings = nested instanceof Map<?, ?> ? asStringObjectMap(nested) : asStringObjectMap(nextMapping.get("fields"));
-        }
+        final Map<String, Object> fieldMapping = findField(topLevelFields, fieldName);
         if (fieldMapping == null) {
             return Collections.emptyMap();
         }
@@ -160,6 +161,44 @@ public final class IndexAwareContext {
             return resolveFieldMapping(topLevelFields, path, aliasHops + 1);
         }
         return fieldMapping;
+    }
+
+    /**
+     * Finds the field {@code path} names among {@code siblings}, the fields of one level of the mapping.
+     * <p>
+     * A key of {@code siblings} is one segment of a path, unless {@code disable_objects} made it a literal
+     * field name holding dots of its own, and the mapping does not say which at this level: the root's flag
+     * is not part of the field mappings at all, and an object's is in its own mapping rather than in its
+     * children's. So every key that is a prefix of {@code path} is tried until the rest of the path resolves
+     * below one. At most one of them can resolve it, because a mapping cannot define two fields with the
+     * same full name.
+     *
+     * @return the field's mapping, or {@code null} if {@code path} names no field below {@code siblings}
+     */
+    private static Map<String, Object> findField(Map<String, Object> siblings, String path) {
+        if (siblings == null || siblings.isEmpty() || path.isEmpty()) {
+            return null;
+        }
+        for (int end = path.length(); end > 0; end = path.lastIndexOf('.', end - 1)) {
+            final Map<String, Object> candidate = asStringObjectMap(siblings.get(path.substring(0, end)));
+            if (candidate == null) {
+                continue;
+            }
+            if (end == path.length()) {
+                return candidate;
+            }
+            final String rest = path.substring(end + 1);
+            // An object or nested field nests its sub-fields under "properties"; a multi-field (for
+            // example "title.keyword" on a text field) nests them under "fields".
+            Map<String, Object> below = findField(asStringObjectMap(candidate.get("properties")), rest);
+            if (below == null) {
+                below = findField(asStringObjectMap(candidate.get("fields")), rest);
+            }
+            if (below != null) {
+                return below;
+            }
+        }
+        return null;
     }
 
     @SuppressWarnings("unchecked")
