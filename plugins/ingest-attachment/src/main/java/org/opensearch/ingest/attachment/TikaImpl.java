@@ -92,34 +92,32 @@ final class TikaImpl {
          * does not matter for ingestion
          */
         FontMappers.set(new FontMapper() {
+            private TrueTypeFont loadFallbackFont() {
+                try (InputStream in = TikaImpl.class.getResourceAsStream("/fonts/Roboto-Regular.ttf")) {
+                    if (in == null) {
+                        return null;
+                    }
+                    byte[] bytes = in.readAllBytes();
+                    return new TTFParser().parse(new RandomAccessReadBuffer(bytes));
+                } catch (IOException e) {
+                    return null;
+                }
+            }
+
             @Override
             public FontMapping<TrueTypeFont> getTrueTypeFont(String baseFont, PDFontDescriptor fd) {
-                try (InputStream in = TikaImpl.class.getResourceAsStream("/fonts/Roboto-Regular.ttf")) {
-                    if (in == null) return new FontMapping<>(null, true);
-                    byte[] bytes = in.readAllBytes();
-                    TrueTypeFont ttf = new TTFParser().parse(new RandomAccessReadBuffer(bytes));
-                    return new FontMapping<>(ttf, true);
-                } catch (IOException e) {
-                    return new FontMapping<>(null, true);
-                }
+                return new FontMapping<>(loadFallbackFont(), true);
             }
 
             @Override
             public FontMapping<FontBoxFont> getFontBoxFont(String baseFont, PDFontDescriptor fd) {
-                try (InputStream in = TikaImpl.class.getResourceAsStream("/fonts/Roboto-Regular.ttf")) {
-                    if (in == null) return new FontMapping<>(null, true);
-                    byte[] bytes = in.readAllBytes();
-                    TrueTypeFont ttf = new TTFParser().parse(new RandomAccessReadBuffer(bytes));
-                    return new FontMapping<>(ttf, true);
-                } catch (IOException e) {
-                    return new FontMapping<>(null, true);
-                }
+                return new FontMapping<>(loadFallbackFont(), true);
             }
 
             @Override
             public CIDFontMapping getCIDFont(String baseFont, PDFontDescriptor fd, PDCIDSystemInfo cid) {
-                // No CID substitutions from the OS either; signal "fallback only".
-                return new CIDFontMapping(null, null, true);
+                // No CID substitutions from the OS either; fall back to bundled TrueType font.
+                return new CIDFontMapping(null, loadFallbackFont(), true);
             }
         });
     }
