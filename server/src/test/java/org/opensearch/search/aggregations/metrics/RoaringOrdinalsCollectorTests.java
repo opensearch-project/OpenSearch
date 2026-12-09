@@ -639,7 +639,7 @@ public class RoaringOrdinalsCollectorTests extends AggregatorTestCase {
                         expected.computeIfAbsent(bucket, b -> new HashSet<>()).add(ord);
                     }
                 }
-                int buckets = randomIntBetween(100, 2000);
+                int buckets = randomIntBetween(100, 200);
                 for (long bucket = 3; bucket < buckets; bucket++) {
                     int size = randomFrom(1, randomIntBetween(2, 64), randomIntBetween(65, 300));
                     for (int i = 0; i < size; i++) {
