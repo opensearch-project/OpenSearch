@@ -12,15 +12,20 @@ import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.ReferenceManager;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.Directory;
+import org.opensearch.OpenSearchStatusException;
 import org.opensearch.Version;
 import org.opensearch.action.support.TransportActions;
 import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.common.Nullable;
 import org.opensearch.common.SuppressForbidden;
 import org.opensearch.common.concurrent.GatedCloseable;
 import org.opensearch.common.lucene.Lucene;
+import org.opensearch.common.lucene.index.OpenSearchDirectoryReader;
 import org.opensearch.common.lucene.uid.Versions;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
@@ -28,14 +33,17 @@ import org.opensearch.common.util.BigArrays;
 import org.opensearch.core.index.AppendOnlyIndexOperationRetryException;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
+import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.IndexModule;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.index.VersionType;
+import org.opensearch.index.engine.dataformat.DataFormat;
 import org.opensearch.index.engine.dataformat.DataFormatPlugin;
 import org.opensearch.index.engine.dataformat.DataFormatRegistry;
 import org.opensearch.index.engine.dataformat.DeleteInput;
 import org.opensearch.index.engine.dataformat.DeleteResult;
 import org.opensearch.index.engine.dataformat.NoOpDeleteExecutionEngine;
+import org.opensearch.index.engine.dataformat.ReaderManagerConfig;
 import org.opensearch.index.engine.dataformat.RefreshResult;
 import org.opensearch.index.engine.dataformat.RowIdAwareWriter;
 import org.opensearch.index.engine.dataformat.WriteResult;
@@ -49,7 +57,9 @@ import org.opensearch.index.engine.dataformat.stub.MockDocumentInput;
 import org.opensearch.index.engine.dataformat.stub.MockIndexingExecutionEngine;
 import org.opensearch.index.engine.dataformat.stub.MockSearchBackEndPlugin;
 import org.opensearch.index.engine.dataformat.stub.MockWriter;
+import org.opensearch.index.engine.exec.EngineReaderManager;
 import org.opensearch.index.engine.exec.IndexReaderProvider;
+import org.opensearch.index.engine.exec.SearchableDirectoryReaderProvider;
 import org.opensearch.index.engine.exec.Segment;
 import org.opensearch.index.engine.exec.WriterFileSet;
 import org.opensearch.index.engine.exec.commit.Committer;
@@ -67,10 +77,12 @@ import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.index.shard.ShardPath;
 import org.opensearch.index.store.FsDirectoryFactory;
 import org.opensearch.index.store.Store;
+import org.opensearch.index.translog.InternalTranslogFactory;
 import org.opensearch.index.translog.InternalTranslogManager;
 import org.opensearch.index.translog.Translog;
 import org.opensearch.index.translog.TranslogConfig;
 import org.opensearch.index.translog.TranslogDeletionPolicy;
+import org.opensearch.index.translog.TranslogFactory;
 import org.opensearch.indices.replication.common.ReplicationType;
 import org.opensearch.plugins.DocumentLookupProvider;
 import org.opensearch.plugins.PluginsService;
@@ -84,12 +96,15 @@ import org.opensearch.threadpool.ThreadPool;
 import java.io.Closeable;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
@@ -97,10 +112,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static org.opensearch.index.engine.EngineTestCase.tombstoneDocSupplier;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -304,6 +321,8 @@ public class DataFormatAwareEngineTests extends OpenSearchTestCase {
             .indexSettings(indexSettings)
             .store(store)
             .mergePolicy(NoMergePolicy.INSTANCE)
+            .queryCache(IndexSearcher.getDefaultQueryCache())
+            .queryCachingPolicy(IndexSearcher.getDefaultQueryCachingPolicy())
             .translogConfig(translogConfig)
             .flushMergesAfter(TimeValue.timeValueMinutes(5))
             .externalRefreshListener(externalListeners)
@@ -1441,6 +1460,271 @@ public class DataFormatAwareEngineTests extends OpenSearchTestCase {
         }
     }
 
+    /**
+     * A shard whose formats expose no searchable reader rejects {@code _search} with a 400, releases what it
+     * acquired, and a closed engine refuses before touching the reader.
+     */
+    public void testSearchWithoutSearchableFormatIsBadRequest() throws IOException {
+        final int storeRefsBefore = store.refCount();
+        DataFormatAwareEngine engine = createDFAEngine(store, createTempDir());
+        try {
+            engine.index(indexOp(createParsedDocWithInput("1", null)));
+            engine.refresh("test");
+            final int storeRefsOpen = store.refCount();
+
+            OpenSearchStatusException e = expectThrows(
+                OpenSearchStatusException.class,
+                () -> engine.acquireSearcherSupplier(Function.identity(), Engine.SearcherScope.EXTERNAL)
+            );
+            assertEquals(RestStatus.BAD_REQUEST, e.status());
+            assertThat(e.getMessage(), containsString("does not support _search"));
+            assertEquals(storeRefsOpen, store.refCount());
+        } finally {
+            engine.close();
+        }
+        assertEquals(storeRefsBefore, store.refCount());
+        expectThrows(
+            AlreadyClosedException.class,
+            () -> engine.acquireSearcherSupplier(Function.identity(), Engine.SearcherScope.EXTERNAL)
+        );
+    }
+
+    /**
+     * Wires a format reader implementing {@link SearchableDirectoryReaderProvider} and verifies
+     * the point-in-time supplier contract that scroll/PIT depend on: every searcher acquired
+     * from one supplier shares the same reader (even across a refresh), and acquisition after
+     * close is rejected.
+     */
+    public void testAcquireSearcherSupplierProvidesPointInTimeSearchers() throws Exception {
+        SearchableStubReaderManager readerManager = new SearchableStubReaderManager(store, shardId);
+        mockPlugin.withIndexingEngine(cfg -> new MockIndexingExecutionEngine(mockDataFormat) {
+            @Override
+            public Map<DataFormat, EngineReaderManager<?>> buildReaderManager(ReaderManagerConfig config) {
+                return Map.of(getDataFormat(), readerManager);
+            }
+        });
+        try (DataFormatAwareEngine engine = createDFAEngine(store, createTempDir())) {
+            engine.index(indexOp(createParsedDocWithInput("1", null)));
+            engine.refresh("test");
+
+            Engine.SearcherSupplier supplier = engine.acquireSearcherSupplier(Function.identity(), Engine.SearcherScope.EXTERNAL);
+            try {
+                try (Engine.Searcher first = supplier.acquireSearcher("test")) {
+                    assertThat(first.getIndexReader(), notNullValue());
+                    // a refresh between two acquisitions must not change the point-in-time view
+                    engine.index(indexOp(createParsedDocWithInput("2", null)));
+                    engine.refresh("test");
+                    try (Engine.Searcher second = supplier.acquireSearcher("test")) {
+                        assertSame(
+                            "all searchers from one supplier must share the point-in-time reader",
+                            first.getIndexReader(),
+                            second.getIndexReader()
+                        );
+                    }
+                }
+            } finally {
+                supplier.close();
+            }
+            expectThrows(AlreadyClosedException.class, () -> supplier.acquireSearcher("test"));
+        }
+    }
+
+    /**
+     * {@link Engine#acquireSearcher(String, Engine.SearcherSupplier)} ties the supplier's lifetime to the
+     * returned searcher: closing the searcher releases the supplier and its reader reference.
+     */
+    public void testAcquireSearcherOneShotReleasesSupplierOnClose() throws Exception {
+        SearchableStubReaderManager readerManager = new SearchableStubReaderManager(store, shardId);
+        mockPlugin.withIndexingEngine(cfg -> new MockIndexingExecutionEngine(mockDataFormat) {
+            @Override
+            public Map<DataFormat, EngineReaderManager<?>> buildReaderManager(ReaderManagerConfig config) {
+                return Map.of(getDataFormat(), readerManager);
+            }
+        });
+        try (DataFormatAwareEngine engine = createDFAEngine(store, createTempDir())) {
+            engine.index(indexOp(createParsedDocWithInput("1", null)));
+            engine.refresh("test");
+
+            final int refsBefore = readerManager.currentReader() == null ? -1 : readerManager.currentReader().getRefCount();
+            Engine.Searcher searcher = Engine.acquireSearcher(
+                "test",
+                engine.acquireSearcherSupplier(Function.identity(), Engine.SearcherScope.EXTERNAL)
+            );
+            assertThat(searcher.getIndexReader(), notNullValue());
+            final OpenSearchDirectoryReader reader = readerManager.currentReader();
+            final int refsOpen = reader.getRefCount();
+            searcher.close();
+            assertEquals("closing the searcher releases the supplier's reader ref", refsOpen - 1, reader.getRefCount());
+            assertTrue(refsBefore == -1 || refsBefore == reader.getRefCount());
+        }
+    }
+
+    /**
+     * The PIT-critical guarantee: while a {@link Engine.SearcherSupplier} is open, the
+     * {@link CatalogSnapshot} it was acquired on must not be deleted, no matter how many
+     * refreshes supersede it. Closing the supplier releases the last reference and the
+     * snapshot becomes deletable.
+     */
+    public void testOpenSearcherSupplierPinsCatalogSnapshotAgainstDeletion() throws Exception {
+        SearchableStubReaderManager readerManager = new SearchableStubReaderManager(store, shardId);
+        mockPlugin.withIndexingEngine(cfg -> new MockIndexingExecutionEngine(mockDataFormat) {
+            @Override
+            public Map<DataFormat, EngineReaderManager<?>> buildReaderManager(ReaderManagerConfig config) {
+                return Map.of(getDataFormat(), readerManager);
+            }
+        });
+        try (DataFormatAwareEngine engine = createDFAEngine(store, createTempDir())) {
+            engine.index(indexOp(createParsedDocWithInput("1", null)));
+            engine.refresh("test");
+
+            final long pinnedSnapshotId;
+            try (GatedCloseable<CatalogSnapshot> current = engine.acquireSnapshot()) {
+                pinnedSnapshotId = current.get().getId();
+            }
+
+            Engine.SearcherSupplier supplier = engine.acquireSearcherSupplier(Function.identity(), Engine.SearcherScope.EXTERNAL);
+            try {
+                // supersede the pinned snapshot several times
+                for (int i = 2; i <= 4; i++) {
+                    engine.index(indexOp(createParsedDocWithInput(Integer.toString(i), null)));
+                    engine.refresh("test");
+                }
+                assertFalse(
+                    "snapshot pinned by an open supplier must not be deleted (PIT correctness)",
+                    readerManager.deletedSnapshotIds.contains(pinnedSnapshotId)
+                );
+            } finally {
+                supplier.close();
+            }
+            assertBusy(
+                () -> assertTrue(
+                    "closing the supplier must release the snapshot so it becomes deletable",
+                    readerManager.deletedSnapshotIds.contains(pinnedSnapshotId)
+                )
+            );
+        }
+    }
+
+    /**
+     * Searchers on one snapshot must expose the format's own {@link OpenSearchDirectoryReader}, so the
+     * request cache key id stays the same across suppliers and repeat searches hit the cache.
+     */
+    public void testSearchersOnSameSnapshotShareRequestCacheKey() throws Exception {
+        SearchableStubReaderManager readerManager = useSearchableReaderManager();
+        try (DataFormatAwareEngine engine = createDFAEngine(store, createTempDir())) {
+            engine.index(indexOp(createParsedDocWithInput("1", null)));
+            engine.refresh("test");
+
+            try (
+                Engine.SearcherSupplier first = engine.acquireSearcherSupplier(Function.identity(), Engine.SearcherScope.EXTERNAL);
+                Engine.SearcherSupplier second = engine.acquireSearcherSupplier(Function.identity(), Engine.SearcherScope.EXTERNAL);
+                Engine.Searcher a = first.acquireSearcher("test");
+                Engine.Searcher b = second.acquireSearcher("test")
+            ) {
+                assertSame(readerManager.currentReader(), a.getDirectoryReader());
+                assertEquals(requestCacheKeyId(a), requestCacheKeyId(b));
+            }
+        }
+    }
+
+    /**
+     * An open scroll or PIT must keep working after the engine closes: the supplier pins the store and the
+     * reader, and releases both only when it is closed.
+     */
+    public void testOpenSearcherSupplierSurvivesEngineClose() throws Exception {
+        SearchableStubReaderManager readerManager = useSearchableReaderManager();
+        final int storeRefsBefore = store.refCount();
+        DataFormatAwareEngine engine = createDFAEngine(store, createTempDir());
+        final Engine.SearcherSupplier supplier;
+        final OpenSearchDirectoryReader reader;
+        try {
+            engine.index(indexOp(createParsedDocWithInput("1", null)));
+            engine.refresh("test");
+            supplier = engine.acquireSearcherSupplier(Function.identity(), Engine.SearcherScope.EXTERNAL);
+            reader = readerManager.currentReader();
+        } finally {
+            engine.close();
+        }
+        try {
+            assertThat(reader.getRefCount(), greaterThan(0));
+            assertEquals(storeRefsBefore + 1, store.refCount());
+            try (Engine.Searcher searcher = supplier.acquireSearcher("next_page")) {
+                searcher.search(new MatchAllDocsQuery(), 1);
+            }
+        } finally {
+            supplier.close();
+        }
+        assertEquals(0, reader.getRefCount());
+        assertEquals(storeRefsBefore, store.refCount());
+    }
+
+    /**
+     * A format reader that fails to open surfaces as an {@link EngineException}, and the catalog snapshot
+     * acquired for it is released so later refreshes can delete it.
+     */
+    public void testAcquireSearcherSupplierWrapsReaderFailure() throws Exception {
+        SearchableStubReaderManager readerManager = useSearchableReaderManager();
+        try (DataFormatAwareEngine engine = createDFAEngine(store, createTempDir())) {
+            engine.index(indexOp(createParsedDocWithInput("1", null)));
+            engine.refresh("test");
+
+            final long failedSnapshotId;
+            try (GatedCloseable<CatalogSnapshot> current = engine.acquireSnapshot()) {
+                failedSnapshotId = current.get().getId();
+            }
+            final int storeRefsOpen = store.refCount();
+
+            readerManager.failGetReader = true;
+            EngineException e = expectThrows(
+                EngineException.class,
+                () -> engine.acquireSearcherSupplier(Function.identity(), Engine.SearcherScope.EXTERNAL)
+            );
+            readerManager.failGetReader = false;
+            assertThat(e.getMessage(), containsString("failed to acquire reader for searcher"));
+            assertThat(e.getCause(), instanceOf(IOException.class));
+            assertEquals(storeRefsOpen, store.refCount());
+
+            engine.index(indexOp(createParsedDocWithInput("2", null)));
+            engine.refresh("test");
+            assertBusy(
+                () -> assertTrue(
+                    "a failed acquisition must not pin its catalog snapshot",
+                    readerManager.deletedSnapshotIds.contains(failedSnapshotId)
+                )
+            );
+        }
+    }
+
+    /** Each catalog snapshot has one point-in-time view, so only {@link Engine.SearcherScope#EXTERNAL} is served. */
+    public void testAcquireSearcherSupplierRejectsInternalScope() throws IOException {
+        useSearchableReaderManager();
+        try (DataFormatAwareEngine engine = createDFAEngine(store, createTempDir())) {
+            AssertionError e = expectThrows(
+                AssertionError.class,
+                () -> engine.acquireSearcherSupplier(Function.identity(), Engine.SearcherScope.INTERNAL)
+            );
+            assertThat(e.getMessage(), containsString("unexpected searcher scope INTERNAL"));
+        }
+    }
+
+    private SearchableStubReaderManager useSearchableReaderManager() {
+        SearchableStubReaderManager readerManager = new SearchableStubReaderManager(store, shardId);
+        mockPlugin.withIndexingEngine(cfg -> new MockIndexingExecutionEngine(mockDataFormat) {
+            @Override
+            public Map<DataFormat, EngineReaderManager<?>> buildReaderManager(ReaderManagerConfig config) {
+                return Map.of(getDataFormat(), readerManager);
+            }
+        });
+        return readerManager;
+    }
+
+    static String requestCacheKeyId(Engine.Searcher searcher) {
+        return OpenSearchDirectoryReader.getOpenSearchDirectoryReader(searcher.getDirectoryReader())
+            .getDelegatingCacheHelper()
+            .getDelegatingCacheKey()
+            .getId();
+    }
+
     public void testAcquireReaderBeforeRefreshReturnsEmptyReaders() throws IOException {
         try (DataFormatAwareEngine engine = createDFAEngine(store, createTempDir())) {
             // Acquire reader before any refresh — the initial catalog snapshot
@@ -2393,6 +2677,8 @@ public class DataFormatAwareEngineTests extends OpenSearchTestCase {
             .indexSettings(indexSettings)
             .store(store)
             .mergePolicy(NoMergePolicy.INSTANCE)
+            .queryCache(IndexSearcher.getDefaultQueryCache())
+            .queryCachingPolicy(IndexSearcher.getDefaultQueryCachingPolicy())
             .translogConfig(translogConfig)
             .flushMergesAfter(TimeValue.timeValueMinutes(5))
             .externalRefreshListener(List.of())
@@ -2455,6 +2741,8 @@ public class DataFormatAwareEngineTests extends OpenSearchTestCase {
             .indexSettings(indexSettings)
             .store(store)
             .mergePolicy(NoMergePolicy.INSTANCE)
+            .queryCache(IndexSearcher.getDefaultQueryCache())
+            .queryCachingPolicy(IndexSearcher.getDefaultQueryCachingPolicy())
             .translogConfig(translogConfig)
             .flushMergesAfter(TimeValue.timeValueMinutes(5))
             .externalRefreshListener(List.of())
@@ -3898,6 +4186,22 @@ public class DataFormatAwareEngineTests extends OpenSearchTestCase {
         boolean remoteStore,
         Boolean appendOnly
     ) {
+        return buildBatchDFAEngineConfig(store, translogPath, provider, enabled, remoteStore, appendOnly, null, null);
+    }
+
+    /**
+     * {@code translogFactory} and {@code eventListener} default to the stock factory and a silent listener when null.
+     */
+    private EngineConfig buildBatchDFAEngineConfig(
+        Store store,
+        Path translogPath,
+        DocumentLookupProvider provider,
+        boolean enabled,
+        boolean remoteStore,
+        Boolean appendOnly,
+        @Nullable TranslogFactory translogFactory,
+        @Nullable Engine.EventListener eventListener
+    ) {
 
         Settings.Builder settings = Settings.builder()
             .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
@@ -3938,6 +4242,7 @@ public class DataFormatAwareEngineTests extends OpenSearchTestCase {
             .store(store)
             .mergePolicy(NoMergePolicy.INSTANCE)
             .translogConfig(translogConfig)
+            .translogFactory(translogFactory != null ? translogFactory : new InternalTranslogFactory())
             .flushMergesAfter(TimeValue.timeValueMinutes(5))
             .externalRefreshListener(List.of())
             .internalRefreshListener(List.of())
@@ -3947,7 +4252,7 @@ public class DataFormatAwareEngineTests extends OpenSearchTestCase {
             .tombstoneDocSupplier(tombstoneDocSupplier())
             .dataFormatRegistry(registry)
             .committerFactory(committerFactory)
-            .eventListener(new Engine.EventListener() {
+            .eventListener(eventListener != null ? eventListener : new Engine.EventListener() {
                 @Override
                 public void onFailedEngine(String reason, Exception e) {}
             })
@@ -4247,6 +4552,230 @@ public class DataFormatAwareEngineTests extends OpenSearchTestCase {
     }
 
     /**
+     * Outcome of a refresh that drained another request's batch whose append failed.
+     */
+    private static final class DrainFailureOutcome {
+        final Throwable refreshFailure;
+        final List<String> engineFailureReasons;
+        final List<Exception> engineFailures;
+        final RuntimeException ownerFailure;
+        final boolean engineClosedAfterwards;
+
+        DrainFailureOutcome(
+            Throwable refreshFailure,
+            List<String> engineFailureReasons,
+            List<Exception> engineFailures,
+            RuntimeException ownerFailure,
+            boolean engineClosedAfterwards
+        ) {
+            this.refreshFailure = refreshFailure;
+            this.engineFailureReasons = engineFailureReasons;
+            this.engineFailures = engineFailures;
+            this.ownerFailure = ownerFailure;
+            this.engineClosedAfterwards = engineClosedAfterwards;
+        }
+    }
+
+    /**
+     * Drives the scenario gbbafna raised on the composite refresh: a bulk thread leaves one deferred op in an open batch;
+     * a refresh from an unrelated caller drains that batch from inside its critical section (writers checked out and
+     * flushed, catalog snapshot held, store ref taken, {@code refreshLock} and {@code readLock} held); the drained append
+     * fails with {@code failure}, either tragically (translog records it and closes) or not.
+     *
+     * <p>The refresh runs on its own thread so a deadlock surfaces as a failed join rather than a hung suite. Returns
+     * everything the tests assert on: what the refresh threw, every engine failure the listener saw, what the batch
+     * owner sees at {@code finish()}, and whether the engine is closed afterwards.
+     */
+    private DrainFailureOutcome driveRefreshDrainOfFailedBatchAppend(
+        IOException failure,
+        FailingBatchAppendTranslog.FailureClass failureClass
+    ) throws Exception {
+        final AtomicReference<FailingBatchAppendTranslog.ArmedFailure> armedFailure = new AtomicReference<>();
+        final List<Exception> engineFailures = new CopyOnWriteArrayList<>();
+        final List<String> engineFailureReasons = new CopyOnWriteArrayList<>();
+        final Engine.EventListener listener = new Engine.EventListener() {
+            @Override
+            public void onFailedEngine(String reason, Exception e) {
+                engineFailureReasons.add(reason);
+                engineFailures.add(e);
+            }
+        };
+        DocumentLookupProvider provider = mockLookupProvider();
+        final Path translogPath = createTempDir();
+        String uuid = Translog.createEmptyTranslog(translogPath, SequenceNumbers.NO_OPS_PERFORMED, shardId, primaryTerm.get());
+        bootstrapStoreWithMetadata(store, uuid);
+        final EngineConfig config = buildBatchDFAEngineConfig(
+            store,
+            translogPath,
+            provider,
+            true,
+            true,
+            null,
+            FailingBatchAppendTranslog.factory(armedFailure),
+            listener
+        );
+        try (DataFormatAwareEngine engine = new DataFormatAwareEngine(config)) {
+            // Bulk thread: open a scope and leave one deferred index op pending in it.
+            final Engine.TranslogBatch batch = engine.beginTranslogBatch();
+            assertThat(batch, not(sameInstance(Engine.NO_OP_TRANSLOG_BATCH)));
+            final Engine.IndexResult deferred = engine.index(indexOp(createParsedDocWithInput("1", null)));
+            assertThat(deferred.getResultType(), equalTo(Engine.Result.Type.SUCCESS));
+            assertThat("the op must be deferred into the open batch", deferred.getTranslogLocation(), nullValue());
+
+            // Arm the failure for the next batched append, which is the refresh's drain.
+            armedFailure.set(new FailingBatchAppendTranslog.ArmedFailure(failure, failureClass));
+
+            // Refresh thread: a refresh from an unrelated caller drains the batch inside its critical section.
+            final AtomicReference<Throwable> refreshOutcome = new AtomicReference<>();
+            final Thread refresher = new Thread(() -> {
+                try {
+                    engine.refresh("drain failed batch");
+                } catch (Throwable t) {
+                    refreshOutcome.set(t);
+                }
+            }, "refresh-under-failed-batch-append");
+            refresher.start();
+            refresher.join(TimeValue.timeValueSeconds(30).millis());
+            if (refresher.isAlive()) {
+                final StringBuilder dump = new StringBuilder("refresh did not complete; refresh thread stack:\n");
+                for (StackTraceElement frame : refresher.getStackTrace()) {
+                    dump.append("    at ").append(frame).append('\n');
+                }
+                fail(dump.toString());
+            }
+            final Throwable thrown = refreshOutcome.get();
+            logger.info(
+                "[{}] refresh threw: {}engine failures: {}",
+                failureClass,
+                thrown == null ? "nothing\n" : describeExceptionChain(thrown),
+                engineFailureReasons
+            );
+            // Disarm so the owner's finish() and the probe below exercise the engine, not the injection.
+            armedFailure.set(null);
+
+            // The batch owner is told, and its deferred result never got a location.
+            final RuntimeException ownerFailure = expectThrows(RuntimeException.class, batch::finish);
+            assertThat(rootCause(ownerFailure), sameInstance(failure));
+            assertThat(deferred.getTranslogLocation(), nullValue());
+
+            boolean closed;
+            try {
+                engine.index(indexOp(createParsedDocWithInput("2", null)));
+                closed = false;
+            } catch (AlreadyClosedException e) {
+                assertTrue(TransportActions.isShardNotAvailableException(e));
+                closed = true;
+            }
+            return new DrainFailureOutcome(thrown, engineFailureReasons, engineFailures, ownerFailure, closed);
+        }
+    }
+
+    /**
+     * The drained append is a TRAGIC translog failure. The contract this pins down:
+     * <ol>
+     *   <li>the refresh completes (no deadlock) and throws, and the exception the refresh caller receives is rooted in
+     *       the tragic {@code IOException} with nothing from the unwind masking it: no {@code IllegalStateException} from
+     *       a closed pool, no second {@code AlreadyClosedException} from closing closed resources, as the thrown chain
+     *       or as suppressed exceptions;</li>
+     *   <li>the engine is failed exactly once, and the recorded failure is the translog's tragic exception itself, as
+     *       a per-operation {@code Translog#add} failure records it, not a wrapper;</li>
+     *   <li>the batch owner sees the same failure at {@code finish()} and the engine is closed afterwards.</li>
+     * </ol>
+     */
+    public void testRefreshDrainOfTragicBatchAppendFailsEngineOnceWithTheTragicException() throws Exception {
+        final IOException tragic = new IOException("simulated tragic translog write failure");
+        final DrainFailureOutcome outcome = driveRefreshDrainOfFailedBatchAppend(tragic, FailingBatchAppendTranslog.FailureClass.TRAGIC);
+
+        assertThat("refresh must fail when the drained append fails", outcome.refreshFailure, notNullValue());
+        assertThat(
+            "the refresh failure must be rooted in the tragic exception, chain was " + describeExceptionChain(outcome.refreshFailure),
+            rootCause(outcome.refreshFailure),
+            sameInstance(tragic)
+        );
+        for (Throwable suppressed : allSuppressed(outcome.refreshFailure)) {
+            assertThat(
+                "unexpected secondary failure from the refresh unwind: " + describeExceptionChain(suppressed),
+                rootCause(suppressed),
+                sameInstance(tragic)
+            );
+        }
+        assertThat(
+            "engine must be failed exactly once, reasons were " + outcome.engineFailureReasons,
+            outcome.engineFailures.size(),
+            equalTo(1)
+        );
+        assertThat("the recorded engine failure must be the tragic exception itself", outcome.engineFailures.get(0), sameInstance(tragic));
+        assertTrue("engine must be closed after a tragic translog failure", outcome.engineClosedAfterwards);
+    }
+
+    /**
+     * The drained append is a NON-tragic translog failure (the translog stays open). Parity with the per-operation path
+     * and with the bulk-path batch failure handling means the engine must NOT be failed: the owning bulk fails at
+     * {@code finish()}, the drainer's refresh may fail, but a failure that is not the translog's tragic event never
+     * fails the engine, whichever thread happened to drain the chunk.
+     */
+    public void testRefreshDrainOfNonTragicBatchAppendDoesNotFailEngine() throws Exception {
+        final IOException nonTragic = new IOException("simulated non-tragic batch append failure");
+        final DrainFailureOutcome outcome = driveRefreshDrainOfFailedBatchAppend(
+            nonTragic,
+            FailingBatchAppendTranslog.FailureClass.NON_TRAGIC
+        );
+
+        assertThat(
+            "a non-tragic append failure must not fail the engine, but it was failed with reasons " + outcome.engineFailureReasons,
+            outcome.engineFailures,
+            empty()
+        );
+        assertThat(
+            "the drainer's refresh must not fail because of another request's append, but threw "
+                + (outcome.refreshFailure == null ? "" : describeExceptionChain(outcome.refreshFailure)),
+            outcome.refreshFailure,
+            nullValue()
+        );
+        assertFalse("engine must stay open after a non-tragic append failure", outcome.engineClosedAfterwards);
+    }
+
+    private static Throwable rootCause(Throwable t) {
+        Throwable current = t;
+        while (current.getCause() != null && current.getCause() != current) {
+            current = current.getCause();
+        }
+        return current;
+    }
+
+    private static List<Throwable> allSuppressed(Throwable t) {
+        final List<Throwable> out = new ArrayList<>();
+        final Deque<Throwable> work = new ArrayDeque<>();
+        work.push(t);
+        while (work.isEmpty() == false) {
+            final Throwable current = work.pop();
+            for (Throwable s : current.getSuppressed()) {
+                out.add(s);
+                work.push(s);
+            }
+            if (current.getCause() != null && current.getCause() != current) {
+                work.push(current.getCause());
+            }
+        }
+        return out;
+    }
+
+    private static String describeExceptionChain(Throwable t) {
+        final StringBuilder sb = new StringBuilder();
+        Throwable current = t;
+        String indent = "";
+        while (current != null) {
+            sb.append(indent).append(current.getClass().getName()).append(": ").append(current.getMessage()).append('\n');
+            for (Throwable s : current.getSuppressed()) {
+                sb.append(indent).append("  suppressed: ").append(s.getClass().getName()).append(": ").append(s.getMessage()).append('\n');
+            }
+            current = current.getCause() == current ? null : current.getCause();
+            indent += "  ";
+        }
+        return sb.toString();
+    }
+
+    /**
      * Deterministic multi-thread bulk + concurrent refresh/flush publication fence.
      *
      * <p>Two worker threads each open their OWN translog batch (the batch scope is thread-local, so each thread must
@@ -4461,6 +4990,100 @@ public class DataFormatAwareEngineTests extends OpenSearchTestCase {
     private static DocumentLookupResult getByIdLookup(DataFormatAwareEngine engine, Engine.Get get) throws IOException {
         Engine.GetResult result = engine.getById(get, (source, scope) -> null);
         return result.exists() ? ((DocumentLookupResult.PreMaterialized) result).lookup() : DocumentLookupResult.notFound(get.id());
+    }
+
+    /**
+     * The segment fall-through must enforce read-time preconditions, mirroring the realtime version
+     * map branch. Resolving through {@code DocumentLookupSupport#getById} is what applies them;
+     * calling {@code lookupFromReader} directly dropped a stale {@code if_seq_no} silently.
+     */
+    public void testGetByIdFromSegmentsEnforcesStaleIfSeqNo() throws IOException {
+        DocumentLookupProvider provider = mockLookupProvider();
+        // The stored document is at seqNo 7 / term 1.
+        when(provider.getById(any(), any(), any(), any())).thenReturn(
+            new DocumentLookupResult("1", 2L, true, null, 7L, 1L, Map.of(), Map.of())
+        );
+        try (DataFormatAwareEngine engine = createDFAEngineWithLookupProvider(store, createTempDir(), provider)) {
+            engine.index(indexOp(createParsedDocWithInput("1", null)));
+            // Refresh so the get cannot be answered from the version map.
+            engine.refresh("test");
+
+            Engine.Get stale = new Engine.Get(true, true, "1", new Term(IdFieldMapper.NAME, Uid.encodeId("1"))).setIfSeqNo(3L)
+                .setIfPrimaryTerm(1L);
+            expectThrows(VersionConflictEngineException.class, () -> engine.getById(stale, (source, scope) -> null));
+        }
+    }
+
+    /** Control: a matching {@code if_seq_no} on the segment path must still be served. */
+    public void testGetByIdFromSegmentsAcceptsCurrentIfSeqNo() throws IOException {
+        DocumentLookupProvider provider = mockLookupProvider();
+        when(provider.getById(any(), any(), any(), any())).thenReturn(
+            new DocumentLookupResult("1", 2L, true, null, 7L, 1L, Map.of(), Map.of())
+        );
+        try (DataFormatAwareEngine engine = createDFAEngineWithLookupProvider(store, createTempDir(), provider)) {
+            engine.index(indexOp(createParsedDocWithInput("1", null)));
+            engine.refresh("test");
+
+            Engine.Get current = new Engine.Get(true, true, "1", new Term(IdFieldMapper.NAME, Uid.encodeId("1"))).setIfSeqNo(7L)
+                .setIfPrimaryTerm(1L);
+            assertTrue("a matching precondition must be served", getByIdLookup(engine, current).exists());
+        }
+    }
+
+    /** And a get carrying no precondition at all must be unaffected by the enforcement. */
+    public void testGetByIdFromSegmentsWithoutPreconditionIsUnaffected() throws IOException {
+        DocumentLookupProvider provider = mockLookupProvider();
+        when(provider.getById(any(), any(), any(), any())).thenReturn(
+            new DocumentLookupResult("1", 2L, true, null, 7L, 1L, Map.of(), Map.of())
+        );
+        try (DataFormatAwareEngine engine = createDFAEngineWithLookupProvider(store, createTempDir(), provider)) {
+            engine.index(indexOp(createParsedDocWithInput("1", null)));
+            engine.refresh("test");
+
+            assertTrue(getByIdLookup(engine, realtimeGet("1")).exists());
+        }
+    }
+
+    /**
+     * A {@code _get} carrying an explicit {@code version} must conflict on the segment path too.
+     * {@code RestGetAction} parses {@code version}/{@code version_type} and {@code ShardGetService}
+     * threads them into {@code Engine.Get}, so the precondition reaches the engine for reads just
+     * as {@code if_seq_no} does for updates — and the same missing
+     * {@code applyReadVersionConflicts} dropped it, returning the current document for a request
+     * that named a stale version.
+     */
+    public void testGetByIdFromSegmentsEnforcesStaleVersion() throws IOException {
+        DocumentLookupProvider provider = mockLookupProvider();
+        // Stored document is at version 2.
+        when(provider.getById(any(), any(), any(), any())).thenReturn(
+            new DocumentLookupResult("1", 2L, true, null, 7L, 1L, Map.of(), Map.of())
+        );
+        try (DataFormatAwareEngine engine = createDFAEngineWithLookupProvider(store, createTempDir(), provider)) {
+            engine.index(indexOp(createParsedDocWithInput("1", null)));
+            engine.refresh("test");
+
+            Engine.Get stale = new Engine.Get(true, true, "1", new Term(IdFieldMapper.NAME, Uid.encodeId("1"))).version(1L);
+            expectThrows(VersionConflictEngineException.class, () -> engine.getById(stale, (source, scope) -> null));
+
+            // A version ahead of the stored one must conflict as well, not be silently served.
+            Engine.Get future = new Engine.Get(true, true, "1", new Term(IdFieldMapper.NAME, Uid.encodeId("1"))).version(99L);
+            expectThrows(VersionConflictEngineException.class, () -> engine.getById(future, (source, scope) -> null));
+        }
+    }
+
+    /** Control: the matching version on the segment path must still be served. */
+    public void testGetByIdFromSegmentsAcceptsCurrentVersion() throws IOException {
+        DocumentLookupProvider provider = mockLookupProvider();
+        when(provider.getById(any(), any(), any(), any())).thenReturn(
+            new DocumentLookupResult("1", 2L, true, null, 7L, 1L, Map.of(), Map.of())
+        );
+        try (DataFormatAwareEngine engine = createDFAEngineWithLookupProvider(store, createTempDir(), provider)) {
+            engine.index(indexOp(createParsedDocWithInput("1", null)));
+            engine.refresh("test");
+
+            Engine.Get current = new Engine.Get(true, true, "1", new Term(IdFieldMapper.NAME, Uid.encodeId("1"))).version(2L);
+            assertTrue("matching version must be served", getByIdLookup(engine, current).exists());
+        }
     }
 
     public void testGetByIdThrowsWhenNoProvider() throws IOException {

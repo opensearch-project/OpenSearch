@@ -123,7 +123,9 @@ public class OpenSearchNode implements TestClusterConfiguration {
         "discovery.seed_hosts",
         "indices.breaker.total.use_real_memory",
         "cluster.initial_cluster_manager_nodes",
-        "cluster.initial_master_nodes"
+        "cluster.initial_master_nodes",
+        "http.port",
+        "transport.port"
     );
 
     private static final int TAIL_LOG_MESSAGES_COUNT = 40;
@@ -555,7 +557,7 @@ public class OpenSearchNode implements TestClusterConfiguration {
             logToProcessStdout("installed plugins");
         }
 
-        if (FipsBuildParams.isInFipsApprovedOnlyMode() && keystorePassword.isEmpty()) {
+        if (FipsBuildParams.isFipsModeEnabled() && keystorePassword.isEmpty()) {
             throw new TestClustersException("Can not start " + this + " in FIPS JVM, missing keystore password");
         }
 

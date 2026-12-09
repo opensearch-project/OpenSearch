@@ -128,6 +128,7 @@ import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiFunction;
+import java.util.function.Function;
 
 import static org.opensearch.index.engine.Engine.MAX_UNSAFE_AUTO_ID_TIMESTAMP_COMMIT_ID;
 import static org.opensearch.index.seqno.SequenceNumbers.UNASSIGNED_SEQ_NO;
@@ -151,7 +152,7 @@ import static org.opensearch.index.seqno.SequenceNumbers.UNASSIGNED_SEQ_NO;
  * @opensearch.experimental
  */
 @ExperimentalApi
-public class DataFormatAwareEngine implements Indexer {
+public class DataFormatAwareEngine implements Indexer, SearcherSupplierProvider {
 
     private final Logger logger;
     private final EngineConfig engineConfig;
@@ -167,6 +168,7 @@ public class DataFormatAwareEngine implements Indexer {
     private final AtomicLong writerGenerationCounter;
 
     private final Map<DataFormat, EngineReaderManager<?>> readerManagers;
+    private final DataFormatAwareSearcherSupport searcherSupport;
 
     private final CatalogSnapshotManager catalogSnapshotManager;
     private final Committer committer;
@@ -411,6 +413,7 @@ public class DataFormatAwareEngine implements Indexer {
                     engineConfig.getIndexSettings()
                 )
             );
+            this.searcherSupport = new DataFormatAwareSearcherSupport(shardId, engineConfig, readerManagers.keySet());
 
             // 6. Create CombinedCatalogSnapshotDeletionPolicy
             CombinedCatalogSnapshotDeletionPolicy combinedPolicy = new CombinedCatalogSnapshotDeletionPolicy(
@@ -927,9 +930,29 @@ public class DataFormatAwareEngine implements Indexer {
     }
 
     /** Force every live bulk scope to append its current chunk before publishing a catalog snapshot. */
+    /**
+     * Appends every live bulk scope's pending chunk so that a refresh or flush publishes no row whose translog record
+     * is still deferred.
+     *
+     * <p>A scope's append failure belongs to the bulk that owns the scope: the scope has recorded it, completed its
+     * pending readers exceptionally and rethrows it at {@code finish()}, and {@code maybeFailEngine} has already been
+     * consulted for it exactly as for a per-operation {@code Translog#add} failure. The drainer therefore only stops
+     * for a failure that is the translog's tragic event (the translog is closed and the engine is failing); any other
+     * failure is the owning request's to report, and the drainer carries on with the remaining scopes. Whether the
+     * engine fails must not depend on which thread happened to drain the chunk. The rows of the failed scope are
+     * unacknowledged with unprocessed sequence numbers, the same state the stock engine leaves a document in between
+     * its Lucene add and its translog add.
+     */
     private void flushActiveTranslogBatches() {
         for (TranslogBatchScope batch : activeBatches) {
-            batch.flush();
+            try {
+                batch.flush();
+            } catch (Exception e) {
+                if (e instanceof AlreadyClosedException || translogManager.getTragicExceptionIfClosed() != null) {
+                    throw e;
+                }
+                logger.debug(() -> new ParameterizedMessage("[{}] batched translog append failed while draining", shardId), e);
+            }
         }
     }
 
@@ -2380,9 +2403,15 @@ public class DataFormatAwareEngine implements Indexer {
                 }
             }
 
-            // Fall through: read from parquet
+            // Fall through: read from parquet. Resolved through DocumentLookupSupport#getById,
+            // which applies read-time version/if_seq_no conflicts to the result — the realtime
+            // branch above checks them inline, and the read-only and NRT replica engines already
+            // go through this same helper. Calling lookupFromReader directly skipped the checks,
+            // so a stale precondition on a get (and therefore on an update of any committed
+            // document, since UpdateHelper rebuilds the index request from the get's seqNo) was
+            // silently dropped rather than enforced.
             try (GatedCloseable<Reader> readerRef = acquireReader()) {
-                DocumentLookupResult result = documentLookup.lookupFromReader(get, readerRef.get());
+                DocumentLookupResult result = documentLookup.getById(get, readerRef.get());
                 return result.exists() ? result.toGetResult() : Engine.GetResult.NOT_EXISTS;
             }
         } // readLock
@@ -2443,6 +2472,24 @@ public class DataFormatAwareEngine implements Indexer {
             snapshotRef.close();
             throw e;
         }
+    }
+
+    /**
+     * Builds a point-in-time {@link Engine.SearcherSupplier} over the searchable reader of this shard's
+     * data formats. Shared with {@link DataFormatAwareReadOnlyEngine} so a warm shard behaves identically.
+     */
+    @Override
+    public Engine.SearcherSupplier acquireSearcherSupplier(Function<Engine.Searcher, Engine.Searcher> wrapper, Engine.SearcherScope scope) {
+        // One point-in-time view per catalog snapshot, so there is no separate INTERNAL reader; IndexShard only asks for EXTERNAL.
+        assert scope == Engine.SearcherScope.EXTERNAL : "unexpected searcher scope " + scope;
+        ensureOpen();
+        final GatedCloseable<Reader> readerRef;
+        try {
+            readerRef = acquireReader();
+        } catch (IOException e) {
+            throw new EngineException(shardId, "failed to acquire reader for searcher", e);
+        }
+        return searcherSupport.acquireSearcherSupplier(readerRef, wrapper);
     }
 
     @Override
