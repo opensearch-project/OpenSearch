@@ -625,7 +625,7 @@ public final class SearchSourceBuilder implements Writeable, ToXContentObject, R
      * Applies when there are named queries, to return the scores along as well
      * Defaults to {@code false}.
      */
-    public SearchSourceBuilder includeNamedQueriesScores(Boolean includeNamedQueriesScore) {
+    public SearchSourceBuilder includeNamedQueriesScores(boolean includeNamedQueriesScore) {
         this.includeNamedQueriesScore = includeNamedQueriesScore;
         return this;
     }
@@ -633,8 +633,12 @@ public final class SearchSourceBuilder implements Writeable, ToXContentObject, R
     /**
      * Indicates whether scores will be returned as part of every search matched query.s
      */
-    public Boolean includeNamedQueriesScore() {
-        return includeNamedQueriesScore;
+    public boolean includeNamedQueriesScore() {
+        return includeNamedQueriesScore != null && includeNamedQueriesScore;
+    }
+
+    public boolean hasIncludeNamedQueriesScore() {
+        return includeNamedQueriesScore != null;
     }
 
     /**

@@ -243,16 +243,30 @@ public class MultiSearchRequestTests extends OpenSearchTestCase {
         MultiSearchRequest request = RestMultiSearchAction.parseRequest(restRequest, null, true);
 
         assertThat(request.requests().size(), equalTo(2));
-        assertEquals(
-            "First request's include_named_queries_score did not match",
-            expectedFirstRequest,
-            request.requests().get(0).source().includeNamedQueriesScore()
-        );
-        assertEquals(
-            "Second request's include_named_queries_score did not match",
-            expectedSecondRequest,
-            request.requests().get(1).source().includeNamedQueriesScore()
-        );
+        if (expectedFirstRequest == null) {
+            assertFalse(
+                "First request should not have include_named_queries_score",
+                request.requests().getFirst().source().hasIncludeNamedQueriesScore()
+            );
+        } else {
+            assertEquals(
+                "First request's include_named_queries_score did not match",
+                expectedFirstRequest,
+                request.requests().getFirst().source().includeNamedQueriesScore()
+            );
+        }
+        if (expectedSecondRequest == null) {
+            assertFalse(
+                "Second request should not have include_named_queries_score",
+                request.requests().get(1).source().hasIncludeNamedQueriesScore()
+            );
+        } else {
+            assertEquals(
+                "Second request's include_named_queries_score did not match",
+                expectedSecondRequest,
+                request.requests().get(1).source().includeNamedQueriesScore()
+            );
+        }
     }
 
     public void testSimpleAdd2() throws Exception {

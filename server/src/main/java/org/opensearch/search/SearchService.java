@@ -1706,7 +1706,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             }
         }
         context.trackScores(source.trackScores());
-        if (source.includeNamedQueriesScore() != null) {
+        if (source.hasIncludeNamedQueriesScore()) {
             context.includeNamedQueriesScore(source.includeNamedQueriesScore());
         }
         if (source.trackTotalHitsUpTo() != null
