@@ -18,6 +18,7 @@ import org.opensearch.core.common.bytes.BytesReference;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -26,13 +27,19 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.CompositeByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFuture;
+import io.netty.channel.EventLoopGroup;
 import io.netty.util.NettyRuntime;
+import io.netty.util.concurrent.EventExecutor;
+import io.netty.util.concurrent.SingleThreadEventExecutor;
 
 /**
  * Shameless copy of Netty4Utils from transport-netty4 module
  */
 public final class Netty4Utils {
     private static final AtomicBoolean isAvailableProcessorsSet = new AtomicBoolean();
+
+    /** The maximum number of workers reported, so the response stays small however many workers a node has. */
+    private static final int MAX_REPORTED_WORKERS = 3;
 
     /**
      * Utility class
@@ -138,5 +145,35 @@ public final class Netty4Utils {
                 }
             }
         });
+    }
+
+    /**
+     * Collects the number of pending tasks of the busiest workers in the event-loop group, without submitting work to them.
+     * Idle workers (no pending tasks) are left out, so the result stays empty on a healthy node.
+     *
+     * @param group the event-loop group to inspect
+     * @return up to 3 pending task counts in descending order (empty when no worker has queued work),
+     *         or {@code null} when the group is missing, closed, or shutting down
+     */
+    public static int[] collectPendingTasks(EventLoopGroup group) {
+        if (group == null || group.isShuttingDown()) {
+            return null;
+        }
+        List<Integer> pendingTasks = new ArrayList<>();
+        try {
+            for (EventExecutor executor : group) {
+                if (executor instanceof SingleThreadEventExecutor eventExecutor) {
+                    int pending = eventExecutor.pendingTasks();
+                    if (pending > 0) {
+                        pendingTasks.add(pending);
+                    }
+                }
+            }
+        } catch (RuntimeException e) {
+            // the group can shut down after the check above, and a stats call must not fail because of it
+            return null;
+        }
+        pendingTasks.sort(Comparator.reverseOrder());
+        return pendingTasks.stream().limit(MAX_REPORTED_WORKERS).mapToInt(Integer::intValue).toArray();
     }
 }

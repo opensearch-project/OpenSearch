@@ -135,8 +135,10 @@ import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
 import static org.opensearch.action.support.WriteRequest.RefreshPolicy.IMMEDIATE;
@@ -1488,6 +1490,55 @@ public class SearchServiceTests extends OpenSearchSingleNodeTestCase {
         } finally {
             service.freeReaderContext(queryResult.getContextId());
         }
+    }
+
+    public void testQueueWaitIsRecordedAndSurfacedInProfile() throws Exception {
+        createIndex("index");
+        client().prepareIndex("index").setId("1").setSource("field", "value").setRefreshPolicy(IMMEDIATE).get();
+
+        SearchService service = getInstanceFromNode(SearchService.class);
+        IndicesService indicesService = getInstanceFromNode(IndicesService.class);
+        IndexService indexService = indicesService.indexServiceSafe(resolveIndex("index"));
+        IndexShard indexShard = indexService.getShard(0);
+
+        SearchRequest searchRequest = new SearchRequest().allowPartialSearchResults(true).scroll(new Scroll(TimeValue.timeValueMinutes(1)));
+        searchRequest.source(new SearchSourceBuilder().profile(true));
+
+        ShardSearchRequest shardSearchRequest = new ShardSearchRequest(
+            OriginalIndices.NONE,
+            searchRequest,
+            indexShard.shardId(),
+            1,
+            new AliasFilter(null, Strings.EMPTY_ARRAY),
+            1.0f,
+            -1,
+            null,
+            null
+        );
+
+        // a clock that advances by exactly 250ms per reading, so the queue wait is deterministic: the query phase
+        // dispatches once, which reads it on the dispatching thread and again on the worker thread
+        AtomicLong clock = new AtomicLong(0);
+        SearchShardTask task = new SearchShardTask(
+            123L,
+            "",
+            "",
+            "",
+            null,
+            Collections.emptyMap(),
+            () -> "",
+            () -> clock.getAndAdd(TimeUnit.MILLISECONDS.toNanos(250))
+        );
+        assertEquals("queue wait is unknown before the task is dispatched", -1L, task.getQueueWaitNanos());
+
+        PlainActionFuture<SearchPhaseResult> queryFuture = new PlainActionFuture<>();
+        service.executeQueryPhase(shardSearchRequest, randomBoolean(), task, queryFuture);
+        SearchPhaseResult queryResult = queryFuture.get();
+
+        assertEquals(TimeUnit.MILLISECONDS.toNanos(250), task.getQueueWaitNanos());
+        assertEquals(task.getQueueWaitNanos(), queryResult.queryResult().consumeProfileResult().getQueueWaitNanos());
+
+        service.freeReaderContext(queryResult.getContextId());
     }
 
     public void testExecuteFetchPhaseWithoutProfiler() throws Exception {
