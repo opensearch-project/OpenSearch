@@ -86,6 +86,7 @@ import org.opensearch.threadpool.TestThreadPool;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collection;
 import java.util.Collections;
@@ -93,6 +94,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import static java.util.Collections.emptyMap;
@@ -470,6 +472,86 @@ public class FsRepositoryTests extends OpenSearchTestCase {
         // Clean up: close the repository to release the native handle
         repository.close();
         assertTrue("Native handle should be destroyed after repository close", destroyed.get());
+    }
+
+    /**
+     * A relative {@code location} must reach the native provider as the absolute path under {@code path.repo},
+     * and that directory must already exist, because native stores canonicalize their root on creation.
+     */
+    public void testNativeProviderReceivesResolvedLocationForRelativeLocation() {
+        Path repo = createTempDir();
+        Settings settings = Settings.builder()
+            .put(Environment.PATH_HOME_SETTING.getKey(), createTempDir().toAbsolutePath())
+            .put(Environment.PATH_REPO_SETTING.getKey(), repo.toAbsolutePath())
+            .put("location", "relative-repo")
+            .build();
+        RepositoryMetadata metadata = new RepositoryMetadata("test", "fs", settings);
+
+        AtomicReference<String> seenLocation = new AtomicReference<>();
+        AtomicBoolean dirExistedAtCreate = new AtomicBoolean(false);
+        NativeRemoteObjectStoreProvider provider = new NativeRemoteObjectStoreProvider() {
+            @Override
+            public String repositoryType() {
+                return "fs";
+            }
+
+            @Override
+            public NativeStoreRepository createNativeStore(RepositoryMetadata md, Settings nodeSettings) {
+                String location = md.settings().get("location");
+                seenLocation.set(location);
+                dirExistedAtCreate.set(Files.isDirectory(Path.of(location)));
+                return NativeStoreRepository.EMPTY;
+            }
+        };
+
+        new FsRepository(
+            metadata,
+            new Environment(settings, null),
+            NamedXContentRegistry.EMPTY,
+            BlobStoreTestUtil.mockClusterService(),
+            new RecoverySettings(settings, new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)),
+            provider
+        );
+
+        assertEquals(repo.toAbsolutePath().resolve("relative-repo").toString(), seenLocation.get());
+        assertTrue("location directory must exist before the native store is created", dirExistedAtCreate.get());
+    }
+
+    /**
+     * A read-only repository must not have its location created as a side effect of construction.
+     */
+    public void testNativeProviderDoesNotCreateLocationForReadOnlyRepository() {
+        Path repo = createTempDir();
+        Settings settings = Settings.builder()
+            .put(Environment.PATH_HOME_SETTING.getKey(), createTempDir().toAbsolutePath())
+            .put(Environment.PATH_REPO_SETTING.getKey(), repo.toAbsolutePath())
+            .put("location", "ro-repo")
+            .put("readonly", true)
+            .build();
+        RepositoryMetadata metadata = new RepositoryMetadata("test", "fs", settings);
+
+        NativeRemoteObjectStoreProvider provider = new NativeRemoteObjectStoreProvider() {
+            @Override
+            public String repositoryType() {
+                return "fs";
+            }
+
+            @Override
+            public NativeStoreRepository createNativeStore(RepositoryMetadata md, Settings nodeSettings) {
+                return NativeStoreRepository.EMPTY;
+            }
+        };
+
+        new FsRepository(
+            metadata,
+            new Environment(settings, null),
+            NamedXContentRegistry.EMPTY,
+            BlobStoreTestUtil.mockClusterService(),
+            new RecoverySettings(settings, new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)),
+            provider
+        );
+
+        assertFalse(Files.exists(repo.resolve("ro-repo")));
     }
 
     /**

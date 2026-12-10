@@ -354,12 +354,20 @@ public class NodeStatsTests extends OpenSearchTestCase {
                     assertEquals(nodeStats.getTransport().getServerOpen(), deserializedNodeStats.getTransport().getServerOpen());
                     assertEquals(nodeStats.getTransport().getTxCount(), deserializedNodeStats.getTransport().getTxCount());
                     assertEquals(nodeStats.getTransport().getTxSize(), deserializedNodeStats.getTransport().getTxSize());
+                    assertArrayEquals(
+                        nodeStats.getTransport().getEventLoopPendingTasks(),
+                        deserializedNodeStats.getTransport().getEventLoopPendingTasks()
+                    );
                 }
                 if (nodeStats.getHttp() == null) {
                     assertNull(deserializedNodeStats.getHttp());
                 } else {
                     assertEquals(nodeStats.getHttp().getServerOpen(), deserializedNodeStats.getHttp().getServerOpen());
                     assertEquals(nodeStats.getHttp().getTotalOpen(), deserializedNodeStats.getHttp().getTotalOpen());
+                    assertArrayEquals(
+                        nodeStats.getHttp().getEventLoopPendingTasks(),
+                        deserializedNodeStats.getHttp().getEventLoopPendingTasks()
+                    );
                 }
                 if (nodeStats.getBreaker() == null) {
                     assertNull(deserializedNodeStats.getBreaker());
@@ -649,6 +657,17 @@ public class NodeStatsTests extends OpenSearchTestCase {
         }
     }
 
+    private static int[] randomEventLoopPendingTasks() {
+        if (randomBoolean()) {
+            return null;
+        }
+        int[] pendingTasks = new int[randomIntBetween(0, 5)];
+        for (int i = 0; i < pendingTasks.length; i++) {
+            pendingTasks[i] = randomIntBetween(1, 100);
+        }
+        return pendingTasks;
+    }
+
     public static NodeStats createNodeStats() throws IOException {
         return createNodeStats(false);
     }
@@ -829,10 +848,14 @@ public class NodeStatsTests extends OpenSearchTestCase {
                 .rxSize(randomNonNegativeLong())
                 .txCount(randomNonNegativeLong())
                 .txSize(randomNonNegativeLong())
+                .eventLoopPendingTasks(randomEventLoopPendingTasks())
                 .build()
             : null;
         HttpStats httpStats = frequently()
-            ? new HttpStats.Builder().serverOpen(randomNonNegativeLong()).totalOpen(randomNonNegativeLong()).build()
+            ? new HttpStats.Builder().serverOpen(randomNonNegativeLong())
+                .totalOpen(randomNonNegativeLong())
+                .eventLoopPendingTasks(randomEventLoopPendingTasks())
+                .build()
             : null;
         AllCircuitBreakerStats allCircuitBreakerStats = null;
         if (frequently()) {
