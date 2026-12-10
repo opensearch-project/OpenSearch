@@ -32,6 +32,8 @@
 
 package org.opensearch.cluster.routing.allocation.decider;
 
+import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.routing.RoutingNode;
 import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.cluster.routing.allocation.RoutingAllocation;
@@ -40,6 +42,12 @@ import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Setting.Property;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.common.Strings;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 
 /**
  * An allocation decider that prevents multiple instances of the same shard to
@@ -83,6 +91,54 @@ public class SameShardAllocationDecider extends AllocationDecider {
      */
     private void setSameHost(boolean sameHost) {
         this.sameHost = sameHost;
+    }
+
+    @Override
+    public int maxAutoExpandCopies(IndexMetadata indexMetadata, Collection<DiscoveryNode> eligibleNodes, RoutingAllocation allocation) {
+        if (sameHost == false || eligibleNodes.size() <= 1) {
+            return eligibleNodes.size();
+        }
+        return countDistinctHosts(eligibleNodes);
+    }
+
+    private static int countDistinctHosts(Collection<DiscoveryNode> nodes) {
+        Set<String> hostAddresses = new HashSet<>();
+        boolean allHaveHostAddress = true;
+        for (DiscoveryNode node : nodes) {
+            if (Strings.hasLength(node.getHostAddress())) {
+                hostAddresses.add(node.getHostAddress());
+            } else {
+                allHaveHostAddress = false;
+                break;
+            }
+        }
+        if (allHaveHostAddress) {
+            return hostAddresses.size();
+        }
+
+        List<DiscoveryNode> distinctHosts = new ArrayList<>();
+        for (DiscoveryNode node : nodes) {
+            boolean matchesExisting = false;
+            for (DiscoveryNode existing : distinctHosts) {
+                if (isSameHost(existing, node)) {
+                    matchesExisting = true;
+                    break;
+                }
+            }
+            if (matchesExisting == false) {
+                distinctHosts.add(node);
+            }
+        }
+        return distinctHosts.size();
+    }
+
+    private static boolean isSameHost(DiscoveryNode a, DiscoveryNode b) {
+        if (Strings.hasLength(a.getHostAddress()) && Strings.hasLength(b.getHostAddress())) {
+            return a.getHostAddress().equals(b.getHostAddress());
+        } else if (Strings.hasLength(a.getHostName()) && Strings.hasLength(b.getHostName())) {
+            return a.getHostName().equals(b.getHostName());
+        }
+        return false;
     }
 
     @Override
