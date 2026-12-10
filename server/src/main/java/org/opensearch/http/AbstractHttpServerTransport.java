@@ -168,7 +168,20 @@ public abstract class AbstractHttpServerTransport extends AbstractLifecycleCompo
 
     @Override
     public HttpStats stats() {
-        return new HttpStats.Builder().serverOpen(httpChannels.size()).totalOpen(totalChannelsAccepted.get()).build();
+        HttpStats.Builder builder = new HttpStats.Builder().serverOpen(httpChannels.size()).totalOpen(totalChannelsAccepted.get());
+        int[] eventLoopPendingTasks = eventLoopPendingTasks();
+        if (eventLoopPendingTasks != null) {
+            builder.eventLoopPendingTasks(eventLoopPendingTasks);
+        }
+        return builder.build();
+    }
+
+    /**
+     * Pending task counts of the (up to 3) busiest Netty event-loop workers of this HTTP transport. Transports that do not use
+     * Netty event loops return {@code null}.
+     */
+    protected int[] eventLoopPendingTasks() {
+        return null;
     }
 
     protected void bindServer() {

@@ -1524,7 +1524,9 @@ final class DefaultSearchContext extends SearchContext {
                 .get(CardinalityAggregator.CARDINALITY_AGGREGATION_HYBRID_COLLECTOR_ENABLED);
             ByteSizeValue memoryThreshold = clusterService.getClusterSettings()
                 .get(CardinalityAggregator.CARDINALITY_AGGREGATION_HYBRID_COLLECTOR_MEMORY_THRESHOLD);
-            return CardinalityAggregationContext.from(hybridCollectorEnabled, memoryThreshold);
+            boolean compactSketchesEnabled = clusterService.getClusterSettings()
+                .get(CardinalityAggregator.CARDINALITY_AGGREGATION_COMPACT_SKETCHES_ENABLED);
+            return CardinalityAggregationContext.from(hybridCollectorEnabled, memoryThreshold, compactSketchesEnabled);
         }
         return new CardinalityAggregationContext(false, Runtime.getRuntime().maxMemory() / 100);
     }
@@ -1629,7 +1631,7 @@ final class DefaultSearchContext extends SearchContext {
             requestShouldUseIntraSegmentSearch.set(false);
             return;
         }
-        // StarTree precomputes aggregations at index time - intra-segment adds no benefit
+        // Star-tree pre-computation covers a whole segment: each partition would add the whole segment again
         if (aggregations() != null && StarTreeQueryHelper.getSupportedStarTree(getQueryShardContext()) != null) {
             logger.debug("partition strategy decision: StarTree detected, disabling intra-segment");
             requestShouldUseIntraSegmentSearch.set(false);

@@ -79,6 +79,7 @@ import org.opensearch.index.engine.MergedSegmentWarmerFactory;
 import org.opensearch.index.engine.NoOpEngine;
 import org.opensearch.index.flush.FlushStats;
 import org.opensearch.index.mapper.SourceToParse;
+import org.opensearch.index.security.ReadAccessPolicyProvider;
 import org.opensearch.index.seqno.RetentionLeaseSyncer;
 import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.index.translog.InternalTranslogFactory;
@@ -795,7 +796,8 @@ public class IndexShardIT extends OpenSearchSingleNodeTestCase {
             MergedSegmentPublisher.EMPTY,
             ReferencedSegmentsPublisher.EMPTY,
             Collections.emptyMap(),
-            null // TODO
+            null, // TODO
+            ReadAccessPolicyProvider.unrestricted()
         );
     }
 
