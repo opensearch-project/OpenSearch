@@ -32,15 +32,21 @@
 
 package org.opensearch.index;
 
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.status.StatusConsoleListener;
+import org.apache.logging.log4j.status.StatusData;
+import org.apache.logging.log4j.status.StatusListener;
+import org.apache.logging.log4j.status.StatusLogger;
 import org.opensearch.Version;
 import org.opensearch.action.search.SearchShardTask;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.UUIDs;
 import org.opensearch.common.logging.Loggers;
 import org.opensearch.common.logging.MockAppender;
+import org.opensearch.common.logging.OpenSearchLogMessage;
 import org.opensearch.common.logging.SlowLogLevel;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
@@ -62,8 +68,13 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasToString;
@@ -254,6 +265,16 @@ public class SearchSlowLogTests extends OpenSearchSingleNodeTestCase {
         );
     }
 
+    public void testSourceWithPlaceholdersIsNotParsedAsLogPattern() throws IOException {
+        IndexService index = createIndex("foo");
+        SearchContext searchContext = createSearchContext(index);
+        searchContext.request().source(SearchSourceBuilder.searchSource().query(QueryBuilders.termQuery("field", "a{}b{}c")));
+        searchContext.setTask(new SearchShardTask(0, "n/a", "n/a", "test", null, Collections.singletonMap(Task.X_OPAQUE_ID, "my_id")));
+        SearchSlowLog.SearchSlowLogMessage p = new SearchSlowLog.SearchSlowLogMessage(searchContext, 10);
+
+        assertThat(formatWithoutStatusWarnings(p), containsString("a{}b{}c"));
+    }
+
     public void testSlowLogHasJsonFields() throws IOException {
         IndexService index = createIndex("foo");
         SearchContext searchContext = searchContextWithSourceAndTask(index);
@@ -267,6 +288,39 @@ public class SearchSlowLogTests extends OpenSearchSingleNodeTestCase {
         assertThat(p.getValueFor("search_type"), Matchers.nullValue());
         assertThat(p.getValueFor("total_shards"), equalTo("1"));
         assertThat(p.getValueFor("source"), equalTo("{\\\"query\\\":{\\\"match_all\\\":{\\\"boost\\\":1.0}}}"));
+        // no dispatch through a queueing executor in this test, so queue wait is reported as unknown
+        assertThat(p.getValueFor("queue_wait"), equalTo("-1"));
+        assertThat(p.getValueFor("queue_wait_millis"), equalTo("-1"));
+    }
+
+    public void testSlowLogReportsQueueWait() throws IOException {
+        IndexService index = createIndex("foo");
+        SearchContext searchContext = createSearchContext(index);
+        searchContext.request().source(SearchSourceBuilder.searchSource().query(QueryBuilders.matchAllQuery()));
+
+        // a clock that advances by exactly 250ms between the dispatch and the dequeue reading
+        AtomicLong clock = new AtomicLong(0);
+        searchContext.setTask(
+            new SearchShardTask(
+                0,
+                "n/a",
+                "n/a",
+                "test",
+                null,
+                Map.of(Task.X_OPAQUE_ID, "my_id", Task.X_REQUEST_ID, "sample_request_id"),
+                () -> "",
+                () -> clock.getAndAdd(TimeUnit.MILLISECONDS.toNanos(250))
+            )
+        );
+        searchContext.getTask().createQueueTimer().close();
+
+        SearchSlowLog.SearchSlowLogMessage p = new SearchSlowLog.SearchSlowLogMessage(searchContext, 10);
+
+        assertThat(p.getValueFor("queue_wait"), equalTo("250ms"));
+        assertThat(p.getValueFor("queue_wait_millis"), equalTo("250"));
+        // queue wait is independent of took, which only covers execution after the task was dequeued
+        assertThat(p.getValueFor("took_millis"), equalTo("0"));
+        assertThat(p.getFormattedMessage(), containsString("queue_wait_millis[250]"));
     }
 
     public void testSlowLogsWithStats() throws IOException {
@@ -615,5 +669,23 @@ public class SearchSlowLogTests extends OpenSearchSingleNodeTestCase {
             new SearchShardTask(0, "n/a", "n/a", "test", null, Map.of(Task.X_OPAQUE_ID, "my_id", Task.X_REQUEST_ID, "sample_request_id"))
         );
         return ctx;
+    }
+
+    private static String formatWithoutStatusWarnings(OpenSearchLogMessage message) {
+        List<StatusData> statusData = new CopyOnWriteArrayList<>();
+        StatusListener listener = new StatusConsoleListener(Level.WARN) {
+            @Override
+            public void log(StatusData data) {
+                statusData.add(data);
+            }
+        };
+        StatusLogger.getLogger().registerListener(listener);
+        try {
+            String formatted = message.getFormattedMessage();
+            assertThat(statusData.stream().map(StatusData::getFormattedStatus).collect(Collectors.toList()), empty());
+            return formatted;
+        } finally {
+            StatusLogger.getLogger().removeListener(listener);
+        }
     }
 }
