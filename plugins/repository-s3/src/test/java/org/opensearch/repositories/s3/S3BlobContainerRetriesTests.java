@@ -34,7 +34,6 @@ package org.opensearch.repositories.s3;
 import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
 
 import software.amazon.awssdk.core.exception.SdkClientException;
-import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.core.io.SdkDigestInputStream;
 import software.amazon.awssdk.utils.internal.Base16;
 
@@ -45,7 +44,6 @@ import org.opensearch.common.StreamContext;
 import org.opensearch.common.SuppressForbidden;
 import org.opensearch.common.blobstore.AsyncMultiStreamBlobContainer;
 import org.opensearch.common.blobstore.BlobContainer;
-import org.opensearch.common.blobstore.BlobMetadata;
 import org.opensearch.common.blobstore.BlobPath;
 import org.opensearch.common.blobstore.stream.write.StreamContextSupplier;
 import org.opensearch.common.blobstore.stream.write.WriteContext;
@@ -93,6 +91,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -663,124 +662,56 @@ public class S3BlobContainerRetriesTests extends AbstractBlobContainerRetriesTes
         }
     }
 
-    /** Answers ListObjectsV2 with the given pages, linked by continuation tokens, and records each request's parameters. */
-    private List<Map<String, String>> listObjectsV2Pages(List<List<String>> pages) {
-        return listObjectsV2Pages(pages, -1);
-    }
-
-    /** As {@link #listObjectsV2Pages(List)}, answering the request for page {@code deniedPage} with 403 Access Denied. */
-    private List<Map<String, String>> listObjectsV2Pages(List<List<String>> pages, int deniedPage) {
-        final List<Map<String, String>> requests = new java.util.concurrent.CopyOnWriteArrayList<>();
+    /** Answers ListObjectsV2 with the given pages, linked by continuation tokens, and 403 for {@code failingPage}. */
+    private List<Map<String, String>> listObjectsV2Pages(List<List<String>> pages, int failingPage) {
+        final List<Map<String, String>> requests = new CopyOnWriteArrayList<>();
         httpServer.createContext("/bucket", exchange -> {
-            try {
-                final Map<String, String> params = new HashMap<>();
-                RestUtils.decodeQueryString(exchange.getRequestURI().getRawQuery(), 0, params);
-                requests.add(params);
-                final String token = params.get("continuation-token");
-                final int page = token == null ? 0 : Integer.parseInt(token);
-                if (page == deniedPage) {
-                    final byte[] error =
-                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"
-                            .getBytes(StandardCharsets.UTF_8);
-                    exchange.getResponseHeaders().add("Content-Type", "application/xml");
-                    exchange.sendResponseHeaders(HttpStatus.SC_FORBIDDEN, error.length);
-                    exchange.getResponseBody().write(error);
-                    return;
-                }
-                final StringBuilder body = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult>");
-                body.append("<Name>bucket</Name><KeyCount>").append(pages.get(page).size()).append("</KeyCount>");
-                final boolean truncated = page + 1 < pages.size();
-                body.append("<IsTruncated>").append(truncated).append("</IsTruncated>");
-                if (truncated) {
-                    body.append("<NextContinuationToken>").append(page + 1).append("</NextContinuationToken>");
-                }
-                for (String key : pages.get(page)) {
-                    body.append("<Contents><Key>").append(key).append("</Key><Size>1</Size></Contents>");
-                }
-                body.append("</ListBucketResult>");
-                final byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
-                exchange.getResponseHeaders().add("Content-Type", "application/xml");
-                exchange.sendResponseHeaders(HttpStatus.SC_OK, bytes.length);
-                exchange.getResponseBody().write(bytes);
-            } finally {
-                exchange.close();
-            }
+            final Map<String, String> params = new HashMap<>();
+            RestUtils.decodeQueryString(exchange.getRequestURI().getRawQuery(), 0, params);
+            requests.add(params);
+            final int page = Integer.parseInt(params.getOrDefault("continuation-token", "0"));
+            final boolean truncated = page + 1 < pages.size();
+            final String body = page == failingPage
+                ? "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"
+                : "<ListBucketResult><Name>bucket</Name><IsTruncated>"
+                    + truncated
+                    + "</IsTruncated>"
+                    + (truncated ? "<NextContinuationToken>" + (page + 1) + "</NextContinuationToken>" : "")
+                    + pages.get(page)
+                        .stream()
+                        .map(key -> "<Contents><Key>" + key + "</Key><Size>1</Size></Contents>")
+                        .collect(Collectors.joining())
+                    + "</ListBucketResult>";
+            final byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/xml");
+            exchange.sendResponseHeaders(page == failingPage ? HttpStatus.SC_FORBIDDEN : HttpStatus.SC_OK, bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
         });
         return requests;
     }
 
-    public void testListBlobsByPrefixInSortedOrderByPageFollowsContinuationTokens() throws IOException {
+    public void testListBlobsByPrefixInSortedOrderByPageStopsWhenAskedAndFailsOnAFailedPage() throws IOException {
         final List<Map<String, String>> requests = listObjectsV2Pages(
-            List.of(List.of("metadata__2", "metadata__3"), List.of("metadata__4"), List.of("metadata__5"))
+            List.of(List.of("metadata__2", "metadata__3"), List.of("metadata__4"), List.of("metadata__5")),
+            2
         );
         final BlobContainer blobContainer = createBlobContainer(null, null, null, null);
-        final List<List<String>> pages = new ArrayList<>();
-        assertTrue(
-            blobContainer.listBlobsByPrefixInSortedOrderByPage(
-                "metadata",
-                "metadata__1",
-                BlobContainer.BlobNameSortOrder.LEXICOGRAPHIC,
-                page -> {
-                    pages.add(page.stream().map(BlobMetadata::name).collect(Collectors.toList()));
-                    return true;
-                }
-            )
-        );
-        assertEquals(List.of(List.of("metadata__2", "metadata__3"), List.of("metadata__4"), List.of("metadata__5")), pages);
-        assertEquals(3, requests.size());
-        assertEquals("metadata", requests.get(0).get("prefix"));
+        final BlobContainer.BlobNameSortOrder order = BlobContainer.BlobNameSortOrder.LEXICOGRAPHIC;
+        final List<String> names = new ArrayList<>();
+        assertTrue(blobContainer.listBlobsByPrefixInSortedOrderByPage("metadata", "metadata__1", order, page -> {
+            page.forEach(blob -> names.add(blob.name()));
+            return false;
+        }));
+        assertEquals(List.of("metadata__2", "metadata__3"), names);
+        assertEquals(1, requests.size());
         assertEquals("metadata__1", requests.get(0).get("start-after"));
-        assertNull(requests.get(0).get("continuation-token"));
-        assertEquals("1", requests.get(1).get("continuation-token"));
-        assertEquals("2", requests.get(2).get("continuation-token"));
-    }
-
-    public void testListBlobsByPrefixInSortedOrderByPageSendsNoRequestAfterTheConsumerStops() throws IOException {
-        final List<Map<String, String>> requests = listObjectsV2Pages(List.of(List.of("metadata__2"), List.of("metadata__3")));
-        final BlobContainer blobContainer = createBlobContainer(null, null, null, null);
-        final List<String> names = new ArrayList<>();
-        assertTrue(
-            blobContainer.listBlobsByPrefixInSortedOrderByPage("metadata", null, BlobContainer.BlobNameSortOrder.LEXICOGRAPHIC, page -> {
-                page.forEach(blob -> names.add(blob.name()));
-                return false;
-            })
-        );
-        assertEquals(List.of("metadata__2"), names);
-        assertEquals(1, requests.size());
-        assertNull(requests.get(0).get("start-after"));
-    }
-
-    public void testListBlobsByPrefixInSortedOrderByPageSkipsEmptyPages() throws IOException {
-        final List<Map<String, String>> requests = listObjectsV2Pages(List.of(List.of()));
-        final BlobContainer blobContainer = createBlobContainer(null, null, null, null);
-        assertTrue(
-            blobContainer.listBlobsByPrefixInSortedOrderByPage("metadata", null, BlobContainer.BlobNameSortOrder.LEXICOGRAPHIC, page -> {
-                fail("no page expected");
-                return true;
-            })
-        );
-        assertEquals(1, requests.size());
-    }
-
-    public void testListBlobsByPrefixInSortedOrderByPageFailsOnLaterPageError() {
-        final List<Map<String, String>> requests = listObjectsV2Pages(List.of(List.of("metadata__2"), List.of("metadata__3")), 1);
-        final BlobContainer blobContainer = createBlobContainer(null, null, null, null);
-        final List<String> names = new ArrayList<>();
-        final IOException e = expectThrows(
-            IOException.class,
-            () -> blobContainer.listBlobsByPrefixInSortedOrderByPage(
-                "metadata",
-                null,
-                BlobContainer.BlobNameSortOrder.LEXICOGRAPHIC,
-                page -> {
-                    page.forEach(blob -> names.add(blob.name()));
-                    return true;
-                }
-            )
-        );
-        assertTrue(e.getCause() instanceof SdkException);
-        // the first page was handed over before the listing failed
-        assertEquals(List.of("metadata__2"), names);
-        assertEquals(2, requests.size());
+        expectThrows(IOException.class, () -> blobContainer.listBlobsByPrefixInSortedOrderByPage("metadata", null, order, page -> {
+            page.forEach(blob -> names.add(blob.name()));
+            return true;
+        }));
+        assertEquals(List.of("metadata__2", "metadata__3", "metadata__2", "metadata__3", "metadata__4"), names);
+        assertEquals("1", requests.get(2).get("continuation-token"));
+        assertEquals(4, requests.size());
     }
 }

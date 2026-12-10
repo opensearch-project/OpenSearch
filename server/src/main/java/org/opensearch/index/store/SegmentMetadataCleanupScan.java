@@ -17,16 +17,11 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * The decisions of {@link RemoteSegmentStoreDirectory#deleteStaleSegments(int)} with no files to keep, made one metadata
- * file at a time in listing order. Keep in sync with:
- * <ul>
- *     <li>{@link RemoteStoreUtils#verifyNoMultipleWriters}: files of one primary term and generation are adjacent once
- *     sorted, so comparing with the previous file is enough. The check always runs, as with the empty pinned-timestamp
- *     cache of a new directory;</li>
- *     <li>{@link RemoteStoreUtils#getPinnedTimestampLockedFiles};</li>
- *     <li>{@link RemoteStoreUtils#filterOutMetadataFilesBasedOnAge};</li>
- *     <li>{@link RemoteSegmentStoreDirectory#getMetadataFilesToFilterActiveSegments}.</li>
- * </ul>
+ * The decisions of {@link RemoteSegmentStoreDirectory#deleteStaleSegments(int)} with no files to keep, made one metadata file at a
+ * time in listing order. Keep in sync with {@link RemoteStoreUtils#verifyNoMultipleWriters} (files of one primary term and generation
+ * are adjacent once sorted, so comparing with the previous file is enough; the check always runs, as with the empty pinned-timestamp
+ * cache of a new directory), {@link RemoteStoreUtils#getPinnedTimestampLockedFiles},
+ * {@link RemoteStoreUtils#filterOutMetadataFilesBasedOnAge} and {@link RemoteSegmentStoreDirectory#getMetadataFilesToFilterActiveSegments}.
  *
  * @opensearch.internal
  */
@@ -48,10 +43,8 @@ final class SegmentMetadataCleanupScan {
     private boolean prevStarted;
 
     /**
-     * @param pinnedTimestampsEnabled whether pinned timestamps are enabled
-     * @param pinnedTimestamps        the pinned timestamps, including the time of the last successful fetch
-     * @param maximumAllowedTimestamp with pinned timestamps on, only files older than this can be deleted
-     * @param lockedMetadataFiles     the metadata files locked by lock files
+     * {@code pinnedTimestamps} includes the time of the last successful fetch. With pinned timestamps on, only files older than
+     * {@code maximumAllowedTimestamp} can be deleted.
      */
     SegmentMetadataCleanupScan(
         boolean pinnedTimestampsEnabled,
@@ -134,7 +127,6 @@ final class SegmentMetadataCleanupScan {
             return;
         }
         if (lastWriter != null && lastWriter.v1().equals(writer.v1()) && lastWriter.v2().equals(writer.v2()) == false) {
-            // same exception as the full-list check
             RemoteStoreUtils.verifyNoMultipleWriters(
                 List.of(lastWriterFile, metadataFile),
                 MetadataFilenameUtils::getNodeIdByPrimaryTermAndGen
@@ -145,12 +137,10 @@ final class SegmentMetadataCleanupScan {
         lastWriterFile = metadataFile;
     }
 
-    // one step of the loop in RemoteStoreUtils.getPinnedTimestampLockedFiles
     private boolean isPinned(long mdTimestamp) {
         if (nextPinnedTimestamp == pinnedTimestampsDescending.length) {
             return false;
         }
-        // We always prefer md file with higher values of prefix like primary term, generation etc.
         if (mdTimestamp > prevMdTimestamp) {
             return false;
         }

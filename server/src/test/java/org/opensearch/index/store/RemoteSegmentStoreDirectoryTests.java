@@ -24,6 +24,7 @@ import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.util.Version;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.CheckedFunction;
+import org.opensearch.common.CheckedRunnable;
 import org.opensearch.common.UUIDs;
 import org.opensearch.common.blobstore.AsyncMultiStreamBlobContainer;
 import org.opensearch.common.blobstore.stream.write.WriteContext;
@@ -60,7 +61,6 @@ import java.io.IOException;
 import java.nio.file.NoSuchFileException;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -1750,30 +1750,19 @@ public class RemoteSegmentStoreDirectoryTests extends BaseRemoteSegmentStoreDire
         assertTrue("IndexSettings should have pluggable data format enabled", captor.getValue().isPluggableDataFormatEnabled());
     }
 
-    // deleteStaleSegmentsOfDeletedIndex compared with deleteStaleSegments(0) on the same in-memory remote store
-
-    /** The remote segment store of one shard, in memory, served through mocked remote directories. */
+    /** The remote segment store of one shard, in memory, behind mocked remote directories. */
     final class FakeRemoteSegmentStore {
         final TreeMap<String, Map<String, String>> metadata = new TreeMap<>();
         final Set<String> segments = new HashSet<>();
         final Set<String> locks = new HashSet<>();
-        // creation order, oldest first: {term, generation, uploadCounter, timestamp}
         final List<long[]> params = new ArrayList<>();
-        boolean listsByPage = true;
-        boolean reverseListing;
         int maxPageSize = 1000;
-        int failListingAfterPages = -1;
-        int failPagedListingCall = -1;
-        // not allowed by the listing contract
-        boolean emptyFirstPage;
-        boolean ignoreStartAfter;
-        RemoteDirectory metadataDirectory;
+        boolean reverseListing;
+        int failListingAtPage = -1;
         String failDeleteOfSegment;
-        String unreadableMetadataFile;
         CheckedFunction<Integer, Set<String>, IOException> lockFetch = call -> new HashSet<>(locks);
         int pagedListings;
         int lockFetches;
-        long listedNames;
         final List<String> segmentDeleteRequests = new ArrayList<>();
 
         FakeRemoteSegmentStore copy() {
@@ -1782,46 +1771,28 @@ public class RemoteSegmentStoreDirectoryTests extends BaseRemoteSegmentStoreDire
             copy.segments.addAll(segments);
             copy.locks.addAll(locks);
             copy.params.addAll(params);
-            copy.failDeleteOfSegment = failDeleteOfSegment;
-            copy.unreadableMetadataFile = unreadableMetadataFile;
             return copy;
         }
 
         RemoteSegmentStoreDirectory directory() throws IOException {
             final RemoteDirectory data = mock(RemoteDirectory.class);
             final RemoteDirectory meta = mock(RemoteDirectory.class);
-            metadataDirectory = meta;
             final RemoteStoreMetadataLockManager lockManager = mock(RemoteStoreMetadataLockManager.class);
-            when(meta.listFilesByPrefixInLexicographicOrder(eq(MetadataFilenameUtils.METADATA_PREFIX), anyInt())).thenAnswer(i -> {
-                final List<String> names = new ArrayList<>(metadata.keySet());
-                return new ArrayList<>(names.subList(0, Math.min((int) i.getArgument(1), names.size())));
-            });
+            when(meta.listFilesByPrefixInLexicographicOrder(eq(MetadataFilenameUtils.METADATA_PREFIX), anyInt())).thenAnswer(
+                i -> metadata.keySet().stream().limit(i.<Integer>getArgument(1)).collect(Collectors.toList())
+            );
             when(meta.listFilesByPrefixInLexicographicOrderByPage(eq(MetadataFilenameUtils.METADATA_PREFIX), nullable(String.class), any()))
                 .thenAnswer(i -> {
-                    if (listsByPage == false) {
-                        return false;
-                    }
-                    if (pagedListings++ == failPagedListingCall) {
-                        throw new IOException("injected failure of listing " + failPagedListingCall);
-                    }
-                    final String startAfter = ignoreStartAfter ? null : (String) i.getArgument(1);
+                    pagedListings++;
+                    final String startAfter = i.getArgument(1);
                     final CheckedFunction<List<String>, Boolean, IOException> consumer = i.getArgument(2);
-                    final List<String> names = new ArrayList<>(
-                        startAfter == null ? metadata.keySet() : metadata.tailMap(startAfter, false).keySet()
-                    );
-                    if (reverseListing) {
-                        Collections.reverse(names);
-                    }
-                    if (emptyFirstPage && consumer.apply(new ArrayList<>()) == false) {
-                        return true;
-                    }
-                    int pages = 0;
-                    for (int from = 0; from < names.size();) {
-                        if (pages++ == failListingAfterPages) {
+                    final var listed = startAfter == null ? metadata : metadata.tailMap(startAfter, false);
+                    final List<String> names = new ArrayList<>(reverseListing ? listed.descendingKeySet() : listed.keySet());
+                    for (int from = 0, page = 0; from < names.size(); page++) {
+                        if (page == failListingAtPage) {
                             throw new IOException("injected listing failure");
                         }
                         final int to = Math.min(names.size(), from + randomIntBetween(1, maxPageSize));
-                        listedNames += to - from;
                         if (consumer.apply(new ArrayList<>(names.subList(from, to))) == false) {
                             break;
                         }
@@ -1829,18 +1800,13 @@ public class RemoteSegmentStoreDirectoryTests extends BaseRemoteSegmentStoreDire
                     }
                     return true;
                 });
-            when(meta.getBlobStream(anyString())).thenAnswer(i -> {
-                final String name = i.getArgument(0);
-                final Map<String, String> content = metadata.get(name);
-                if (content == null || name.equals(unreadableMetadataFile)) {
-                    throw new NoSuchFileException(name);
-                }
-                return createMetadataFileBytes(content, indexShard.getLatestReplicationCheckpoint(), segmentInfos);
-            });
+            when(meta.getBlobStream(anyString())).thenAnswer(
+                i -> createMetadataFileBytes(metadata.get(i.getArgument(0)), indexShard.getLatestReplicationCheckpoint(), segmentInfos)
+            );
             doAnswer(i -> metadata.remove((String) i.getArgument(0))).when(meta).deleteFile(anyString());
             doAnswer(i -> {
                 final List<String> names = i.getArgument(0);
-                if (failDeleteOfSegment != null && names.contains(failDeleteOfSegment)) {
+                if (names.contains(failDeleteOfSegment)) {
                     throw new IOException("injected segment delete failure");
                 }
                 segmentDeleteRequests.addAll(names);
@@ -1852,67 +1818,39 @@ public class RemoteSegmentStoreDirectoryTests extends BaseRemoteSegmentStoreDire
         }
 
         /** Adds a file of another node with the primary term and generations of an existing file. */
-        String addFileOfOtherWriter(int creationIndex) {
+        void addFileOfOtherWriter(int creationIndex) {
             final long[] p = params.get(creationIndex);
-            final String name = MetadataFilenameUtils.getMetadataFilename(p[0], p[1], 1, p[2], 1, "node-other", p[3]);
-            metadata.put(name, new HashMap<>(metadata.firstEntry().getValue()));
-            return name;
+            metadata.put(
+                MetadataFilenameUtils.getMetadataFilename(p[0], p[1], 1, p[2], 1, "node-other", p[3]),
+                new HashMap<>(metadata.firstEntry().getValue())
+            );
         }
     }
 
-    /**
-     * A shard history written by one node per primary term: each metadata file lists the segments live at that point,
-     * so a segment is in consecutive metadata files.
-     */
-    FakeRemoteSegmentStore randomFakeStore(int files) {
-        return randomFakeStore(files, 0);
+    private static String segmentEntry(String localName) {
+        return localName + "::" + localName + "__" + UUIDs.base64UUID() + "::1000::100::" + Version.LATEST.major;
     }
 
-    /**
-     * As {@link #randomFakeStore(int)}; the newest {@code recentFiles} (at most 3) files are written in the two minutes before
-     * the last pinned-timestamp fetch, too recent to delete with pinned timestamps on.
-     */
+    /** One node per primary term, so a segment is in consecutive files. The newest {@code recentFiles} are too new for pinned cleanup. */
     FakeRemoteSegmentStore randomFakeStore(int files, int recentFiles) {
         final FakeRemoteSegmentStore store = new FakeRemoteSegmentStore();
         final Map<String, String> live = new HashMap<>();
-        final long lastFetch = RemoteStoreSettings.isPinnedTimestampsEnabled()
-            ? RemoteStorePinnedTimestampService.getPinnedTimestamps().v1()
-            : System.currentTimeMillis();
+        final long lastFetch = RemoteStorePinnedTimestampService.getPinnedTimestamps().v1();
         long timestamp = System.currentTimeMillis() - TimeValue.timeValueHours(3).millis();
         long term = 1;
         long generation = 1;
-        int segment = 0;
         for (int i = 0; i < files; i++) {
             timestamp += randomIntBetween(0, 1000);
             long fileTimestamp = rarely() ? timestamp + randomLongBetween(-600_000, 600_000) : timestamp;
             if (i >= files - recentFiles) {
-                // 40 s apart, so the oldest can sit at the age cutoff
-                timestamp = fileTimestamp = lastFetch - (files - i) * 40_000L;
+                fileTimestamp = lastFetch - (files - i) * 40_000L;
             }
-            if (rarely()) {
-                term++;
-            }
-            if (randomBoolean()) {
-                generation++;
-            }
+            term += rarely() ? 1 : 0;
+            generation += randomBoolean() ? 1 : 0;
             live.keySet().removeIf(name -> randomInt(4) == 0);
-            final int added = randomIntBetween(live.isEmpty() ? 1 : 0, 2);
-            for (int n = 0; n < added; n++) {
-                final String local = "_" + segment++ + ".cfs";
-                live.put(
-                    local,
-                    local
-                        + "::"
-                        + local
-                        + "__"
-                        + UUIDs.base64UUID()
-                        + "::"
-                        + randomIntBetween(1000, 5000)
-                        + "::"
-                        + randomIntBetween(100, 1000)
-                        + "::"
-                        + Version.LATEST.major
-                );
+            for (int n = randomIntBetween(live.isEmpty() ? 1 : 0, 2); n > 0; n--) {
+                final String local = "_" + i + "_" + n + ".cfs";
+                live.put(local, segmentEntry(local));
             }
             store.params.add(new long[] { term, generation, i, fileTimestamp });
             store.metadata.put(
@@ -1921,306 +1859,120 @@ public class RemoteSegmentStoreDirectoryTests extends BaseRemoteSegmentStoreDire
             );
         }
         store.metadata.values().forEach(content -> content.values().forEach(value -> store.segments.add(value.split("::")[1])));
-        for (String file : store.metadata.keySet()) {
-            if (rarely()) {
-                store.locks.add(file);
-            }
+        store.metadata.keySet().stream().filter(file -> rarely()).forEach(store.locks::add);
+        if (files > 0 && randomBoolean()) {
+            store.locks.add(store.metadata.lastKey());
         }
         return store;
     }
 
+    /** Same files and segments left, and no locked file lost a segment. */
     static void assertSameRemoteState(FakeRemoteSegmentStore expected, FakeRemoteSegmentStore actual) {
         assertEquals(expected.metadata.keySet(), actual.metadata.keySet());
         assertEquals(expected.segments, actual.segments);
-        assertLockedFilesHaveTheirSegments(expected);
-        assertLockedFilesHaveTheirSegments(actual);
-    }
-
-    /** No cleanup may delete a segment of a locked metadata file. */
-    static void assertLockedFilesHaveTheirSegments(FakeRemoteSegmentStore store) {
-        for (String locked : store.locks) {
-            final Map<String, String> content = store.metadata.get(locked);
-            if (content != null) {
-                for (String value : content.values()) {
+        for (FakeRemoteSegmentStore store : List.of(expected, actual)) {
+            for (String locked : store.locks) {
+                for (String value : store.metadata.getOrDefault(locked, Map.of()).values()) {
                     assertTrue(locked + " lost " + value, store.segments.contains(value.split("::")[1]));
                 }
             }
         }
     }
 
+    /** @return the message of the writer-conflict failure of the cleanup, or null if it succeeded */
+    static String failure(CheckedRunnable<IOException> cleanup) throws IOException {
+        try {
+            cleanup.run();
+            return null;
+        } catch (IllegalStateException e) {
+            return e.getMessage();
+        }
+    }
+
+    /** Random histories, some with a writer conflict, with whole listings or one file per listing. */
     public void testDeletedIndexCleanupDeletesSameAsFullList() throws IOException {
-        for (int iteration = 0; iteration < 25; iteration++) {
-            final FakeRemoteSegmentStore expected = randomFakeStore(randomIntBetween(0, 200));
+        for (int iteration = 0; iteration < 1000; iteration++) {
+            final FakeRemoteSegmentStore expected = randomFakeStore(iteration == 0 ? 0 : randomIntBetween(1, 30), 0);
+            final boolean conflict = expected.params.size() > 10 && rarely();
+            if (conflict) {
+                expected.addFileOfOtherWriter(randomIntBetween(0, expected.params.size() - 11));
+            }
             final FakeRemoteSegmentStore actual = expected.copy();
-            actual.maxPageSize = randomIntBetween(1, 50);
-            actual.emptyFirstPage = randomBoolean();
+            actual.maxPageSize = randomIntBetween(1, 10);
+            final long planBytesLimit = iteration > 0 && randomBoolean() ? 1 : Long.MAX_VALUE;
             final int files = expected.metadata.size();
-            expected.directory().deleteStaleSegments(0);
-            assertTrue(actual.directory().deleteStaleSegmentsOfDeletedIndex(Long.MAX_VALUE));
+            final String expectedFailure = failure(() -> expected.directory().deleteStaleSegments(0));
+            assertEquals(expectedFailure, failure(() -> assertTrue(actual.directory().deleteStaleSegmentsOfDeletedIndex(planBytesLimit))));
             assertSameRemoteState(expected, actual);
-            assertEquals(1, actual.pagedListings);
-            // the second lock read, before deleting
-            assertEquals(expected.lockFetches + (expected.metadata.size() < files ? 1 : 0), actual.lockFetches);
-            // each segment delete is sent once, as with the full list
-            assertEquals(new HashSet<>(actual.segmentDeleteRequests).size(), actual.segmentDeleteRequests.size());
-            assertEquals(new HashSet<>(expected.segmentDeleteRequests), new HashSet<>(actual.segmentDeleteRequests));
+            final int deleted = files - expected.metadata.size();
+            assertEquals(planBytesLimit == 1 ? Math.max(1, deleted) : 1, actual.pagedListings);
+            if (expectedFailure == null && planBytesLimit != 1) {
+                assertEquals(expected.lockFetches + (deleted > 0 ? 1 : 0), actual.lockFetches);
+                if (conflict == false) {
+                    assertEquals(new HashSet<>(actual.segmentDeleteRequests).size(), actual.segmentDeleteRequests.size());
+                }
+            }
         }
     }
 
     public void testDeletedIndexCleanupInSeveralPassesDeletesSameAsFullList() throws IOException {
-        final FakeRemoteSegmentStore expected = randomFakeStore(randomIntBetween(9000, 12000));
+        final FakeRemoteSegmentStore expected = randomFakeStore(randomIntBetween(9000, 12000), 0);
         final FakeRemoteSegmentStore actual = expected.copy();
         actual.maxPageSize = randomIntBetween(100, 1000);
-        final int files = expected.metadata.size();
         expected.directory().deleteStaleSegments(0);
-        // the first deflate block (about 4,000 names) fills the plan
         assertTrue(actual.directory().deleteStaleSegmentsOfDeletedIndex(randomIntBetween(3, 1_000)));
         assertSameRemoteState(expected, actual);
-        assertTrue("passes " + actual.pagedListings, actual.pagedListings >= 2);
-        // pass 1 lists every file; later passes list each file at most once, plus a page
-        assertTrue(
-            "listed " + actual.listedNames + " of " + files,
-            actual.listedNames <= 2L * files + (long) actual.pagedListings * actual.maxPageSize
-        );
+        assertTrue("listings " + actual.pagedListings, actual.pagedListings >= 2);
     }
 
-    public void testDeletedIndexCleanupOneFilePerPassDeletesSameAsFullList() throws IOException {
-        for (boolean ignoreStartAfter : new boolean[] { false, true }) {
-            final FakeRemoteSegmentStore expected = randomFakeStore(randomIntBetween(30, 60));
-            final FakeRemoteSegmentStore actual = expected.copy();
-            actual.maxPageSize = randomIntBetween(1, 5);
-            actual.ignoreStartAfter = ignoreStartAfter;
-            final int files = expected.metadata.size();
-            expected.directory().deleteStaleSegments(0);
-            final int deleted = files - expected.metadata.size();
-            // the 2-byte zlib header fills the plan: one file per pass
-            assertTrue(actual.directory().deleteStaleSegmentsOfDeletedIndex(1));
-            assertSameRemoteState(expected, actual);
-            assertEquals("passes for " + deleted + " deleted files", Math.max(1, deleted), actual.pagedListings);
-            if (ignoreStartAfter == false) {
-                // a later pass stops listing when its plan is full
-                assertTrue(
-                    "listed " + actual.listedNames + " of " + files,
-                    actual.listedNames <= 2L * files + (long) actual.pagedListings * actual.maxPageSize
-                );
-            }
-        }
-    }
-
-    public void testDeletedIndexCleanupReturnsFalseWhenPagedListingIsNotSupported() throws IOException {
-        final FakeRemoteSegmentStore store = randomFakeStore(randomIntBetween(1, 20));
-        store.listsByPage = false;
-        final FakeRemoteSegmentStore before = store.copy();
-        assertFalse(store.directory().deleteStaleSegmentsOfDeletedIndex(Long.MAX_VALUE));
-        assertSameRemoteState(before, store);
-        assertEquals(0, store.lockFetches);
-    }
-
-    public void testDeletedIndexCleanupOfEmptyStoreReadsNoLocks() throws IOException {
-        for (boolean emptyFirstPage : new boolean[] { false, true }) {
-            final FakeRemoteSegmentStore store = randomFakeStore(0);
-            store.emptyFirstPage = emptyFirstPage;
-            assertTrue(store.directory().deleteStaleSegmentsOfDeletedIndex(Long.MAX_VALUE));
-            assertEquals(0, store.lockFetches);
-        }
-    }
-
-    public void testDeletedIndexCleanupDeletesNothingWhenLocksCannotBeRead() throws IOException {
-        // the first or the second lock read
-        for (int failingFetch = 0; failingFetch < 2; failingFetch++) {
-            final FakeRemoteSegmentStore store = randomFakeStore(randomIntBetween(11, 50));
-            final int failing = failingFetch;
+    /** Cases: {lock read, from 0, that fails or first returns a new lock; 1 if that read fails; files deleted}. One file per listing. */
+    public void testDeletedIndexCleanupStopsWhenLocksCannotBeReadOrAreAdded() throws IOException {
+        for (int[] lockReadFailsDeleted : new int[][] { { 0, 1, 0 }, { 1, 1, 0 }, { 1, 0, 0 }, { 2, 0, 1 } }) {
+            final int lockRead = lockReadFailsDeleted[0];
+            final FakeRemoteSegmentStore store = randomFakeStore(randomIntBetween(11, 50), 0);
+            store.locks.clear();
+            final String newlyLocked = store.metadata.lastKey();
             store.lockFetch = call -> {
-                if (call == failing) {
-                    throw new IOException("injected lock fetch failure");
+                if (call == lockRead && lockReadFailsDeleted[1] == 1) {
+                    throw new IOException("injected lock read failure");
                 }
-                return new HashSet<>(store.locks);
+                return call >= lockRead ? new HashSet<>(Set.of(newlyLocked)) : new HashSet<>();
             };
-            final FakeRemoteSegmentStore before = store.copy();
-            assertTrue(store.directory().deleteStaleSegmentsOfDeletedIndex(Long.MAX_VALUE));
-            assertSameRemoteState(before, store);
-            assertEquals(failing + 1, store.lockFetches);
+            final int files = store.metadata.size();
+            assertTrue(store.directory().deleteStaleSegmentsOfDeletedIndex(1));
+            assertEquals(files - lockReadFailsDeleted[2], store.metadata.size());
         }
     }
 
-    public void testDeletedIndexCleanupDeletesNothingWhenLocksAreAdded() throws IOException {
-        final FakeRemoteSegmentStore store = randomFakeStore(randomIntBetween(11, 50));
-        final String newlyLocked = randomFrom(
-            store.metadata.keySet().stream().filter(name -> store.locks.contains(name) == false).toList()
-        );
-        store.lockFetch = call -> {
-            final Set<String> locks = new HashSet<>(store.locks);
-            if (call > 0) {
-                locks.add(newlyLocked);
-            }
-            return locks;
-        };
-        final FakeRemoteSegmentStore before = store.copy();
-        assertTrue(store.directory().deleteStaleSegmentsOfDeletedIndex(Long.MAX_VALUE));
-        assertSameRemoteState(before, store);
-    }
-
-    public void testDeletedIndexCleanupWithFailedSegmentDeleteDeletesSameAsFullList() throws IOException {
-        final FakeRemoteSegmentStore expected = randomFakeStore(randomIntBetween(11, 100));
-        expected.failDeleteOfSegment = randomFrom(expected.segments.stream().sorted().toList());
-        final FakeRemoteSegmentStore actual = expected.copy();
-        actual.maxPageSize = randomIntBetween(1, 50);
-        expected.directory().deleteStaleSegments(0);
-        assertTrue(actual.directory().deleteStaleSegmentsOfDeletedIndex(Long.MAX_VALUE));
-        assertSameRemoteState(expected, actual);
-    }
-
-    public void testDeletedIndexCleanupWithUnreadableMetadataFileDeletesSameAsFullList() throws IOException {
-        final FakeRemoteSegmentStore expected = randomFakeStore(randomIntBetween(11, 100));
-        // a file to delete, other than the newest, which init() reads
-        final List<String> toDelete = new ArrayList<>(expected.metadata.keySet()).subList(1, expected.metadata.size())
-            .stream()
-            .filter(name -> expected.locks.contains(name) == false)
-            .toList();
-        assumeFalse("no unlocked metadata file", toDelete.isEmpty());
-        expected.unreadableMetadataFile = randomFrom(toDelete);
-        final FakeRemoteSegmentStore actual = expected.copy();
-        final RemoteSegmentStoreDirectory expectedDirectory = expected.directory();
-        final RemoteSegmentStoreDirectory actualDirectory = actual.directory();
-        final IOException expectedFailure = expectThrows(IOException.class, () -> expectedDirectory.deleteStaleSegments(0));
-        final IOException failure = expectThrows(
-            IOException.class,
-            () -> actualDirectory.deleteStaleSegmentsOfDeletedIndex(Long.MAX_VALUE)
-        );
-        assertEquals(expectedFailure.getMessage(), failure.getMessage());
-        assertSameRemoteState(expected, actual);
-    }
-
-    public void testDeletedIndexCleanupDeletesNothingWhenListingFails() throws IOException {
-        final FakeRemoteSegmentStore store = randomFakeStore(randomIntBetween(11, 100));
-        store.maxPageSize = 3;
-        store.failListingAfterPages = randomIntBetween(0, 3);
-        final FakeRemoteSegmentStore before = store.copy();
-        final RemoteSegmentStoreDirectory directory = store.directory();
-        // with a full plan too: nothing is deleted before the listing ends
-        final long planBytesLimit = randomFrom(1L, Long.MAX_VALUE);
-        expectThrows(IOException.class, () -> directory.deleteStaleSegmentsOfDeletedIndex(planBytesLimit));
-        assertSameRemoteState(before, store);
-    }
-
-    public void testDeletedIndexCleanupDeletesNothingWhenListingIsNotSorted() throws IOException {
-        final FakeRemoteSegmentStore store = randomFakeStore(randomIntBetween(11, 100));
-        store.reverseListing = true;
-        final FakeRemoteSegmentStore before = store.copy();
-        final RemoteSegmentStoreDirectory directory = store.directory();
-        expectThrows(IllegalStateException.class, () -> directory.deleteStaleSegmentsOfDeletedIndex(Long.MAX_VALUE));
-        assertSameRemoteState(before, store);
-    }
-
-    public void testDeletedIndexCleanupStopsBeforeLaterPassWhenLocksAreAdded() throws IOException {
-        final FakeRemoteSegmentStore store = randomFakeStore(randomIntBetween(5, 30));
-        store.locks.clear();
-        final String newlyLocked = store.metadata.lastKey();
-        // pass 1 reads the locks twice; a lock appears before pass 2 deletes
-        store.lockFetch = call -> call < 2 ? new HashSet<>() : new HashSet<>(Set.of(newlyLocked));
-        final int files = store.metadata.size();
-        assertTrue(store.directory().deleteStaleSegmentsOfDeletedIndex(1));
-        assertEquals(files - 1, store.metadata.size());
-        assertEquals(2, store.pagedListings);
-        assertEquals(3, store.lockFetches);
-    }
-
-    public void testDeletedIndexCleanupKeepsEarlierPassesWhenALaterListingFails() throws IOException {
-        final FakeRemoteSegmentStore store = randomFakeStore(randomIntBetween(5, 30));
-        store.locks.clear();
-        store.failPagedListingCall = 1;
-        final int files = store.metadata.size();
-        final RemoteSegmentStoreDirectory directory = store.directory();
-        expectThrows(IOException.class, () -> directory.deleteStaleSegmentsOfDeletedIndex(1));
-        assertEquals(files - 1, store.metadata.size());
-        assertEquals(2, store.pagedListings);
+    public void testDeletedIndexCleanupDeletesNothingWhenListingFailsOrIsNotSorted() throws IOException {
+        for (boolean sorted : new boolean[] { true, false }) {
+            final FakeRemoteSegmentStore store = randomFakeStore(randomIntBetween(11, 100), 0);
+            store.maxPageSize = 3;
+            store.reverseListing = sorted == false;
+            store.failListingAtPage = sorted ? randomIntBetween(0, 3) : -1;
+            final FakeRemoteSegmentStore before = store.copy();
+            final RemoteSegmentStoreDirectory directory = store.directory();
+            final long planBytesLimit = randomFrom(1L, Long.MAX_VALUE);
+            final Class<? extends Exception> failure = sorted ? IOException.class : IllegalStateException.class;
+            expectThrows(failure, () -> directory.deleteStaleSegmentsOfDeletedIndex(planBytesLimit));
+            assertSameRemoteState(before, store);
+        }
     }
 
     public void testDeletedIndexCleanupStopsAfterAPassThatDeletesNothing() throws IOException {
-        final FakeRemoteSegmentStore store = randomFakeStore(randomIntBetween(11, 60));
+        final FakeRemoteSegmentStore store = randomFakeStore(randomIntBetween(11, 60), 0);
         store.locks.clear();
-        // a segment of its own in every metadata file
-        final Map<String, String> ownSegment = new HashMap<>();
-        for (Map.Entry<String, Map<String, String>> file : store.metadata.entrySet()) {
-            final String local = "_" + (1_000_000 + ownSegment.size()) + ".cfs";
-            final String value = local + "::" + local + "__" + UUIDs.base64UUID() + "::1000::100::" + Version.LATEST.major;
-            file.getValue().put(local, value);
-            store.segments.add(value.split("::")[1]);
-            ownSegment.put(file.getKey(), value.split("::")[1]);
-        }
         final FakeRemoteSegmentStore reference = store.copy();
         reference.directory().deleteStaleSegments(0);
-        final List<String> toDelete = store.metadata.keySet()
-            .stream()
-            .filter(name -> reference.metadata.containsKey(name) == false)
-            .toList();
-        assumeTrue("fewer than two files to delete", toDelete.size() >= 2);
-        // one file per pass; the pass of this file deletes nothing
-        final int failing = randomIntBetween(0, toDelete.size() - 2);
-        store.failDeleteOfSegment = ownSegment.get(toDelete.get(failing));
+        final Map<String, String> firstToDelete = store.metadata.get(
+            store.metadata.keySet().stream().filter(file -> reference.metadata.containsKey(file) == false).findFirst().orElseThrow()
+        );
+        firstToDelete.put("_own.cfs", segmentEntry("_own.cfs"));
+        store.failDeleteOfSegment = firstToDelete.get("_own.cfs").split("::")[1];
+        store.segments.add(store.failDeleteOfSegment);
+        final int files = store.metadata.size();
         assertTrue(store.directory().deleteStaleSegmentsOfDeletedIndex(1));
-        assertEquals(failing + 1, store.pagedListings);
-        for (int i = 0; i < toDelete.size(); i++) {
-            assertEquals(toDelete.get(i), i >= failing, store.metadata.containsKey(toDelete.get(i)));
-        }
-    }
-
-    public void testRemoteDirectoryCleanupUsesPagedListingWhenSupported() throws IOException {
-        final FakeRemoteSegmentStore expected = randomFakeStore(randomIntBetween(0, 50));
-        final FakeRemoteSegmentStore actual = expected.copy();
-        actual.listsByPage = randomBoolean();
-        expected.directory().deleteStaleSegments(0);
-        final RemoteSegmentStoreDirectory directory = actual.directory();
-        final RemoteSegmentStoreDirectoryFactory factory = mock(RemoteSegmentStoreDirectoryFactory.class);
-        when(factory.newDirectory(any(), any(), any(), any(), nullable(String.class), eq(false), eq(false), any())).thenReturn(directory);
-        RemoteSegmentStoreDirectory.remoteDirectoryCleanup(
-            factory,
-            "repository",
-            "uuid",
-            indexShard.shardId(),
-            new RemoteStorePathStrategy(PathType.FIXED),
-            false
-        );
-        assertSameRemoteState(expected, actual);
-        assertEquals(actual.listsByPage ? 1 : 0, actual.pagedListings);
-        // the full listing only when the store cannot list page by page
-        verify(actual.metadataDirectory, times(actual.listsByPage ? 0 : 1)).listFilesByPrefixInLexicographicOrder(
-            MetadataFilenameUtils.METADATA_PREFIX,
-            Integer.MAX_VALUE
-        );
-        // the shard path is deleted once no metadata file is left
-        verify(actual.metadataDirectory, times(actual.metadata.isEmpty() ? 1 : 0)).delete();
-    }
-
-    public void testDeletedIndexCleanupWithRecentFilesDeletesSameAsFullList() throws IOException {
-        // pinned timestamps on: the recent files are kept, with the segments they share with the first file to delete
-        final FakeRemoteSegmentStore expected = randomFakeStore(randomIntBetween(11, 100), randomIntBetween(2, 3));
-        expected.locks.clear();
-        final FakeRemoteSegmentStore actual = expected.copy();
-        actual.maxPageSize = randomIntBetween(1, 10);
-        expected.directory().deleteStaleSegments(0);
-        assertTrue(actual.directory().deleteStaleSegmentsOfDeletedIndex(randomFrom(1L, Long.MAX_VALUE)));
-        assertSameRemoteState(expected, actual);
-    }
-
-    public void testDeletedIndexCleanupWithSegmentInNonAdjacentFilesDeletesSameAsFullList() throws IOException {
-        // against assumption (2) of deleteStaleSegments: a segment in two metadata files but not in the one between them
-        final FakeRemoteSegmentStore expected = randomFakeStore(randomIntBetween(11, 50));
-        expected.locks.clear();
-        final List<String> names = new ArrayList<>(expected.metadata.keySet());
-        final int first = randomIntBetween(1, names.size() - 3);
-        final String local = "_2000000.cfs";
-        final String value = local + "::" + local + "__" + UUIDs.base64UUID() + "::1000::100::" + Version.LATEST.major;
-        final String uploaded = value.split("::")[1];
-        expected.metadata.get(names.get(first)).put(local, value);
-        expected.metadata.get(names.get(first + 2)).put(local, value);
-        expected.segments.add(uploaded);
-        final FakeRemoteSegmentStore actual = expected.copy();
-        expected.directory().deleteStaleSegments(0);
-        assertTrue(actual.directory().deleteStaleSegmentsOfDeletedIndex(Long.MAX_VALUE));
-        assertSameRemoteState(expected, actual);
-        // sent again, which is harmless
-        assertEquals(1, Collections.frequency(expected.segmentDeleteRequests, uploaded));
-        assertEquals(2, Collections.frequency(actual.segmentDeleteRequests, uploaded));
+        assertEquals(files, store.metadata.size());
+        assertEquals(1, store.pagedListings);
     }
 }

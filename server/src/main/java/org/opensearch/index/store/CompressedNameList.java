@@ -27,7 +27,6 @@ import java.util.zip.InflaterInputStream;
  */
 final class CompressedNameList implements Closeable {
 
-    // same level as DeflateCompressor
     private static final int COMPRESSION_LEVEL = 3;
     private static final int BUFFER_SIZE = 4096;
 
@@ -68,7 +67,6 @@ final class CompressedNameList implements Closeable {
         bytes.close();
     }
 
-    /** Reads the names in order. */
     final class Reader implements Closeable {
         private final Inflater inflater = new Inflater();
         private final StreamInput input;
