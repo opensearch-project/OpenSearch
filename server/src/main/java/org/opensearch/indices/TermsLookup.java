@@ -65,6 +65,20 @@ public class TermsLookup implements Writeable, ToXContentFragment {
     private String routing;
     private QueryBuilder query;
 
+    /**
+     * Looks up terms at the given path in a single document identified by ID.
+     */
+    public static TermsLookup byId(String index, String id, String path) {
+        return new TermsLookup(index, id, path);
+    }
+
+    /**
+     * Looks up terms at the given path in documents matching the query.
+     */
+    public static TermsLookup byQuery(String index, String path, QueryBuilder query) {
+        return new TermsLookup(index, null, path, query);
+    }
+
     public TermsLookup(String index, String id, String path) {
         this(index, id, path, null);
     }
