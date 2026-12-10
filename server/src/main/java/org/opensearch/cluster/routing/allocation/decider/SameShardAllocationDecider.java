@@ -120,7 +120,7 @@ public class SameShardAllocationDecider extends AllocationDecider {
         for (DiscoveryNode node : nodes) {
             boolean matchesExisting = false;
             for (DiscoveryNode existing : distinctHosts) {
-                if (isSameHost(existing, node)) {
+                if (sameHostMatchType(existing, node) != null) {
                     matchesExisting = true;
                     break;
                 }
@@ -132,13 +132,13 @@ public class SameShardAllocationDecider extends AllocationDecider {
         return distinctHosts.size();
     }
 
-    private static boolean isSameHost(DiscoveryNode a, DiscoveryNode b) {
+    private static String sameHostMatchType(DiscoveryNode a, DiscoveryNode b) {
         if (Strings.hasLength(a.getHostAddress()) && Strings.hasLength(b.getHostAddress())) {
-            return a.getHostAddress().equals(b.getHostAddress());
+            return a.getHostAddress().equals(b.getHostAddress()) ? "address" : null;
         } else if (Strings.hasLength(a.getHostName()) && Strings.hasLength(b.getHostName())) {
-            return a.getHostName().equals(b.getHostName());
+            return a.getHostName().equals(b.getHostName()) ? "name" : null;
         }
-        return false;
+        return null;
     }
 
     @Override
@@ -155,22 +155,11 @@ public class SameShardAllocationDecider extends AllocationDecider {
                     continue;
                 }
                 // check if its on the same host as the one we want to allocate to
-                boolean checkNodeOnSameHostName = false;
-                boolean checkNodeOnSameHostAddress = false;
-                if (Strings.hasLength(checkNode.node().getHostAddress()) && Strings.hasLength(node.node().getHostAddress())) {
-                    if (checkNode.node().getHostAddress().equals(node.node().getHostAddress())) {
-                        checkNodeOnSameHostAddress = true;
-                    }
-                } else if (Strings.hasLength(checkNode.node().getHostName()) && Strings.hasLength(node.node().getHostName())) {
-                    if (checkNode.node().getHostName().equals(node.node().getHostName())) {
-                        checkNodeOnSameHostName = true;
-                    }
-                }
-                if (checkNodeOnSameHostAddress || checkNodeOnSameHostName) {
+                String hostType = sameHostMatchType(checkNode.node(), node.node());
+                if (hostType != null) {
                     for (ShardRouting assignedShard : assignedShards) {
                         if (checkNode.nodeId().equals(assignedShard.currentNodeId())) {
-                            String hostType = checkNodeOnSameHostAddress ? "address" : "name";
-                            String host = checkNodeOnSameHostAddress ? node.node().getHostAddress() : node.node().getHostName();
+                            String host = "address".equals(hostType) ? node.node().getHostAddress() : node.node().getHostName();
                             return allocation.decision(
                                 Decision.NO,
                                 NAME,
