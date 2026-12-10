@@ -442,20 +442,15 @@ public interface BlobContainer {
     }
 
     /**
-     * Lists the blobs that match the prefix in sorted order, one page at a time, without holding the whole listing. Pages
-     * come in order, are never empty, and hold strictly increasing names. The listing stops when the consumer returns false
-     * (never null) or after the last page. Consumer exceptions propagate unchanged. A failed listing may already have
-     * delivered pages. Blobs added or deleted while it runs may or may not be listed.
-     *
-     * <p>The default implementation lists nothing and returns false; callers then use
-     * {@link #listBlobsByPrefixInSortedOrder(String, int, BlobNameSortOrder)}.
+     * Lists the blobs that match the prefix in sorted order, one page at a time, without holding the whole listing. Pages come
+     * in order and are never empty. The listing stops when the consumer returns false or after the last page. Consumer
+     * exceptions propagate unchanged, and a failed listing may already have delivered pages. The default lists nothing.
      *
      * @param blobNamePrefix    the prefix to match against blob names in the container
      * @param startAfter        list only blobs whose names sort after this name, or null to start from the first blob
      * @param blobNameSortOrder the order to list blobs in
      * @param pageConsumer      receives each page; returns false to stop the listing
-     * @return true once the listing has ended or the consumer stopped it; false if this container cannot list page by page
-     * in this order, in which case {@code pageConsumer} is not called
+     * @return false, without calling {@code pageConsumer}, if this container cannot list page by page in this order
      * @throws IOException if the listing fails
      */
     default boolean listBlobsByPrefixInSortedOrderByPage(

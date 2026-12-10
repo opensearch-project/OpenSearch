@@ -610,7 +610,6 @@ class S3BlobContainer extends AbstractBlobContainer implements AsyncMultiStreamB
         BlobNameSortOrder blobNameSortOrder,
         CheckedFunction<List<BlobMetadata>, Boolean, IOException> pageConsumer
     ) throws IOException {
-        // S3 lists keys in lexicographic order only
         if (blobNameSortOrder != BlobNameSortOrder.LEXICOGRAPHIC) {
             return false;
         }
@@ -642,10 +641,8 @@ class S3BlobContainer extends AbstractBlobContainer implements AsyncMultiStreamB
                     throw new IOException("Exception when listing blobs by prefix [" + prefix + "]", e);
                 }
                 if (blobs.isEmpty()) {
-                    // S3 returns one empty page when nothing matches the prefix
                     continue;
                 }
-                // outside the catch: consumer exceptions are not wrapped
                 if (pageConsumer.apply(blobs) == false) {
                     return true;
                 }

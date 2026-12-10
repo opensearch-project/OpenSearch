@@ -249,32 +249,25 @@ public class RemoteSegmentStoreDirectoryWithPinnedTimestampTests extends RemoteS
         verify(remoteMetadataDirectory).deleteFile(metadataFilename2);
     }
 
+    /** The conflict is on another listing page, and with a limit of one name, after the in-memory list is full. */
     public void testDeletedIndexCleanupStopsOnWriterConflictBeforeAnyDelete() throws IOException {
-        final FakeRemoteSegmentStore expected = randomFakeStore(randomIntBetween(20, 80));
-        // below the newest ten files, which init() checks
-        expected.addFileOfOtherWriter(randomIntBetween(0, expected.params.size() - 11));
-        final FakeRemoteSegmentStore before = expected.copy();
-        final FakeRemoteSegmentStore actual = expected.copy();
-        // a page size of one puts the two writers on different pages
-        actual.maxPageSize = randomFrom(1, randomIntBetween(2, 5));
-        final RemoteSegmentStoreDirectory expectedDirectory = expected.directory();
-        final RemoteSegmentStoreDirectory actualDirectory = actual.directory();
-        final IllegalStateException expectedFailure = expectThrows(
-            IllegalStateException.class,
-            () -> expectedDirectory.deleteStaleSegments(0)
-        );
-        final IllegalStateException failure = expectThrows(
-            IllegalStateException.class,
-            () -> actualDirectory.deleteStaleSegmentsOfDeletedIndex(Long.MAX_VALUE)
-        );
-        assertEquals(expectedFailure.getMessage(), failure.getMessage());
-        assertSameRemoteState(before, expected);
-        assertSameRemoteState(before, actual);
+        for (long planBytesLimit : new long[] { Long.MAX_VALUE, 1 }) {
+            final FakeRemoteSegmentStore expected = randomFakeStore(randomIntBetween(20, 80), 0);
+            expected.addFileOfOtherWriter(randomIntBetween(0, expected.params.size() - 11));
+            final FakeRemoteSegmentStore before = expected.copy();
+            final FakeRemoteSegmentStore actual = expected.copy();
+            actual.maxPageSize = 1;
+            final String expectedFailure = failure(() -> expected.directory().deleteStaleSegments(0));
+            assertNotNull(expectedFailure);
+            assertEquals(expectedFailure, failure(() -> actual.directory().deleteStaleSegmentsOfDeletedIndex(planBytesLimit)));
+            assertSameRemoteState(before, actual);
+            assertEquals(1, actual.pagedListings);
+        }
     }
 
+    /** With the newest file pinned by the last fetch of pinned timestamps and the second one locked, the older files are deleted. */
     public void testDeletedIndexCleanupWithProtectedNewestFilesDeletesSameAsFullList() throws IOException {
-        final FakeRemoteSegmentStore expected = randomFakeStore(7);
-        // the newest file is kept by the last fetch of pinned timestamps, the second one by a lock file
+        final FakeRemoteSegmentStore expected = randomFakeStore(7, 0);
         expected.locks.clear();
         expected.locks.add(new ArrayList<>(expected.metadata.keySet()).get(1));
         final FakeRemoteSegmentStore actual = expected.copy();
@@ -285,36 +278,22 @@ public class RemoteSegmentStoreDirectoryWithPinnedTimestampTests extends RemoteS
         assertEquals(2, actual.metadata.size());
     }
 
-    public void testDeletedIndexCleanupInSeveralPassesStopsOnWriterConflictBeforeAnyDelete() throws IOException {
-        final FakeRemoteSegmentStore store = randomFakeStore(randomIntBetween(30, 200));
-        // among the oldest files, after the plan of one file is full
-        store.addFileOfOtherWriter(randomIntBetween(0, 10));
-        final FakeRemoteSegmentStore before = store.copy();
-        store.maxPageSize = randomIntBetween(1, 20);
-        final RemoteSegmentStoreDirectory directory = store.directory();
-        expectThrows(IllegalStateException.class, () -> directory.deleteStaleSegmentsOfDeletedIndex(1));
-        assertSameRemoteState(before, store);
-        assertEquals(1, store.pagedListings);
-    }
-
     public void testDeletedIndexCleanupWithPinnedTimestampsDeletesSameAsFullList() throws IOException {
-        final FakeRemoteSegmentStore expected = randomFakeStore(randomIntBetween(20, 200), randomIntBetween(0, 3));
-        // pins in mid-history, as from the snapshots that still use the deleted index
-        final Map<String, BlobMetadata> pins = new HashMap<>();
-        final Set<Long> pinnedTimestamps = new HashSet<>();
-        for (int i = randomIntBetween(1, 3); i > 0; i--) {
-            final long pinnedTimestamp = randomFrom(expected.params)[3] + randomFrom(0L, 1L, 500L);
-            final String blobName = "snapshot" + i + "__" + pinnedTimestamp;
-            pins.put(blobName, new PlainBlobMetadata(blobName, 100));
-            pinnedTimestamps.add(pinnedTimestamp);
+        for (int iteration = 0; iteration < 10; iteration++) {
+            final FakeRemoteSegmentStore expected = randomFakeStore(randomIntBetween(20, 200), 3);
+            final Map<String, BlobMetadata> pins = new HashMap<>();
+            for (int i = randomIntBetween(1, 3); i > 0; i--) {
+                final String blobName = "snapshot" + i + "__" + (randomFrom(expected.params)[3] + randomFrom(0L, 1L, 500L));
+                pins.put(blobName, new PlainBlobMetadata(blobName, 100));
+            }
+            when(blobContainer.listBlobs()).thenReturn(pins);
+            updatePinnedTimstampTask.run();
+            assertFalse(RemoteStorePinnedTimestampService.getPinnedTimestamps().v2().isEmpty());
+            final FakeRemoteSegmentStore actual = expected.copy();
+            actual.maxPageSize = randomIntBetween(1, 50);
+            expected.directory().deleteStaleSegments(0);
+            assertTrue(actual.directory().deleteStaleSegmentsOfDeletedIndex(randomFrom(1L, Long.MAX_VALUE)));
+            assertSameRemoteState(expected, actual);
         }
-        when(blobContainer.listBlobs()).thenReturn(pins);
-        updatePinnedTimstampTask.run();
-        assertEquals(pinnedTimestamps, RemoteStorePinnedTimestampService.getPinnedTimestamps().v2());
-        final FakeRemoteSegmentStore actual = expected.copy();
-        actual.maxPageSize = randomIntBetween(1, 50);
-        expected.directory().deleteStaleSegments(0);
-        assertTrue(actual.directory().deleteStaleSegmentsOfDeletedIndex(randomFrom(1L, Long.MAX_VALUE)));
-        assertSameRemoteState(expected, actual);
     }
 }

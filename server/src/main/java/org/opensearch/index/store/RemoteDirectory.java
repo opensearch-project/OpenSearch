@@ -163,16 +163,7 @@ public class RemoteDirectory extends Directory {
         }
     }
 
-    /**
-     * Lists the names of files with the given prefix in lexicographic order, one page at a time.
-     * See {@link BlobContainer#listBlobsByPrefixInSortedOrderByPage}.
-     *
-     * @param filenamePrefix the prefix to match against file names
-     * @param startAfter     list only files whose names sort after this name, or null to start from the first file
-     * @param pageConsumer   receives each page of names; returns false to stop the listing
-     * @return false if the blob container cannot list page by page, in which case {@code pageConsumer} is not called
-     * @throws IOException if the listing fails
-     */
+    /** {@link BlobContainer#listBlobsByPrefixInSortedOrderByPage} in lexicographic order, with file names instead of blob metadata. */
     public boolean listFilesByPrefixInLexicographicOrderByPage(
         String filenamePrefix,
         @Nullable String startAfter,

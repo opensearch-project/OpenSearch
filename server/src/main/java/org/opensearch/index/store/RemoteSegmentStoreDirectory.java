@@ -157,10 +157,7 @@ public final class RemoteSegmentStoreDirectory extends FilterDirectory implement
 
     public static final int METADATA_FILES_TO_FETCH = 10;
 
-    /**
-     * Compressed size of the metadata file names that one pass of {@link #deleteStaleSegmentsOfDeletedIndex} deletes, about
-     * three million names.
-     */
+    /** Compressed size of the names one pass of {@link #deleteStaleSegmentsOfDeletedIndex} deletes: about three million files. */
     static final long DELETED_INDEX_CLEANUP_PLAN_BYTES = 32L * 1024 * 1024;
 
     public RemoteSegmentStoreDirectory(
@@ -1332,17 +1329,13 @@ public final class RemoteSegmentStoreDirectory extends FilterDirectory implement
     }
 
     /**
-     * Deletes what {@code deleteStaleSegments(0)} deletes without holding every metadata file name. The listing is read page
-     * by page, each file gets the decision of {@link SegmentMetadataCleanupScan}, and only the names to delete are kept,
-     * compressed. Nothing is deleted before the whole listing has been checked.
-     *
-     * <p>When the names to delete pass {@code planBytesLimit}, each later pass lists after the last planned name. Each pass
-     * reads the lock files again before deleting and stops the cleanup if a lock was added. Unlike
-     * {@link #deleteStaleSegments(int)}, the cleanup stops after a pass that deleted none of its files.
+     * Deletes what {@code deleteStaleSegments(0)} deletes, but reads the listing page by page, decides each file with
+     * {@link SegmentMetadataCleanupScan} and keeps only the compressed names to delete. Nothing is deleted before the whole
+     * listing is checked. Past {@code planBytesLimit}, later passes list after the last planned name. Each pass reads the locks
+     * again before deleting; a new lock, or a pass that deletes nothing, stops the cleanup.
      *
      * @return false, without listing anything, if the metadata files cannot be listed page by page
      */
-    // Visible for testing
     boolean deleteStaleSegmentsOfDeletedIndex(long planBytesLimit) throws IOException {
         Map<String, UploadedSegmentMetadata> activeSegmentFilesMetadataMap = null;
         Set<String> activeSegmentRemoteFilenames = null;
@@ -1411,10 +1404,7 @@ public final class RemoteSegmentStoreDirectory extends FilterDirectory implement
     private record Continuation(SegmentMetadataCleanupScan scan, Set<String> lockedMetadataFiles, String lastPlannedFile) {
     }
 
-    /**
-     * One listing of the metadata files. The first pass reads the lock files at the first file and reads the whole listing;
-     * a later pass continues the previous scan and stops listing once its plan is full.
-     */
+    /** One listing. The first pass reads the locks at the first file and lists to the end; a later pass stops once its plan is full. */
     private final class CleanupPass {
         private final long planBytesLimit;
         private final String startAfter;
@@ -1450,7 +1440,6 @@ public final class RemoteSegmentStoreDirectory extends FilterDirectory implement
             }
             for (String metadataFile : page) {
                 if (startAfter != null && metadataFile.compareTo(startAfter) <= 0) {
-                    // the store ignored startAfter
                     continue;
                 }
                 if (scan.next(metadataFile) == false) {
@@ -1464,7 +1453,6 @@ public final class RemoteSegmentStoreDirectory extends FilterDirectory implement
                 if (plan.compressedSizeInBytes() >= planBytesLimit) {
                     continuation = new Continuation(scan.continuation(), lockedMetadataFiles, metadataFile);
                     if (startAfter != null) {
-                        // the first pass has checked the rest
                         return false;
                     }
                 }
@@ -1498,7 +1486,6 @@ public final class RemoteSegmentStoreDirectory extends FilterDirectory implement
         Tuple<Long, Set<Long>> pinnedTimestampsState = RemoteStorePinnedTimestampService.getPinnedTimestamps();
         Set<Long> pinnedTimestamps = new HashSet<>(pinnedTimestampsState.v2());
         pinnedTimestamps.add(pinnedTimestampsState.v1());
-        // same cutoff as RemoteStoreUtils.filterOutMetadataFilesBasedOnAge
         long maximumAllowedTimestamp = pinnedTimestampsState.v1() - (2 * RemoteStoreSettings.getPinnedTimestampsLookbackInterval()
             .getMillis());
         return new SegmentMetadataCleanupScan(
@@ -1514,11 +1501,9 @@ public final class RemoteSegmentStoreDirectory extends FilterDirectory implement
     }
 
     /**
-     * The delete loop of {@link #deleteStaleSegments(int)}, which skips every segment deleted so far. This one skips only
-     * the segments of the last deleted metadata file: a segment is in consecutive metadata files (assumption (2)), so the
-     * same deletes are sent, and a repeated delete is harmless.
-     *
-     * @return the number of metadata files deleted
+     * The delete loop of {@link #deleteStaleSegments(int)}, skipping only the segments of the last deleted file instead of all deleted
+     * so far: a segment is in consecutive metadata files, so the same deletes are sent, and a repeated delete is harmless.
+     * Returns the number of metadata files deleted.
      */
     private int deletePlannedMetadataFiles(
         CompressedNameList plan,
@@ -1649,7 +1634,6 @@ public final class RemoteSegmentStoreDirectory extends FilterDirectory implement
             if (forceClean) {
                 remoteSegmentStoreDirectory.delete();
             } else {
-                // the full listing of a large backlog can exhaust the heap
                 if (remoteSegmentStoreDirectory.deleteStaleSegmentsOfDeletedIndex(DELETED_INDEX_CLEANUP_PLAN_BYTES) == false) {
                     remoteSegmentStoreDirectory.deleteStaleSegments(0);
                 }

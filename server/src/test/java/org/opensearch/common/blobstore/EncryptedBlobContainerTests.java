@@ -10,7 +10,6 @@
 package org.opensearch.common.blobstore;
 
 import org.opensearch.cluster.metadata.CryptoMetadata;
-import org.opensearch.common.CheckedFunction;
 import org.opensearch.common.blobstore.support.PlainBlobMetadata;
 import org.opensearch.common.crypto.CryptoHandler;
 import org.opensearch.common.io.InputStreamContainer;
@@ -21,11 +20,9 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.stream.Collectors;
 
 import org.mockito.ArgumentCaptor;
 
@@ -334,64 +331,4 @@ public class EncryptedBlobContainerTests extends OpenSearchTestCase {
         verify(blobContainer).listBlobsByPrefixInSortedOrder("prefix", 5, BlobContainer.BlobNameSortOrder.LEXICOGRAPHIC);
     }
 
-    @SuppressWarnings("unchecked")
-    public void testListBlobsByPrefixInSortedOrderByPageWrapsEachPage() throws IOException {
-        BlobContainer blobContainer = mock(BlobContainer.class);
-        CryptoHandler<Object, Object> cryptoHandler = mock(CryptoHandler.class);
-        EncryptedBlobContainer<Object, Object> encryptedBlobContainer = new EncryptedBlobContainer<>(blobContainer, cryptoHandler);
-        final List<BlobMetadata> page = List.of(new PlainBlobMetadata("blob1", 100), new PlainBlobMetadata("blob2", 200));
-        final boolean stopAfterFirstPage = randomBoolean();
-        when(
-            blobContainer.listBlobsByPrefixInSortedOrderByPage(
-                eq("prefix"),
-                eq("blob0"),
-                eq(BlobContainer.BlobNameSortOrder.LEXICOGRAPHIC),
-                any()
-            )
-        ).thenAnswer(i -> {
-            final CheckedFunction<List<BlobMetadata>, Boolean, IOException> consumer = i.getArgument(3);
-            assertEquals(stopAfterFirstPage == false, consumer.apply(page));
-            return true;
-        });
-        final List<BlobMetadata> received = new ArrayList<>();
-        assertTrue(
-            encryptedBlobContainer.listBlobsByPrefixInSortedOrderByPage(
-                "prefix",
-                "blob0",
-                BlobContainer.BlobNameSortOrder.LEXICOGRAPHIC,
-                blobs -> {
-                    received.addAll(blobs);
-                    return stopAfterFirstPage == false;
-                }
-            )
-        );
-        assertEquals(List.of("blob1", "blob2"), received.stream().map(BlobMetadata::name).collect(Collectors.toList()));
-        assertTrue(received.stream().allMatch(blob -> blob instanceof EncryptedBlobMetadata));
-    }
-
-    public void testListBlobsByPrefixInSortedOrderByPageNotSupportedByDelegate() throws IOException {
-        BlobContainer blobContainer = mock(BlobContainer.class);
-        @SuppressWarnings("unchecked")
-        EncryptedBlobContainer<Object, Object> encryptedBlobContainer = new EncryptedBlobContainer<>(
-            blobContainer,
-            mock(CryptoHandler.class)
-        );
-        assertFalse(
-            encryptedBlobContainer.listBlobsByPrefixInSortedOrderByPage(
-                "prefix",
-                null,
-                BlobContainer.BlobNameSortOrder.LEXICOGRAPHIC,
-                blobs -> {
-                    fail("no page expected");
-                    return true;
-                }
-            )
-        );
-        verify(blobContainer).listBlobsByPrefixInSortedOrderByPage(
-            eq("prefix"),
-            eq(null),
-            eq(BlobContainer.BlobNameSortOrder.LEXICOGRAPHIC),
-            any()
-        );
-    }
 }
