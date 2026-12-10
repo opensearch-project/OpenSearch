@@ -78,7 +78,8 @@ public class IngestCommonModulePluginTests extends OpenSearchTestCase {
                 "hierarchical_routing",
                 "temporal_routing",
                 "acl_routing",
-                "terminate"
+                "terminate",
+                "uri_parts"
             );
             assertEquals(expected, plugin.getProcessors(createParameters(settings)).keySet());
         }
