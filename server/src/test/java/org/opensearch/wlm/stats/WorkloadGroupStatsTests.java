@@ -41,18 +41,34 @@ public class WorkloadGroupStatsTests extends AbstractWireSerializingTestCase<Wor
                 Map.of(ResourceType.CPU, new WorkloadGroupStats.ResourceStats(0.3, 13, 2))
             )
         );
-        XContentBuilder builder = JsonXContent.contentBuilder();
+        XContentBuilder builder = JsonXContent.contentBuilder().prettyPrint();
         WorkloadGroupStats workloadGroupStats = new WorkloadGroupStats(stats);
         builder.startObject();
         workloadGroupStats.toXContent(builder, ToXContent.EMPTY_PARAMS);
         builder.endObject();
-        assertEquals(
-            "{\"workload_groups\":{\"afakjklaj304041-afaka\":{\"total_completions\":123456789,\"total_rejections\":13,"
-                + "\"total_cancellations\":0,\"total_throttled\":5,\"total_would_throttle\":8,\"queue\":{\"current\":0,"
-                + "\"rejections\":0,\"completions\":0,\"wait_time_in_millis\":0},"
-                + "\"cpu\":{\"current_usage\":0.3,\"cancellations\":13,\"rejections\":2}}}}",
-            builder.toString()
-        );
+        assertEquals("""
+            {
+              "workload_groups" : {
+                "afakjklaj304041-afaka" : {
+                  "total_completions" : 123456789,
+                  "total_rejections" : 13,
+                  "total_cancellations" : 0,
+                  "total_throttled" : 5,
+                  "total_would_throttle" : 8,
+                  "queue" : {
+                    "current" : 0,
+                    "rejections" : 0,
+                    "completions" : 0,
+                    "wait_time_in_millis" : 0
+                  },
+                  "cpu" : {
+                    "current_usage" : 0.3,
+                    "cancellations" : 13,
+                    "rejections" : 2
+                  }
+                }
+              }
+            }""", builder.toString());
     }
 
     public void testThrottledIsVersionGatedAndKeepsOlderStreamsAligned() throws IOException {
@@ -203,16 +219,28 @@ public class WorkloadGroupStatsTests extends AbstractWireSerializingTestCase<Wor
         WorkloadGroupStats stats = new WorkloadGroupStats(
             Map.of("group-1", new WorkloadGroupStats.WorkloadGroupStatsHolder(1, 2, 3, 4, 5, 6, 21, 22, 23, 25, Map.of()))
         );
-        XContentBuilder builder = JsonXContent.contentBuilder();
+        XContentBuilder builder = JsonXContent.contentBuilder().prettyPrint();
         builder.startObject();
         stats.toXContent(builder, ToXContent.EMPTY_PARAMS);
         builder.endObject();
-        assertEquals(
-            "{\"workload_groups\":{\"group-1\":{\"total_completions\":1,\"total_rejections\":2,\"total_cancellations\":4,"
-                + "\"total_throttled\":5,\"total_would_throttle\":6,\"queue\":{\"current\":21,\"rejections\":22,"
-                + "\"completions\":23,\"wait_time_in_millis\":25}}}}",
-            builder.toString()
-        );
+        assertEquals("""
+            {
+              "workload_groups" : {
+                "group-1" : {
+                  "total_completions" : 1,
+                  "total_rejections" : 2,
+                  "total_cancellations" : 4,
+                  "total_throttled" : 5,
+                  "total_would_throttle" : 6,
+                  "queue" : {
+                    "current" : 21,
+                    "rejections" : 22,
+                    "completions" : 23,
+                    "wait_time_in_millis" : 25
+                  }
+                }
+              }
+            }""", builder.toString());
     }
 
     @Override

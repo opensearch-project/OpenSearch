@@ -202,6 +202,8 @@ public class RestWlmStatsAction extends BaseRestHandler {
         table.addCell("|");
         table.addCell("QUEUE_COMPLETIONS", verbose ? "desc:Queries That Left The Queue" : "");
         table.addCell("|");
+        table.addCell("QUEUE_WAIT_TIME_IN_MILLIS", verbose ? "desc:Total Time Queries Spent Queued In Milliseconds" : "");
+        table.addCell("|");
         table.addCell("CPU_USAGE", verbose ? "desc:CPU Usage" : "");
         table.addCell("|");
         table.addCell("MEMORY_USAGE", verbose ? "desc:Memory Usage" : "");
@@ -232,6 +234,8 @@ public class RestWlmStatsAction extends BaseRestHandler {
         table.addCell(statsHolder.getQueueRejections());
         table.addCell("|");
         table.addCell(statsHolder.getQueueCompletions());
+        table.addCell("|");
+        table.addCell(statsHolder.getQueueWaitTimeMillis());
         table.addCell("|");
 
         WorkloadGroupStats.ResourceStats cpuStats = statsHolder.getResourceStats().get(ResourceType.CPU);

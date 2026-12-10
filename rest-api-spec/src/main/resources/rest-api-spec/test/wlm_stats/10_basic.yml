@@ -143,4 +143,4 @@
       wlm_stats_list:
         v: true
   - match:
-      $body: /TOTAL_WOULD_THROTTLE \s+ \| \s+ QUEUE_CURRENT \s+ \| \s+ QUEUE_REJECTIONS \s+ \| \s+ QUEUE_COMPLETIONS \s+ \| \s+ CPU_USAGE/
+      $body: /TOTAL_WOULD_THROTTLE \s+ \| \s+ QUEUE_CURRENT \s+ \| \s+ QUEUE_REJECTIONS \s+ \| \s+ QUEUE_COMPLETIONS \s+ \| \s+ QUEUE_WAIT_TIME_IN_MILLIS \s+ \| \s+ CPU_USAGE/
