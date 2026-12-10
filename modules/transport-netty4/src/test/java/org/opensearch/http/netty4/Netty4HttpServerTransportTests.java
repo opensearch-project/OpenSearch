@@ -224,6 +224,30 @@ public class Netty4HttpServerTransportTests extends OpenSearchTestCase {
         }
     }
 
+    public void testStatsReportEventLoopPendingTasks() {
+        final Settings settings = createSettings();
+        try (
+            Netty4HttpServerTransport transport = new Netty4HttpServerTransport(
+                settings,
+                networkService,
+                bigArrays,
+                threadPool,
+                xContentRegistry(),
+                new NullDispatcher(),
+                clusterSettings,
+                new SharedGroupFactory(settings),
+                NoopTracer.INSTANCE
+            )
+        ) {
+            // there is no event loop before the transport has started
+            assertNull(transport.stats().getEventLoopPendingTasks());
+
+            transport.start();
+            // a running task is not pending, so an idle transport reports an empty array
+            assertArrayEquals(new int[0], transport.stats().getEventLoopPendingTasks());
+        }
+    }
+
     public void testBindUnavailableAddress() {
         Settings initialSettings = createSettings();
         try (
