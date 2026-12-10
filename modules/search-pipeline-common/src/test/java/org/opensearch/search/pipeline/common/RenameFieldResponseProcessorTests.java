@@ -14,6 +14,8 @@ import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.search.SearchResponseSections;
 import org.opensearch.common.document.DocumentField;
+import org.opensearch.common.xcontent.XContentHelper;
+import org.opensearch.common.xcontent.XContentType;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.TermQueryBuilder;
@@ -25,6 +27,7 @@ import org.opensearch.test.OpenSearchTestCase;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 public class RenameFieldResponseProcessorTests extends OpenSearchTestCase {
@@ -128,5 +131,156 @@ public class RenameFieldResponseProcessorTests extends OpenSearchTestCase {
             OpenSearchParseException.class,
             () -> factory.create(Collections.emptyMap(), null, null, false, Collections.emptyMap(), null)
         );
+    }
+
+    private SearchResponse createSingleHitResponse(String sourceJson) {
+        SearchHit hit = new SearchHit(0, "doc-0", Collections.emptyMap(), Collections.emptyMap());
+        hit.sourceRef(new BytesArray(sourceJson));
+        hit.score(1.0f);
+        SearchHits searchHits = new SearchHits(new SearchHit[] { hit }, new TotalHits(1L, TotalHits.Relation.EQUAL_TO), 1.0f);
+        SearchResponseSections sections = new SearchResponseSections(searchHits, null, null, false, false, null, 0);
+        return new SearchResponse(sections, null, 1, 1, 0, 10, null, null);
+    }
+
+    private Map<String, Object> sourceMap(SearchResponse response) {
+        return XContentHelper.convertToMap(response.getHits().getAt(0).getSourceRef(), false, XContentType.JSON).v2();
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testRenameObjectFieldToTopLevel() throws Exception {
+        String source = "{\"nationality\":\"USA\",\"user\":{\"name\":\"Alice\",\"age\":30}}";
+        RenameFieldResponseProcessor processor = new RenameFieldResponseProcessor(null, null, false, "user.name", "userName", false);
+
+        SearchResponse result = processor.processResponse(createDummyRequest(), createSingleHitResponse(source));
+        Map<String, Object> resultMap = sourceMap(result);
+        assertEquals("USA", resultMap.get("nationality"));
+        assertEquals("Alice", resultMap.get("userName"));
+        Map<String, Object> user = (Map<String, Object>) resultMap.get("user");
+        assertFalse(user.containsKey("name"));
+        assertEquals(30, user.get("age"));
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testRenameObjectFieldWithinSameAndDifferentObjects() throws Exception {
+        String source = "{\"a\":{\"b\":{\"c\":\"val\",\"keep\":1}}}";
+        RenameFieldResponseProcessor sameParent = new RenameFieldResponseProcessor(null, null, false, "a.b.c", "a.b.renamed", false);
+        Map<String, Object> sameResult = sourceMap(sameParent.processResponse(createDummyRequest(), createSingleHitResponse(source)));
+        Map<String, Object> inner = (Map<String, Object>) ((Map<String, Object>) sameResult.get("a")).get("b");
+        assertFalse(inner.containsKey("c"));
+        assertEquals("val", inner.get("renamed"));
+        assertEquals(1, inner.get("keep"));
+
+        RenameFieldResponseProcessor diffParent = new RenameFieldResponseProcessor(null, null, false, "a.b.c", "x.y.z", false);
+        Map<String, Object> diffResult = sourceMap(diffParent.processResponse(createDummyRequest(), createSingleHitResponse(source)));
+        Map<String, Object> oldInner = (Map<String, Object>) ((Map<String, Object>) diffResult.get("a")).get("b");
+        assertFalse(oldInner.containsKey("c"));
+        assertEquals(1, oldInner.get("keep"));
+        Map<String, Object> newInner = (Map<String, Object>) ((Map<String, Object>) diffResult.get("x")).get("y");
+        assertEquals("val", newInner.get("z"));
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testRenameNestedArrayOfObjectsToTopLevel() throws Exception {
+        String source = "{\"nationality\":\"USA\",\"patients\":["
+            + "{\"name\":\"John Doe\",\"age\":56,\"smoker\":true},"
+            + "{\"name\":\"Mary Major\",\"age\":85,\"smoker\":false}"
+            + "]}";
+        RenameFieldResponseProcessor processor = new RenameFieldResponseProcessor(null, null, false, "patients.name", "pName", false);
+
+        SearchResponse result = processor.processResponse(createDummyRequest(), createSingleHitResponse(source));
+        Map<String, Object> resultMap = sourceMap(result);
+        assertEquals("USA", resultMap.get("nationality"));
+        assertEquals(List.of("John Doe", "Mary Major"), resultMap.get("pName"));
+        List<Map<String, Object>> patients = (List<Map<String, Object>>) resultMap.get("patients");
+        assertEquals(2, patients.size());
+        assertFalse(patients.get(0).containsKey("name"));
+        assertEquals(56, patients.get(0).get("age"));
+        assertFalse(patients.get(1).containsKey("name"));
+        assertEquals(85, patients.get(1).get("age"));
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testRenameNestedArrayOfObjectsInPlace() throws Exception {
+        String source = "{\"nationality\":\"USA\",\"patients\":["
+            + "{\"name\":\"John Doe\",\"age\":56},"
+            + "{\"name\":\"Mary Major\",\"age\":85}"
+            + "]}";
+        RenameFieldResponseProcessor processor = new RenameFieldResponseProcessor(
+            null,
+            null,
+            false,
+            "patients.name",
+            "patients.pName",
+            false
+        );
+
+        SearchResponse result = processor.processResponse(createDummyRequest(), createSingleHitResponse(source));
+        Map<String, Object> resultMap = sourceMap(result);
+        assertFalse(resultMap.containsKey("pName"));
+        List<Map<String, Object>> patients = (List<Map<String, Object>>) resultMap.get("patients");
+        assertEquals(2, patients.size());
+        assertFalse(patients.get(0).containsKey("name"));
+        assertEquals("John Doe", patients.get(0).get("pName"));
+        assertEquals(56, patients.get(0).get("age"));
+        assertFalse(patients.get(1).containsKey("name"));
+        assertEquals("Mary Major", patients.get(1).get("pName"));
+        assertEquals(85, patients.get(1).get("age"));
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testRenameIndexedArrayElement() throws Exception {
+        String source = "{\"patients\":[{\"name\":\"John Doe\"},{\"name\":\"Mary Major\"}]}";
+        RenameFieldResponseProcessor processor = new RenameFieldResponseProcessor(
+            null,
+            null,
+            false,
+            "patients.0.name",
+            "firstPatient",
+            false
+        );
+
+        Map<String, Object> resultMap = sourceMap(processor.processResponse(createDummyRequest(), createSingleHitResponse(source)));
+        assertEquals("John Doe", resultMap.get("firstPatient"));
+        List<Map<String, Object>> patients = (List<Map<String, Object>>) resultMap.get("patients");
+        assertFalse(patients.get(0).containsKey("name"));
+        assertEquals("Mary Major", patients.get(1).get("name"));
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testRenameNestedNullValueAndMissingNestedField() throws Exception {
+        String sourceWithNull = "{\"user\":{\"name\":null,\"age\":30}}";
+        RenameFieldResponseProcessor processor = new RenameFieldResponseProcessor(null, null, false, "user.name", "userName", false);
+        Map<String, Object> resultMap = sourceMap(processor.processResponse(createDummyRequest(), createSingleHitResponse(sourceWithNull)));
+        assertTrue(resultMap.containsKey("userName"));
+        assertNull(resultMap.get("userName"));
+        assertFalse(((Map<String, Object>) resultMap.get("user")).containsKey("name"));
+
+        String sourceMissing = "{\"user\":{\"age\":30}}";
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> processor.processResponse(createDummyRequest(), createSingleHitResponse(sourceMissing))
+        );
+
+        RenameFieldResponseProcessor ignoreMissingProcessor = new RenameFieldResponseProcessor(
+            null,
+            null,
+            false,
+            "user.name",
+            "userName",
+            true
+        );
+        Map<String, Object> unchanged = sourceMap(
+            ignoreMissingProcessor.processResponse(createDummyRequest(), createSingleHitResponse(sourceMissing))
+        );
+        assertFalse(unchanged.containsKey("userName"));
+        assertEquals(30, ((Map<String, Object>) unchanged.get("user")).get("age"));
+    }
+
+    public void testRenameLiteralDottedKey() throws Exception {
+        String source = "{\"a.b\":\"literal\"}";
+        RenameFieldResponseProcessor processor = new RenameFieldResponseProcessor(null, null, false, "a.b", "renamed", false);
+        Map<String, Object> resultMap = sourceMap(processor.processResponse(createDummyRequest(), createSingleHitResponse(source)));
+        assertFalse(resultMap.containsKey("a.b"));
+        assertEquals("literal", resultMap.get("renamed"));
     }
 }
