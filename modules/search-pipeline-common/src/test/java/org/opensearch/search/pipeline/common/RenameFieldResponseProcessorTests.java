@@ -244,6 +244,38 @@ public class RenameFieldResponseProcessorTests extends OpenSearchTestCase {
         List<Map<String, Object>> patients = (List<Map<String, Object>>) resultMap.get("patients");
         assertFalse(patients.get(0).containsKey("name"));
         assertEquals("Mary Major", patients.get(1).get("name"));
+
+        RenameFieldResponseProcessor sameIndexProcessor = new RenameFieldResponseProcessor(
+            null,
+            null,
+            false,
+            "patients.0.name",
+            "patients.0.fullName",
+            false
+        );
+        Map<String, Object> sameIdxResult = sourceMap(
+            sameIndexProcessor.processResponse(createDummyRequest(), createSingleHitResponse(source))
+        );
+        List<Map<String, Object>> sameIdxPatients = (List<Map<String, Object>>) sameIdxResult.get("patients");
+        assertFalse(sameIdxPatients.get(0).containsKey("name"));
+        assertEquals("John Doe", sameIdxPatients.get(0).get("fullName"));
+        assertEquals("Mary Major", sameIdxPatients.get(1).get("name"));
+
+        RenameFieldResponseProcessor crossIndexProcessor = new RenameFieldResponseProcessor(
+            null,
+            null,
+            false,
+            "patients.0.name",
+            "patients.1.firstPatientName",
+            false
+        );
+        Map<String, Object> crossIdxResult = sourceMap(
+            crossIndexProcessor.processResponse(createDummyRequest(), createSingleHitResponse(source))
+        );
+        List<Map<String, Object>> crossIdxPatients = (List<Map<String, Object>>) crossIdxResult.get("patients");
+        assertFalse(crossIdxPatients.get(0).containsKey("name"));
+        assertEquals("John Doe", crossIdxPatients.get(1).get("firstPatientName"));
+        assertEquals("Mary Major", crossIdxPatients.get(1).get("name"));
     }
 
     @SuppressWarnings("unchecked")
