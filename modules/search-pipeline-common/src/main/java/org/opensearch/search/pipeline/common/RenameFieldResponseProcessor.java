@@ -186,12 +186,16 @@ public class RenameFieldResponseProcessor extends AbstractProcessor implements S
         if (sourceDot > 0 && targetDot > 0) {
             String sourceHead = sourcePath.substring(0, sourceDot);
             String targetHead = targetPath.substring(0, targetDot);
-            if (sourceHead.equals(targetHead)) {
-                int index = parseIndex(sourceHead, list.size());
-                if (index >= 0) {
-                    Object elem = list.get(index);
-                    String sourceTail = sourcePath.substring(sourceDot + 1);
-                    String targetTail = targetPath.substring(targetDot + 1);
+            int sourceIndex = parseIndex(sourceHead, list.size());
+            int targetIndex = parseIndex(targetHead, list.size());
+            if (sourceIndex >= 0 || targetIndex >= 0) {
+                if (sourceIndex < 0 || targetIndex < 0) {
+                    return false;
+                }
+                String sourceTail = sourcePath.substring(sourceDot + 1);
+                String targetTail = targetPath.substring(targetDot + 1);
+                if (sourceIndex == targetIndex) {
+                    Object elem = list.get(sourceIndex);
                     if (elem instanceof Map<?, ?>) {
                         return renameFieldInMap((Map<String, Object>) elem, sourceTail, targetTail);
                     }
@@ -200,6 +204,18 @@ public class RenameFieldResponseProcessor extends AbstractProcessor implements S
                     }
                     return false;
                 }
+                Object targetElem = list.get(targetIndex);
+                if (targetElem instanceof Map<?, ?> == false) {
+                    throw new IllegalArgumentException(
+                        "Cannot set target field [" + newField + "]: element at index [" + targetIndex + "] is not an object"
+                    );
+                }
+                Object extracted = extractAndRemove(list.get(sourceIndex), sourceTail);
+                if (extracted == NOT_FOUND) {
+                    return false;
+                }
+                setFieldValue((Map<String, Object>) targetElem, targetTail, extracted);
+                return true;
             }
         }
 
