@@ -401,19 +401,26 @@ public class MultiMatchQueryBuilderTests extends AbstractQueryTestCase<MultiMatc
     }
 
     public void testNullFieldInFieldsArray() {
-        String json = "{\n"
-            + "  \"multi_match\" : {\n"
-            + "    \"query\" : \"test\",\n"
-            + "    \"fields\" : [ \"field1\", null, \"field2\" ]\n"
-            + "  }\n"
-            + "}";
+        String json = """
+            {
+              "multi_match" : {
+                "query" : "test",
+                "fields" : [ "field1", null, "field2" ]
+              }
+            }""";
 
         ParsingException e = expectThrows(ParsingException.class, () -> parseQuery(json));
         assertEquals("[multi_match] field name in [fields] cannot be null", e.getMessage());
     }
 
     public void testNullFieldsValue() {
-        String json = "{\n" + "  \"multi_match\" : {\n" + "    \"query\" : \"test\",\n" + "    \"fields\" : null\n" + "  }\n" + "}";
+        String json = """
+            {
+              "multi_match" : {
+                "query" : "test",
+                "fields" : null
+              }
+            }""";
 
         ParsingException e = expectThrows(ParsingException.class, () -> parseQuery(json));
         assertEquals("[multi_match] query does not support [fields]", e.getMessage());

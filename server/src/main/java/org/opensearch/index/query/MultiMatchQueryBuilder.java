@@ -783,12 +783,7 @@ public class MultiMatchQueryBuilder extends AbstractQueryBuilder<MultiMatchQuery
 
     private static void parseFieldAndBoost(XContentParser parser, String currentFieldName, Map<String, Float> fieldsBoosts)
         throws IOException {
-        if (parser.currentToken() == XContentParser.Token.VALUE_NULL) {
-            throw new ParsingException(
-                parser.getTokenLocation(),
-                "[" + MultiMatchQueryBuilder.NAME + "] field name in [" + currentFieldName + "] cannot be null"
-            );
-        }
+        QueryParserHelper.rejectNullValue(parser, MultiMatchQueryBuilder.NAME, currentFieldName, "field name");
         String fField = null;
         Float fBoost = AbstractQueryBuilder.DEFAULT_BOOST;
         char[] fieldText = parser.textCharacters();

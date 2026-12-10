@@ -49,7 +49,6 @@ import org.opensearch.index.search.SimpleQueryStringQueryParser;
 import org.opensearch.index.search.SimpleQueryStringQueryParser.Settings;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -503,16 +502,12 @@ public class SimpleQueryStringBuilder extends AbstractQueryBuilder<SimpleQuerySt
                 currentFieldName = parser.currentName();
             } else if (token == XContentParser.Token.START_ARRAY) {
                 if (FIELDS_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
-                    List<String> fields = new ArrayList<>();
-                    while (parser.nextToken() != XContentParser.Token.END_ARRAY) {
-                        if (parser.currentToken() == XContentParser.Token.VALUE_NULL) {
-                            throw new ParsingException(
-                                parser.getTokenLocation(),
-                                "[" + SimpleQueryStringBuilder.NAME + "] field name in [" + currentFieldName + "] cannot be null"
-                            );
-                        }
-                        fields.add(parser.text());
-                    }
+                    List<String> fields = QueryParserHelper.parseNonNullStringArray(
+                        parser,
+                        SimpleQueryStringBuilder.NAME,
+                        currentFieldName,
+                        "field name"
+                    );
                     fieldsAndWeights = QueryParserHelper.parseFieldsAndWeights(fields);
                 } else {
                     throw new ParsingException(

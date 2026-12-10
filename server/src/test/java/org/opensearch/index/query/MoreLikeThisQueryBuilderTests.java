@@ -478,35 +478,38 @@ public class MoreLikeThisQueryBuilderTests extends AbstractQueryTestCase<MoreLik
     }
 
     public void testNullFieldInFieldsArray() {
-        String json = "{\n"
-            + "  \"more_like_this\" : {\n"
-            + "    \"like\" : \"test\",\n"
-            + "    \"fields\" : [ \"field1\", null, \"field2\" ]\n"
-            + "  }\n"
-            + "}";
+        String json = """
+            {
+              "more_like_this" : {
+                "like" : "test",
+                "fields" : [ "field1", null, "field2" ]
+              }
+            }""";
 
         ParsingException e = expectThrows(ParsingException.class, () -> parseQuery(json));
         assertEquals("[more_like_this] field name in [fields] cannot be null", e.getMessage());
     }
 
     public void testNullFieldInItemFieldsArray() {
-        String json = "{\n"
-            + "  \"more_like_this\" : {\n"
-            + "    \"like\" : [ { \"_index\" : \"index\", \"_id\" : \"1\", \"fields\" : [ \"field1\", null ] } ]\n"
-            + "  }\n"
-            + "}";
+        String json = """
+            {
+              "more_like_this" : {
+                "like" : [ { "_index" : "index", "_id" : "1", "fields" : [ "field1", null ] } ]
+              }
+            }""";
 
         ParsingException e = expectThrows(ParsingException.class, () -> parseQuery(json));
         assertEquals("[more_like_this] field name in [fields] cannot be null", e.getMessage());
     }
 
     public void testNullStopWord() {
-        String json = "{\n"
-            + "  \"more_like_this\" : {\n"
-            + "    \"like\" : \"test\",\n"
-            + "    \"stop_words\" : [ \"a\", null ]\n"
-            + "  }\n"
-            + "}";
+        String json = """
+            {
+              "more_like_this" : {
+                "like" : "test",
+                "stop_words" : [ "a", null ]
+              }
+            }""";
 
         ParsingException e = expectThrows(ParsingException.class, () -> parseQuery(json));
         assertEquals("[more_like_this] stop word in [stop_words] cannot be null", e.getMessage());
