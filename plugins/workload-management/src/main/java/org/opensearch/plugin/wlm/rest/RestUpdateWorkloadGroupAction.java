@@ -64,6 +64,9 @@ public class RestUpdateWorkloadGroupAction extends BaseRestHandler {
         nonPluginSettingValuesProvider.ensureWlmEnabled(getName());
         try (XContentParser parser = request.contentParser()) {
             UpdateWorkloadGroupRequest updateWorkloadGroupRequest = UpdateWorkloadGroupRequest.fromXContent(parser, request.param("name"));
+            updateWorkloadGroupRequest.clusterManagerNodeTimeout(
+                request.paramAsTime("cluster_manager_timeout", updateWorkloadGroupRequest.clusterManagerNodeTimeout())
+            );
             return channel -> client.execute(
                 UpdateWorkloadGroupAction.INSTANCE,
                 updateWorkloadGroupRequest,
