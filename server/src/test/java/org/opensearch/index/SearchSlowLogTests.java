@@ -35,6 +35,7 @@ package org.opensearch.index;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.LoggerContext;
 import org.apache.logging.log4j.status.StatusConsoleListener;
 import org.apache.logging.log4j.status.StatusData;
@@ -42,6 +43,7 @@ import org.apache.logging.log4j.status.StatusListener;
 import org.apache.logging.log4j.status.StatusLogger;
 import org.opensearch.Version;
 import org.opensearch.action.search.SearchShardTask;
+import org.opensearch.action.search.SearchShardTask.QueueWaitAttribution;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.UUIDs;
 import org.opensearch.common.logging.Loggers;
@@ -139,12 +141,12 @@ public class SearchSlowLogTests extends OpenSearchSingleNodeTestCase {
             log.onQueryPhase(ctx, 40L);
             assertNull(appender.getLastEventAndReset());
             log.onQueryPhase(ctx, 41L);
-            assertNotNull(appender.getLastEventAndReset());
+            assertLoggedAt(queryLog, Level.WARN);
 
             log.onFetchPhase(ctx, 40L);
             assertNull(appender.getLastEventAndReset());
             log.onFetchPhase(ctx, 41L);
-            assertNotNull(appender.getLastEventAndReset());
+            assertLoggedAt(fetchLog, Level.WARN);
         }
 
         {
@@ -153,12 +155,12 @@ public class SearchSlowLogTests extends OpenSearchSingleNodeTestCase {
             log.onQueryPhase(ctx, 30L);
             assertNull(appender.getLastEventAndReset());
             log.onQueryPhase(ctx, 31L);
-            assertNotNull(appender.getLastEventAndReset());
+            assertLoggedAt(queryLog, Level.INFO);
 
             log.onFetchPhase(ctx, 30L);
             assertNull(appender.getLastEventAndReset());
             log.onFetchPhase(ctx, 31L);
-            assertNotNull(appender.getLastEventAndReset());
+            assertLoggedAt(fetchLog, Level.INFO);
         }
 
         {
@@ -167,12 +169,12 @@ public class SearchSlowLogTests extends OpenSearchSingleNodeTestCase {
             log.onQueryPhase(ctx, 20L);
             assertNull(appender.getLastEventAndReset());
             log.onQueryPhase(ctx, 21L);
-            assertNotNull(appender.getLastEventAndReset());
+            assertLoggedAt(queryLog, Level.DEBUG);
 
             log.onFetchPhase(ctx, 20L);
             assertNull(appender.getLastEventAndReset());
             log.onFetchPhase(ctx, 21L);
-            assertNotNull(appender.getLastEventAndReset());
+            assertLoggedAt(fetchLog, Level.DEBUG);
         }
 
         {
@@ -181,13 +183,41 @@ public class SearchSlowLogTests extends OpenSearchSingleNodeTestCase {
             log.onQueryPhase(ctx, 10L);
             assertNull(appender.getLastEventAndReset());
             log.onQueryPhase(ctx, 11L);
-            assertNotNull(appender.getLastEventAndReset());
+            assertLoggedAt(queryLog, Level.TRACE);
 
             log.onFetchPhase(ctx, 10L);
             assertNull(appender.getLastEventAndReset());
             log.onFetchPhase(ctx, 11L);
-            assertNotNull(appender.getLastEventAndReset());
+            assertLoggedAt(fetchLog, Level.TRACE);
+
+            // All four thresholds are exceeded, so WARN wins even at TRACE.
+            log.onQueryPhase(ctx, 41L);
+            assertLoggedAt(queryLog, Level.WARN);
+            log.onFetchPhase(ctx, 41L);
+            assertLoggedAt(fetchLog, Level.WARN);
         }
+
+        IndexMetadata metadata = settings.getIndexMetadata();
+        settings.updateIndexMetadata(
+            IndexMetadata.builder(metadata)
+                .settings(
+                    Settings.builder()
+                        .put(metadata.getSettings())
+                        .put(SearchSlowLog.INDEX_SEARCH_SLOWLOG_THRESHOLD_FETCH_WARN_SETTING.getKey(), "-1")
+                )
+                .build()
+        );
+        log.onQueryPhase(ctx, 41L);
+        assertLoggedAt(queryLog, Level.WARN);
+        log.onFetchPhase(ctx, 41L);
+        assertLoggedAt(fetchLog, Level.INFO);
+    }
+
+    private static void assertLoggedAt(Logger logger, Level level) {
+        LogEvent event = appender.getLastEventAndReset();
+        assertNotNull(event);
+        assertEquals(logger.getName(), event.getLoggerName());
+        assertEquals(level, event.getLevel());
     }
 
     public void testTwoLoggersDifferentLevel() {
@@ -270,7 +300,7 @@ public class SearchSlowLogTests extends OpenSearchSingleNodeTestCase {
         SearchContext searchContext = createSearchContext(index);
         searchContext.request().source(SearchSourceBuilder.searchSource().query(QueryBuilders.termQuery("field", "a{}b{}c")));
         searchContext.setTask(new SearchShardTask(0, "n/a", "n/a", "test", null, Collections.singletonMap(Task.X_OPAQUE_ID, "my_id")));
-        SearchSlowLog.SearchSlowLogMessage p = new SearchSlowLog.SearchSlowLogMessage(searchContext, 10);
+        SearchSlowLog.SearchSlowLogMessage p = new SearchSlowLog.SearchSlowLogMessage(searchContext, 10, -1);
 
         assertThat(formatWithoutStatusWarnings(p), containsString("a{}b{}c"));
     }
@@ -278,7 +308,7 @@ public class SearchSlowLogTests extends OpenSearchSingleNodeTestCase {
     public void testSlowLogHasJsonFields() throws IOException {
         IndexService index = createIndex("foo");
         SearchContext searchContext = searchContextWithSourceAndTask(index);
-        SearchSlowLog.SearchSlowLogMessage p = new SearchSlowLog.SearchSlowLogMessage(searchContext, 10);
+        SearchSlowLog.SearchSlowLogMessage p = new SearchSlowLog.SearchSlowLogMessage(searchContext, 10, -1);
 
         assertThat(p.getValueFor("message"), equalTo("[foo][0]"));
         assertThat(p.getValueFor("took"), equalTo("10nanos"));
@@ -312,9 +342,13 @@ public class SearchSlowLogTests extends OpenSearchSingleNodeTestCase {
                 () -> clock.getAndAdd(TimeUnit.MILLISECONDS.toNanos(250))
             )
         );
-        searchContext.getTask().createQueueTimer().close();
+        searchContext.getTask().createQueueTimer(QueueWaitAttribution.QUERY).close();
 
-        SearchSlowLog.SearchSlowLogMessage p = new SearchSlowLog.SearchSlowLogMessage(searchContext, 10);
+        SearchSlowLog.SearchSlowLogMessage p = new SearchSlowLog.SearchSlowLogMessage(
+            searchContext,
+            10,
+            searchContext.getTask().getQueryQueueWaitNanos()
+        );
 
         assertThat(p.getValueFor("queue_wait"), equalTo("250ms"));
         assertThat(p.getValueFor("queue_wait_millis"), equalTo("250"));
@@ -330,21 +364,21 @@ public class SearchSlowLogTests extends OpenSearchSingleNodeTestCase {
         searchContext.request().source(source);
         searchContext.setTask(new SearchShardTask(0, "n/a", "n/a", "test", null, Collections.singletonMap(Task.X_OPAQUE_ID, "my_id")));
 
-        SearchSlowLog.SearchSlowLogMessage p = new SearchSlowLog.SearchSlowLogMessage(searchContext, 10);
+        SearchSlowLog.SearchSlowLogMessage p = new SearchSlowLog.SearchSlowLogMessage(searchContext, 10, -1);
         assertThat(p.getValueFor("stats"), equalTo("[\\\"group1\\\"]"));
 
         searchContext = createSearchContext(index, "group1", "group2");
         source = SearchSourceBuilder.searchSource().query(QueryBuilders.matchAllQuery());
         searchContext.request().source(source);
         searchContext.setTask(new SearchShardTask(0, "n/a", "n/a", "test", null, Collections.singletonMap(Task.X_OPAQUE_ID, "my_id")));
-        p = new SearchSlowLog.SearchSlowLogMessage(searchContext, 10);
+        p = new SearchSlowLog.SearchSlowLogMessage(searchContext, 10, -1);
         assertThat(p.getValueFor("stats"), equalTo("[\\\"group1\\\", \\\"group2\\\"]"));
     }
 
     public void testSlowLogSearchContextPrinterToLog() throws IOException {
         IndexService index = createIndex("foo");
         SearchContext searchContext = searchContextWithSourceAndTask(index);
-        SearchSlowLog.SearchSlowLogMessage p = new SearchSlowLog.SearchSlowLogMessage(searchContext, 10);
+        SearchSlowLog.SearchSlowLogMessage p = new SearchSlowLog.SearchSlowLogMessage(searchContext, 10, -1);
         assertThat(p.getFormattedMessage(), startsWith("[foo][0]"));
         // Makes sure that output doesn't contain any new lines
         assertThat(p.getFormattedMessage(), not(containsString("\n")));
