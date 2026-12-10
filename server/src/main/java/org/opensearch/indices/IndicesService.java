@@ -147,6 +147,7 @@ import org.opensearch.index.refresh.RefreshStats;
 import org.opensearch.index.remote.RemoteStoreStatsTrackerFactory;
 import org.opensearch.index.remote.RemoteStoreUtils;
 import org.opensearch.index.search.stats.SearchStats;
+import org.opensearch.index.security.ReadAccessPolicyProvider;
 import org.opensearch.index.seqno.RetentionLeaseStats;
 import org.opensearch.index.seqno.RetentionLeaseSyncer;
 import org.opensearch.index.seqno.SeqNoStats;
@@ -495,6 +496,7 @@ public class IndicesService extends AbstractLifecycleComponent
     private volatile List<SearchStatsContributor> searchStatsContributors = Collections.emptyList();
     private final ClusterMergeSchedulerConfig clusterMergeSchedulerConfig;
     private final DataFormatRegistry dataFormatRegistry;
+    private final ReadAccessPolicyProvider readAccessPolicyProvider;
     private final Map<String, org.opensearch.index.store.DataFormatAwareStoreDirectoryFactory> dataFormatAwareStoreDirectoryFactories;
 
     @Override
@@ -542,7 +544,8 @@ public class IndicesService extends AbstractLifecycleComponent
         CompositeIndexSettings compositeIndexSettings,
         Consumer<IndexShard> replicator,
         Function<ShardId, ReplicationStats> segmentReplicationStatsProvider,
-        DataFormatRegistry dataFormatRegistry
+        DataFormatRegistry dataFormatRegistry,
+        ReadAccessPolicyProvider readAccessPolicyProvider
     ) {
         this.settings = settings;
         this.threadPool = threadPool;
@@ -703,6 +706,7 @@ public class IndicesService extends AbstractLifecycleComponent
                 this::onClusterLevelForceMergeMBPerSecUpdate
             );
         this.dataFormatRegistry = dataFormatRegistry;
+        this.readAccessPolicyProvider = Objects.requireNonNull(readAccessPolicyProvider, "readAccessPolicyProvider must not be null");
     }
 
     @InternalApi
@@ -775,7 +779,8 @@ public class IndicesService extends AbstractLifecycleComponent
             null,
             null,
             null,
-            new DataFormatRegistry(pluginsService)
+            new DataFormatRegistry(pluginsService),
+            ReadAccessPolicyProvider.unrestricted()
         );
     }
 
@@ -1213,7 +1218,8 @@ public class IndicesService extends AbstractLifecycleComponent
             storeFactories,
             nodeCacheService,
             compositeIndexSettings,
-            dataFormatAwareStoreDirectoryFactories
+            dataFormatAwareStoreDirectoryFactories,
+            readAccessPolicyProvider
         );
         for (IndexingOperationListener operationListener : indexingOperationListeners) {
             indexModule.addIndexOperationListener(operationListener);
@@ -1362,7 +1368,8 @@ public class IndicesService extends AbstractLifecycleComponent
             storeFactories,
             nodeCacheService,
             compositeIndexSettings,
-            dataFormatAwareStoreDirectoryFactories
+            dataFormatAwareStoreDirectoryFactories,
+            readAccessPolicyProvider
         );
         pluginsService.onIndexModule(indexModule);
         return indexModule.newIndexMapperService(xContentRegistry, mapperRegistry, scriptService, dataFormatRegistry);

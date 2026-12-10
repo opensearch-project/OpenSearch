@@ -95,6 +95,7 @@ import org.opensearch.index.query.QueryShardContext;
 import org.opensearch.index.query.SearchIndexNameMatcher;
 import org.opensearch.index.remote.RemoteStoreStatsTrackerFactory;
 import org.opensearch.index.remote.RemoteStoreUtils;
+import org.opensearch.index.security.ReadAccessPolicyProvider;
 import org.opensearch.index.seqno.RetentionLeaseSyncer;
 import org.opensearch.index.shard.IndexEventListener;
 import org.opensearch.index.shard.IndexShard;
@@ -230,6 +231,7 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
     private volatile boolean shardLevelRefreshEnabled;
     private final IndexStorePlugin.StoreFactory storeFactory;
     private final DataFormatRegistry dataFormatRegistry;
+    private final ReadAccessPolicyProvider readAccessPolicyProvider;
 
     @InternalApi
     public IndexService(
@@ -280,6 +282,7 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
         DataFormatRegistry dataFormatRegistry,
         DataFormatAwareStoreDirectoryFactory dataFormatAwareStoreDirectoryFactory,
         NodeCacheService nodeCacheService,
+        ReadAccessPolicyProvider readAccessPolicyProvider,
         IndicesFilteredStatsCache indicesFilteredStatsCache
     ) {
         super(indexSettings);
@@ -408,6 +411,7 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
             }
         }
         this.dataFormatRegistry = dataFormatRegistry;
+        this.readAccessPolicyProvider = Objects.requireNonNull(readAccessPolicyProvider, "readAccessPolicyProvider must not be null");
     }
 
     @InternalApi
@@ -500,6 +504,7 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
             null,
             null,
             null,
+            ReadAccessPolicyProvider.unrestricted(),
             null
         );
     }
@@ -909,7 +914,8 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
                 this.indexSettings.isSegRepEnabledOrRemoteNode() ? mergedSegmentPublisher : null,
                 this.indexSettings.isSegRepEnabledOrRemoteNode() ? referencedSegmentsPublisher : null,
                 checksumStrategies,
-                dataFormatRegistry
+                dataFormatRegistry,
+                readAccessPolicyProvider
             );
             eventListener.indexShardStateChanged(indexShard, null, indexShard.state(), "shard created");
             eventListener.afterIndexShardCreated(indexShard);

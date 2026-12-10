@@ -75,7 +75,6 @@ import static org.opensearch.core.rest.RestStatus.OK;
 import static org.opensearch.http.HttpTransportSettings.SETTING_CORS_ALLOW_ORIGIN;
 import static org.opensearch.http.HttpTransportSettings.SETTING_CORS_ENABLED;
 import static org.opensearch.http.TestDispatcherBuilder.dispatcherBuilderWithDefaults;
-import static org.opensearch.test.KeyStoreUtils.KEYSTORE_PASSWORD;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
@@ -100,8 +99,7 @@ public class Netty4Http3ServerTransportTests extends OpenSearchTestCase {
         bigArrays = new MockBigArrays(new MockPageCacheRecycler(Settings.EMPTY), new NoneCircuitBreakerService());
         clusterSettings = new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
 
-        final KeyManagerFactory keyManagerFactory = KeyManagerFactory.getInstance("PKIX");
-        keyManagerFactory.init(KeyStoreUtils.createServerKeyStore(Algorithm.ecp384), KEYSTORE_PASSWORD);
+        final KeyManagerFactory keyManagerFactory = KeyStoreUtils.createServerKeyManagerFactory(Algorithm.ecp384);
 
         secureHttpTransportSettingsProvider = new SecureHttpTransportSettingsProvider() {
             @Override
@@ -264,6 +262,33 @@ public class Netty4Http3ServerTransportTests extends OpenSearchTestCase {
                     response.release();
                 }
             }
+        }
+    }
+
+    public void testStatsReportEventLoopPendingTasks() {
+        assumeThat("HTTP/3 is not available on this arch/platform", Http3Utils.isHttp3Available(), is(true));
+
+        final Settings settings = createSettings();
+        try (
+            Netty4Http3ServerTransport transport = new Netty4Http3ServerTransport(
+                settings,
+                networkService,
+                bigArrays,
+                threadPool,
+                xContentRegistry(),
+                new NullDispatcher(),
+                clusterSettings,
+                new SharedGroupFactory(settings),
+                secureHttpTransportSettingsProvider,
+                NoopTracer.INSTANCE
+            )
+        ) {
+            // there is no event loop before the transport has started
+            assertNull(transport.stats().getEventLoopPendingTasks());
+
+            transport.start();
+            // a running task is not pending, so an idle transport reports an empty array
+            assertArrayEquals(new int[0], transport.stats().getEventLoopPendingTasks());
         }
     }
 
