@@ -100,6 +100,7 @@ import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
@@ -1080,6 +1081,27 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
             // possible follow-up reconfiguration was published as a diff
             assertEquals(cluster.size() % 2, newNodePublishStats.getCompatibleClusterStateDiffReceivedCount());
             assertEquals(0L, newNodePublishStats.getIncompatibleClusterStateDiffReceivedCount());
+        }
+    }
+
+    public void testClusterStateSizeReportedInStats() {
+        try (Cluster cluster = new Cluster(randomIntBetween(1, 5))) {
+            cluster.runRandomly();
+            cluster.stabilise();
+
+            final ClusterNode leader = cluster.getAnyLeader();
+            for (ClusterNode cn : cluster.clusterNodes) {
+                assertThat(cn.toString(), cn.coordinator.stats().getClusterStateStats().getStateSizeInBytes(), greaterThan(0L));
+            }
+            final long sizeBefore = leader.coordinator.stats().getClusterStateStats().getStateSizeInBytes();
+            // stats are stable while the cluster state does not change
+            assertEquals(sizeBefore, leader.coordinator.stats().getClusterStateStats().getStateSizeInBytes());
+
+            leader.submitValue(randomLong());
+            cluster.stabilise(DEFAULT_CLUSTER_STATE_UPDATE_DELAY);
+            for (ClusterNode cn : cluster.clusterNodes) {
+                assertThat(cn.toString(), cn.coordinator.stats().getClusterStateStats().getStateSizeInBytes(), greaterThan(0L));
+            }
         }
     }
 
