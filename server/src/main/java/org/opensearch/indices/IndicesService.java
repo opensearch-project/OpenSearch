@@ -116,6 +116,7 @@ import org.opensearch.index.IngestionPayloadDecoderFactory;
 import org.opensearch.index.MergeSchedulerConfig;
 import org.opensearch.index.ReplicationStats;
 import org.opensearch.index.analysis.AnalysisRegistry;
+import org.opensearch.index.cache.filteredstats.IndicesFilteredStatsCache;
 import org.opensearch.index.cache.request.ShardRequestCache;
 import org.opensearch.index.compositeindex.CompositeIndexSettings;
 import org.opensearch.index.engine.CommitStats;
@@ -438,6 +439,7 @@ public class IndicesService extends AbstractLifecycleComponent
     private final IndexScopedSettings indexScopedSettings;
     private final IndicesFieldDataCache indicesFieldDataCache;
     private final IndicesBitsetFilterCache indicesBitsetFilterCache;
+    private final IndicesFilteredStatsCache indicesFilteredStatsCache;
     private final CacheCleaner cacheCleaner;
     private final ThreadPool threadPool;
     private final CircuitBreakerService circuitBreakerService;
@@ -596,6 +598,10 @@ public class IndicesService extends AbstractLifecycleComponent
         this.cleanInterval = INDICES_CACHE_CLEAN_INTERVAL_SETTING.get(settings);
         this.cacheCleaner = new CacheCleaner(indicesFieldDataCache, logger, threadPool, this.cleanInterval);
         this.indicesBitsetFilterCache = new IndicesBitsetFilterCache(settings);
+        this.indicesFilteredStatsCache = new IndicesFilteredStatsCache(
+            settings,
+            circuitBreakerService.getBreaker(CircuitBreaker.FIELDDATA)
+        );
         this.metaStateService = metaStateService;
         this.engineFactoryProviders = engineFactoryProviders;
 
@@ -623,6 +629,7 @@ public class IndicesService extends AbstractLifecycleComponent
                         cacheCleaner,
                         indicesRequestCache,
                         indicesQueryCache,
+                        indicesFilteredStatsCache,
                         ingestionPayloadDecoderRegistry
                     );
                 } catch (IOException e) {
@@ -1212,6 +1219,8 @@ public class IndicesService extends AbstractLifecycleComponent
             indexModule.addIndexOperationListener(operationListener);
         }
         pluginsService.onIndexModule(indexModule);
+        // After the plugins, so the node cache is the one every index uses.
+        indexModule.setIndicesFilteredStatsCache(indicesFilteredStatsCache);
         // Add tiered storage search listeners
         if (FeatureFlags.isEnabled(FeatureFlags.WRITABLE_WARM_INDEX_EXPERIMENTAL_FLAG)) {
             indexModule.addSearchOperationListener(new TieredStorageSearchSlowLog(idxSettings));
@@ -2353,8 +2362,10 @@ public class IndicesService extends AbstractLifecycleComponent
         };
         IndexMetadata indexMetadata = state.metadata().index(index);
         String[] aliases = indexNameExpressionResolver.filteringAliases(state, index, resolvedExpressions);
+        // Determine the scoring mode for the resolved aliases.
         // The strongest mode any alias in the set asks for wins, because a request reaching several aliases must not
-        // score over documents that any one of them excludes: no_stats outranks the historical unfiltered_stats.
+        // score over documents that any one of them excludes: filtered_stats outranks no_stats, which outranks the
+        // historical unfiltered_stats.
         AliasFilter.ScoringMode scoringMode = AliasFilter.ScoringMode.UNFILTERED_STATS;
         if (aliases != null && indexMetadata != null) {
             for (String alias : aliases) {
@@ -2362,9 +2373,12 @@ public class IndicesService extends AbstractLifecycleComponent
                 if (aliasMetadata == null) {
                     continue;
                 }
+                if (AliasFilter.ScoringMode.FILTERED_STATS.value().equals(aliasMetadata.scoringMode())) {
+                    scoringMode = AliasFilter.ScoringMode.FILTERED_STATS;
+                    break;
+                }
                 if (AliasFilter.ScoringMode.NO_STATS.value().equals(aliasMetadata.scoringMode())) {
                     scoringMode = AliasFilter.ScoringMode.NO_STATS;
-                    break;
                 }
             }
         }
