@@ -573,10 +573,14 @@ public class RestoreService implements ClusterStateApplier {
                                     IndexMetadata.Builder indexMdBuilder = IndexMetadata.builder(snapshotIndexMetadata)
                                         .state(IndexMetadata.State.OPEN)
                                         .index(renamedIndexName);
+                                    // preserve_index_uuid keeps the snapshot's index UUID, otherwise a fresh one is generated
+                                    final String restoredIndexUuid = request.preserveIndexUuid()
+                                        ? validatePreservedIndexUuid(snapshotIndexMetadata, renamedIndexName, currentState)
+                                        : UUIDs.randomBase64UUID();
                                     indexMdBuilder.settings(
                                         Settings.builder()
                                             .put(snapshotIndexMetadata.getSettings())
-                                            .put(IndexMetadata.SETTING_INDEX_UUID, UUIDs.randomBase64UUID())
+                                            .put(IndexMetadata.SETTING_INDEX_UUID, restoredIndexUuid)
                                     );
                                     createIndexService.addRemoteStoreCustomMetadata(indexMdBuilder, false, currentState);
                                     shardLimitValidator.validateShardLimit(
@@ -844,6 +848,37 @@ public class RestoreService implements ClusterStateApplier {
                             String.join(",", request.indices())
                         );
                         return settingsBuilder.build();
+                    }
+
+                    private String validatePreservedIndexUuid(
+                        IndexMetadata snapshotIndexMetadata,
+                        String renamedIndexName,
+                        ClusterState currentState
+                    ) {
+                        final String indexUuid = snapshotIndexMetadata.getIndexUUID();
+                        if (indexUuid == null || IndexMetadata.INDEX_UUID_NA_VALUE.equals(indexUuid)) {
+                            throw new SnapshotRestoreException(
+                                snapshot,
+                                "cannot restore index ["
+                                    + renamedIndexName
+                                    + "] with preserve_index_uuid because the snapshot has no index uuid"
+                            );
+                        }
+                        for (final IndexMetadata existing : currentState.metadata().indices().values()) {
+                            if (indexUuid.equals(existing.getIndexUUID())) {
+                                throw new SnapshotRestoreException(
+                                    snapshot,
+                                    "cannot restore index ["
+                                        + renamedIndexName
+                                        + "] with preserve_index_uuid because index uuid ["
+                                        + indexUuid
+                                        + "] is already used by index ["
+                                        + existing.getIndex().getName()
+                                        + "]"
+                                );
+                            }
+                        }
+                        return indexUuid;
                     }
 
                     private void populateIgnoredShards(String index, final Set<Integer> ignoreShards) {

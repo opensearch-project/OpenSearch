@@ -311,4 +311,13 @@ public class RestoreSnapshotRequestBuilder extends ClusterManagerNodeOperationRe
         request.attachToDataStream(attachToDataStream);
         return this;
     }
+
+    /**
+     * If set to true, a restored index keeps the index UUID recorded in the snapshot instead of a newly generated one.
+     * The restore fails if another index in the cluster already uses that UUID.
+     */
+    public RestoreSnapshotRequestBuilder setPreserveIndexUuid(boolean preserveIndexUuid) {
+        request.preserveIndexUuid(preserveIndexUuid);
+        return this;
+    }
 }

@@ -1539,6 +1539,89 @@ public class RestoreSnapshotIT extends AbstractSnapshotIntegTestCase {
 
     }
 
+    public void testRestoreWithPreserveIndexUuid() throws Exception {
+        Client client = client();
+        createRepository("test-repo", "fs");
+        createIndex("test-idx");
+        ensureGreen();
+        indexRandomDocs("test-idx", 10);
+        final String originalUuid = getIndexUuid("test-idx");
+
+        logger.info("--> snapshot");
+        createSnapshot("test-repo", "test-snap", Collections.singletonList("test-idx"));
+
+        logger.info("--> delete index and restore with preserve_index_uuid");
+        assertAcked(client.admin().indices().prepareDelete("test-idx"));
+        RestoreSnapshotResponse restoreSnapshotResponse = client.admin()
+            .cluster()
+            .prepareRestoreSnapshot("test-repo", "test-snap")
+            .setIndices("test-idx")
+            .setPreserveIndexUuid(true)
+            .setWaitForCompletion(true)
+            .get();
+        assertThat(restoreSnapshotResponse.getRestoreInfo().failedShards(), equalTo(0));
+        ensureGreen("test-idx");
+
+        assertThat(getIndexUuid("test-idx"), equalTo(originalUuid));
+        assertDocCount("test-idx", 10L);
+    }
+
+    public void testRestoreWithoutPreserveIndexUuidGeneratesNewUuid() {
+        Client client = client();
+        createRepository("test-repo", "fs");
+        createIndex("test-idx");
+        ensureGreen();
+        final String originalUuid = getIndexUuid("test-idx");
+
+        logger.info("--> snapshot");
+        createSnapshot("test-repo", "test-snap", Collections.singletonList("test-idx"));
+
+        logger.info("--> delete index and restore with default options");
+        assertAcked(client.admin().indices().prepareDelete("test-idx"));
+        RestoreSnapshotResponse restoreSnapshotResponse = client.admin()
+            .cluster()
+            .prepareRestoreSnapshot("test-repo", "test-snap")
+            .setIndices("test-idx")
+            .setWaitForCompletion(true)
+            .get();
+        assertThat(restoreSnapshotResponse.getRestoreInfo().failedShards(), equalTo(0));
+        ensureGreen("test-idx");
+
+        assertThat(getIndexUuid("test-idx"), not(equalTo(originalUuid)));
+    }
+
+    public void testRestoreWithPreserveIndexUuidRejectsDuplicateUuid() {
+        Client client = client();
+        createRepository("test-repo", "fs");
+        createIndex("test-idx");
+        ensureGreen();
+        final String originalUuid = getIndexUuid("test-idx");
+
+        logger.info("--> snapshot");
+        createSnapshot("test-repo", "test-snap", Collections.singletonList("test-idx"));
+
+        logger.info("--> restore under a new name while the original index still exists");
+        SnapshotRestoreException exception = expectThrows(
+            SnapshotRestoreException.class,
+            () -> client.admin()
+                .cluster()
+                .prepareRestoreSnapshot("test-repo", "test-snap")
+                .setIndices("test-idx")
+                .setRenamePattern("test-idx")
+                .setRenameReplacement("test-idx-copy")
+                .setPreserveIndexUuid(true)
+                .setWaitForCompletion(true)
+                .get()
+        );
+        assertThat(exception.getMessage(), containsString(originalUuid));
+        assertThat(exception.getMessage(), containsString("[test-idx]"));
+        assertFalse(indexExists("test-idx-copy"));
+    }
+
+    private String getIndexUuid(String indexName) {
+        return client().admin().cluster().prepareState().get().getState().metadata().index(indexName).getIndexUUID();
+    }
+
     protected Settings.Builder getIndexSettings(int numOfShards, int numOfReplicas) {
         Settings.Builder settingsBuilder = Settings.builder()
             .put(super.indexSettings())
