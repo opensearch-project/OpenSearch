@@ -1192,7 +1192,11 @@ public class ActionModule extends AbstractModule {
     }
 
     /**
-     * Checks that action aliases agree across local dispatch, filtering and transport handler lookup during node bootstrap.
+     * Checks that action aliases agree across local dispatch and filtering during node bootstrap.
+     * Local-only actions need no transport handler. Where a canonical handler is registered, its aliases must resolve to it.
+     *
+     * @param transportActions the local action bindings
+     * @param transportServices the services to check for registered transport handlers
      */
     public void validateActionAliases(Map<ActionType, TransportAction> transportActions, List<TransportService> transportServices) {
         for (Map.Entry<String, ActionHandler<?, ?>> entry : actions.entrySet()) {

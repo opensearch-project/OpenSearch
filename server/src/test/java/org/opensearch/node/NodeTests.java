@@ -39,6 +39,7 @@ import org.opensearch.action.admin.cluster.health.ClusterHealthRequest;
 import org.opensearch.action.admin.cluster.health.ClusterHealthResponse;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.HandledTransportAction;
+import org.opensearch.action.support.TransportAction;
 import org.opensearch.bootstrap.BootstrapCheck;
 import org.opensearch.bootstrap.BootstrapContext;
 import org.opensearch.cluster.ClusterName;
@@ -516,6 +517,40 @@ public class NodeTests extends OpenSearchTestCase {
             var handler = transportService.getRequestHandler(ACTION_WITH_ALIAS.name());
             assertNotNull(handler);
             assertSame(handler, transportService.getRequestHandler(LEGACY_ACTION_NAME));
+        }
+    }
+
+    public void testNodeRegistersLocalOnlyActionAliases() throws IOException {
+        List<Class<? extends Plugin>> plugins = basePlugins();
+        plugins.add(LocalOnlyActionAliasPlugin.class);
+        try (Node node = new MockNode(baseSettings().build(), plugins)) {
+            DynamicActionRegistry registry = node.injector().getInstance(DynamicActionRegistry.class);
+            var action = registry.get(ACTION_WITH_ALIAS);
+            assertNotNull(action);
+            assertSame(action, registry.get(new ActionType<>(LEGACY_ACTION_NAME, ClusterHealthResponse::new)));
+
+            TransportService transportService = node.injector().getInstance(TransportService.class);
+            assertNull(transportService.getRequestHandler(ACTION_WITH_ALIAS.name()));
+            assertNull(transportService.getRequestHandler(LEGACY_ACTION_NAME));
+        }
+    }
+
+    public static class LocalOnlyActionAliasPlugin extends Plugin implements ActionPlugin {
+        @Override
+        public List<ActionHandler<? extends ActionRequest, ? extends ActionResponse>> getActions() {
+            return List.of(new ActionHandler<>(ACTION_WITH_ALIAS, LocalOnlyAliasedAction.class));
+        }
+    }
+
+    public static class LocalOnlyAliasedAction extends TransportAction<ClusterHealthRequest, ClusterHealthResponse> {
+        @Inject
+        public LocalOnlyAliasedAction(TransportService transportService, ActionFilters actionFilters) {
+            super(ACTION_WITH_ALIAS, actionFilters, transportService.getTaskManager());
+        }
+
+        @Override
+        protected void doExecute(Task task, ClusterHealthRequest request, ActionListener<ClusterHealthResponse> listener) {
+            throw new UnsupportedOperationException();
         }
     }
 

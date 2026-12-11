@@ -42,8 +42,6 @@ import org.opensearch.transport.TransportChannel;
 import org.opensearch.transport.TransportRequestHandler;
 import org.opensearch.transport.TransportService;
 
-import java.util.Set;
-
 /**
  * A TransportAction that self registers a handler into the transport service.
  *
@@ -70,15 +68,7 @@ public abstract class HandledTransportAction<Request extends ActionRequest, Resp
         Writeable.Reader<Request> requestReader
     ) {
         super(action, actionFilters, transportService.getTaskManager());
-        registerRequestHandlers(
-            transportService,
-            action.name(),
-            action.legacyActionNames(),
-            ThreadPool.Names.SAME,
-            true,
-            null,
-            requestReader
-        );
+        registerRequestHandlers(transportService, ThreadPool.Names.SAME, true, null, requestReader);
     }
 
     protected HandledTransportAction(
@@ -140,21 +130,11 @@ public abstract class HandledTransportAction<Request extends ActionRequest, Resp
     ) {
         super(actionName, actionFilters, transportService.getTaskManager());
 
-        registerRequestHandlers(
-            transportService,
-            actionName,
-            Set.of(),
-            executor,
-            canTripCircuitBreaker,
-            admissionControlActionType,
-            requestReader
-        );
+        registerRequestHandlers(transportService, executor, canTripCircuitBreaker, admissionControlActionType, requestReader);
     }
 
     private void registerRequestHandlers(
         TransportService transportService,
-        String actionName,
-        Set<String> legacyActionNames,
         String executor,
         boolean canTripCircuitBreaker,
         AdmissionControlActionType admissionControlActionType,
@@ -169,7 +149,7 @@ public abstract class HandledTransportAction<Request extends ActionRequest, Resp
             requestReader,
             new TransportHandler()
         );
-        for (String legacyActionName : legacyActionNames) {
+        for (String legacyActionName : legacyActionNames()) {
             transportService.registerRequestHandlerAlias(legacyActionName, actionName);
         }
     }
