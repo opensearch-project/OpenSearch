@@ -31,7 +31,10 @@
 
 package org.opensearch.search.aggregations.metrics;
 
+import org.opensearch.common.xcontent.XContentHelper;
+import org.opensearch.common.xcontent.XContentType;
 import org.opensearch.common.xcontent.json.JsonXContent;
+import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.xcontent.ToXContent;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.search.DocValueFormat;
@@ -286,5 +289,20 @@ public class InternalStatsTests extends InternalAggregationTestCase<InternalStat
                 + "}",
             builder.toString()
         );
+    }
+
+    public void testAsStringFieldsSerializedAsStrings() throws IOException {
+        for (DocValueFormat testFormat : new DocValueFormat[] { DocValueFormat.BOOLEAN, DocValueFormat.UNSIGNED_LONG }) {
+            InternalStats stats = createInstance("stats", 2, 1.0, 0.0, 1.0, testFormat, null);
+            XContentBuilder builder = JsonXContent.contentBuilder();
+            builder.startObject();
+            stats.doXContentBody(builder, ToXContent.EMPTY_PARAMS);
+            builder.endObject();
+            Map<String, Object> parsed = XContentHelper.convertToMap(BytesReference.bytes(builder), false, XContentType.JSON).v2();
+            assertEquals(testFormat.format(stats.getMin()).toString(), parsed.get("min_as_string"));
+            assertEquals(testFormat.format(stats.getMax()).toString(), parsed.get("max_as_string"));
+            assertEquals(testFormat.format(stats.getAvg()).toString(), parsed.get("avg_as_string"));
+            assertEquals(testFormat.format(stats.getSum()).toString(), parsed.get("sum_as_string"));
+        }
     }
 }

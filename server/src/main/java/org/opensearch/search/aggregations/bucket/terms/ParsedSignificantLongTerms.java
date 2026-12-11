@@ -70,7 +70,7 @@ public class ParsedSignificantLongTerms extends ParsedSignificantTerms {
      */
     public static class ParsedBucket extends ParsedSignificantTerms.ParsedBucket {
 
-        private Long key;
+        private Number key;
 
         @Override
         public Object getKey() {
@@ -83,7 +83,10 @@ public class ParsedSignificantLongTerms extends ParsedSignificantTerms {
             if (keyAsString != null) {
                 return keyAsString;
             }
-            return Long.toString(key);
+            if (key != null) {
+                return key.toString();
+            }
+            return null;
         }
 
         public Number getKeyAsNumber() {
@@ -100,7 +103,11 @@ public class ParsedSignificantLongTerms extends ParsedSignificantTerms {
         }
 
         static ParsedBucket fromXContent(XContentParser parser) throws IOException {
-            return parseSignificantTermsBucketXContent(parser, new ParsedBucket(), (p, bucket) -> bucket.key = p.longValue());
+            return parseSignificantTermsBucketXContent(
+                parser,
+                new ParsedBucket(),
+                (p, bucket) -> bucket.key = p.numberType() == XContentParser.NumberType.BIG_INTEGER ? p.bigIntegerValue() : p.longValue()
+            );
         }
     }
 }

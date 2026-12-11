@@ -32,11 +32,21 @@
 
 package org.opensearch.search.aggregations.bucket.terms;
 
+import org.opensearch.common.xcontent.XContentHelper;
+import org.opensearch.common.xcontent.XContentType;
+import org.opensearch.common.xcontent.json.JsonXContent;
+import org.opensearch.core.common.bytes.BytesReference;
+import org.opensearch.core.xcontent.ToXContent;
+import org.opensearch.core.xcontent.XContentBuilder;
+import org.opensearch.core.xcontent.XContentParser;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.aggregations.InternalAggregations;
 import org.opensearch.search.aggregations.ParsedMultiBucketAggregation;
+import org.opensearch.search.aggregations.bucket.terms.heuristic.JLHScore;
 import org.opensearch.search.aggregations.bucket.terms.heuristic.SignificanceHeuristic;
 
+import java.io.IOException;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -195,6 +205,132 @@ public class SignificantLongTermsTests extends InternalSignificantTermsTestCase 
                     throw new AssertionError("Illegal randomisation branch");
             }
             return new UnmappedSignificantTerms(name, new TermsAggregator.BucketCountThresholds(minDocCount, 0, requiredSize, 0), metadata);
+        }
+    }
+
+    public void testBooleanKeyAsStringSerializedAsString() throws IOException {
+        for (long term : new long[] { 0L, 1L }) {
+            SignificantLongTerms.Bucket bucket = new SignificantLongTerms.Bucket(
+                1,
+                1,
+                1,
+                2,
+                term,
+                InternalAggregations.EMPTY,
+                DocValueFormat.BOOLEAN,
+                1.0
+            );
+            XContentBuilder builder = JsonXContent.contentBuilder();
+            bucket.toXContent(builder, ToXContent.EMPTY_PARAMS);
+            Map<String, Object> parsed = XContentHelper.convertToMap(BytesReference.bytes(builder), false, XContentType.JSON).v2();
+            assertEquals(term == 0L ? 0 : 1, parsed.get("key"));
+            assertEquals(term == 0L ? "false" : "true", parsed.get("key_as_string"));
+        }
+    }
+
+    public void testUnsignedLongKeyToXContentAndParse() throws IOException {
+        long[] terms = new long[] { 0L, Long.MAX_VALUE, Long.MIN_VALUE, -1L };
+        BigInteger[] expectedKeys = new BigInteger[] {
+            BigInteger.ZERO,
+            BigInteger.valueOf(Long.MAX_VALUE),
+            BigInteger.ONE.shiftLeft(63),
+            DocValueFormat.BIGINTEGER_2_64_MINUS_ONE };
+
+        List<SignificantLongTerms.Bucket> buckets = new ArrayList<>();
+        for (int i = 0; i < terms.length; i++) {
+            SignificantLongTerms.Bucket bucket = new SignificantLongTerms.Bucket(
+                1,
+                4,
+                1,
+                5,
+                terms[i],
+                InternalAggregations.EMPTY,
+                DocValueFormat.UNSIGNED_LONG,
+                1.0
+            );
+            assertEquals(expectedKeys[i], bucket.getKey());
+            assertEquals(expectedKeys[i], bucket.getKeyAsNumber());
+            assertEquals(expectedKeys[i].toString(), bucket.getKeyAsString());
+
+            XContentBuilder builder = JsonXContent.contentBuilder();
+            bucket.toXContent(builder, ToXContent.EMPTY_PARAMS);
+            Map<String, Object> parsed = XContentHelper.convertToMap(BytesReference.bytes(builder), false, XContentType.JSON).v2();
+            assertEquals(expectedKeys[i].toString(), parsed.get("key").toString());
+            assertFalse(parsed.containsKey("key_as_string"));
+            buckets.add(bucket);
+        }
+
+        SignificantLongTerms agg = new SignificantLongTerms(
+            "sig",
+            null,
+            DocValueFormat.UNSIGNED_LONG,
+            4,
+            5,
+            new JLHScore(),
+            buckets,
+            new TermsAggregator.BucketCountThresholds(1L, 0, 10, 0)
+        );
+        XContentBuilder builder = JsonXContent.contentBuilder();
+        builder.startObject();
+        agg.doXContentBody(builder, ToXContent.EMPTY_PARAMS);
+        builder.endObject();
+
+        try (XContentParser parser = createParser(JsonXContent.jsonXContent, BytesReference.bytes(builder))) {
+            ParsedSignificantLongTerms parsedAgg = ParsedSignificantLongTerms.fromXContent(parser, "sig");
+            assertEquals(terms.length, parsedAgg.getBuckets().size());
+            for (int i = 0; i < terms.length; i++) {
+                SignificantTerms.Bucket parsedBucket = parsedAgg.getBuckets().get(i);
+                assertEquals(expectedKeys[i].toString(), parsedBucket.getKeyAsString());
+                assertEquals(expectedKeys[i].toString(), parsedBucket.getKey().toString());
+            }
+        }
+    }
+
+    public void testUnsignedLongShiftedKeyToXContent() throws IOException {
+        long[] unsignedRawValues = new long[] { 0L, Long.MAX_VALUE, Long.MIN_VALUE, -1L };
+        BigInteger[] expectedKeys = new BigInteger[] {
+            BigInteger.ZERO,
+            BigInteger.valueOf(Long.MAX_VALUE),
+            BigInteger.ONE.shiftLeft(63),
+            DocValueFormat.BIGINTEGER_2_64_MINUS_ONE };
+
+        for (int i = 0; i < unsignedRawValues.length; i++) {
+            long shiftedTerm = unsignedRawValues[i] ^ DocValueFormat.MASK_2_63;
+            SignificantLongTerms.Bucket bucket = new SignificantLongTerms.Bucket(
+                1,
+                4,
+                1,
+                5,
+                shiftedTerm,
+                InternalAggregations.EMPTY,
+                DocValueFormat.UNSIGNED_LONG_SHIFTED,
+                1.0
+            );
+            assertEquals(expectedKeys[i].toString(), bucket.getKey().toString());
+            assertEquals(expectedKeys[i].toString(), bucket.getKeyAsNumber().toString());
+            assertEquals(expectedKeys[i].toString(), bucket.getKeyAsString());
+
+            XContentBuilder builder = JsonXContent.contentBuilder();
+            bucket.toXContent(builder, ToXContent.EMPTY_PARAMS);
+            Map<String, Object> parsed = XContentHelper.convertToMap(BytesReference.bytes(builder), false, XContentType.JSON).v2();
+            assertEquals(expectedKeys[i].toString(), parsed.get("key").toString());
+            assertFalse(parsed.containsKey("key_as_string"));
+        }
+    }
+
+    public void testParsedBucketWithNullKeyReturnsNullKeyAsString() throws IOException {
+        ParsedSignificantLongTerms.ParsedBucket emptyBucket = new ParsedSignificantLongTerms.ParsedBucket();
+        assertNull(emptyBucket.getKey());
+        assertNull(emptyBucket.getKeyAsNumber());
+        assertNull(emptyBucket.getKeyAsString());
+
+        String json = "{\"doc_count\": 1, \"score\": 1.0, \"bg_count\": 2}";
+        try (XContentParser parser = createParser(JsonXContent.jsonXContent, json)) {
+            assertEquals(XContentParser.Token.START_OBJECT, parser.nextToken());
+            ParsedSignificantLongTerms.ParsedBucket parsedBucket = ParsedSignificantLongTerms.ParsedBucket.fromXContent(parser);
+            assertNull(parsedBucket.getKey());
+            assertNull(parsedBucket.getKeyAsNumber());
+            assertNull(parsedBucket.getKeyAsString());
         }
     }
 }
