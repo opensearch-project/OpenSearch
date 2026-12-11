@@ -32,11 +32,23 @@ import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.AliasMetadata;
 import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.metadata.Metadata;
+import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.concurrent.ThreadContext;
+import org.opensearch.index.security.IndexReadAccessPolicy;
+import org.opensearch.index.security.ReadAccessPolicyProvider;
 import org.opensearch.test.OpenSearchTestCase;
 
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class OpenSearchSchemaBuilderTests extends OpenSearchTestCase {
 
@@ -745,6 +757,152 @@ public class OpenSearchSchemaBuilderTests extends OpenSearchTestCase {
         assertFieldType(rowType, "alias_field", SqlTypeName.VARCHAR);
     }
 
+    public void testFieldLevelPolicyRemovesHiddenFieldFromSchema() throws Exception {
+        ClusterState clusterState = buildClusterState(Map.of("secured", Map.of("visible", "keyword", "secret", "keyword")));
+        List<List<String>> requestedIndices = new ArrayList<>();
+
+        SchemaPlus schema = OpenSearchSchemaBuilder.buildSchema(
+            clusterState,
+            new IndexNameExpressionResolver(new ThreadContext(Settings.EMPTY)),
+            fieldLevelPolicies(
+                Map.of("secured", IndexReadAccessPolicy.FieldLevel.Rule.of(field -> "secret".equals(field) == false)),
+                requestedIndices
+            )
+        );
+
+        RelDataType rowType = schema.getTable("secured").getRowType(new org.apache.calcite.jdbc.JavaTypeFactoryImpl());
+        assertEquals(List.of(List.of("secured")), requestedIndices);
+        assertFieldType(rowType, "visible", SqlTypeName.VARCHAR);
+        assertNull("hidden field must be absent before query validation", rowType.getField("secret", true, false));
+        expectThrows(Exception.class, () -> parseValidateConvert(schema, "SELECT secret FROM secured"));
+    }
+
+    public void testFieldLevelPolicyUsesDottedLeafNamesForImplicitObjectMappings() throws Exception {
+        String mapping = "{\"properties\":{"
+            + "\"details\":{\"properties\":{"
+            + "\"visible\":{\"type\":\"keyword\"},"
+            + "\"secret\":{\"type\":\"keyword\"}}}}}";
+        ClusterState clusterState = buildClusterStateRaw("secured-object", mapping);
+        Set<String> checkedFields = new HashSet<>();
+
+        SchemaPlus schema = OpenSearchSchemaBuilder.buildSchema(
+            clusterState,
+            new IndexNameExpressionResolver(new ThreadContext(Settings.EMPTY)),
+            fieldLevelPolicies(Map.of("secured-object", IndexReadAccessPolicy.FieldLevel.Rule.of(field -> {
+                checkedFields.add(field);
+                return "details.secret".equals(field) == false;
+            })), new ArrayList<>())
+        );
+
+        RelDataType rowType = schema.getTable("secured-object").getRowType(new org.apache.calcite.jdbc.JavaTypeFactoryImpl());
+        assertEquals(Set.of("details.visible", "details.secret"), checkedFields);
+        assertFieldType(rowType, "details.visible", SqlTypeName.VARCHAR);
+        assertNull("hidden object leaf must be absent", rowType.getField("details.secret", true, false));
+    }
+
+    public void testFieldLevelPolicyCoversConcreteIndicesAndIntersectsUnionSchema() throws Exception {
+        ClusterState clusterState = buildClusterState(
+            Map.of("logs-a", Map.of("shared", "keyword", "only_a", "keyword"), "logs-b", Map.of("shared", "keyword", "only_b", "keyword"))
+        );
+        List<List<String>> requestedIndices = new ArrayList<>();
+
+        SchemaPlus schema = OpenSearchSchemaBuilder.buildSchema(
+            clusterState,
+            new IndexNameExpressionResolver(new ThreadContext(Settings.EMPTY)),
+            fieldLevelPolicies(
+                Map.of(
+                    "logs-b",
+                    IndexReadAccessPolicy.FieldLevel.Rule.of(field -> "shared".equals(field) == false && "only_a".equals(field) == false)
+                ),
+                requestedIndices
+            )
+        );
+
+        RelDataType rowType = schema.getTable("logs-*").getRowType(new org.apache.calcite.jdbc.JavaTypeFactoryImpl());
+        assertEquals("one policy per table expression", 1, requestedIndices.size());
+        assertEquals(Set.of("logs-a", "logs-b"), Set.copyOf(requestedIndices.get(0)));
+        assertNull("a field hidden in any index where it exists must be hidden", rowType.getField("shared", true, false));
+        assertFieldType(rowType, "only_a", SqlTypeName.VARCHAR);
+        assertFieldType(rowType, "only_b", SqlTypeName.VARCHAR);
+    }
+
+    /** Without any field-level restriction for the request, the schema builder does not request a field-level policy. */
+    public void testSkipsFieldLevelPolicyWithoutAnyFieldLevelRestrictions() throws Exception {
+        ClusterState clusterState = buildClusterState(Map.of("logs", Map.of("visible", "keyword")));
+        ReadAccessPolicyProvider provider = new TestReadAccessPolicyProviderBase() {
+            @Override
+            public IndexReadAccessPolicy.DocumentLevel getDocumentLevelReadAccessPolicy(List<String> concreteIndices) {
+                throw new AssertionError("document-level policy must not be requested");
+            }
+
+            @Override
+            public boolean hasAnyDocumentLevelAccessPolicyRestrictions() {
+                return true;
+            }
+
+            @Override
+            public IndexReadAccessPolicy.FieldLevel getFieldLevelReadAccessPolicy(List<String> concreteIndices) {
+                throw new AssertionError("field-level policy must not be requested");
+            }
+
+            @Override
+            public boolean hasAnyFieldLevelAccessPolicyRestrictions() {
+                return false;
+            }
+        };
+
+        SchemaPlus schema = OpenSearchSchemaBuilder.buildSchema(
+            clusterState,
+            new IndexNameExpressionResolver(new ThreadContext(Settings.EMPTY)),
+            provider
+        );
+
+        assertFieldType(
+            schema.getTable("logs").getRowType(new org.apache.calcite.jdbc.JavaTypeFactoryImpl()),
+            "visible",
+            SqlTypeName.VARCHAR
+        );
+    }
+
+    /**
+     * Returns a provider whose policies restrict the indices of {@code rulesByIndex} and allow all fields of
+     * other indices. Records the concrete indices of each field-level policy request in {@code requestedIndices}.
+     */
+    private static ReadAccessPolicyProvider fieldLevelPolicies(
+        Map<String, IndexReadAccessPolicy.FieldLevel.Rule> rulesByIndex,
+        List<List<String>> requestedIndices
+    ) {
+        return new TestReadAccessPolicyProviderBase() {
+            @Override
+            public IndexReadAccessPolicy.DocumentLevel getDocumentLevelReadAccessPolicy(List<String> concreteIndices) {
+                return IndexReadAccessPolicy.DocumentLevel.unrestricted();
+            }
+
+            @Override
+            public boolean hasAnyDocumentLevelAccessPolicyRestrictions() {
+                return true;
+            }
+
+            @Override
+            public IndexReadAccessPolicy.FieldLevel getFieldLevelReadAccessPolicy(List<String> concreteIndices) {
+                requestedIndices.add(concreteIndices);
+                IndexReadAccessPolicy.FieldLevel policy = mock(IndexReadAccessPolicy.FieldLevel.class);
+                when(policy.hasRestrictions()).thenReturn(true);
+                for (String index : concreteIndices) {
+                    when(policy.ruleForIndex(index)).thenReturn(
+                        rulesByIndex.getOrDefault(index, IndexReadAccessPolicy.FieldLevel.Rule.unrestricted())
+                    );
+                }
+                return policy;
+            }
+
+            @Override
+            public boolean hasAnyFieldLevelAccessPolicyRestrictions() {
+                return true;
+            }
+        };
+    }
+
     /**
      * A comma-separated multi-source ({@code bank,test}) resolves to one table unioning both
      * indices' fields — the shape {@code source=a, b} produces after Relation comma-joins names.
@@ -874,5 +1032,42 @@ public class OpenSearchSchemaBuilderTests extends OpenSearchTestCase {
             }
         }
         return sb.toString();
+    }
+
+    /** A provider that derives the single-index methods from the list-based ones and has no field value transformations. */
+    private abstract static class TestReadAccessPolicyProviderBase implements ReadAccessPolicyProvider {
+        @Override
+        public IndexReadAccessPolicy.DocumentLevel getDocumentLevelReadAccessPolicy(String concreteIndex) {
+            return getDocumentLevelReadAccessPolicy(List.of(concreteIndex));
+        }
+
+        @Override
+        public IndexReadAccessPolicy.FieldLevel getFieldLevelReadAccessPolicy(String concreteIndex) {
+            return getFieldLevelReadAccessPolicy(List.of(concreteIndex));
+        }
+
+        @Override
+        public IndexReadAccessPolicy.FieldValueTransformations getFieldValueTransformationPolicy(List<String> concreteIndices) {
+            return IndexReadAccessPolicy.FieldValueTransformations.unrestricted();
+        }
+
+        @Override
+        public IndexReadAccessPolicy.FieldValueTransformations getFieldValueTransformationPolicy(String concreteIndex) {
+            return IndexReadAccessPolicy.FieldValueTransformations.unrestricted();
+        }
+
+        @Override
+        public boolean hasAnyFieldValueTransformationPolicyRestrictions() {
+            return false;
+        }
+
+        @Override
+        public IndexReadAccessPolicy.Combined getReadAccessPolicy(String concreteIndex) {
+            return IndexReadAccessPolicy.Combined.of(
+                getDocumentLevelReadAccessPolicy(concreteIndex),
+                getFieldLevelReadAccessPolicy(concreteIndex),
+                getFieldValueTransformationPolicy(concreteIndex)
+            );
+        }
     }
 }

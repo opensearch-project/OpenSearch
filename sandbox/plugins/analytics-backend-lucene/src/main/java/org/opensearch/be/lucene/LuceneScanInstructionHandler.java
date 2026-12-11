@@ -59,7 +59,11 @@ final class LuceneScanInstructionHandler implements FragmentInstructionHandler<S
         if (luceneReader == null) {
             throw new IllegalStateException("Lucene-driver fragment dispatched to a shard with no LuceneReader");
         }
-        // Shared per-reader searcher (see LuceneReader#searcher).
+        // Security-critical: search the reader for the request, never the reader of the shard directly. It applies the
+        // read-access restrictions of the request, such as field-level security, and uses the query cache only if the
+        // request has none; see LuceneReader#readerForRequest.
+        luceneReader = luceneReader.readerForRequest(shardCtx);
+        // Shared searcher of the reader for the request (see LuceneReader#searcher).
         IndexSearcher searcher = luceneReader.searcher(shardCtx.getQueryCache(), shardCtx.getQueryCachingPolicy());
         Decoded decoded = decodeFragmentBytes(shardCtx, searcher);
         LOGGER.debug(

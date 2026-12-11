@@ -42,12 +42,12 @@ import org.opensearch.env.Environment;
 import org.opensearch.env.NodeEnvironment;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.index.IndexSortConfig;
-import org.opensearch.index.engine.Engine;
 import org.opensearch.index.engine.dataformat.DataFormatRegistry;
 import org.opensearch.index.engine.dataformat.ReaderManagerConfig;
 import org.opensearch.index.engine.exec.DocumentMetadataResolver;
 import org.opensearch.index.engine.exec.EngineReaderManager;
 import org.opensearch.index.engine.exec.IndexReaderProvider;
+import org.opensearch.index.engine.exec.PolicyAwareGet;
 import org.opensearch.index.get.DocumentLookupResult;
 import org.opensearch.indices.breaker.BreakerSettings;
 import org.opensearch.nativebridge.spi.NativeMemoryFetcher;
@@ -1044,8 +1044,12 @@ public class DataFusionPlugin extends Plugin
      * Get-by-id entry point. Delegates to {@link GetService}, which fetches the row through the native runtime.
      */
     @Override
-    public DocumentLookupResult getById(Engine.Get get, IndexReaderProvider.Reader reader, Index index, DocumentMetadataResolver resolver)
-        throws IOException {
+    public DocumentLookupResult getById(
+        PolicyAwareGet get,
+        IndexReaderProvider.Reader reader,
+        Index index,
+        DocumentMetadataResolver resolver
+    ) throws IOException {
         GetService getService = getServiceOrThrow();
         return getService.documentLookupService(resolver).getById(get.id(), reader, index);
     }
