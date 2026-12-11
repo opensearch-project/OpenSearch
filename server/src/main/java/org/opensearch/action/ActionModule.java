@@ -538,6 +538,7 @@ import org.opensearch.storage.action.tiering.status.transport.TransportGetTierin
 import org.opensearch.storage.action.tiering.status.transport.TransportListTieringStatusAction;
 import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.node.NodeClient;
 import org.opensearch.usage.UsageService;
 import org.opensearch.wlm.WorkloadGroupTask;
@@ -674,6 +675,9 @@ public class ActionModule extends AbstractModule {
 
             public void register(ActionHandler<?, ?> handler) {
                 register(handler.getAction().name(), handler);
+                for (String legacyActionName : handler.getAction().legacyActionNames()) {
+                    register(legacyActionName, handler);
+                }
             }
 
             public <Request extends ActionRequest, Response extends ActionResponse> void register(
@@ -1167,10 +1171,18 @@ public class ActionModule extends AbstractModule {
             ActionType.class,
             TransportAction.class
         );
-        for (ActionHandler<?, ?> action : actions.values()) {
+        for (Map.Entry<String, ActionHandler<?, ?>> actionEntry : actions.entrySet()) {
+            ActionHandler<?, ?> action = actionEntry.getValue();
+            if (actionEntry.getKey().equals(action.getAction().name()) == false) {
+                continue;
+            }
             // bind the action as eager singleton, so the map binder one will reuse it
             bind(action.getTransportAction()).asEagerSingleton();
             transportActionsBinder.addBinding(action.getAction()).to(action.getTransportAction()).asEagerSingleton();
+            for (String legacyActionName : action.getAction().legacyActionNames()) {
+                ActionType<?> legacyAction = new ActionType<>(legacyActionName, action.getAction().getResponseReader());
+                transportActionsBinder.addBinding(legacyAction).to(action.getTransportAction()).asEagerSingleton();
+            }
             for (Class<?> supportAction : action.getSupportTransportActions()) {
                 bind(supportAction).asEagerSingleton();
             }
@@ -1184,6 +1196,53 @@ public class ActionModule extends AbstractModule {
 
     public ActionFilters getActionFilters() {
         return actionFilters;
+    }
+
+    /**
+     * Checks that action aliases agree across local dispatch and filtering during node bootstrap.
+     * Local-only actions need no transport handler. Where a canonical handler is registered, its aliases must resolve to it.
+     *
+     * @param transportActions the local action bindings
+     * @param transportServices the services to check for registered transport handlers
+     */
+    public void validateActionAliases(Map<ActionType, TransportAction> transportActions, List<TransportService> transportServices) {
+        for (Map.Entry<String, ActionHandler<?, ?>> entry : actions.entrySet()) {
+            ActionType<?> action = entry.getValue().getAction();
+            if (entry.getKey().equals(action.name()) == false) {
+                continue;
+            }
+            TransportAction<?, ?> transportAction = transportActions.get(action);
+            Set<String> aliases = action.legacyActionNames();
+            if (aliases.isEmpty() && transportAction.legacyActionNames().isEmpty()) {
+                continue;
+            }
+            if (action.name().equals(transportAction.actionName) == false || aliases.equals(transportAction.legacyActionNames()) == false) {
+                throw new IllegalStateException(
+                    "Action ["
+                        + action.name()
+                        + "] declares legacy names "
+                        + aliases
+                        + " but its transport action uses ["
+                        + transportAction.actionName
+                        + "] with legacy names "
+                        + transportAction.legacyActionNames()
+                        + ". Pass the registered ActionType to the transport action constructor."
+                );
+            }
+            for (TransportService transportService : transportServices) {
+                var handler = transportService.getRequestHandler(action.name());
+                if (handler == null) {
+                    continue;
+                }
+                for (String alias : aliases) {
+                    if (transportService.getRequestHandler(alias) != handler) {
+                        throw new IllegalStateException(
+                            "Legacy action [" + alias + "] must use the same transport handler as [" + action.name() + "]"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     public DynamicActionRegistry getDynamicActionRegistry() {
