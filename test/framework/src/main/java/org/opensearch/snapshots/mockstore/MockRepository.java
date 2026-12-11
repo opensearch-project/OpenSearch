@@ -175,6 +175,7 @@ public class MockRepository extends FsRepository {
     private volatile boolean throwReadErrorAfterUnblock = false;
 
     private volatile boolean blocked = false;
+    private int blockedThreads;
     private volatile boolean setThrowExceptionWhileDelete;
 
     public MockRepository(
@@ -311,6 +312,10 @@ public class MockRepository extends FsRepository {
         return blocked;
     }
 
+    public synchronized int blockedThreads() {
+        return blockedThreads;
+    }
+
     public void setFailOnIndexLatest(boolean failOnIndexLatest) {
         this.failOnIndexLatest = failOnIndexLatest;
     }
@@ -318,6 +323,7 @@ public class MockRepository extends FsRepository {
     private synchronized boolean blockExecution() {
         logger.debug("[{}] Blocking execution", metadata.name());
         boolean wasBlocked = false;
+        blockedThreads++;
         try {
             while (blockOnDataFiles
                 || blockOnSegmentFiles
@@ -334,6 +340,8 @@ public class MockRepository extends FsRepository {
             }
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
+        } finally {
+            blockedThreads--;
         }
         logger.debug("[{}] Unblocking execution", metadata.name());
         if (wasBlocked && failReadsAfterUnblock) {

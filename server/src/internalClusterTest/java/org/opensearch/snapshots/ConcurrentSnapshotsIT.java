@@ -55,6 +55,7 @@ import org.opensearch.core.common.unit.ByteSizeUnit;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.discovery.AbstractDisruptionTestCase;
 import org.opensearch.plugins.Plugin;
+import org.opensearch.repositories.RepositoriesService;
 import org.opensearch.repositories.RepositoryData;
 import org.opensearch.repositories.RepositoryException;
 import org.opensearch.repositories.blobstore.BlobStoreRepository;
@@ -96,6 +97,30 @@ import static org.hamcrest.Matchers.not;
 
 @OpenSearchIntegTestCase.ClusterScope(scope = OpenSearchIntegTestCase.Scope.TEST, numDataNodes = 0)
 public class ConcurrentSnapshotsIT extends AbstractSnapshotIntegTestCase {
+
+    public void testShardUploadUsesResizedSnapshotPool() throws Exception {
+        String node = internalCluster().startNode(Settings.builder().put("thread_pool.snapshot.max", 1));
+        createRepository("repo", "mock");
+        // Keep postings and stored fields in separate files so the shard has multiple data blobs to upload.
+        createIndexWithContent("index", indexSettingsNoReplicas(1).put("index.compound_format", false).build());
+
+        String setting = "cluster.thread_pool.snapshot.max";
+        assertAcked(clusterAdmin().prepareUpdateSettings().setPersistentSettings(Settings.builder().put(setting, 2)));
+        try {
+            MockRepository repo = (MockRepository) internalCluster().getInstance(RepositoriesService.class, node).repository("repo");
+            repo.blockOnDataFiles(true);
+            var upload = clusterAdmin().prepareCreateSnapshot("repo", "snapshot").setIndices("index").setWaitForCompletion(true).execute();
+            try {
+                // Both copies must reach the repository before either can finish.
+                assertBusy(() -> assertEquals(2, repo.blockedThreads()));
+            } finally {
+                repo.unblock();
+            }
+            assertEquals(1, assertSuccessful(upload).successfulShards());
+        } finally {
+            assertAcked(clusterAdmin().prepareUpdateSettings().setPersistentSettings(Settings.builder().putNull(setting)));
+        }
+    }
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
