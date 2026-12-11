@@ -691,7 +691,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
                     IndexRequest indexRequest = updateResult.action();
                     IndexMetadata metadata = context.getPrimary().indexSettings().getIndexMetadata();
                     MappingMetadata mappingMd = metadata.mapping();
-                    indexRequest.process(metadata.getCreationVersion(), mappingMd, updateRequest.concreteIndex());
+                    indexRequest.process(metadata.getCreationVersion(), mappingMd, metadata.getIndex().getName());
                     context.setRequestToExecute(indexRequest);
                     break;
                 case DELETED:
