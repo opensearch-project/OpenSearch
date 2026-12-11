@@ -952,14 +952,15 @@ public final class SearchPhaseController {
 
                 ProfileShardResult existingProfile = mergedResults.get(shardId);
                 if (existingProfile != null) {
-                    // Merge fetch profile data into existing query profile. Shard level timings stay on the query
-                    // phase values, so the fetch phase copies of network time and queue wait are not carried over.
+                    // Merge fetch profile data into existing query profile. Network time stays on the query phase
+                    // value, while each phase keeps the queue wait of the dispatch that actually ran it.
                     ProfileShardResult merged = new ProfileShardResult(
                         existingProfile.getQueryProfileResults(),
                         existingProfile.getAggregationProfileResults(),
                         fetchProfile.getFetchProfileResult(), // Use fetch profile data
                         existingProfile.getNetworkTime(),
-                        existingProfile.getQueueWaitNanos()
+                        existingProfile.getQueryQueueWaitNanos(),
+                        fetchProfile.getFetchQueueWaitNanos()
                     );
                     mergedResults.put(shardId, merged);
                 }

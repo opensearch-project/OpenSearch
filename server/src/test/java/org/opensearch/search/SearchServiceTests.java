@@ -114,6 +114,7 @@ import org.opensearch.search.internal.ReaderContext;
 import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.internal.ShardSearchContextId;
 import org.opensearch.search.internal.ShardSearchRequest;
+import org.opensearch.search.profile.ProfileShardResult;
 import org.opensearch.search.query.QuerySearchResult;
 import org.opensearch.search.sort.FieldSortBuilder;
 import org.opensearch.search.sort.MinAndMax;
@@ -1529,14 +1530,16 @@ public class SearchServiceTests extends OpenSearchSingleNodeTestCase {
             () -> "",
             () -> clock.getAndAdd(TimeUnit.MILLISECONDS.toNanos(250))
         );
-        assertEquals("queue wait is unknown before the task is dispatched", -1L, task.getQueueWaitNanos());
+        assertEquals("queue wait is unknown before the task is dispatched", -1L, task.getQueryQueueWaitNanos());
 
         PlainActionFuture<SearchPhaseResult> queryFuture = new PlainActionFuture<>();
         service.executeQueryPhase(shardSearchRequest, randomBoolean(), task, queryFuture);
         SearchPhaseResult queryResult = queryFuture.get();
 
-        assertEquals(TimeUnit.MILLISECONDS.toNanos(250), task.getQueueWaitNanos());
-        assertEquals(task.getQueueWaitNanos(), queryResult.queryResult().consumeProfileResult().getQueueWaitNanos());
+        assertEquals(TimeUnit.MILLISECONDS.toNanos(250), task.getQueryQueueWaitNanos());
+        ProfileShardResult profile = queryResult.queryResult().consumeProfileResult();
+        assertEquals(task.getQueryQueueWaitNanos(), profile.getQueryQueueWaitNanos());
+        assertEquals("the fetch phase has not run on this dispatch", -1L, profile.getFetchQueueWaitNanos());
 
         service.freeReaderContext(queryResult.getContextId());
     }

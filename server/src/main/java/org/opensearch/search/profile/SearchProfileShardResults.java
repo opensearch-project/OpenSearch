@@ -69,7 +69,8 @@ public final class SearchProfileShardResults implements Writeable, ToXContentFra
     public static final String PROFILE_FIELD = "profile";
     public static final String INBOUND_NETWORK_FIELD = "inbound_network_time_in_millis";
     public static final String OUTBOUND_NETWORK_FIELD = "outbound_network_time_in_millis";
-    public static final String QUEUE_WAIT_FIELD = "queue_wait_time_in_nanos";
+    public static final String QUERY_QUEUE_WAIT_FIELD = "query_queue_wait_time_in_nanos";
+    public static final String FETCH_QUEUE_WAIT_FIELD = "fetch_queue_wait_time_in_nanos";
 
     private Map<String, ProfileShardResult> shardResults;
 
@@ -113,7 +114,8 @@ public final class SearchProfileShardResults implements Writeable, ToXContentFra
             builder.field(ID_FIELD, key);
             builder.field(INBOUND_NETWORK_FIELD, shardResults.get(key).getNetworkTime().getInboundNetworkTime());
             builder.field(OUTBOUND_NETWORK_FIELD, shardResults.get(key).getNetworkTime().getOutboundNetworkTime());
-            builder.field(QUEUE_WAIT_FIELD, shardResults.get(key).getQueueWaitNanos());
+            builder.field(QUERY_QUEUE_WAIT_FIELD, shardResults.get(key).getQueryQueueWaitNanos());
+            builder.field(FETCH_QUEUE_WAIT_FIELD, shardResults.get(key).getFetchQueueWaitNanos());
             builder.startArray(SEARCHES_FIELD);
             ProfileShardResult profileShardResult = shardResults.get(key);
             for (QueryProfileShardResult result : profileShardResult.getQueryProfileResults()) {
@@ -159,7 +161,8 @@ public final class SearchProfileShardResults implements Writeable, ToXContentFra
         String currentFieldName = null;
         long inboundNetworkTime = 0;
         long outboundNetworkTime = 0;
-        long queueWaitNanos = -1;
+        long queryQueueWaitNanos = -1;
+        long fetchQueueWaitNanos = -1;
         while ((token = parser.nextToken()) != XContentParser.Token.END_OBJECT) {
             if (token == XContentParser.Token.FIELD_NAME) {
                 currentFieldName = parser.currentName();
@@ -170,8 +173,10 @@ public final class SearchProfileShardResults implements Writeable, ToXContentFra
                     inboundNetworkTime = parser.longValue();
                 } else if (OUTBOUND_NETWORK_FIELD.equals(currentFieldName)) {
                     outboundNetworkTime = parser.longValue();
-                } else if (QUEUE_WAIT_FIELD.equals(currentFieldName)) {
-                    queueWaitNanos = parser.longValue();
+                } else if (QUERY_QUEUE_WAIT_FIELD.equals(currentFieldName)) {
+                    queryQueueWaitNanos = parser.longValue();
+                } else if (FETCH_QUEUE_WAIT_FIELD.equals(currentFieldName)) {
+                    fetchQueueWaitNanos = parser.longValue();
                 } else {
                     parser.skipChildren();
                 }
@@ -197,7 +202,14 @@ public final class SearchProfileShardResults implements Writeable, ToXContentFra
         }
         searchProfileResults.put(
             id,
-            new ProfileShardResult(queryProfileResults, aggProfileShardResult, fetchProfileShardResult, networkTime, queueWaitNanos)
+            new ProfileShardResult(
+                queryProfileResults,
+                aggProfileShardResult,
+                fetchProfileShardResult,
+                networkTime,
+                queryQueueWaitNanos,
+                fetchQueueWaitNanos
+            )
         );
     }
 
@@ -207,12 +219,12 @@ public final class SearchProfileShardResults implements Writeable, ToXContentFra
      *
      * @param profilers
      *            The {@link Profilers} to convert into results
-     * @param queueWaitNanos
-     *            Time the shard task spent queued on the search thread pool, or -1 if unknown
+     * @param queryQueueWaitNanos
+     *            Time the query phase spent queued on the search thread pool, or -1 if unknown
      * @return A {@link ProfileShardResult} representing the results for this
      *         shard
      */
-    public static ProfileShardResult buildShardResults(Profilers profilers, ShardSearchRequest request, long queueWaitNanos) {
+    public static ProfileShardResult buildShardResults(Profilers profilers, ShardSearchRequest request, long queryQueueWaitNanos) {
         List<QueryProfiler> queryProfilers = profilers.getQueryProfilers();
         AggregationProfiler aggProfiler = profilers.getAggregationProfiler();
         FetchProfiler fetchProfiler = profilers.getFetchProfiler();
@@ -233,7 +245,8 @@ public final class SearchProfileShardResults implements Writeable, ToXContentFra
             networkTime.setInboundNetworkTime(request.getInboundNetworkTime());
             networkTime.setOutboundNetworkTime(request.getOutboundNetworkTime());
         }
-        return new ProfileShardResult(queryResults, aggResults, fetchResult, networkTime, queueWaitNanos);
+        // Any fetch profile produced on this dispatch ran inline and has no separate queue wait.
+        return new ProfileShardResult(queryResults, aggResults, fetchResult, networkTime, queryQueueWaitNanos, -1L);
     }
 
     /**
@@ -242,10 +255,10 @@ public final class SearchProfileShardResults implements Writeable, ToXContentFra
      *
      * @param profilers The {@link Profilers} to extract fetch data from
      * @param request The shard search request
-     * @param queueWaitNanos Time the shard task spent queued on the search thread pool, or -1 if unknown
+     * @param fetchQueueWaitNanos Time the fetch phase spent queued on the search thread pool, or -1 if unknown
      * @return A {@link ProfileShardResult} containing only fetch profile data
      */
-    public static ProfileShardResult buildFetchOnlyShardResults(Profilers profilers, ShardSearchRequest request, long queueWaitNanos) {
+    public static ProfileShardResult buildFetchOnlyShardResults(Profilers profilers, ShardSearchRequest request, long fetchQueueWaitNanos) {
         FetchProfiler fetchProfiler = profilers.getFetchProfiler();
         List<ProfileResult> fetchTree = fetchProfiler.getTree();
         FetchProfileShardResult fetchResult = new FetchProfileShardResult(fetchTree);
@@ -260,7 +273,8 @@ public final class SearchProfileShardResults implements Writeable, ToXContentFra
             new AggregationProfileShardResult(Collections.emptyList()), // No aggregation results
             fetchResult,
             networkTime,
-            queueWaitNanos
+            -1L, // the query phase ran under a different dispatch, which reports its own wait
+            fetchQueueWaitNanos
         );
     }
 }
