@@ -10,6 +10,8 @@ package org.opensearch.rule.service;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.logging.log4j.message.ParameterizedMessage;
+import org.opensearch.ExceptionsHelper;
 import org.opensearch.ResourceNotFoundException;
 import org.opensearch.action.DocWriteResponse;
 import org.opensearch.action.delete.DeleteRequest;
@@ -18,7 +20,6 @@ import org.opensearch.action.search.SearchRequestBuilder;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.support.WriteRequest;
 import org.opensearch.action.support.clustermanager.AcknowledgedResponse;
-import org.opensearch.action.update.UpdateRequest;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.util.concurrent.ThreadContext;
@@ -28,7 +29,9 @@ import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.core.xcontent.ToXContent;
 import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.index.engine.DocumentMissingException;
+import org.opensearch.index.engine.VersionConflictEngineException;
 import org.opensearch.index.query.QueryBuilder;
+import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.rule.RuleEntityParser;
 import org.opensearch.rule.RulePersistenceService;
 import org.opensearch.rule.RuleQueryMapper;
@@ -53,6 +56,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
 
 /**
  * This class encapsulates the logic to manage the lifecycle of rules at index level
@@ -297,47 +301,92 @@ public class IndexStoredRulePersistenceService implements RulePersistenceService
         String ruleId = request.getId();
         FeatureType featureType = request.getFeatureType();
         try (ThreadContext.StoredContext context = stashContext()) {
+            if (clusterService.state().metadata().hasIndex(indexName) == false) {
+                listener.onFailure(new ResourceNotFoundException("Rule with ID " + ruleId + " not found."));
+                return;
+            }
             QueryBuilder query = queryBuilder.from(new GetRuleRequest(ruleId, new HashMap<>(), null, featureType));
-            getRuleFromIndex(ruleId, query, null, new ActionListener<>() {
-                @Override
-                public void onResponse(GetRuleResponse getRuleResponse) {
-                    if (getRuleResponse == null || getRuleResponse.getRules().isEmpty()) {
-                        listener.onFailure(new ResourceNotFoundException("Rule with ID " + ruleId + " not found."));
-                        return;
-                    }
-                    List<Rule> ruleList = getRuleResponse.getRules();
-                    assert ruleList.size() == 1;
-                    Rule updatedRule = RuleUtils.composeUpdatedRule(ruleList.get(0), request, featureType);
-                    validateNoDuplicateRule(
-                        updatedRule,
-                        ActionListener.wrap(unused -> persistUpdatedRule(ruleId, updatedRule, listener), listener::onFailure)
-                    );
+            try {
+                SearchRequestBuilder searchRequest = client.prepareSearch(indexName).setQuery(query).setSize(maxRulesPerPage);
+                searchRequest.seqNoAndPrimaryTerm(true);
+                SearchResponse searchResponse = searchRequest.get();
+                List<SearchHit> hits = Arrays.asList(searchResponse.getHits().getHits());
+                if (hits.isEmpty()) {
+                    logger.error("Rule with ID {} not found.", ruleId);
+                    listener.onFailure(new ResourceNotFoundException("Rule with ID " + ruleId + " not found."));
+                    return;
                 }
-
-                @Override
-                public void onFailure(Exception e) {
-                    listener.onFailure(e);
+                assert hits.size() == 1;
+                SearchHit existingHit = hits.get(0);
+                Rule existingRule = parser.parse(existingHit.getSourceAsString());
+                long ifSeqNo = existingHit.getSeqNo();
+                long ifPrimaryTerm = existingHit.getPrimaryTerm();
+                Rule updatedRule = RuleUtils.composeUpdatedRule(existingRule, request, featureType);
+                validateNoDuplicateRule(
+                    updatedRule,
+                    ActionListener.wrap(
+                        unused -> persistUpdatedRule(ruleId, updatedRule, ifSeqNo, ifPrimaryTerm, listener),
+                        listener::onFailure
+                    )
+                );
+            } catch (Exception e) {
+                if (unwrapCause(e) instanceof IndexNotFoundException) {
+                    logger.debug("Failed to get rule from index [{}]: index doesn't exist.", indexName);
+                    listener.onFailure(new ResourceNotFoundException("Rule with ID " + ruleId + " not found."));
+                    return;
                 }
-            });
+                logger.error("Failed to fetch rule with ID {}: {}", ruleId, e.getMessage());
+                listener.onFailure(e);
+            }
         }
     }
 
     /**
-     * Persist the updated rule in index
+     * Persist the updated rule in index by replacing the full document, guarded by optimistic concurrency control
+     * so concurrent deletes or updates are not silently overwritten.
      * @param ruleId - the rule id to update
      * @param updatedRule - the rule we update to
+     * @param ifSeqNo - expected sequence number from the read
+     * @param ifPrimaryTerm - expected primary term from the read
      * @param listener - ActionListener for UpdateRuleResponse
      */
-    private void persistUpdatedRule(String ruleId, Rule updatedRule, ActionListener<UpdateRuleResponse> listener) {
+    private void persistUpdatedRule(
+        String ruleId,
+        Rule updatedRule,
+        long ifSeqNo,
+        long ifPrimaryTerm,
+        ActionListener<UpdateRuleResponse> listener
+    ) {
         try {
-            UpdateRequest updateRequest = new UpdateRequest(indexName, ruleId).setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
-                .doc(updatedRule.toXContent(XContentFactory.jsonBuilder(), ToXContent.EMPTY_PARAMS));
-            client.update(updateRequest).get();
+            IndexRequest indexRequest = new IndexRequest(indexName).id(ruleId)
+                .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+                .source(updatedRule.toXContent(XContentFactory.jsonBuilder(), ToXContent.EMPTY_PARAMS));
+            if (ifSeqNo != SequenceNumbers.UNASSIGNED_SEQ_NO && ifPrimaryTerm != SequenceNumbers.UNASSIGNED_PRIMARY_TERM) {
+                indexRequest.setIfSeqNo(ifSeqNo).setIfPrimaryTerm(ifPrimaryTerm);
+            }
+            client.index(indexRequest).get();
             listener.onResponse(new UpdateRuleResponse(updatedRule));
         } catch (Exception e) {
-            logger.error("Error updating rule in index: {}", indexName);
-            listener.onFailure(new RuntimeException("Failed to update rule to index."));
+            Throwable cause = unwrapCause(e);
+            if (cause instanceof VersionConflictEngineException versionConflict) {
+                logger.warn(
+                    () -> new ParameterizedMessage("Version conflict while updating rule {} in index: {}", ruleId, indexName),
+                    versionConflict
+                );
+                listener.onFailure(versionConflict);
+            } else {
+                logger.error(() -> new ParameterizedMessage("Error updating rule in index: {}", indexName), e);
+                listener.onFailure(new RuntimeException("Failed to update rule to index."));
+            }
         }
+    }
+
+    private static Throwable unwrapCause(Throwable t) {
+        Throwable unwrapped = t;
+        while (unwrapped instanceof ExecutionException && unwrapped.getCause() != null) {
+            unwrapped = unwrapped.getCause();
+        }
+        return ExceptionsHelper.unwrapCause(unwrapped);
     }
 
     private ThreadContext.StoredContext stashContext() {
