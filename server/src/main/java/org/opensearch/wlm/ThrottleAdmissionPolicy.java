@@ -9,6 +9,7 @@
 package org.opensearch.wlm;
 
 import org.opensearch.action.ActionRequest;
+import org.opensearch.action.search.MultiSearchAction;
 import org.opensearch.action.search.SearchScrollRequest;
 import org.opensearch.common.lease.Releasable;
 import org.opensearch.core.action.ActionListener;
@@ -62,14 +63,17 @@ final class ThrottleAdmissionPolicy implements WorkloadGroupAdmissionPolicy {
 
     /**
      * Whether this request's parent task is already counted against a throttle bucket, so admission charges it
-     * nothing (see {@link WorkloadGroupService#acquireThrottlePermit}); a nested coordinator search issued during rewrite
-     * would otherwise make the request compete with itself. Only the immediate, local parent is inspected: the rewrite
-     * client is the only thing that parents a counted coordinator search, and {@code TransportSearchAction} parents rewrite
-     * searches on a task only when that task is counted, so a counted ancestor is always the immediate parent. Non-search
-     * parents (an {@code _msearch} task, a reindex task) never carry the flag, so their child searches are each charged, as
-     * intended. Remote parents are skipped (see {@link TaskManager#getLocalTask(TaskId)}).
+     * nothing (see {@link WorkloadGroupService#acquireThrottlePermit}). A nested coordinator search issued during rewrite
+     * or collapse expansion would otherwise make the request compete with itself. A rewrite search is parented directly
+     * on the counted search. A collapse expansion runs through an internal {@code _msearch}, so an {@code _msearch} parent
+     * is skipped and its own parent checked. A user's {@code _msearch} has no counted parent, so each of its sub-searches
+     * is still charged, as intended. Remote parents are skipped (see {@link TaskManager#getLocalTask(TaskId)}).
      */
     private boolean parentAlreadyCounted(final Task task) {
-        return taskManager.getLocalTask(task.getParentTaskId()) instanceof WorkloadGroupTask parent && parent.isThrottleCounted();
+        Task parent = taskManager.getLocalTask(task.getParentTaskId());
+        if (parent != null && MultiSearchAction.NAME.equals(parent.getAction())) {
+            parent = taskManager.getLocalTask(parent.getParentTaskId());
+        }
+        return parent instanceof WorkloadGroupTask counted && counted.isThrottleCounted();
     }
 }

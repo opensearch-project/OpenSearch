@@ -375,12 +375,29 @@ public class WorkloadGroupSearchAdmissionTests extends OpenSearchTestCase {
         verify(workloadGroupService, times(3)).acquireThrottlePermit(any(), any(), any());
     }
 
-    public void testSearchUnderANonSearchParentInheritsNothing() {
-        // An _msearch parent is a plain cancellable task, never counted, so each sub-search is charged on its own.
+    public void testSearchUnderAUserMultiSearchInheritsNothing() {
+        // A user's _msearch has no counted parent, so each sub-search is charged on its own.
         Task msearch = new MultiSearchRequest().createTask(PARENT_ID, "transport", MultiSearchAction.NAME, TaskId.EMPTY_TASK_ID, Map.of());
         when(taskManager.getTask(PARENT_ID)).thenReturn(msearch);
         admit(searchTask(new TaskId("local", PARENT_ID)), new SearchRequest());
         assertFalse(parentAlreadyCounted.get().getAsBoolean());
+    }
+
+    public void testCollapseExpansionInheritsTheCountedSearchAboveItsMultiSearch() {
+        // Collapse expansion sends an internal _msearch parented on the outer search, and the _msearch parents each expansion search.
+        SearchTask outer = searchTask(TaskId.EMPTY_TASK_ID);
+        outer.setThrottleCounted(true);
+        when(taskManager.getTask(PARENT_ID)).thenReturn(outer);
+        Task msearch = new MultiSearchRequest().createTask(
+            PARENT_ID + 1,
+            "transport",
+            MultiSearchAction.NAME,
+            new TaskId("local", PARENT_ID),
+            Map.of()
+        );
+        when(taskManager.getTask(PARENT_ID + 1)).thenReturn(msearch);
+        admit(searchTask(new TaskId("local", PARENT_ID + 1)), new SearchRequest());
+        assertTrue(parentAlreadyCounted.get().getAsBoolean());
     }
 
     public void testLooksUpTheParentOnlyWhenAsked() {
