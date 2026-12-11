@@ -23,6 +23,7 @@ import org.opensearch.wlm.WorkloadGroupThrottleSettings;
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 public class WorkloadGroupStatsTests extends AbstractWireSerializingTestCase<WorkloadGroupStats> {
 
@@ -112,23 +113,22 @@ public class WorkloadGroupStatsTests extends AbstractWireSerializingTestCase<Wor
         assertEquals(4, legacy.getResourceStats().get(ResourceType.CPU).getRejections());
     }
 
-    // This version has no request queueing: its own stats report the queue stats, which are on the wire and in toXContent,
-    // as 0, and report no other counter in their place.
-    public void testFromStateReportsTheQueueStatsAsZero() {
+    // The randomized createTestInstance() covers every field through the full constructor. This drives the queue fields
+    // through the real production path (WorkloadGroupState -> from(...)) so a mapping bug among them is caught.
+    public void testFromStateMapsQueueFields() {
         WorkloadGroupState state = new WorkloadGroupState();
-        state.totalCompletions.inc(1);
-        state.totalRejections.inc(2);
-        state.failures.inc(3);
-        state.totalCancellations.inc(4);
         state.totalThrottled.inc(5);
         state.totalWouldThrottle.inc(6);
-        WorkloadGroupStats.WorkloadGroupStatsHolder holder = WorkloadGroupStats.WorkloadGroupStatsHolder.from(state);
-        assertEquals(5, holder.getThrottled());
-        assertEquals(6, holder.getWouldThrottle());
-        assertEquals(0, holder.getQueueCurrent());
-        assertEquals(0, holder.getQueueRejections());
-        assertEquals(0, holder.getQueueCompletions());
-        assertEquals(0, holder.getQueueWaitTimeMillis());
+        state.queueRejections.inc(4);
+        state.queueCompletions.inc(2);
+        state.queueWaitTimeNanos.inc(TimeUnit.MILLISECONDS.toNanos(400)); // two waits ended, sum 400 ms
+        WorkloadGroupStats.WorkloadGroupStatsHolder holder = WorkloadGroupStats.WorkloadGroupStatsHolder.from(state, 1L);
+        assertEquals(5L, holder.getThrottled());
+        assertEquals(6L, holder.getWouldThrottle());
+        assertEquals(1L, holder.getQueueCurrent());
+        assertEquals(4L, holder.getQueueRejections());
+        assertEquals(2L, holder.getQueueCompletions());
+        assertEquals(400L, holder.getQueueWaitTimeMillis());
     }
 
     public void testQueueStatsAreVersionGatedAndKeepOlderStreamsAligned() throws IOException {

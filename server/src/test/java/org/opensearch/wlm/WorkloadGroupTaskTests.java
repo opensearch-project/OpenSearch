@@ -19,6 +19,8 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.opensearch.wlm.WorkloadGroupTask.DEFAULT_WORKLOAD_GROUP_ID_SUPPLIER;
 import static org.opensearch.wlm.WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER;
@@ -92,5 +94,53 @@ public class WorkloadGroupTaskTests extends OpenSearchTestCase {
         // Not in the header maps, which are serialized to every shard and remote cluster.
         assertNull(sut.getHeader("workloadGroupPrincipal"));
         assertNull(threadPool.getThreadContext().getHeader("workloadGroupPrincipal"));
+    }
+
+    public void testAlreadyCancelledCallbackRunsOutsideTaskMonitor() {
+        // The callback (the queue's eviction) takes a bucket lock and dispatches to an executor, so it must not run while
+        // holding the task's monitor.
+        sut.cancel("test");
+        AtomicBoolean heldMonitor = new AtomicBoolean(true);
+        sut.addOnCancelledCallback(() -> heldMonitor.set(Thread.holdsLock(sut)));
+        assertFalse(heldMonitor.get());
+    }
+
+    public void testClosedCallbackHandleDoesNotFireOnCancel() {
+        AtomicInteger fired = new AtomicInteger(0);
+        sut.addOnCancelledCallback(fired::incrementAndGet).close();
+        sut.cancel("test");
+        assertEquals("a deregistered callback does not fire", 0, fired.get());
+    }
+
+    public void testCallbackFiresWhenASubclassOverridesOnCancelledWithoutSuper() {
+        // The asynchronous search plugin's task overrides onCancelled() without calling super.
+        AtomicInteger subclassHookRuns = new AtomicInteger(0);
+        WorkloadGroupTask task = new WorkloadGroupTask(125, "transport", "Search", "test task", null, Collections.emptyMap()) {
+            @Override
+            protected void onCancelled() {
+                subclassHookRuns.incrementAndGet();
+            }
+        };
+        AtomicInteger fired = new AtomicInteger(0);
+        task.addOnCancelledCallback(fired::incrementAndGet);
+        assertEquals("the callback waits for cancellation", 0, fired.get());
+        task.cancel("test");
+        task.cancel("again");
+        assertEquals("the registered callback fires once", 1, fired.get());
+        assertEquals("the subclass's own hook still runs once", 1, subclassHookRuns.get());
+    }
+
+    public void testCallbackFiresWhenASubclassOnCancelledThrows() {
+        WorkloadGroupTask task = new WorkloadGroupTask(126, "transport", "Search", "test task", null, Collections.emptyMap()) {
+            @Override
+            protected void onCancelled() {
+                throw new IllegalStateException("subclass hook failed");
+            }
+        };
+        AtomicInteger fired = new AtomicInteger(0);
+        task.addOnCancelledCallback(fired::incrementAndGet);
+        expectThrows(IllegalStateException.class, () -> task.cancel("test"));
+        assertTrue(task.isCancelled());
+        assertEquals(1, fired.get());
     }
 }

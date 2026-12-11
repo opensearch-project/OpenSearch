@@ -11,43 +11,101 @@ package org.opensearch.wlm;
 import org.opensearch.Version;
 import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.settings.Setting;
+import org.opensearch.common.settings.Settings;
+
+import java.util.Map;
 
 /**
- * Keys of the workload group {@code queue} object, a nested {@link org.opensearch.common.settings.Settings} bag alongside
- * {@code throttling} that is reserved for request queueing. This version does not queue requests: it rejects a
- * {@code queue} object in create and update requests, and only carries one it reads from cluster state (parse, persist,
- * emit, forward), unvalidated. Workload group XContent writes {@code size_per_bucket} as a JSON number when its stored
- * value is an integer; any other value, and every other stored key, is written verbatim as a string.
+ * Keys of the workload group {@code queue} object, a nested {@link Settings} bag alongside {@code throttling}.
+ * <p>
+ * {@code size_per_bucket} is the maximum number of requests that wait per throttle bucket on each coordinator after the
+ * group's {@code node_limit} denied them. {@code 0} disables queueing, and MONITOR groups never queue. A fixed per-group
+ * ceiling ({@link #MAX_GROUP_QUEUE_DEPTH}) bounds all waiting requests of a group on one coordinator. A request denied by
+ * {@code shared_limit} is not queued yet. It gets the same immediate rejection as without a queue.
+ * <p>
+ * There is no queue timeout, since legitimate wait grows with backlog and any fixed timeout would cancel healthy requests
+ * under a large slow burst. A waiting request leaves when admitted or when its task is cancelled. A search is cancelled on
+ * client disconnect or by its {@code cancel_after_time_interval}, and a scroll page only through the tasks API.
+ * <p>
+ * Workload group XContent writes {@code size_per_bucket} as a JSON number when its stored value is an integer. Any other
+ * value, and every other stored key, is written verbatim as a string.
  */
 @ExperimentalApi
 public class WorkloadGroupQueueSettings {
 
     /**
-     * First version with the formats reserved for request queueing: queue config in workload group metadata and in
+     * First version with request queueing and its formats, which are queue config in workload group metadata and in
      * create/update requests, and queue stats. Later than {@link WorkloadGroupThrottleSettings#MIN_SUPPORTED_VERSION},
      * since 3.10 shipped throttling without them.
      */
     public static final Version MIN_SUPPORTED_VERSION = Version.V_3_11_0;
 
-    /** Default of {@link #SIZE_PER_BUCKET}. */
+    /** Default of {@link #SIZE_PER_BUCKET}, which disables queueing. */
     public static final int DEFAULT_SIZE_PER_BUCKET = 0;
 
-    /** Reserved for request queueing, which does not read it in this version. */
+    /**
+     * Fixed ceiling on the waiting requests of one group across all its buckets on one coordinator. It is not a setting
+     * because it bounds coordinator memory when buckets follow principals, whose number clients control.
+     */
     public static final int MAX_GROUP_QUEUE_DEPTH = 1_000;
 
-    /** Upper bound of {@link #SIZE_PER_BUCKET}. */
+    /**
+     * Upper bound of {@link #SIZE_PER_BUCKET}. It equals the group ceiling so a group throttled as a whole, which has one
+     * bucket, can queue the full group budget.
+     */
     public static final int MAX_SIZE_PER_BUCKET = MAX_GROUP_QUEUE_DEPTH;
 
-    /** The {@code queue.size_per_bucket} key, an integer. Nothing reads its value in this version. */
+    /**
+     * Per-coordinator bounded queue depth per throttle bucket. {@code 0} disables queueing. The value must be non-negative
+     * and must not exceed {@link #MAX_SIZE_PER_BUCKET}.
+     */
     public static final Setting<Integer> SIZE_PER_BUCKET = Setting.intSetting(
         "size_per_bucket",
         DEFAULT_SIZE_PER_BUCKET,
-        0,
-        MAX_SIZE_PER_BUCKET
+        Integer.MIN_VALUE,
+        value -> {
+            if (value < 0) {
+                throw new IllegalArgumentException("queue.size_per_bucket must be non-negative but was " + value);
+            }
+            if (value > MAX_SIZE_PER_BUCKET) {
+                throw new IllegalArgumentException("queue.size_per_bucket must not exceed " + MAX_SIZE_PER_BUCKET + " but was " + value);
+            }
+        }
     );
+
+    private static final Map<String, Setting<?>> REGISTERED_SETTINGS = Map.of(SIZE_PER_BUCKET.getKey(), SIZE_PER_BUCKET);
 
     private WorkloadGroupQueueSettings() {
         throw new UnsupportedOperationException("Utility class");
     }
 
+    /**
+     * Per-key validation: every key must be registered and {@code size_per_bucket} must be an integer within its bounds.
+     * Safe on a partial update fragment. {@code size_per_bucket} is the only queue key, so there are no cross-field rules
+     * and no merged-config validator (unlike {@link WorkloadGroupThrottleSettings}).
+     *
+     * @param queue the queue settings to validate
+     * @throws IllegalArgumentException if any key is unknown or any value is invalid
+     */
+    public static void validate(Settings queue) {
+        if (queue == null) {
+            return;
+        }
+        for (String key : queue.keySet()) {
+            String value = queue.get(key);
+            Setting<?> setting = REGISTERED_SETTINGS.get(key);
+            if (setting == null) {
+                throw new IllegalArgumentException("Unknown queue setting: " + key);
+            }
+            // null value means "clear this key" — skip value validation
+            if (value == null) {
+                continue;
+            }
+            try {
+                setting.get(Settings.builder().put(key, value).build());
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException("Invalid value '" + value + "' for queue." + key + ": " + e.getMessage(), e);
+            }
+        }
+    }
 }
