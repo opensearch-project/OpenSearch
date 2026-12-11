@@ -42,6 +42,7 @@ import org.opensearch.action.support.TransportAction;
 import org.opensearch.action.support.TransportActions;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.node.DiscoveryNodes;
+import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.IndexScopedSettings;
 import org.opensearch.common.settings.Settings;
@@ -82,6 +83,19 @@ public interface ActionPlugin {
      */
     default List<ActionHandler<? extends ActionRequest, ? extends ActionResponse>> getActions() {
         return Collections.emptyList();
+    }
+
+    /**
+     * Additional namespaces exempt from transport action naming warnings on this node.
+     * Use 1 to 28 ASCII letters, digits, underscores, or hyphens (for example, {@code report_instance}).
+     * OpenSearch adds the colon delimiter during validation and ignores invalid or built-in namespaces with a warning.
+     * Declarations affect transport handler naming checks only.
+     *
+     * @return the custom namespaces declared by this plugin
+     */
+    @ExperimentalApi
+    default Set<String> getTransportActionNamespaces() {
+        return Set.of();
     }
 
     /**
