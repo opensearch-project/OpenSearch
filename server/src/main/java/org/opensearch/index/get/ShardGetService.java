@@ -43,6 +43,7 @@ import org.apache.lucene.index.Term;
 import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.opensearch.OpenSearchException;
+import org.opensearch.OpenSearchSecurityException;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.common.collect.Tuple;
@@ -56,6 +57,7 @@ import org.opensearch.common.xcontent.XContentHelper;
 import org.opensearch.common.xcontent.XContentType;
 import org.opensearch.common.xcontent.support.XContentMapValues;
 import org.opensearch.core.common.bytes.BytesReference;
+import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.index.VersionType;
@@ -72,6 +74,7 @@ import org.opensearch.index.mapper.RoutingFieldMapper;
 import org.opensearch.index.mapper.SourceFieldMapper;
 import org.opensearch.index.mapper.SourceToParse;
 import org.opensearch.index.mapper.Uid;
+import org.opensearch.index.security.IndexReadAccessPolicy;
 import org.opensearch.index.shard.AbstractIndexShardComponent;
 import org.opensearch.index.shard.IndexShard;
 import org.opensearch.search.fetch.subphase.FetchSourceContext;
@@ -153,6 +156,18 @@ public final class ShardGetService extends AbstractIndexShardComponent {
     }
 
     public GetResult getForUpdate(String id, long ifSeqNo, long ifPrimaryTerm) {
+        IndexReadAccessPolicy.Combined readAccessPolicy = indexShard.getReadAccessPolicy();
+        if (readAccessPolicy.fieldLevel().hasRestrictions() || readAccessPolicy.fieldValueTransformations().hasRestrictions()) {
+            // If there are restrictions which would filter or transform fields, we cannot safely run getForUpdate(),
+            // as this would write back incomplete or altered data. Thus, we reject the request here.
+            // This check here is mostly for consistency, as the security plugin already denies such update requests.
+            // Thus, given this implementation of the security plugin, this code will be never reached.
+            throw new OpenSearchSecurityException(
+                "Updates are not supported on index [{}] with field-level restrictions or field value transformations",
+                RestStatus.FORBIDDEN,
+                shardId.getIndexName()
+            );
+        }
         return get(
             id,
             new String[] { RoutingFieldMapper.NAME },

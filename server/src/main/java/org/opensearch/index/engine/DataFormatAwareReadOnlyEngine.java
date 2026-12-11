@@ -38,6 +38,7 @@ import org.opensearch.index.engine.exec.FileDeleter;
 import org.opensearch.index.engine.exec.FilesListener;
 import org.opensearch.index.engine.exec.Indexer;
 import org.opensearch.index.engine.exec.LiveDocsSource;
+import org.opensearch.index.engine.exec.PolicyAwareGet;
 import org.opensearch.index.engine.exec.commit.Committer;
 import org.opensearch.index.engine.exec.commit.CommitterConfig;
 import org.opensearch.index.engine.exec.commit.IndexStoreProvider;
@@ -357,7 +358,7 @@ public class DataFormatAwareReadOnlyEngine implements Indexer, SearcherSupplierP
     }
 
     @Override
-    public Engine.GetResult getById(Engine.Get get, BiFunction<String, Engine.SearcherScope, Engine.Searcher> searcherFactory)
+    public Engine.GetResult getById(PolicyAwareGet get, BiFunction<String, Engine.SearcherScope, Engine.Searcher> searcherFactory)
         throws IOException {
         DocumentLookupResult result = documentLookup.getById(get, reader);
         return result.exists() ? result.toGetResult() : Engine.GetResult.NOT_EXISTS;
