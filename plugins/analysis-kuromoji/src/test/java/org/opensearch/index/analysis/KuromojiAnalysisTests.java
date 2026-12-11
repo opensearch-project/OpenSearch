@@ -35,6 +35,7 @@ package org.opensearch.index.analysis;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.Tokenizer;
+import org.apache.lucene.analysis.core.KeywordTokenizer;
 import org.apache.lucene.analysis.ja.JapaneseAnalyzer;
 import org.apache.lucene.analysis.ja.JapaneseCompletionAnalyzer;
 import org.apache.lucene.analysis.ja.JapaneseTokenizer;
@@ -495,5 +496,23 @@ public class KuromojiAnalysisTests extends OpenSearchTestCase {
             .put(analysisSettings)
             .build();
         return AnalysisTestsHelper.createTestAnalysisFromSettings(settings, new AnalysisKuromojiPlugin());
+    }
+
+    public void testHiraganaUppercaseFilter() throws IOException {
+        TestAnalysis analysis = createTestAnalysis();
+        TokenFilterFactory tokenFilter = analysis.tokenFilter.get("hiragana_uppercase");
+        assertThat(tokenFilter, instanceOf(KuromojiHiraganaUppercaseFilterFactory.class));
+        Tokenizer tokenizer = new KeywordTokenizer();
+        tokenizer.setReader(new StringReader("ちょっとまってぁ"));
+        assertTokenStreamContents(tokenFilter.create(tokenizer), new String[] { "ちよつとまつてあ" });
+    }
+
+    public void testKatakanaUppercaseFilter() throws IOException {
+        TestAnalysis analysis = createTestAnalysis();
+        TokenFilterFactory tokenFilter = analysis.tokenFilter.get("katakana_uppercase");
+        assertThat(tokenFilter, instanceOf(KuromojiKatakanaUppercaseFilterFactory.class));
+        Tokenizer tokenizer = new KeywordTokenizer();
+        tokenizer.setReader(new StringReader("ストップウォッチ"));
+        assertTokenStreamContents(tokenFilter.create(tokenizer), new String[] { "ストツプウオツチ" });
     }
 }
