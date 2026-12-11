@@ -551,6 +551,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             pendingReplicationActions,
             isShardOnRemoteEnabledNode
         );
+        replicationTracker.addPrimaryModeListener(this::postActivatePrimaryMode);
 
         // the query cache is a node-level thing, however we want the most popular filters
         // to be computed on a per-shard basis
@@ -872,16 +873,6 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                         getIndexer().refreshPrimaryOperationPolicy();
                         // the cluster-manager started a recovering primary, activate primary mode.
                         replicationTracker.activatePrimaryMode(getLocalCheckpoint());
-                        // DFA warm primaries: skip postActivatePrimaryMode (no remote translog upload
-                        // needed) but still ensure peer recovery retention leases exist for replicas.
-                        // Reset hasAllPeerRecoveryRetentionLeases to false first to prevent assertion
-                        // failures in renewPeerRecoveryRetentionLeases() during the async window.
-                        if (getIndexer() instanceof DataFormatAwareReadOnlyEngine == false) {
-                            postActivatePrimaryMode();
-                        } else {
-                            replicationTracker.resetHasAllPeerRecoveryRetentionLeases();
-                            ensurePeerRecoveryRetentionLeasesExist();
-                        }
                     }
                 } else {
                     assert currentRouting.primary() == false : "term is only increased as part of primary promotion";
@@ -962,16 +953,6 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                                 // force publish a checkpoint once in primary mode so that replicas not caught up to previous primary
                                 // are brought up to date.
                                 checkpointPublisher.publish(this, getLatestReplicationCheckpoint());
-                            }
-                            // DFA warm primaries: activate primary mode (needed for initiateTracking
-                            // during replica recovery) but skip postActivatePrimaryMode (no remote
-                            // translog upload). Reset hasAllPeerRecoveryRetentionLeases and ensure
-                            // retention leases exist for replicas.
-                            if (getIndexer() instanceof DataFormatAwareReadOnlyEngine == false) {
-                                postActivatePrimaryMode();
-                            } else {
-                                replicationTracker.resetHasAllPeerRecoveryRetentionLeases();
-                                ensurePeerRecoveryRetentionLeasesExist();
                             }
                             /*
                              * If this shard was serving as a replica shard when another shard was promoted to primary then
@@ -4816,17 +4797,14 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         synchronized (mutex) {
             replicationTracker.activateWithPrimaryContext(primaryContext); // make changes to primaryMode flag only under mutex
         }
-        // DFA warm primaries: skip postActivatePrimaryMode (no remote translog upload needed).
-        // Reset hasAllPeerRecoveryRetentionLeases and ensure retention leases exist for replicas.
-        if (getIndexer() instanceof DataFormatAwareReadOnlyEngine == false) {
-            postActivatePrimaryMode();
-        } else {
-            replicationTracker.resetHasAllPeerRecoveryRetentionLeases();
-            ensurePeerRecoveryRetentionLeasesExist();
-        }
     }
 
     private void postActivatePrimaryMode() {
+        if (getIndexer() instanceof DataFormatAwareReadOnlyEngine) {
+            replicationTracker.resetHasAllPeerRecoveryRetentionLeases();
+            ensurePeerRecoveryRetentionLeasesExist();
+            return;
+        }
         if (indexSettings.isAssignedOnRemoteNode()) {
             // We make sure to upload translog (even if it does not contain any operations) to remote translog.
             // This helps to get a consistent state in remote store where both remote segment store and remote
