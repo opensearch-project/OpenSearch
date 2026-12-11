@@ -637,6 +637,10 @@ public final class SearchSourceBuilder implements Writeable, ToXContentObject, R
         return includeNamedQueriesScore != null && includeNamedQueriesScore;
     }
 
+    public boolean hasIncludeNamedQueriesScore() {
+        return includeNamedQueriesScore != null;
+    }
+
     /**
      * Indicates whether scores will be tracked for this request.
      */
