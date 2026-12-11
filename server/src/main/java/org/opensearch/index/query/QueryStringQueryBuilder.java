@@ -704,9 +704,7 @@ public class QueryStringQueryBuilder extends AbstractQueryBuilder<QueryStringQue
                 if (FIELDS_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                     List<String> fields = QueryParserHelper.parseNonNullStringArray(
                         parser,
-                        QueryStringQueryBuilder.NAME,
-                        currentFieldName,
-                        "field name"
+                        "[" + QueryStringQueryBuilder.NAME + "] field name in [" + currentFieldName + "] cannot be null"
                     );
                     fieldsAndWeights = QueryParserHelper.parseFieldsAndWeights(fields);
                 } else {

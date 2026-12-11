@@ -89,16 +89,13 @@ public final class QueryParserHelper {
      * Parse an array of strings, rejecting a {@code null} element with a {@link ParsingException} so that the
      * request fails with a 400 instead of failing later with a 500.
      * @param parser The parser, positioned on the {@code START_ARRAY} token.
-     * @param queryName The name of the query being parsed, used in the error message.
-     * @param fieldName The name of the field holding the array, used in the error message.
-     * @param elementDescription How to describe a single element of the array in the error message (e.g. "field name").
+     * @param errorMessage The message for the exception thrown on a {@code null} element.
      * @return The parsed values.
      */
-    public static List<String> parseNonNullStringArray(XContentParser parser, String queryName, String fieldName, String elementDescription)
-        throws IOException {
+    public static List<String> parseNonNullStringArray(XContentParser parser, String errorMessage) throws IOException {
         List<String> values = new ArrayList<>();
         while (parser.nextToken() != XContentParser.Token.END_ARRAY) {
-            rejectNullValue(parser, queryName, fieldName, elementDescription);
+            rejectNullValue(parser, errorMessage);
             values.add(parser.text());
         }
         return values;
@@ -108,16 +105,11 @@ public final class QueryParserHelper {
      * Throw a {@link ParsingException} if the parser is positioned on a {@code null} value, so that the request
      * fails with a 400 instead of failing later with a 500.
      * @param parser The parser, positioned on the value to check.
-     * @param queryName The name of the query being parsed, used in the error message.
-     * @param fieldName The name of the field holding the value, used in the error message.
-     * @param valueDescription How to describe the value in the error message (e.g. "field name").
+     * @param errorMessage The message for the exception thrown on a {@code null} value.
      */
-    public static void rejectNullValue(XContentParser parser, String queryName, String fieldName, String valueDescription) {
+    public static void rejectNullValue(XContentParser parser, String errorMessage) {
         if (parser.currentToken() == XContentParser.Token.VALUE_NULL) {
-            throw new ParsingException(
-                parser.getTokenLocation(),
-                "[" + queryName + "] " + valueDescription + " in [" + fieldName + "] cannot be null"
-            );
+            throw new ParsingException(parser.getTokenLocation(), errorMessage);
         }
     }
 

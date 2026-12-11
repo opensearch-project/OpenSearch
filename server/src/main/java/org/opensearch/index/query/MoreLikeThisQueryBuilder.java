@@ -387,7 +387,10 @@ public class MoreLikeThisQueryBuilder extends AbstractQueryBuilder<MoreLikeThisQ
                         item.mediaType = MediaTypeRegistry.JSON;
                     } else if (FIELDS.match(currentFieldName, parser.getDeprecationHandler())) {
                         if (token == XContentParser.Token.START_ARRAY) {
-                            List<String> fields = QueryParserHelper.parseNonNullStringArray(parser, NAME, currentFieldName, "field name");
+                            List<String> fields = QueryParserHelper.parseNonNullStringArray(
+                                parser,
+                                "[" + NAME + "] field name in [" + currentFieldName + "] cannot be null"
+                            );
                             item.fields(fields.toArray(new String[0]));
                         } else {
                             throw new OpenSearchParseException("failed to parse More Like This item. field [fields] must be an array");
@@ -859,7 +862,10 @@ public class MoreLikeThisQueryBuilder extends AbstractQueryBuilder<MoreLikeThisQ
                 }
             } else if (token == XContentParser.Token.START_ARRAY) {
                 if (FIELDS.match(currentFieldName, parser.getDeprecationHandler())) {
-                    fields = QueryParserHelper.parseNonNullStringArray(parser, NAME, currentFieldName, "field name");
+                    fields = QueryParserHelper.parseNonNullStringArray(
+                        parser,
+                        "[" + NAME + "] field name in [" + currentFieldName + "] cannot be null"
+                    );
                 } else if (LIKE.match(currentFieldName, parser.getDeprecationHandler())) {
                     while ((token = parser.nextToken()) != XContentParser.Token.END_ARRAY) {
                         parseLikeField(parser, likeTexts, likeItems);
@@ -869,7 +875,10 @@ public class MoreLikeThisQueryBuilder extends AbstractQueryBuilder<MoreLikeThisQ
                         parseLikeField(parser, unlikeTexts, unlikeItems);
                     }
                 } else if (STOP_WORDS.match(currentFieldName, parser.getDeprecationHandler())) {
-                    stopWords = QueryParserHelper.parseNonNullStringArray(parser, NAME, currentFieldName, "stop word");
+                    stopWords = QueryParserHelper.parseNonNullStringArray(
+                        parser,
+                        "[" + NAME + "] stop word in [" + currentFieldName + "] cannot be null"
+                    );
                 } else {
                     throw new ParsingException(parser.getTokenLocation(), "[mlt] query does not support [" + currentFieldName + "]");
                 }
