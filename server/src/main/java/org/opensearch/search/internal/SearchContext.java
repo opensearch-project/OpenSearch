@@ -385,40 +385,23 @@ public abstract class SearchContext implements Releasable {
     }
 
     /**
-     * Whether scoring on this request must not use statistics from documents outside its alias filter or restriction.
+     * Whether scoring on this request must not use statistics from documents outside its alias filter.
      * When this is true and {@link #useFilteredStatistics()} is false, the request scores without corpus statistics, and
      * the dfs phase ships none.
      *
-     * @return true when the alias mode or a declared restriction limits the statistics this request may use
+     * @return true when the alias mode limits the statistics this request may use
      */
     public boolean restrictsStatistics() {
         return false;
     }
 
     /**
-     * The query that defines the visible subset for statistics purposes, which is the alias filter for a
-     * {@code filtered_stats} alias and otherwise whatever a plugin has supplied through
-     * {@link #visibleSubsetFilter(Query)}.
-     * <p>
-     * {@link ContextIndexSearcher} reads this rather than {@link #aliasFilter()} directly, so it does not need to know
-     * which mechanism restricted the request. Returns null when statistics should cover the whole shard.
+     * The query that defines the visible subset for statistics purposes: the alias filter of a {@code filtered_stats}
+     * alias. {@link ContextIndexSearcher} reads this rather than {@link #aliasFilter()} directly. Returns null when
+     * statistics should cover the whole shard.
      */
     public Query filteredStatisticsFilter() {
         return aliasFilter();
-    }
-
-    /**
-     * Declares the query that restricts this request, so BM25 statistics are computed over the documents it admits
-     * instead of the whole shard.
-     * <p>
-     * Calling this opts the request in. Pass the restriction alone, not combined with the user's query; it is subject
-     * to the visible-document budget.
-     *
-     * @param filter the restriction the caller applied to this request
-     */
-    public void visibleSubsetFilter(Query filter) {
-        // No-op by default. A plugin calls this on whatever context a request happens to carry, and a context that
-        // cannot scope statistics should ignore the hint rather than fail the request over it.
     }
 
     public abstract SearchContext parsedQuery(ParsedQuery query);
