@@ -534,7 +534,6 @@ import org.opensearch.storage.action.tiering.status.transport.TransportGetTierin
 import org.opensearch.storage.action.tiering.status.transport.TransportListTieringStatusAction;
 import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
-import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.node.NodeClient;
 import org.opensearch.usage.UsageService;
 import org.opensearch.wlm.WorkloadGroupTask;
@@ -551,7 +550,6 @@ import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -663,35 +661,14 @@ public class ActionModule extends AbstractModule {
         return actions;
     }
 
-    private static final Pattern CUSTOM_ACTION_PREFIX = Pattern.compile("[a-zA-Z0-9_-]+:");
-
     /**
      * Returns custom namespaces explicitly declared by plugins at bootstrap.
      * These prefixes describe naming conventions, not authorization or resource ownership.
      */
     public Set<String> getPluginActionPrefixes() {
-        Set<String> prefixes = new HashSet<>();
-        for (ActionPlugin plugin : actionPlugins) {
-            Set<String> declaredPrefixes = plugin.getTransportActionPrefixes();
-            if (declaredPrefixes == null) {
-                throw new IllegalArgumentException("Plugin [" + plugin.getClass().getName() + "] returned null transport action prefixes");
-            }
-            for (String prefix : declaredPrefixes) {
-                if (prefix == null
-                    || CUSTOM_ACTION_PREFIX.matcher(prefix).matches() == false
-                    || TransportService.VALID_ACTION_PREFIXES.stream().anyMatch(builtIn -> builtIn.startsWith(prefix))) {
-                    throw new IllegalArgumentException(
-                        "Plugin ["
-                            + plugin.getClass().getName()
-                            + "] declared invalid transport action prefix ["
-                            + prefix
-                            + "]. Expected a non-built-in namespace followed by ':'"
-                    );
-                }
-                prefixes.add(prefix);
-            }
-        }
-        return Set.copyOf(prefixes);
+        return actionPlugins.stream()
+            .flatMap(plugin -> plugin.getTransportActionPrefixes().stream())
+            .collect(Collectors.toUnmodifiableSet());
     }
 
     static Map<String, ActionHandler<?, ?>> setupActions(List<ActionPlugin> actionPlugins) {

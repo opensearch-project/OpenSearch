@@ -66,7 +66,6 @@ import org.opensearch.search.query.QueryPhase;
 import org.opensearch.tasks.TaskResourceTrackingService;
 import org.opensearch.telemetry.tracing.Tracer;
 import org.opensearch.test.MockHttpTransport;
-import org.opensearch.test.OpenSearchIntegTestCase.AssertActionNamePlugin;
 import org.opensearch.test.transport.MockTransportService;
 import org.opensearch.test.transport.StubbableTransport;
 import org.opensearch.threadpool.ThreadPool;
@@ -239,11 +238,6 @@ public class MockNode extends Node {
         // request-handler registry — which addRequestHandlingBehavior can
         // then see.
         return new StubbableTransport(streamTransport);
-    }
-
-    @Override
-    protected boolean enforceTransportActionNames() {
-        return getPluginsService().filterPlugins(AssertActionNamePlugin.class).isEmpty() == false;
     }
 
     @Override

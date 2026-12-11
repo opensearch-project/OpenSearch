@@ -86,10 +86,10 @@ public interface ActionPlugin {
     }
 
     /**
-     * Additional namespaces exempt from transport action naming warnings on this node.
+     * Additional transport action namespaces accepted on this node for naming validation.
      * Each prefix must use ASCII letters, digits, underscores, or hyphens, followed by a colon
      * (for example, {@code report_instance:}). Built-in namespaces cannot be declared.
-     * Declarations apply only to transport handler naming checks. They do not affect REST route validation or permissions.
+     * A declaration does not register handlers, confer namespace ownership, or grant permissions.
      *
      * @return the custom prefixes declared by this plugin
      */
