@@ -16,7 +16,9 @@ import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.search.SearchRequestBuilder;
 import org.opensearch.action.search.SearchResponse;
+import org.opensearch.action.support.WriteRequest;
 import org.opensearch.action.support.clustermanager.AcknowledgedResponse;
+import org.opensearch.action.update.UpdateRequest;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.service.ClusterService;
@@ -30,6 +32,7 @@ import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.index.engine.DocumentMissingException;
+import org.opensearch.index.engine.VersionConflictEngineException;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.rule.RuleEntityParser;
 import org.opensearch.rule.RulePersistenceService;
@@ -59,6 +62,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -564,5 +568,125 @@ public class IndexStoredRulePersistenceServiceTests extends OpenSearchTestCase {
 
         assertNotNull(failure.get());
         assertTrue(failure.get().getMessage().contains("Invalid JSON"));
+    }
+
+    public void testUpdateRule_ReplacesFullDocumentWithSeqNoAndPrimaryTerm() throws Exception {
+        Rule existingRule = new Rule(
+            _ID_ONE,
+            DESCRIPTION_ONE,
+            Map.of(MOCK_RULE_ATTRIBUTE_ONE, Set.of("old_val")),
+            RuleTestUtils.MockRuleFeatureType.INSTANCE,
+            FEATURE_VALUE_ONE,
+            "2026-01-01T00:00:00Z"
+        );
+        UpdateRuleRequest request = mock(UpdateRuleRequest.class);
+        when(request.getId()).thenReturn(_ID_ONE);
+        when(request.getDescription()).thenReturn(DESCRIPTION_TWO);
+        when(request.getFeatureType()).thenReturn(RuleTestUtils.MockRuleFeatureType.INSTANCE);
+        when(request.getFeatureValue()).thenReturn(FEATURE_VALUE_ONE);
+        when(request.getAttributeMap()).thenReturn(Map.of(MOCK_RULE_ATTRIBUTE_ONE, Set.of("updated_val")));
+
+        SearchHit existingHit = new SearchHit(1, _ID_ONE, null, null);
+        existingHit.sourceRef(new BytesArray(VALID_JSON));
+        existingHit.setSeqNo(7L);
+        existingHit.setPrimaryTerm(3L);
+        SearchResponse existingSearchResponse = mock(SearchResponse.class);
+        when(existingSearchResponse.getHits()).thenReturn(
+            new SearchHits(new SearchHit[] { existingHit }, new TotalHits(1, TotalHits.Relation.EQUAL_TO), 1.0f)
+        );
+        SearchResponse duplicateCheckResponse = mock(SearchResponse.class);
+        when(duplicateCheckResponse.getHits()).thenReturn(
+            new SearchHits(new SearchHit[] {}, new TotalHits(0, TotalHits.Relation.EQUAL_TO), 1.0f)
+        );
+        when(searchRequestBuilder.get()).thenReturn(existingSearchResponse, duplicateCheckResponse);
+        when(ruleEntityParser.parse(anyString())).thenReturn(existingRule);
+
+        IndexResponse indexResponse = mock(IndexResponse.class);
+        ActionFuture<IndexResponse> indexFuture = mock(ActionFuture.class);
+        when(indexFuture.get()).thenReturn(indexResponse);
+        when(client.index(any(IndexRequest.class))).thenReturn(indexFuture);
+
+        AtomicReference<UpdateRuleResponse> responseRef = new AtomicReference<>();
+        AtomicReference<Exception> failureRef = new AtomicReference<>();
+        rulePersistenceService.updateRule(request, ActionListener.wrap(responseRef::set, failureRef::set));
+
+        assertNull("Unexpected failure: " + failureRef.get(), failureRef.get());
+        assertNotNull(responseRef.get());
+        verify(searchRequestBuilder).seqNoAndPrimaryTerm(true);
+        verify(client, never()).update(any(UpdateRequest.class));
+
+        ArgumentCaptor<IndexRequest> indexRequestCaptor = ArgumentCaptor.forClass(IndexRequest.class);
+        verify(client).index(indexRequestCaptor.capture());
+        IndexRequest capturedRequest = indexRequestCaptor.getValue();
+        assertEquals(TEST_INDEX_NAME, capturedRequest.index());
+        assertEquals(_ID_ONE, capturedRequest.id());
+        assertEquals(7L, capturedRequest.ifSeqNo());
+        assertEquals(3L, capturedRequest.ifPrimaryTerm());
+        assertEquals(WriteRequest.RefreshPolicy.IMMEDIATE, capturedRequest.getRefreshPolicy());
+        String source = capturedRequest.source().utf8ToString();
+        assertTrue("Updated source should contain updated value: " + source, source.contains("\"updated_val\""));
+        assertFalse("Updated source should not retain replaced value: " + source, source.contains("\"old_val\""));
+    }
+
+    public void testUpdateRule_VersionConflictPropagates() throws Exception {
+        Rule existingRule = new Rule(
+            _ID_ONE,
+            DESCRIPTION_ONE,
+            Map.of(MOCK_RULE_ATTRIBUTE_ONE, Set.of("old_val")),
+            RuleTestUtils.MockRuleFeatureType.INSTANCE,
+            FEATURE_VALUE_ONE,
+            "2026-01-01T00:00:00Z"
+        );
+        UpdateRuleRequest request = mock(UpdateRuleRequest.class);
+        when(request.getId()).thenReturn(_ID_ONE);
+        when(request.getDescription()).thenReturn(DESCRIPTION_TWO);
+        when(request.getFeatureType()).thenReturn(RuleTestUtils.MockRuleFeatureType.INSTANCE);
+        when(request.getFeatureValue()).thenReturn(FEATURE_VALUE_ONE);
+        when(request.getAttributeMap()).thenReturn(ATTRIBUTE_MAP);
+
+        SearchHit existingHit = new SearchHit(1, _ID_ONE, null, null);
+        existingHit.sourceRef(new BytesArray(VALID_JSON));
+        existingHit.setSeqNo(4L);
+        existingHit.setPrimaryTerm(1L);
+        SearchResponse existingSearchResponse = mock(SearchResponse.class);
+        when(existingSearchResponse.getHits()).thenReturn(
+            new SearchHits(new SearchHit[] { existingHit }, new TotalHits(1, TotalHits.Relation.EQUAL_TO), 1.0f)
+        );
+        SearchResponse duplicateCheckResponse = mock(SearchResponse.class);
+        when(duplicateCheckResponse.getHits()).thenReturn(
+            new SearchHits(new SearchHit[] {}, new TotalHits(0, TotalHits.Relation.EQUAL_TO), 1.0f)
+        );
+        when(searchRequestBuilder.get()).thenReturn(existingSearchResponse, duplicateCheckResponse);
+        when(ruleEntityParser.parse(anyString())).thenReturn(existingRule);
+
+        VersionConflictEngineException conflict = new VersionConflictEngineException(
+            new ShardId(TEST_INDEX_NAME, "_na_", 0),
+            _ID_ONE,
+            "version conflict"
+        );
+        ActionFuture<IndexResponse> indexFuture = mock(ActionFuture.class);
+        when(indexFuture.get()).thenThrow(new ExecutionException(conflict));
+        when(client.index(any(IndexRequest.class))).thenReturn(indexFuture);
+
+        AtomicReference<Exception> failureRef = new AtomicReference<>();
+        rulePersistenceService.updateRule(request, ActionListener.wrap(r -> fail("Expected failure"), failureRef::set));
+
+        assertTrue(
+            "Expected VersionConflictEngineException, got: " + failureRef.get(),
+            failureRef.get() instanceof VersionConflictEngineException
+        );
+    }
+
+    public void testUpdateRule_IndexMissingReturnsResourceNotFound() {
+        when(clusterService.state().metadata().hasIndex(TEST_INDEX_NAME)).thenReturn(false);
+        UpdateRuleRequest request = mock(UpdateRuleRequest.class);
+        when(request.getId()).thenReturn(_ID_ONE);
+        when(request.getFeatureType()).thenReturn(RuleTestUtils.MockRuleFeatureType.INSTANCE);
+
+        AtomicReference<Exception> failureRef = new AtomicReference<>();
+        rulePersistenceService.updateRule(request, ActionListener.wrap(r -> fail("Expected failure"), failureRef::set));
+
+        assertTrue("Expected ResourceNotFoundException, got: " + failureRef.get(), failureRef.get() instanceof ResourceNotFoundException);
+        verify(client, never()).prepareSearch(anyString());
     }
 }
