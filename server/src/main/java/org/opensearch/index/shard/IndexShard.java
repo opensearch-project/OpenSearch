@@ -1463,7 +1463,16 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         if (indexSettings.isSegRepEnabledOrRemoteNode() && routingEntry().primary() == false) {
             Engine.Index index = new Engine.Index(
                 new Term(IdFieldMapper.NAME, Uid.encodeId(id)),
-                new ParsedDocument(null, null, id, null, null, sourceToParse.source(), sourceToParse.getMediaType(), null),
+                new ParsedDocument(
+                    null,
+                    null,
+                    id,
+                    sourceToParse.routing(),
+                    null,
+                    sourceToParse.source(),
+                    sourceToParse.getMediaType(),
+                    null
+                ),
                 seqNo,
                 opPrimaryTerm,
                 version,
