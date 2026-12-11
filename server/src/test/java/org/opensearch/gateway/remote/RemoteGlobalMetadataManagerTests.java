@@ -52,6 +52,7 @@ import java.io.InputStream;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
@@ -621,6 +622,7 @@ public class RemoteGlobalMetadataManagerTests extends OpenSearchTestCase {
             remoteCoordinationMetadata,
             new LatchedActionListener<>(listener, latch)
         );
+        assertTrue(latch.await(30, TimeUnit.SECONDS));
         assertNull(listener.getResult());
         assertNotNull(listener.getFailure());
         assertTrue(listener.getFailure() instanceof RemoteStateTransferException);
