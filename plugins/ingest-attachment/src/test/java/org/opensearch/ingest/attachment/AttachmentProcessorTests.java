@@ -392,6 +392,18 @@ public class AttachmentProcessorTests extends OpenSearchTestCase {
         assertThat(attachmentData.get("content_length"), is(56L));
     }
 
+    public void testPdfWithNonEmbeddedCidFont() throws Exception {
+        byte[] pdfBytes = TikaImplTests.createPdfWithNonEmbeddedCidFont("CIDFontType2", "Hello CID TrueType");
+        Map<String, Object> document = new HashMap<>();
+        document.put("source_field", Base64.getEncoder().encodeToString(pdfBytes));
+        IngestDocument ingestDocument = RandomDocumentPicks.randomIngestDocument(random(), document);
+        processor.execute(ingestDocument);
+
+        Map<?, ?> attachmentData = ingestDocument.getFieldValue("target_field", Map.class);
+        assertThat(attachmentData.get("content_type").toString(), is("application/pdf"));
+        assertThat(attachmentData.get("content").toString(), containsString("Hello CID TrueType"));
+    }
+
     private Object getAsBinaryOrBase64(String filename) throws Exception {
         String path = "/org/opensearch/ingest/attachment/test/sample-files/" + filename;
         try (InputStream is = AttachmentProcessorTests.class.getResourceAsStream(path)) {
