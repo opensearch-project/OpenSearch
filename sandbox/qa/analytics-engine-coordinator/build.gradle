@@ -60,9 +60,10 @@ dependencies {
   internalClusterTestImplementation project(':sandbox:plugins:parquet-data-format')
   // Composite engine plugin — provides the composite format dispatcher.
   internalClusterTestImplementation project(':sandbox:plugins:composite-engine')
-  // Lucene secondary — resolves _id to the Parquet row location for GET/MGET. Use only
-  // its classes here: adding the plugin resources to this flat IT classpath exposes the
-  // Lucene AnalyticsSearchBackendPlugin service to DataFusion's extension classloader.
+  // Lucene secondary — resolves _id to the Parquet row location for GET/MGET, and the Lucene
+  // analytics backend of the read-access policy ITs. Use only its classes here: adding the plugin
+  // resources to this flat IT classpath exposes the Lucene AnalyticsSearchBackendPlugin service to
+  // DataFusion's extension classloader. ReadAccessPolicyIntegTestCase registers the backend directly.
   internalClusterTestImplementation files(
     rootProject.project(':sandbox:plugins:analytics-backend-lucene').sourceSets.main.output.classesDirs
   )
