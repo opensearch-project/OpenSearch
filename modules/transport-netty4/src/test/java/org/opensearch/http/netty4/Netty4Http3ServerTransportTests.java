@@ -265,7 +265,7 @@ public class Netty4Http3ServerTransportTests extends OpenSearchTestCase {
         }
     }
 
-    public void testStatsReportEventLoopPendingTasks() {
+    public void testStatsReportEventLoopPendingTasks() throws Exception {
         assumeThat("HTTP/3 is not available on this arch/platform", Http3Utils.isHttp3Available(), is(true));
 
         final Settings settings = createSettings();
@@ -287,8 +287,9 @@ public class Netty4Http3ServerTransportTests extends OpenSearchTestCase {
             assertNull(transport.stats().getEventLoopPendingTasks());
 
             transport.start();
+            // bind completes before the event loop runs the channel-active task it queued, so wait for that to drain;
             // a running task is not pending, so an idle transport reports an empty array
-            assertArrayEquals(new int[0], transport.stats().getEventLoopPendingTasks());
+            assertBusy(() -> assertArrayEquals(new int[0], transport.stats().getEventLoopPendingTasks()));
         }
     }
 
