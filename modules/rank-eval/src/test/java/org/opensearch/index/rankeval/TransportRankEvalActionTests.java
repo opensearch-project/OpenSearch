@@ -37,12 +37,15 @@ import org.opensearch.action.search.MultiSearchResponse;
 import org.opensearch.action.search.SearchType;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.IndicesOptions;
+import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.tasks.TaskId;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.env.Environment;
 import org.opensearch.script.ScriptService;
 import org.opensearch.search.builder.SearchSourceBuilder;
+import org.opensearch.tasks.Task;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.node.NodeClient;
@@ -50,8 +53,10 @@ import org.opensearch.transport.client.node.NodeClient;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class TransportRankEvalActionTests extends OpenSearchTestCase {
 
@@ -106,5 +111,44 @@ public class TransportRankEvalActionTests extends OpenSearchTestCase {
             NamedXContentRegistry.EMPTY
         );
         action.doExecute(null, rankEvalRequest, null);
+    }
+
+    public void testParentTaskPropagatedToMultiSearchRequest() {
+        String indexName = "test_index";
+        List<RatedRequest> specifications = List.of(
+            new RatedRequest("amsterdam_query", List.of(new RatedDocument(indexName, "1", 3)), new SearchSourceBuilder())
+        );
+        RankEvalRequest rankEvalRequest = new RankEvalRequest(
+            new RankEvalSpec(specifications, new DiscountedCumulativeGain()),
+            new String[] { indexName }
+        );
+
+        AtomicReference<MultiSearchRequest> capturedMultiSearch = new AtomicReference<>();
+        NodeClient client = new NodeClient(settings, null) {
+            @Override
+            public void multiSearch(MultiSearchRequest request, ActionListener<MultiSearchResponse> listener) {
+                capturedMultiSearch.set(request);
+            }
+        };
+
+        TransportService transportService = mock(TransportService.class);
+        DiscoveryNode localNode = mock(DiscoveryNode.class);
+        when(localNode.getId()).thenReturn("rank-eval-node");
+        when(transportService.getLocalNode()).thenReturn(localNode);
+
+        Task task = mock(Task.class);
+        when(task.getId()).thenReturn(99L);
+
+        TransportRankEvalAction action = new TransportRankEvalAction(
+            mock(ActionFilters.class),
+            client,
+            transportService,
+            mock(ScriptService.class),
+            NamedXContentRegistry.EMPTY
+        );
+        action.doExecute(task, rankEvalRequest, null);
+
+        assertNotNull(capturedMultiSearch.get());
+        assertEquals(new TaskId("rank-eval-node", 99L), capturedMultiSearch.get().getParentTask());
     }
 }

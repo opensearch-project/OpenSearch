@@ -19,6 +19,7 @@ import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.breaker.CircuitBreaker;
 import org.opensearch.core.common.breaker.CircuitBreakingException;
 import org.opensearch.core.indices.breaker.CircuitBreakerService;
+import org.opensearch.core.tasks.TaskId;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.opensearch.script.ScriptContext;
@@ -574,5 +575,31 @@ public class TransportMultiSearchTemplateActionTests extends OpenSearchTestCase 
             caughtResponse.get().getResponses()[0].getResponse().getResponse()
         );
         assertEquals("Breaker fully released", 0L, breakerService.getBreaker(CircuitBreaker.IN_FLIGHT_REQUESTS).getUsed());
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testParentTaskPropagatedToMultiSearchRequest() {
+        CircuitBreakerService breakerService = circuitBreakerServiceWithLimit(10 * 1024 * 1024L);
+        NodeClient client = mock(NodeClient.class);
+        when(client.getLocalNodeId()).thenReturn("local-node-id");
+
+        AtomicReference<MultiSearchRequest> capturedMultiSearch = new AtomicReference<>();
+        doAnswer(inv -> {
+            capturedMultiSearch.set(inv.getArgument(0));
+            ActionListener<MultiSearchResponse> listener = inv.getArgument(1);
+            MultiSearchResponse.Item[] items = { new MultiSearchResponse.Item(null, new RuntimeException("stub")) };
+            listener.onResponse(new MultiSearchResponse(items, 1L));
+            return null;
+        }).when(client).multiSearch(any(MultiSearchRequest.class), any(ActionListener.class));
+
+        TransportMultiSearchTemplateAction action = buildAction(breakerService, client);
+        MultiSearchTemplateRequest request = buildRequest(1, 5);
+        Task task = mock(Task.class);
+        when(task.getId()).thenReturn(42L);
+
+        action.doExecute(task, request, ActionListener.wrap(r -> {}, e -> {}));
+
+        assertNotNull("multiSearch should have been called", capturedMultiSearch.get());
+        assertEquals(new TaskId("local-node-id", 42L), capturedMultiSearch.get().getParentTask());
     }
 }

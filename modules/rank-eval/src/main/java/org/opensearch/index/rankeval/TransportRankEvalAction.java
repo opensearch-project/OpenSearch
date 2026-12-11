@@ -81,6 +81,7 @@ import static org.opensearch.index.rankeval.RatedRequest.validateEvaluatedQuery;
  */
 public class TransportRankEvalAction extends HandledTransportAction<RankEvalRequest, RankEvalResponse> {
     private final Client client;
+    private final TransportService transportService;
     private final ScriptService scriptService;
     private final NamedXContentRegistry namedXContentRegistry;
 
@@ -93,6 +94,7 @@ public class TransportRankEvalAction extends HandledTransportAction<RankEvalRequ
         NamedXContentRegistry namedXContentRegistry
     ) {
         super(RankEvalAction.NAME, transportService, actionFilters, (Writeable.Reader<RankEvalRequest>) RankEvalRequest::new);
+        this.transportService = transportService;
         this.scriptService = scriptService;
         this.namedXContentRegistry = namedXContentRegistry;
         this.client = client;
@@ -112,6 +114,9 @@ public class TransportRankEvalAction extends HandledTransportAction<RankEvalRequ
         }
 
         MultiSearchRequest msearchRequest = new MultiSearchRequest();
+        if (task != null && transportService.getLocalNode() != null) {
+            msearchRequest.setParentTask(transportService.getLocalNode().getId(), task.getId());
+        }
         msearchRequest.maxConcurrentSearchRequests(evaluationSpecification.getMaxConcurrentSearches());
         List<RatedRequest> ratedRequestsInSearch = new ArrayList<>();
         for (RatedRequest ratedRequest : ratedRequests) {
