@@ -44,6 +44,7 @@ import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.ClusterStateApplier;
 import org.opensearch.cluster.coordination.CoordinationMetadata;
 import org.opensearch.cluster.coordination.CoordinationState.PersistedState;
+import org.opensearch.cluster.coordination.CoordinationStateRejectedException;
 import org.opensearch.cluster.coordination.InMemoryPersistedState;
 import org.opensearch.cluster.coordination.PersistedStateRegistry;
 import org.opensearch.cluster.coordination.PersistedStateRegistry.PersistedStateType;
@@ -706,10 +707,10 @@ public class GatewayMetaState implements Closeable {
 
         private static final Logger logger = LogManager.getLogger(RemotePersistedState.class);
 
-        private ClusterState lastAcceptedState;
-        private ClusterMetadataManifest lastAcceptedManifest;
+        private volatile ClusterState lastAcceptedState;
+        private volatile ClusterMetadataManifest lastAcceptedManifest;
 
-        private String lastUploadedManifestFile;
+        private volatile String lastUploadedManifestFile;
         private final RemoteClusterStateService remoteClusterStateService;
         private String previousClusterUUID;
 
@@ -745,12 +746,14 @@ public class GatewayMetaState implements Closeable {
         }
 
         @Override
-        public void setLastAcceptedState(ClusterState clusterState) {
+        public synchronized void setLastAcceptedState(ClusterState clusterState) {
             // for non leader node, update the lastAcceptedClusterState
             if (clusterState == null || clusterState.getNodes().isLocalNodeElectedClusterManager() == false) {
+                ensureStateIsNotStale(clusterState);
                 lastAcceptedState = clusterState;
                 return;
             }
+            ensureStateIsNotStale(clusterState);
             try {
                 final RemoteClusterStateManifestInfo manifestDetails;
 
@@ -793,8 +796,18 @@ public class GatewayMetaState implements Closeable {
         }
 
         @Override
-        public void setLastAcceptedManifest(ClusterMetadataManifest manifest) {
+        public synchronized void setLastAcceptedManifest(ClusterMetadataManifest manifest) {
             this.lastAcceptedManifest = manifest;
+        }
+
+        @Override
+        public synchronized void setLastAcceptedStateAndManifest(
+            ClusterState clusterState,
+            ClusterMetadataManifest clusterMetadataManifest
+        ) {
+            ensureStateIsNotStale(clusterState);
+            lastAcceptedState = clusterState;
+            lastAcceptedManifest = clusterMetadataManifest;
         }
 
         @Override
@@ -827,7 +840,17 @@ public class GatewayMetaState implements Closeable {
         }
 
         @Override
-        public void markLastAcceptedStateAsCommitted() {
+        public synchronized void markLastAcceptedStateAsCommitted() {
+            markLastAcceptedStateAsCommittedInternal();
+        }
+
+        @Override
+        public synchronized void markLastAcceptedStateAsCommitted(ClusterState expectedState) {
+            ensureExactState(expectedState);
+            markLastAcceptedStateAsCommittedInternal();
+        }
+
+        private void markLastAcceptedStateAsCommittedInternal() {
             try {
                 assert lastAcceptedState != null : "Last accepted state is not present";
                 assert lastAcceptedManifest != null : "Last accepted manifest is not present";
@@ -860,6 +883,53 @@ public class GatewayMetaState implements Closeable {
                 lastAcceptedState = clusterState;
             } catch (Exception e) {
                 handleExceptionOnWrite(e);
+            }
+        }
+
+        private void ensureStateIsNotStale(ClusterState clusterState) {
+            if (clusterState == null || lastAcceptedState == null) {
+                return;
+            }
+            final int termComparison = Long.compare(clusterState.term(), lastAcceptedState.term());
+            final int versionComparison = Long.compare(clusterState.version(), lastAcceptedState.version());
+            if (termComparison < 0 || (termComparison == 0 && versionComparison < 0)) {
+                throw new CoordinationStateRejectedException(
+                    "rejecting stale remote persisted state [term="
+                        + clusterState.term()
+                        + ", version="
+                        + clusterState.version()
+                        + "] because current state is [term="
+                        + lastAcceptedState.term()
+                        + ", version="
+                        + lastAcceptedState.version()
+                        + "]"
+                );
+            }
+            if (termComparison == 0 && versionComparison == 0 && clusterState.stateUUID().equals(lastAcceptedState.stateUUID()) == false) {
+                throw new CoordinationStateRejectedException(
+                    "rejecting remote persisted state with conflicting state UUID for term ["
+                        + clusterState.term()
+                        + "] and version ["
+                        + clusterState.version()
+                        + "]"
+                );
+            }
+        }
+
+        private void ensureExactState(ClusterState expectedState) {
+            if (lastAcceptedState == null
+                || lastAcceptedState.term() != expectedState.term()
+                || lastAcceptedState.version() != expectedState.version()
+                || lastAcceptedState.stateUUID().equals(expectedState.stateUUID()) == false) {
+                throw new CoordinationStateRejectedException(
+                    "rejecting stale remote commit for [term="
+                        + expectedState.term()
+                        + ", version="
+                        + expectedState.version()
+                        + ", stateUUID="
+                        + expectedState.stateUUID()
+                        + "]"
+                );
             }
         }
 
