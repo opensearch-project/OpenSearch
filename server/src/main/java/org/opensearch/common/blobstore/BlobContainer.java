@@ -170,6 +170,8 @@ public interface BlobContainer {
      * Reads blob content from the input stream and writes it to the container in a new blob with the given name, and metadata.
      * This method assumes the container does not already contain a blob of the same blobName. If a blob by the
      * same name already exists, the operation will fail and an {@link IOException} will be thrown.
+     * <p>
+     * Overrides must throw {@link IOException} before writing if they cannot store the supplied non-empty {@code metadata}.
      *
      * @param   blobName
      *          The name of the blob to write the contents of the input stream to.
@@ -183,7 +185,8 @@ public interface BlobContainer {
      * @param   failIfAlreadyExists
      *          whether to throw a FileAlreadyExistsException if the given blob already exists
      * @throws  FileAlreadyExistsException if failIfAlreadyExists is true and a blob by the same name already exists
-     * @throws  IOException if the input stream could not be read, or the target blob could not be written to.
+     * @throws  IOException if the input stream could not be read, the target blob could not be written to, or non-empty metadata is
+     *          unsupported by this container.
      */
     @ExperimentalApi
     default void writeBlobWithMetadata(
@@ -193,7 +196,10 @@ public interface BlobContainer {
         boolean failIfAlreadyExists,
         @Nullable Map<String, String> metadata
     ) throws IOException {
-        throw new UnsupportedOperationException("writeBlobWithMetadata is not implemented yet");
+        if (metadata != null && metadata.isEmpty() == false) {
+            throw new IOException("Blob metadata is not supported by this container");
+        }
+        writeBlob(blobName, inputStream, blobSize, failIfAlreadyExists);
     };
 
     /**
@@ -201,6 +207,9 @@ public interface BlobContainer {
      * and optional encryption settings for index-level encryption override.
      * This method assumes the container does not already contain a blob of the same blobName. If a blob by the
      * same name already exists, the operation will fail and an {@link IOException} will be thrown.
+     * <p>
+     * Overrides must throw {@link IOException} before writing if they cannot store the supplied non-empty {@code metadata}
+     * or apply the supplied non-null {@code cryptoMetadata}.
      *
      * @param   blobName
      *          The name of the blob to write the contents of the input stream to.
@@ -216,7 +225,8 @@ public interface BlobContainer {
      * @param   cryptoMetadata
      *          Optional CryptoMetadata for index-level encryption override (null = use repository defaults)
      * @throws  FileAlreadyExistsException if failIfAlreadyExists is true and a blob by the same name already exists
-     * @throws  IOException if the input stream could not be read, or the target blob could not be written to.
+     * @throws  IOException if the input stream could not be read, the target blob could not be written to, or the metadata or
+     *          encryption settings are unsupported by this container.
      */
     @ExperimentalApi
     default void writeBlobWithMetadata(
@@ -227,7 +237,9 @@ public interface BlobContainer {
         @Nullable Map<String, String> metadata,
         @Nullable CryptoMetadata cryptoMetadata
     ) throws IOException {
-        // Default implementation: delegate to non-crypto version
+        if (cryptoMetadata != null) {
+            throw new IOException("CryptoMetadata is not supported by this container");
+        }
         writeBlobWithMetadata(blobName, inputStream, blobSize, failIfAlreadyExists, metadata);
     };
 
