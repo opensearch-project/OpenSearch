@@ -42,6 +42,8 @@ import org.apache.lucene.store.FSDirectory;
 import org.apache.lucene.store.Lock;
 import org.opensearch.Version;
 import org.opensearch.action.OriginalIndices;
+import org.opensearch.action.admin.cluster.node.stats.NodesStatsRequest;
+import org.opensearch.action.admin.cluster.node.stats.NodesStatsResponse;
 import org.opensearch.action.admin.indices.alias.IndicesAliasesRequest.AliasActions;
 import org.opensearch.action.admin.indices.stats.CommonStatsFlags;
 import org.opensearch.action.admin.indices.stats.CommonStatsFlags.Flag;
@@ -1022,6 +1024,18 @@ public class IndicesServiceTests extends OpenSearchSingleNodeTestCase {
         assertNotNull(first.cache().filteredStatsCache());
         assertNotNull(second.cache().filteredStatsCache());
         assertNotSame(first.cache().filteredStatsCache(), second.cache().filteredStatsCache());
+    }
+
+    public void testNodeStatsReportTheFilteredStatisticsCacheOnRequest() {
+        NodesStatsResponse requested = client().admin()
+            .cluster()
+            .prepareNodesStats()
+            .clear()
+            .addMetric(NodesStatsRequest.Metric.FILTERED_STATS_CACHE.metricName())
+            .get();
+        assertNotNull(requested.getNodes().get(0).getFilteredStatsCacheStats());
+        NodesStatsResponse other = client().admin().cluster().prepareNodesStats().clear().addMetric("jvm").get();
+        assertNull("the section is opt-in", other.getNodes().get(0).getFilteredStatsCacheStats());
     }
 
     public void testAliasFilterTakesTheStrongestScoringModeOfItsAliases() {
