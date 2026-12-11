@@ -4241,7 +4241,10 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
 
             final Executor executor = threadPool.executor(ThreadPool.Names.SNAPSHOT);
             // The snapshot pool can be resized at runtime.
-            final int workers = Math.min(((ThreadPoolExecutor) executor).getMaximumPoolSize(), indexIncrementalFileCount);
+            final int maxWorkers = executor instanceof ThreadPoolExecutor pool
+                ? pool.getMaximumPoolSize()
+                : threadPool.info(ThreadPool.Names.SNAPSHOT).getMax();
+            final int workers = Math.min(maxWorkers, indexIncrementalFileCount);
             final ActionListener<Void> filesListener = fileQueueListener(filesToSnapshot, workers, allFilesUploadedListener);
             for (int i = 0; i < workers; ++i) {
                 executeOneFileSnapshot(
