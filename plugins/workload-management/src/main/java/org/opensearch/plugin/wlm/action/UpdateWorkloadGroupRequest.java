@@ -22,7 +22,6 @@ import org.opensearch.wlm.WorkloadGroupThrottleSettings;
 
 import java.io.IOException;
 
-import static org.opensearch.plugin.wlm.action.CreateWorkloadGroupRequest.rejectQueueConfig;
 import static org.opensearch.plugin.wlm.action.CreateWorkloadGroupRequest.rejectQueueForOlderNode;
 
 /**
@@ -66,16 +65,12 @@ public class UpdateWorkloadGroupRequest extends ClusterManagerNodeRequest<Update
      */
     public static UpdateWorkloadGroupRequest fromXContent(XContentParser parser, String name) throws IOException {
         WorkloadGroup.Builder builder = WorkloadGroup.Builder.fromXContent(parser);
-        rejectQueueConfig(builder.getMutableWorkloadGroupFragment().getQueue() != null);
         return new UpdateWorkloadGroupRequest(name, builder.getMutableWorkloadGroupFragment());
     }
 
     @Override
     public ActionRequestValidationException validate() {
         WorkloadGroup.validateName(name);
-        // Also runs on the cluster manager for a request another node forwarded, which may be on a version that accepts a
-        // queue. An absent queue stays null on the wire, while {} and null arrive as an empty bag, so any of them is seen.
-        rejectQueueConfig(mutableWorkloadGroupFragment.getQueue() != null);
         return null;
     }
 

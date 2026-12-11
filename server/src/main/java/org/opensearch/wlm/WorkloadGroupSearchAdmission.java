@@ -37,9 +37,13 @@ public final class WorkloadGroupSearchAdmission implements SearchAdmission {
     private final List<WorkloadGroupAdmissionPolicy> policies;
 
     public WorkloadGroupSearchAdmission(WorkloadGroupService workloadGroupService, TaskManager taskManager) {
-        this(
-            List.of(new ResourceLimitAdmissionPolicy(workloadGroupService), new ThrottleAdmissionPolicy(workloadGroupService, taskManager))
-        );
+        this(defaultPolicies(workloadGroupService, taskManager));
+    }
+
+    // The throttle runs the resource-limit check again for a request that waited in the queue.
+    private static List<WorkloadGroupAdmissionPolicy> defaultPolicies(WorkloadGroupService workloadGroupService, TaskManager taskManager) {
+        final ResourceLimitAdmissionPolicy resourceLimits = new ResourceLimitAdmissionPolicy(workloadGroupService);
+        return List.of(resourceLimits, new ThrottleAdmissionPolicy(workloadGroupService, taskManager, resourceLimits));
     }
 
     WorkloadGroupSearchAdmission(List<WorkloadGroupAdmissionPolicy> policies) {
@@ -58,12 +62,14 @@ public final class WorkloadGroupSearchAdmission implements SearchAdmission {
 
     @Override
     public void admit(Task task, ActionRequest request, ActionListener<Releasable> listener) {
-        // Creating a point in time is admitted unchecked: it only opens a reader context on each shard and runs no query.
-        // The searches that later use the point in time are checked and throttled.
+        // Creating a point in time is admitted unchecked, since it only opens a reader context on each shard and runs no query.
+        // It also runs on an unregistered task that cancellation cannot evict, so it must never wait in the queue. The
+        // searches that later use the point in time are checked and throttled.
         if (task instanceof WorkloadGroupTask == false || CreatePitAction.NAME.equals(task.getAction())) {
             listener.onResponse(NOOP_PERMIT);
             return;
         }
+        // Scroll and PIT searches queue too. A wait longer than keep_alive fails with search context missing.
         admitFrom(0, (WorkloadGroupTask) task, request, new ArrayList<>(), listener);
     }
 
