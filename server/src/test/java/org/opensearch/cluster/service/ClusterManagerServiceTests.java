@@ -38,6 +38,7 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.opensearch.OpenSearchException;
 import org.opensearch.Version;
+import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.cluster.AckedClusterStateUpdateTask;
 import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterManagerMetrics;
@@ -48,6 +49,7 @@ import org.opensearch.cluster.ClusterStateTaskExecutor;
 import org.opensearch.cluster.ClusterStateTaskListener;
 import org.opensearch.cluster.ClusterStateUpdateTask;
 import org.opensearch.cluster.LocalClusterUpdateTask;
+import org.opensearch.cluster.NotClusterManagerException;
 import org.opensearch.cluster.block.ClusterBlocks;
 import org.opensearch.cluster.coordination.ClusterStatePublisher;
 import org.opensearch.cluster.coordination.FailedToCommitClusterStateException;
@@ -56,6 +58,7 @@ import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.Priority;
 import org.opensearch.common.collect.Tuple;
+import org.opensearch.common.lifecycle.Lifecycle;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
@@ -1419,6 +1422,11 @@ public class ClusterManagerServiceTests extends OpenSearchTestCase {
                     }
 
                     @Override
+                    public void onNoLongerClusterManager(String source) {
+                        // the service may close while this task is still queued
+                    }
+
+                    @Override
                     public void onFailure(String source, Exception e) {
                         fail();
                     }
@@ -1743,6 +1751,71 @@ public class ClusterManagerServiceTests extends OpenSearchTestCase {
             blockingTaskLatch.countDown();
             assertEquals(1, failureCount.get());
             assertEquals(1, successCount.get());
+        }
+    }
+
+    public void testQueuedTaskFailsWhenStopped() throws Exception {
+        try (ClusterManagerService clusterManagerService = createClusterManagerService(true)) {
+            final CountDownLatch blockingTaskStarted = new CountDownLatch(1);
+            clusterManagerService.submitStateUpdateTask("blocking", new ClusterStateUpdateTask() {
+                @Override
+                public ClusterState execute(ClusterState currentState) throws Exception {
+                    blockingTaskStarted.countDown();
+                    // hold the cluster-manager thread until stop() has moved the service out of STARTED
+                    assertBusy(() -> assertNotEquals(Lifecycle.State.STARTED, clusterManagerService.lifecycleState()));
+                    return currentState;
+                }
+
+                @Override
+                public void onFailure(String source, Exception e) {}
+            });
+            assertTrue(blockingTaskStarted.await(10, TimeUnit.SECONDS));
+
+            final PlainActionFuture<Void> queuedTaskResult = new PlainActionFuture<>();
+            clusterManagerService.submitStateUpdateTask("queued", new ClusterStateUpdateTask() {
+                @Override
+                public ClusterState execute(ClusterState currentState) {
+                    throw new AssertionError("queued task must not execute after stop");
+                }
+
+                @Override
+                public void clusterStateProcessed(String source, ClusterState oldState, ClusterState newState) {
+                    queuedTaskResult.onResponse(null);
+                }
+
+                @Override
+                public void onFailure(String source, Exception e) {
+                    queuedTaskResult.onFailure(e);
+                }
+            });
+
+            clusterManagerService.stop();
+            expectThrows(NotClusterManagerException.class, () -> queuedTaskResult.actionGet(10, TimeUnit.SECONDS));
+        }
+    }
+
+    public void testTaskSubmittedAfterStopFails() {
+        try (ClusterManagerService clusterManagerService = createClusterManagerService(true)) {
+            clusterManagerService.stop();
+            final PlainActionFuture<Void> result = new PlainActionFuture<>();
+            clusterManagerService.submitStateUpdateTask("after-stop", new ClusterStateUpdateTask() {
+                @Override
+                public ClusterState execute(ClusterState currentState) {
+                    throw new AssertionError("task must not execute after stop");
+                }
+
+                @Override
+                public void clusterStateProcessed(String source, ClusterState oldState, ClusterState newState) {
+                    result.onResponse(null);
+                }
+
+                @Override
+                public void onFailure(String source, Exception e) {
+                    result.onFailure(e);
+                }
+            });
+            assertTrue(result.isDone());
+            expectThrows(NotClusterManagerException.class, result::actionGet);
         }
     }
 

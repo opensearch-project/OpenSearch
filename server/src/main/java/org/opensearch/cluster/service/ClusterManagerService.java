@@ -279,7 +279,9 @@ public class ClusterManagerService extends AbstractLifecycleComponent {
         }
 
         if (!lifecycle.started()) {
-            logger.debug("processing [{}]: ignoring, cluster-manager service not started", summary);
+            // fail rather than drop the tasks, otherwise their listeners (e.g. a primary waiting on a mapping update) never complete
+            logger.debug("processing [{}]: failing, cluster-manager service not started", summary);
+            taskInputs.onNoLongerClusterManager();
             return;
         }
 
@@ -995,6 +997,9 @@ public class ClusterManagerService extends AbstractLifecycleComponent {
         final ClusterStateTaskExecutor<T> executor
     ) {
         if (!lifecycle.started()) {
+            if (lifecycle.stoppedOrClosed()) {
+                notifyNoLongerClusterManager(source, tasks);
+            }
             return;
         }
         final ThreadContext threadContext = threadPool.getThreadContext();
@@ -1012,6 +1017,16 @@ public class ClusterManagerService extends AbstractLifecycleComponent {
             // to be done here...
             if (!lifecycle.stoppedOrClosed()) {
                 throw e;
+            }
+        }
+    }
+
+    private static void notifyNoLongerClusterManager(String source, Map<?, ClusterStateTaskListener> tasks) {
+        for (ClusterStateTaskListener listener : tasks.values()) {
+            try {
+                listener.onNoLongerClusterManager(source);
+            } catch (Exception inner) {
+                logger.debug(() -> new ParameterizedMessage("failed to notify listener of [{}] on shutdown", source), inner);
             }
         }
     }
