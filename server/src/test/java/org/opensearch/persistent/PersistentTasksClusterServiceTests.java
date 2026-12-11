@@ -35,6 +35,7 @@ package org.opensearch.persistent;
 import org.opensearch.ResourceAlreadyExistsException;
 import org.opensearch.ResourceNotFoundException;
 import org.opensearch.Version;
+import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
@@ -571,11 +572,12 @@ public class PersistentTasksClusterServiceTests extends OpenSearchTestCase {
         clusterState = builder.metadata(metadata).nodes(nodes).build();
         setState(clusterService, clusterState);
         PersistentTasksClusterService service = createService((params, currentState) -> new Assignment("_node_2", "test"));
-        service.unassignPersistentTask(unassignedId, tasks.getLastAllocationId(), "unassignment test", ActionListener.wrap(task -> {
-            assertThat(task.getAssignment().getExecutorNode(), is(nullValue()));
-            assertThat(task.getId(), equalTo(unassignedId));
-            assertThat(task.getAssignment().getExplanation(), equalTo("unassignment test"));
-        }, e -> fail()));
+        PlainActionFuture<PersistentTask<?>> future = new PlainActionFuture<>();
+        service.unassignPersistentTask(unassignedId, tasks.getLastAllocationId(), "unassignment test", future);
+        PersistentTask<?> task = future.actionGet();
+        assertThat(task.getAssignment().getExecutorNode(), is(nullValue()));
+        assertThat(task.getId(), equalTo(unassignedId));
+        assertThat(task.getAssignment().getExplanation(), equalTo("unassignment test"));
     }
 
     public void testUnassignNonExistentTask() {
@@ -594,12 +596,9 @@ public class PersistentTasksClusterServiceTests extends OpenSearchTestCase {
         clusterState = builder.metadata(metadata).nodes(nodes).build();
         setState(clusterService, clusterState);
         PersistentTasksClusterService service = createService((params, currentState) -> new Assignment("_node_2", "test"));
-        service.unassignPersistentTask(
-            "missing-task",
-            tasks.getLastAllocationId(),
-            "unassignment test",
-            ActionListener.wrap(task -> fail(), e -> assertThat(e, instanceOf(ResourceNotFoundException.class)))
-        );
+        PlainActionFuture<PersistentTask<?>> future = new PlainActionFuture<>();
+        service.unassignPersistentTask("missing-task", tasks.getLastAllocationId(), "unassignment test", future);
+        expectThrows(ResourceNotFoundException.class, future::actionGet);
     }
 
     public void testBatchedMixedOperations() {
