@@ -184,9 +184,12 @@ public class RecoveryTarget extends ReplicationTarget implements RecoveryTargetH
         try {
             multiFileWriter.close();
         } finally {
-            store.decRef();
-            indexShard.recoveryStats().decCurrentAsTarget();
-            closedLatch.countDown();
+            try {
+                super.closeInternal();
+            } finally {
+                indexShard.recoveryStats().decCurrentAsTarget();
+                closedLatch.countDown();
+            }
         }
     }
 
