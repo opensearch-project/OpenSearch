@@ -39,7 +39,7 @@ import java.util.function.Supplier;
  * <p>
  * Entries live in the node-level {@link IndicesFilteredStatsCache}, which bounds them in bytes across all indices and
  * drops a segment's entries when the segment closes. This class tracks what one index holds there, and which filters
- * and fields it uses so {@link FilteredStatsWarmer} can pre-populate new segments.
+ * and fields it uses so a warmer can pre-populate new segments.
  *
  * @opensearch.experimental
  */
