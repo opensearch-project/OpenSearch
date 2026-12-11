@@ -360,10 +360,10 @@ public class InternalExtendedStats extends InternalStats implements ExtendedStat
             }
             builder.endObject();
             if (format != DocValueFormat.RAW) {
-                builder.field(Fields.SUM_OF_SQRS_AS_STRING, format.format(sumOfSqrs));
-                builder.field(Fields.VARIANCE_AS_STRING, format.format(getVariance()));
-                builder.field(Fields.VARIANCE_POPULATION_AS_STRING, format.format(getVariancePopulation()));
-                builder.field(Fields.VARIANCE_SAMPLING_AS_STRING, format.format(getVarianceSampling()));
+                builder.field(Fields.SUM_OF_SQRS_AS_STRING, format.format(sumOfSqrs).toString());
+                builder.field(Fields.VARIANCE_AS_STRING, format.format(getVariance()).toString());
+                builder.field(Fields.VARIANCE_POPULATION_AS_STRING, format.format(getVariancePopulation()).toString());
+                builder.field(Fields.VARIANCE_SAMPLING_AS_STRING, format.format(getVarianceSampling()).toString());
                 builder.field(Fields.STD_DEVIATION_AS_STRING, getStdDeviationAsString());
                 builder.field(Fields.STD_DEVIATION_POPULATION_AS_STRING, getStdDeviationPopulationAsString());
                 builder.field(Fields.STD_DEVIATION_SAMPLING_AS_STRING, getStdDeviationSamplingAsString());
