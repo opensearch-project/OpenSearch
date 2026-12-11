@@ -14,6 +14,11 @@ import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchScrollRequest;
 import org.opensearch.action.support.ActionFilterChain;
 import org.opensearch.action.support.ActionRequestMetadata;
+import org.opensearch.action.support.ContextPreservingActionListener;
+import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.metadata.Metadata;
+import org.opensearch.cluster.metadata.WorkloadGroup;
+import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
@@ -41,6 +46,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.opensearch.plugin.wlm.WorkloadManagementPlugin.PRINCIPAL_ATTRIBUTE_NAME;
 import static org.mockito.ArgumentMatchers.any;
@@ -57,6 +63,8 @@ public class AutoTaggingActionFilterTests extends OpenSearchTestCase {
     AutoTaggingActionFilter autoTaggingActionFilter;
     InMemoryRuleProcessingService ruleProcessingService;
     ThreadPool threadPool;
+    ClusterService clusterService;
+    Metadata metadata;
 
     public void setUp() throws Exception {
         super.setUp();
@@ -66,12 +74,19 @@ public class AutoTaggingActionFilterTests extends OpenSearchTestCase {
             DefaultAttributeValueStore::new
         );
         ruleProcessingService = spy(new InMemoryRuleProcessingService(attributeValueStoreFactory, null));
+        clusterService = mock(ClusterService.class);
+        ClusterState clusterState = mock(ClusterState.class);
+        metadata = mock(Metadata.class);
+        when(clusterService.state()).thenReturn(clusterState);
+        when(clusterState.metadata()).thenReturn(metadata);
+        when(metadata.workloadGroups()).thenReturn(Map.of());
         autoTaggingActionFilter = new AutoTaggingActionFilter(
             ruleProcessingService,
             threadPool,
             new HashMap<>(),
             mock(WlmClusterSettingValuesProvider.class),
-            WLMFeatureType.WLM
+            WLMFeatureType.WLM,
+            clusterService
         );
     }
 
@@ -101,6 +116,8 @@ public class AutoTaggingActionFilterTests extends OpenSearchTestCase {
         SearchRequest request = mock(SearchRequest.class);
         ActionFilterChain<ActionRequest, ActionResponse> mockFilterChain = mock(TestActionFilterChain.class);
         when(request.indices()).thenReturn(new String[] { "lookupidx" });
+        // The header names a group this node knows, so the rule result must not replace it.
+        when(metadata.workloadGroups()).thenReturn(Map.of("OuterQG_ID", mock(WorkloadGroup.class)));
         try (ThreadContext.StoredContext context = threadPool.getThreadContext().stashContext()) {
             threadPool.getThreadContext().putHeader(WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER, "OuterQG_ID");
             when(ruleProcessingService.evaluateLabel(anyList())).thenReturn(Optional.of("NestedQG_ID"));
@@ -109,6 +126,91 @@ public class AutoTaggingActionFilterTests extends OpenSearchTestCase {
             autoTaggingActionFilter.apply(mock(Task.class), "Test", request, ActionRequestMetadata.empty(), null, mockFilterChain);
 
             assertEquals("OuterQG_ID", threadPool.getThreadContext().getHeader(WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER));
+        }
+    }
+
+    public void testApplyIgnoresUnknownHeaderIdAndUsesRuleResult() {
+        SearchRequest request = mock(SearchRequest.class);
+        when(request.indices()).thenReturn(new String[] { "logs" });
+        CapturingActionFilterChain chain = new CapturingActionFilterChain(threadPool);
+        @SuppressWarnings("unchecked")
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        try (ThreadContext.StoredContext context = threadPool.getThreadContext().stashContext()) {
+            threadPool.getThreadContext().putHeader(WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER, "does-not-exist");
+            when(ruleProcessingService.evaluateLabel(anyList())).thenReturn(Optional.of("RuleQG_ID"));
+
+            autoTaggingActionFilter.apply(mock(Task.class), "Test", request, ActionRequestMetadata.empty(), listener, chain);
+
+            // Downstream sees the rule result, not the unknown id.
+            assertEquals("RuleQG_ID", chain.headerSeen.get());
+            // The listener completes in the original context.
+            assertTrue(chain.listenerSeen.get() instanceof ContextPreservingActionListener);
+            // The calling thread's header is restored once chain.proceed returns.
+            assertEquals("does-not-exist", threadPool.getThreadContext().getHeader(WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER));
+            // The client is told the unknown id was ignored.
+            assertWarnings(
+                "workload group [does-not-exist] in the [workloadGroupId] header does not exist and was ignored. "
+                    + "The request uses workload group [RuleQG_ID]."
+            );
+        }
+    }
+
+    public void testApplyUsesDefaultGroupWhenUnknownHeaderAndNoRuleMatches() {
+        SearchRequest request = mock(SearchRequest.class);
+        when(request.indices()).thenReturn(new String[] { "logs" });
+        CapturingActionFilterChain chain = new CapturingActionFilterChain(threadPool);
+        @SuppressWarnings("unchecked")
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        try (ThreadContext.StoredContext context = threadPool.getThreadContext().stashContext()) {
+            threadPool.getThreadContext().putHeader(WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER, "does-not-exist");
+            when(ruleProcessingService.evaluateLabel(anyList())).thenReturn(Optional.empty());
+
+            autoTaggingActionFilter.apply(mock(Task.class), "Test", request, ActionRequestMetadata.empty(), listener, chain);
+
+            assertEquals(WorkloadGroupTask.DEFAULT_WORKLOAD_GROUP_ID_SUPPLIER.get(), chain.headerSeen.get());
+            assertWarnings(
+                "workload group [does-not-exist] in the [workloadGroupId] header does not exist and was ignored. "
+                    + "The request uses workload group [DEFAULT_WORKLOAD_GROUP]."
+            );
+        }
+    }
+
+    public void testApplyKeepsKnownHeaderId() {
+        SearchRequest request = mock(SearchRequest.class);
+        when(request.indices()).thenReturn(new String[] { "logs" });
+        CapturingActionFilterChain chain = new CapturingActionFilterChain(threadPool);
+        @SuppressWarnings("unchecked")
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        when(metadata.workloadGroups()).thenReturn(Map.of("KnownQG_ID", mock(WorkloadGroup.class)));
+        try (ThreadContext.StoredContext context = threadPool.getThreadContext().stashContext()) {
+            threadPool.getThreadContext().putHeader(WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER, "KnownQG_ID");
+            when(ruleProcessingService.evaluateLabel(anyList())).thenReturn(Optional.of("RuleQG_ID"));
+
+            autoTaggingActionFilter.apply(mock(Task.class), "Test", request, ActionRequestMetadata.empty(), listener, chain);
+
+            // The known header wins over the rule result, as before, and no warning is issued.
+            assertEquals("KnownQG_ID", chain.headerSeen.get());
+            assertSame(listener, chain.listenerSeen.get());
+            assertNoDeprecationWarnings();
+        }
+    }
+
+    public void testApplySkipsWarningForCrossClusterSubRequest() {
+        SearchRequest request = mock(SearchRequest.class);
+        when(request.indices()).thenReturn(new String[] { "logs" });
+        when(request.getLocalClusterAlias()).thenReturn("b");
+        CapturingActionFilterChain chain = new CapturingActionFilterChain(threadPool);
+        @SuppressWarnings("unchecked")
+        ActionListener<ActionResponse> listener = mock(ActionListener.class);
+        try (ThreadContext.StoredContext context = threadPool.getThreadContext().stashContext()) {
+            threadPool.getThreadContext().putHeader(WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER, "does-not-exist");
+            when(ruleProcessingService.evaluateLabel(anyList())).thenReturn(Optional.of("RuleQG_ID"));
+
+            autoTaggingActionFilter.apply(mock(Task.class), "Test", request, ActionRequestMetadata.empty(), listener, chain);
+
+            // The remote cluster's own rules apply, but the client is not warned about the local cluster's id.
+            assertEquals("RuleQG_ID", chain.headerSeen.get());
+            assertNoDeprecationWarnings();
         }
     }
 
@@ -123,7 +225,8 @@ public class AutoTaggingActionFilterTests extends OpenSearchTestCase {
                 defaultHeaderPool,
                 new HashMap<>(),
                 mock(WlmClusterSettingValuesProvider.class),
-                WLMFeatureType.WLM
+                WLMFeatureType.WLM,
+                clusterService
             );
             SearchRequest request = mock(SearchRequest.class);
             ActionFilterChain<ActionRequest, ActionResponse> mockFilterChain = mock(TestActionFilterChain.class);
@@ -207,7 +310,8 @@ public class AutoTaggingActionFilterTests extends OpenSearchTestCase {
             threadPool,
             extensions,
             mock(WlmClusterSettingValuesProvider.class),
-            featureTypeWithPrincipal
+            featureTypeWithPrincipal,
+            clusterService
         );
 
         SearchRequest request = mock(SearchRequest.class);
@@ -284,7 +388,8 @@ public class AutoTaggingActionFilterTests extends OpenSearchTestCase {
             threadPool,
             Map.of(principalAttr, extension),
             mock(WlmClusterSettingValuesProvider.class),
-            featureTypeWithPrincipal
+            featureTypeWithPrincipal,
+            clusterService
         );
 
         SearchRequest request = mock(SearchRequest.class);
@@ -397,6 +502,26 @@ public class AutoTaggingActionFilterTests extends OpenSearchTestCase {
         @Override
         public void proceed(Task task, String action, ActionRequest request, ActionListener<ActionResponse> listener) {
 
+        }
+    }
+
+    /**
+     * Records the workload group header and the listener the filter hands to the chain, so tests can assert what
+     * downstream code sees while the filter's replaced header is installed.
+     */
+    private static class CapturingActionFilterChain implements ActionFilterChain<ActionRequest, ActionResponse> {
+        final AtomicReference<String> headerSeen = new AtomicReference<>();
+        final AtomicReference<ActionListener<ActionResponse>> listenerSeen = new AtomicReference<>();
+        final ThreadPool threadPool;
+
+        CapturingActionFilterChain(ThreadPool threadPool) {
+            this.threadPool = threadPool;
+        }
+
+        @Override
+        public void proceed(Task task, String action, ActionRequest request, ActionListener<ActionResponse> listener) {
+            headerSeen.set(threadPool.getThreadContext().getHeader(WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER));
+            listenerSeen.set(listener);
         }
     }
 }

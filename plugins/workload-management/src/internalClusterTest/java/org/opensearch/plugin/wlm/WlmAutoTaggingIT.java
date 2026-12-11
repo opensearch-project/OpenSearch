@@ -831,7 +831,8 @@ public class WlmAutoTaggingIT extends ParameterizedStaticSettingsOpenSearchInteg
                 threadPool,
                 attributeExtractorExtensions,
                 wlmClusterSettingValuesProvider,
-                featureType
+                featureType,
+                clusterService
             );
             return List.of(refreshMechanism, rulePersistenceService, featureType);
         }
