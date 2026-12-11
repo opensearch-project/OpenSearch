@@ -8,6 +8,7 @@
 
 package org.opensearch.plugin.wlm.action;
 
+import org.opensearch.ExceptionsHelper;
 import org.opensearch.ResourceNotFoundException;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.clustermanager.AcknowledgedResponse;
@@ -19,6 +20,7 @@ import org.opensearch.cluster.metadata.WorkloadGroup;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.io.stream.BytesStreamOutput;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.rest.RestStatus;
 import org.opensearch.plugin.wlm.rule.WorkloadGroupFeatureType;
 import org.opensearch.plugin.wlm.service.WorkloadGroupPersistenceService;
 import org.opensearch.rule.action.GetRuleRequest;
@@ -36,6 +38,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
+
+import org.mockito.ArgumentCaptor;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -173,10 +177,12 @@ public class TransportDeleteWorkloadGroupActionTests extends OpenSearchTestCase 
         WorkloadGroup mockWorkloadGroup = createMockWorkloadGroup(workloadGroupName, workloadGroupId);
         ClusterState clusterState = createMockClusterStateWithWorkloadGroup(mockWorkloadGroup);
 
-        // Mock rules that reference this workload group
-        Rule mockRule = createMockRule("rule-1", workloadGroupId);
+        // Mock rules that reference this workload group and an unrelated workload group
+        Rule mockRule1 = createMockRule("rule-1", workloadGroupId);
+        Rule mockRule2 = createMockRule("rule-2", workloadGroupId);
+        Rule unrelatedRule = createMockRule("other-rule", "other-group-id");
         GetRuleResponse getRuleResponse = mock(GetRuleResponse.class);
-        when(getRuleResponse.getRules()).thenReturn(List.of(mockRule));
+        when(getRuleResponse.getRules()).thenReturn(List.of(mockRule1, mockRule2, unrelatedRule));
 
         // Mock executor to immediately execute the runnable
         ExecutorService mockExecutor = mock(ExecutorService.class);
@@ -198,7 +204,15 @@ public class TransportDeleteWorkloadGroupActionTests extends OpenSearchTestCase 
         action.clusterManagerOperation(request, clusterState, listener);
 
         verify(rulePersistenceService).getRule(any(GetRuleRequest.class), any());
-        verify(listener).onFailure(any(IllegalStateException.class));
+        ArgumentCaptor<Exception> exceptionCaptor = ArgumentCaptor.forClass(Exception.class);
+        verify(listener).onFailure(exceptionCaptor.capture());
+        Exception failure = exceptionCaptor.getValue();
+        assertTrue("Expected IllegalArgumentException, got: " + failure, failure instanceof IllegalArgumentException);
+        assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(failure));
+        String message = failure.getMessage();
+        assertTrue("Expected rule IDs in error message: " + message, message.contains("[rule-1, rule-2]"));
+        assertFalse("Unexpected unrelated rule ID in error message: " + message, message.contains("other-rule"));
+        assertFalse("Error message should not contain Rule.toString(): " + message, message.contains(mockRule1.toString()));
         verify(workloadGroupPersistenceService, never()).deleteInClusterStateMetadata(any(), any());
     }
 
