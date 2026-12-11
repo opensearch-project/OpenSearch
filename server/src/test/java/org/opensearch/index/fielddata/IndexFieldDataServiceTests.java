@@ -47,10 +47,8 @@ import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.SetOnce;
 import org.opensearch.common.lucene.index.OpenSearchDirectoryReader;
 import org.opensearch.common.settings.Settings;
-import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.IndexService;
-import org.opensearch.index.IndexSettings;
 import org.opensearch.index.fielddata.plain.SortedNumericIndexFieldData;
 import org.opensearch.index.fielddata.plain.SortedSetOrdinalsIndexFieldData;
 import org.opensearch.index.mapper.BooleanFieldMapper;
@@ -72,7 +70,6 @@ import org.opensearch.threadpool.TestThreadPool;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -205,59 +202,47 @@ public class IndexFieldDataServiceTests extends OpenSearchSingleNodeTestCase {
     }
 
     public void testClosingSegmentInvalidatesEntries() throws Exception {
-        Settings settings = Settings.builder()
-            .put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), TimeValue.timeValueMillis(-1))
-            .build();
-        final IndexService indexService = createIndex("test", settings);
-        final IndicesService indicesService = getInstanceFromNode(IndicesService.class);
-        final IndexFieldDataService ifdService = new IndexFieldDataService(
-            indexService.getIndexSettings(),
-            indicesService.getIndicesFieldDataCache(),
-            indicesService.getCircuitBreakerService(),
-            indexService.mapperService(),
-            indexService.getThreadPool()
-        );
-
-        final BuilderContext ctx = new BuilderContext(indexService.getIndexSettings().getSettings(), new ContentPath(1));
-        final MappedFieldType mapper1 = new TextFieldMapper.Builder("field_1", createDefaultIndexAnalyzers()).fielddata(true)
-            .build(ctx)
-            .fieldType();
-
-        final IndexWriter writer = new IndexWriter(new ByteBuffersDirectory(), new IndexWriterConfig(new KeywordAnalyzer()));
-        Document doc1 = new Document();
-        doc1.add(new StringField("field_1", "thisisastring", Store.NO));
-        writer.addDocument(doc1);
-        writer.flush();
-
-        Document doc2 = new Document();
-        doc2.add(new StringField("field_1", "stringstring", Store.NO));
-        writer.addDocument(doc2);
-        writer.flush();
-        IndexReader reader = DirectoryReader.open(writer);
-
-        IndexFieldData<?> ifd = ifdService.getForField(mapper1, "test", () -> { throw new UnsupportedOperationException(); });
-        List<LeafFieldData> loadFields = new ArrayList<>();
-        for (LeafReaderContext lrContext : reader.getContext().leaves()) {
-            loadFields.add(ifd.load(lrContext));
+        final IndexService indexService = createIndex("test");
+        // Only the segment close listeners should invalidate entries observed by this test.
+        try (
+            IndicesFieldDataCache cache = new IndicesFieldDataCache(
+                Settings.EMPTY,
+                mock(IndexFieldDataCache.Listener.class),
+                null,
+                indexService.getThreadPool()
+            );
+            ByteBuffersDirectory directory = new ByteBuffersDirectory();
+            IndexWriter writer = new IndexWriter(directory, new IndexWriterConfig(new KeywordAnalyzer()))
+        ) {
+            IndexFieldDataService service = new IndexFieldDataService(
+                indexService.getIndexSettings(),
+                cache,
+                getInstanceFromNode(IndicesService.class).getCircuitBreakerService(),
+                indexService.mapperService(),
+                indexService.getThreadPool()
+            );
+            BuilderContext ctx = new BuilderContext(indexService.getIndexSettings().getSettings(), new ContentPath(1));
+            MappedFieldType mapper = new TextFieldMapper.Builder("field_1", createDefaultIndexAnalyzers()).fielddata(true)
+                .build(ctx)
+                .fieldType();
+            for (String value : List.of("first", "second")) {
+                Document doc = new Document();
+                doc.add(new StringField("field_1", value, Store.NO));
+                writer.addDocument(doc);
+                writer.flush();
+            }
+            IndexFieldData<?> fieldData = service.getForField(mapper, "test", () -> { throw new UnsupportedOperationException(); });
+            try (DirectoryReader reader = DirectoryReader.open(writer)) {
+                assertEquals(2, reader.leaves().size());
+                for (LeafReaderContext leaf : reader.leaves()) {
+                    fieldData.load(leaf).getBytesValues();
+                }
+                assertEquals(2, cache.getCache().count());
+                writer.forceMerge(1);
+                assertEquals(2, cache.getCache().count());
+            }
+            assertEquals(0, cache.getCache().count());
         }
-        assertEquals(2, reader.getContext().leaves().size()); // Equivalent to asserting 2 segments made
-        assertEquals(2, indicesService.getIndicesFieldDataCache().getCache().count());
-
-        // Merge, assert both entries are gone after segments close
-        writer.forceMerge(1);
-
-        // Close and reopen reader so changes are visible, this calls onClosed() hook invalidating key
-        reader.close();
-        reader = DirectoryReader.open(writer);
-        assertBusy(() -> assertEquals(0, indicesService.getIndicesFieldDataCache().getCache().count()));
-
-        reader.close();
-        for (LeafFieldData loadField : loadFields) {
-            loadField.close();
-        }
-        writer.close();
-        // Ensure cache fully cleared before other tests in the suite begin
-        indicesService.getIndicesFieldDataCache().close();
     }
 
     public void testGetForFieldRuntimeField() {
