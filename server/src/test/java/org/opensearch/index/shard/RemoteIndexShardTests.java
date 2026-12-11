@@ -27,6 +27,7 @@ import org.opensearch.index.engine.exec.coord.CatalogSnapshot;
 import org.opensearch.index.snapshots.IndexShardSnapshotStatus;
 import org.opensearch.index.store.Store;
 import org.opensearch.index.store.StoreFileMetadata;
+import org.opensearch.indices.recovery.RecoveryTarget;
 import org.opensearch.indices.replication.CheckpointInfoResponse;
 import org.opensearch.indices.replication.GetSegmentFilesResponse;
 import org.opensearch.indices.replication.RemoteStoreReplicationSource;
@@ -88,6 +89,26 @@ public class RemoteIndexShardTests extends SegmentReplicationIndexShardTests {
 
     protected ReplicationGroup getReplicationGroup(int numberOfReplicas) throws IOException {
         return createGroup(numberOfReplicas, settings, indexMapping, new NRTReplicationEngineFactory(), createTempDir());
+    }
+
+    public void testRecoveryTargetReleasesRemoteStoreReferenceOnClose() throws Exception {
+        try (ReplicationGroup shards = getReplicationGroup(1)) {
+            shards.startAll();
+            final IndexShard replica = shards.getReplicas().get(0);
+            assertTrue(replica.indexSettings().isAssignedOnRemoteNode());
+            final int remoteStoreRefCount = replica.remoteStore().refCount();
+
+            final RecoveryTarget target = new RecoveryTarget(
+                replica,
+                IndexShardTestUtils.getFakeDiscoNode(shards.getPrimary().routingEntry().currentNodeId()),
+                recoveryListener,
+                threadPool
+            );
+            assertEquals(remoteStoreRefCount + 1, replica.remoteStore().refCount());
+
+            target.decRef();
+            assertEquals(remoteStoreRefCount, replica.remoteStore().refCount());
+        }
     }
 
     public void testNRTReplicaWithRemoteStorePromotedAsPrimaryRefreshRefresh() throws Exception {
