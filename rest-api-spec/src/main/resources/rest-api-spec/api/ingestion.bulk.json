@@ -1,0 +1,45 @@
+{
+  "ingestion.bulk":{
+    "documentation":{
+      "url":"https://opensearch.org/docs/latest/api-reference/document-apis/pull-based-ingestion/",
+      "description":"Writes index and delete operations to the stream of a write-enabled pull-based index."
+    },
+    "stability":"experimental",
+    "url":{
+      "paths":[
+        {
+          "path":"/{index}/ingestion/_bulk",
+          "methods":[
+            "POST",
+            "PUT"
+          ],
+          "parts":{
+            "index":{
+              "type":"string",
+              "description":"The pull-based index to write to, or an alias with a write index"
+            }
+          }
+        }
+      ]
+    },
+    "params":{
+      "routing":{
+        "type":"string",
+        "description":"Default routing for items which don't provide one"
+      },
+      "pipeline":{
+        "type":"string",
+        "description":"The pipeline id to preprocess documents with before they are written"
+      },
+      "timeout":{
+        "type":"time",
+        "description":"How long to wait for the stream to acknowledge the writes"
+      }
+    },
+    "body":{
+      "description":"The operation definition and data (action-data pairs), separated by newlines; only index and delete operations are written",
+      "required":true,
+      "serialize":"bulk"
+    }
+  }
+}
