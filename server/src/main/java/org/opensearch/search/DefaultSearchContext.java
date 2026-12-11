@@ -49,7 +49,6 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.search.similarities.BooleanSimilarity;
-import org.apache.lucene.search.similarities.Similarity;
 import org.opensearch.Version;
 import org.opensearch.action.search.SearchShardTask;
 import org.opensearch.action.search.SearchType;
@@ -469,7 +468,6 @@ final class DefaultSearchContext extends SearchContext {
             final QueryBuilder queryBuilder = request.getAliasFilter().getQueryBuilder();
             aliasFilter = queryBuilder == null ? null : queryBuilder.toQuery(queryShardContext);
             aliasFilterBuilt = true;
-            filteredStatisticsFilterMemo = null;
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -480,12 +478,6 @@ final class DefaultSearchContext extends SearchContext {
         if (queryBoost() != AbstractQueryBuilder.DEFAULT_BOOST) {
             parsedQuery(new ParsedQuery(new BoostQuery(query(), queryBoost), parsedQuery()));
         }
-        // preProcess can run again after a restriction is declared, so start from the similarity the request had.
-        if (scoringSimilarity == null) {
-            scoringSimilarity = searcher.getSimilarity();
-        } else {
-            searcher.setSimilarity(scoringSimilarity);
-        }
         this.query = buildFilteredQuery(query);
         if (rewrite) {
             try {
@@ -494,7 +486,6 @@ final class DefaultSearchContext extends SearchContext {
                 throw new QueryPhaseExecutionException(shardTarget, "Failed to rewrite main query", e);
             }
         }
-        queryBuilt = true;
     }
 
     @Override
@@ -531,8 +522,6 @@ final class DefaultSearchContext extends SearchContext {
                 filters.add(aliasFilter);
             }
         }
-
-        query = restrictionFallback(query);
 
         if (sliceBuilder != null) {
             Query slicedQuery = sliceBuilder.toFilter(clusterService, request, queryShardContext, minNodeVersion);
@@ -882,72 +871,16 @@ final class DefaultSearchContext extends SearchContext {
         return aliasFilter;
     }
 
-    /** A caller-declared restriction, set by {@link #visibleSubsetFilter(Query)}; combined with any alias filter. */
-    private Query pluginVisibleSubsetFilter;
-
-    /** {@link #filteredStatisticsFilter()} for this request, built once and cleared when a restriction is declared. */
-    private volatile Query filteredStatisticsFilterMemo;
-    private Similarity scoringSimilarity;
-
-    /** Whether {@link #preProcess} has built {@link #query} yet. */
-    private boolean queryBuilt;
-
-    @Override
-    public void visibleSubsetFilter(Query filter) {
-        if (searcher.statisticsServed()) {
-            // The statistics already in use were scoped without this restriction, and narrowing them now would leave
-            // the request scored against two different views.
-            throw new IllegalStateException("a visible-subset filter must be declared before the request reads any statistics");
-        }
-        // A second declaration narrows the first rather than replacing it, so neither restriction is lost.
-        this.pluginVisibleSubsetFilter = intersect(pluginVisibleSubsetFilter, filter);
-        this.filteredStatisticsFilterMemo = null;
-        this.filteredStatisticsWithinBudget = null;
-        if (queryBuilt) {
-            // Declared after the query was built, so apply the fallback now instead of relying on a later preProcess.
-            this.query = restrictionFallback(query);
-        }
-    }
-
     @Override
     public Query filteredStatisticsFilter() {
-        if (filteredStatisticsFilterMemo == null) {
-            final Query alias = aliasScoringMode() == AliasFilter.ScoringMode.FILTERED_STATS ? aliasFilter : null;
-            // Each restriction removes documents this caller must not be scored against, so honour both.
-            filteredStatisticsFilterMemo = intersect(alias, pluginVisibleSubsetFilter);
-        }
-        return filteredStatisticsFilterMemo;
-    }
-
-    /** Both filters as non-scoring clauses, or whichever is non-null. */
-    private static Query intersect(Query a, Query b) {
-        if (a == null || b == null) {
-            return a != null ? a : b;
-        }
-        return new BooleanQuery.Builder().add(a, Occur.FILTER).add(b, Occur.FILTER).build();
-    }
-
-    /**
-     * Wraps {@code q} in constant score when a declared restriction cannot have its statistics scoped, so the request
-     * loses relevance ordering rather than scoring against documents the caller cannot read.
-     */
-    private Query restrictionFallback(Query q) {
-        if (pluginVisibleSubsetFilter != null && useFilteredStatistics() == false) {
-            // Set even when the query already scores constantly: rescore, inner hits and scored sub-queries use the
-            // searcher's similarity and would otherwise read whole-shard statistics.
-            searcher.setSimilarity(new BooleanSimilarity());
-            return q instanceof ConstantScoreQuery ? q : new ConstantScoreQuery(q);
-        }
-        return q;
+        return aliasScoringMode() == AliasFilter.ScoringMode.FILTERED_STATS ? aliasFilter : null;
     }
 
     @Override
     public boolean useFilteredStatistics() {
         final AliasFilter.ScoringMode scoringMode = aliasScoringMode();
         // no_stats suppresses scoring, so there are no statistics to scope.
-        return scoringMode != AliasFilter.ScoringMode.NO_STATS
-            && (scoringMode == AliasFilter.ScoringMode.FILTERED_STATS || pluginVisibleSubsetFilter != null)
-            && withinFilteredStatisticsBudget();
+        return scoringMode == AliasFilter.ScoringMode.FILTERED_STATS && withinFilteredStatisticsBudget();
     }
 
     @Override
@@ -955,9 +888,7 @@ final class DefaultSearchContext extends SearchContext {
         // Read the built alias query, as useFilteredStatistics() does, so the two agree; before preProcess builds it,
         // read the request.
         final AliasFilter.ScoringMode scoringMode = aliasFilterBuilt ? aliasScoringMode() : requestedAliasScoringMode();
-        return scoringMode == AliasFilter.ScoringMode.NO_STATS
-            || scoringMode == AliasFilter.ScoringMode.FILTERED_STATS
-            || pluginVisibleSubsetFilter != null;
+        return scoringMode == AliasFilter.ScoringMode.NO_STATS || scoringMode == AliasFilter.ScoringMode.FILTERED_STATS;
     }
 
     /** The scoring mode of the alias filter on this request, or {@code null} when no alias filter applies. */
