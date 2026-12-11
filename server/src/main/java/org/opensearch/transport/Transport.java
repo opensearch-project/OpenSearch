@@ -358,8 +358,10 @@ public interface Transport extends LifecycleComponent {
             requestHandlers = MapBuilder.newMapBuilder(requestHandlers).put(alias, handler).immutableMap();
         }
 
-        // TODO: Only visible for testing. Perhaps move StubbableTransport from
-        // org.opensearch.test.transport to org.opensearch.transport
+        /**
+         * Replaces the canonical handler and its aliases together for testing.
+         * Stubbing through a legacy name therefore also affects canonical requests.
+         */
         public synchronized <Request extends TransportRequest> void forceRegister(RequestHandlerRegistry<Request> reg) {
             MapBuilder<String, RequestHandlerRegistry<? extends TransportRequest>> handlers = MapBuilder.newMapBuilder(requestHandlers);
             requestHandlers.forEach((name, existing) -> {
