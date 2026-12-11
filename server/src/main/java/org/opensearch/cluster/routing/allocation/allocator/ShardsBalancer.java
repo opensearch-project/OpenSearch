@@ -87,4 +87,8 @@ public abstract class ShardsBalancer {
         return Float.MAX_VALUE;
     }
 
+    /** The node's disk usage above its target, measured in average shards. */
+    double diskUsageWeight(BalancedShardsAllocator.ModelNode node) {
+        return 0.0;
+    }
 }
