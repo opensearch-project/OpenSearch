@@ -35,6 +35,7 @@ import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.action.ActionResponse;
 import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.core.rest.RestStatus;
+import org.opensearch.index.query.InnerHitBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.indices.TermsLookup;
 import org.opensearch.plugin.wlm.rule.WorkloadGroupFeatureType;
@@ -56,6 +57,7 @@ import org.opensearch.script.MockScriptPlugin;
 import org.opensearch.script.Script;
 import org.opensearch.script.ScriptType;
 import org.opensearch.search.builder.PointInTimeBuilder;
+import org.opensearch.search.collapse.CollapseBuilder;
 import org.opensearch.search.lookup.LeafFieldsLookup;
 import org.opensearch.tasks.Task;
 import org.opensearch.test.OpenSearchIntegTestCase;
@@ -606,6 +608,46 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
             disableBlocks(plugins);
         }
         assertNotNull(blocked.actionGet(TIMEOUT));
+    }
+
+    public void testCollapseExpansionSearchIsNotChargedASecondPermit() throws Exception {
+        String workloadGroupId = "wlm_collapse_group";
+        String indexName = "orders";
+
+        setWlmMode("enabled");
+        // node_limit=1: the outer search holds the only permit while its collapse expansion runs an internal _msearch.
+        updateWorkloadGroupInClusterState(PUT, createThrottledWorkloadGroup("collapse_test_group", workloadGroupId, 1));
+        assertBusy(
+            () -> assertTrue(
+                "workload group not yet applied in cluster state",
+                client().admin().cluster().prepareState().get().getState().metadata().workloadGroups().containsKey(workloadGroupId)
+            ),
+            30,
+            TimeUnit.SECONDS
+        );
+        createRule(
+            "wlm_collapse_rule",
+            "collapse rule",
+            indexName,
+            AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME),
+            workloadGroupId
+        );
+        indexDocument(indexName);
+        assertBusy(() -> {
+            int before = getCompletions(workloadGroupId);
+            client().prepareSearch(indexName).setQuery(QueryBuilders.matchAllQuery()).get();
+            assertTrue("Expected search to be tagged to the throttled workload group", getCompletions(workloadGroupId) > before);
+        }, 30, TimeUnit.SECONDS);
+
+        int throttledBefore = getThrottled(workloadGroupId);
+        SearchResponse response = client().prepareSearch(indexName)
+            .setQuery(QueryBuilders.matchAllQuery())
+            .setCollapse(new CollapseBuilder("field.keyword").setInnerHits(new InnerHitBuilder("by_field")))
+            .execute()
+            .actionGet(TIMEOUT);
+        assertEquals(RestStatus.OK, response.status());
+        assertEquals(1L, response.getHits().getAt(0).getInnerHits().get("by_field").getTotalHits().value());
+        assertEquals("a collapse expansion search must not be counted as throttled", throttledBefore, getThrottled(workloadGroupId));
     }
 
     private SearchRequestBuilder blockingSearch(String indexName) {
