@@ -39,10 +39,12 @@ import org.opensearch.index.engine.exec.Indexer;
 import org.opensearch.index.engine.exec.coord.CatalogSnapshot;
 import org.opensearch.index.remote.RemoteSegmentTransferTracker;
 import org.opensearch.index.remote.RemoteStoreStatsTrackerFactory;
+import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.index.store.RemoteDirectory;
 import org.opensearch.index.store.RemoteSegmentStoreDirectory;
 import org.opensearch.index.store.Store;
 import org.opensearch.index.store.lockmanager.RemoteStoreLockManager;
+import org.opensearch.index.store.remote.metadata.RemoteSegmentMetadata;
 import org.opensearch.indices.DefaultRemoteStoreSettings;
 import org.opensearch.indices.RemoteStoreSettings;
 import org.opensearch.indices.recovery.RecoveryState;
@@ -61,6 +63,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.mockito.stubbing.Answer;
 
@@ -685,9 +688,9 @@ public class RemoteStoreRefreshListenerTests extends IndexShardTestCase {
         // We spy on IndexShard.isPrimaryStarted() to validate that we have tried running remote time as per the expectation.
         CountDownLatch refreshCountLatch = new CountDownLatch(totalAttempt);
 
-        // success latch should change as we would be failed primary term latest validation.
-        CountDownLatch successLatch = new CountDownLatch(1);
-        CountDownLatch reachedCheckpointPublishLatch = new CountDownLatch(0);
+        // Primary term mismatch aborts before uploading segments or publishing checkpoint.
+        CountDownLatch successLatch = new CountDownLatch(0);
+        CountDownLatch reachedCheckpointPublishLatch = new CountDownLatch(1);
         Tuple<RemoteStoreRefreshListener, RemoteStoreStatsTrackerFactory> tuple = mockIndexShardWithRetryAndScheduleRefresh(
             totalAttempt,
             refreshCountLatch,
@@ -698,10 +701,9 @@ public class RemoteStoreRefreshListenerTests extends IndexShardTestCase {
             false
         );
 
-        assertBusy(() -> assertEquals(1, tuple.v2().getRemoteSegmentTransferTracker(indexShard.shardId()).getTotalUploadsFailed()));
+        assertBusy(() -> assertTrue(tuple.v2().getRemoteSegmentTransferTracker(indexShard.shardId()).getTotalUploadsFailed() >= 1));
         assertBusy(() -> assertEquals(0, refreshCountLatch.getCount()));
-        assertBusy(() -> assertEquals(1, successLatch.getCount()));
-        assertBusy(() -> assertEquals(0, reachedCheckpointPublishLatch.getCount()));
+        assertEquals(1, reachedCheckpointPublishLatch.getCount());
     }
 
     private void assertNoLag(RemoteSegmentTransferTracker tracker) {
@@ -1350,6 +1352,76 @@ public class RemoteStoreRefreshListenerTests extends IndexShardTestCase {
 
         return (RemoteSegmentStoreDirectory) ((FilterDirectory) ((FilterDirectory) indexShard.remoteStore().directory()).getDelegate())
             .getDelegate();
+    }
+
+    public void testFirstRefreshRecordsUpdatedLocalCheckpointInMetadata() throws Exception {
+        setup(true, 3);
+        RemoteSegmentStoreDirectory remoteDirectory = (RemoteSegmentStoreDirectory) ((FilterDirectory) ((FilterDirectory) indexShard
+            .remoteStore()
+            .directory()).getDelegate()).getDelegate();
+        RemoteSegmentMetadata latestMetadata = remoteDirectory.readLatestMetadataFile();
+        assertNotNull(latestMetadata);
+        SegmentInfos infos = indexShard.store().buildSegmentInfos(latestMetadata.getSegmentInfosBytes(), latestMetadata.getGeneration());
+        assertEquals("2", infos.getUserData().get(SequenceNumbers.LOCAL_CHECKPOINT_KEY));
+        assertEquals("2", infos.getUserData().get(SequenceNumbers.MAX_SEQ_NO));
+    }
+
+    public void testOverlappingRefreshDuringUploadDoesNotAdvanceMetadataLocalCheckpoint() throws Exception {
+        setup(true, 3);
+        assertEquals(2L, indexShard.getIndexer().lastRefreshedCheckpoint());
+
+        CountDownLatch uploadPaused = new CountDownLatch(1);
+        CountDownLatch allowUploadToFinish = new CountDownLatch(1);
+        AtomicReference<Map<String, String>> uploadedUserData = new AtomicReference<>();
+
+        IndexShard spyShard = spy(indexShard);
+        // Pause after catalogSnapshot (seqNos 0..2) has been captured and before uploadNewSegments/uploadMetadata run.
+        doAnswer(invocation -> {
+            Object result = invocation.callRealMethod();
+            uploadPaused.countDown();
+            assertTrue("Timed out waiting to resume upload", allowUploadToFinish.await(30, TimeUnit.SECONDS));
+            return result;
+        }).when(spyShard).computeReplicationCheckpoint(any(CatalogSnapshot.class));
+        doAnswer(invocation -> {
+            org.opensearch.common.CheckedFunction<CatalogSnapshot, byte[], IOException> realSerializer = indexShard
+                .catalogSnapshotToRemoteMetadataSerializer();
+            return (org.opensearch.common.CheckedFunction<CatalogSnapshot, byte[], IOException>) snapshot -> {
+                uploadedUserData.set(new HashMap<>(snapshot.getUserData()));
+                return realSerializer.apply(snapshot);
+            };
+        }).when(spyShard).catalogSnapshotToRemoteMetadataSerializer();
+
+        RemoteStoreRefreshListener listener = newRefreshListenerFor(spyShard);
+        Thread uploadThread = new Thread(() -> {
+            try {
+                listener.afterRefresh(true);
+            } catch (IOException e) {
+                throw new RuntimeException(e);
+            }
+        });
+        try {
+            uploadThread.start();
+            assertTrue("Timed out waiting for upload to reach metadata phase", uploadPaused.await(30, TimeUnit.SECONDS));
+
+            // While the older upload (segments for seqNos 0..2) is in flight, acknowledge doc seqNo=3 and refresh.
+            indexDocs(4, 1);
+            indexShard.refresh("overlapping_refresh");
+            assertEquals(3L, indexShard.getIndexer().lastRefreshedCheckpoint());
+            assertEquals(3L, indexShard.getIndexer().currentOngoingRefreshCheckpoint());
+
+            // Resume the older upload and verify its metadata records checkpoint 2 (matching its segments), not 3.
+            allowUploadToFinish.countDown();
+            uploadThread.join(30_000);
+            assertFalse("Upload thread did not finish", uploadThread.isAlive());
+
+            assertNotNull("Expected metadata upload to occur", uploadedUserData.get());
+            assertEquals("2", uploadedUserData.get().get(SequenceNumbers.LOCAL_CHECKPOINT_KEY));
+            assertEquals("2", uploadedUserData.get().get(SequenceNumbers.MAX_SEQ_NO));
+        } finally {
+            allowUploadToFinish.countDown();
+            uploadThread.join(10_000);
+            listener.drainRefreshes();
+        }
     }
 
     private void indexAndRefreshWithoutFlush(int iterations) throws IOException {

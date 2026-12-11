@@ -349,17 +349,17 @@ public class InternalEngine extends Engine {
             this.internalReaderManager = internalReaderManager;
             this.externalReaderManager = externalReaderManager;
             internalReaderManager.addListener(versionMap);
+            // Set the Refresh checkpoint before internal refresh listeners (such as RemoteStoreRefreshListener) so that
+            // lastRefreshedCheckpoint() already reflects the newly refreshed reader when they run, and before
+            // documentIndexWriter so the refresh checkpoint is updated before syncing child with parent.
+            this.lastRefreshedCheckpointListener = new LastRefreshedCheckpointListener(localCheckpointTracker);
+            this.internalReaderManager.addListener(lastRefreshedCheckpointListener);
             for (ReferenceManager.RefreshListener listener : engineConfig.getExternalRefreshListener()) {
                 this.externalReaderManager.addListener(listener);
             }
             for (ReferenceManager.RefreshListener listener : engineConfig.getInternalRefreshListener()) {
                 this.internalReaderManager.addListener(listener);
             }
-
-            // Set the Refresh checkpoint first and then sync child with parent to ensure parent Checkpoint is grater than Refresh
-            // checkpoint.
-            this.lastRefreshedCheckpointListener = new LastRefreshedCheckpointListener(localCheckpointTracker);
-            this.internalReaderManager.addListener(lastRefreshedCheckpointListener);
             internalReaderManager.addListener(documentIndexWriter);
             maxSeqNoOfUpdatesOrDeletes = new AtomicLong(
                 SequenceNumbers.max(localCheckpointTracker.getMaxSeqNo(), translogManager.getMaxSeqNo())
