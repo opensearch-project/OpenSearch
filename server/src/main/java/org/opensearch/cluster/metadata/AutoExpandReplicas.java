@@ -31,6 +31,7 @@
 
 package org.opensearch.cluster.metadata;
 
+import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.routing.allocation.RoutingAllocation;
 import org.opensearch.cluster.routing.allocation.decider.Decision;
 import org.opensearch.common.Booleans;
@@ -42,6 +43,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalInt;
+import java.util.stream.Collectors;
 
 import static org.opensearch.cluster.metadata.MetadataIndexStateService.isIndexVerifiedBeforeClosed;
 
@@ -145,18 +147,18 @@ public final class AutoExpandReplicas {
 
     private OptionalInt getDesiredNumberOfReplicas(IndexMetadata indexMetadata, RoutingAllocation allocation) {
         if (enabled) {
-            int numMatchingDataNodes = (int) allocation.nodes()
+            List<DiscoveryNode> matchingDataNodes = allocation.nodes()
                 .getDataNodes()
                 .values()
                 .stream()
                 .filter(node -> node.isSearchNode() == false)
-                .map(node -> allocation.deciders().shouldAutoExpandToNode(indexMetadata, node, allocation))
-                .filter(decision -> decision.type() != Decision.Type.NO)
-                .count();
+                .filter(node -> allocation.deciders().shouldAutoExpandToNode(indexMetadata, node, allocation).type() != Decision.Type.NO)
+                .collect(Collectors.toList());
+            int numMatchingCopies = allocation.deciders().maxAutoExpandCopies(indexMetadata, matchingDataNodes, allocation);
 
             final int min = getMinReplicas();
-            final int max = getMaxReplicas(numMatchingDataNodes);
-            int numberOfReplicas = numMatchingDataNodes - 1;
+            final int max = getMaxReplicas(numMatchingCopies);
+            int numberOfReplicas = numMatchingCopies - 1;
             if (numberOfReplicas < min) {
                 numberOfReplicas = min;
             } else if (numberOfReplicas > max) {
