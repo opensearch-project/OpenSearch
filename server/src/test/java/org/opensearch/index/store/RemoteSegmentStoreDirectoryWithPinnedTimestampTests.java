@@ -9,6 +9,7 @@
 package org.opensearch.index.store;
 
 import org.opensearch.common.blobstore.BlobContainer;
+import org.opensearch.common.blobstore.BlobMetadata;
 import org.opensearch.common.blobstore.BlobPath;
 import org.opensearch.common.blobstore.BlobStore;
 import org.opensearch.common.blobstore.support.PlainBlobMetadata;
@@ -23,6 +24,7 @@ import org.opensearch.repositories.blobstore.BlobStoreRepository;
 import org.junit.Before;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -245,5 +247,53 @@ public class RemoteSegmentStoreDirectoryWithPinnedTimestampTests extends RemoteS
 
         // Verify metadata file was deleted
         verify(remoteMetadataDirectory).deleteFile(metadataFilename2);
+    }
+
+    /** The conflict is on another listing page, and with a limit of one name, after the in-memory list is full. */
+    public void testDeletedIndexCleanupStopsOnWriterConflictBeforeAnyDelete() throws IOException {
+        for (long planBytesLimit : new long[] { Long.MAX_VALUE, 1 }) {
+            final FakeRemoteSegmentStore expected = randomFakeStore(randomIntBetween(20, 80), 0);
+            expected.addFileOfOtherWriter(randomIntBetween(0, expected.params.size() - 11));
+            final FakeRemoteSegmentStore before = expected.copy();
+            final FakeRemoteSegmentStore actual = expected.copy();
+            actual.maxPageSize = 1;
+            final String expectedFailure = failure(() -> expected.directory().deleteStaleSegments(0));
+            assertNotNull(expectedFailure);
+            assertEquals(expectedFailure, failure(() -> actual.directory().deleteStaleSegmentsOfDeletedIndex(planBytesLimit)));
+            assertSameRemoteState(before, actual);
+            assertEquals(1, actual.pagedListings);
+        }
+    }
+
+    /** With the newest file pinned by the last fetch of pinned timestamps and the second one locked, the older files are deleted. */
+    public void testDeletedIndexCleanupWithProtectedNewestFilesDeletesSameAsFullList() throws IOException {
+        final FakeRemoteSegmentStore expected = randomFakeStore(7, 0);
+        expected.locks.clear();
+        expected.locks.add(new ArrayList<>(expected.metadata.keySet()).get(1));
+        final FakeRemoteSegmentStore actual = expected.copy();
+        actual.maxPageSize = 3;
+        expected.directory().deleteStaleSegments(0);
+        assertTrue(actual.directory().deleteStaleSegmentsOfDeletedIndex(Long.MAX_VALUE));
+        assertSameRemoteState(expected, actual);
+        assertEquals(2, actual.metadata.size());
+    }
+
+    public void testDeletedIndexCleanupWithPinnedTimestampsDeletesSameAsFullList() throws IOException {
+        for (int iteration = 0; iteration < 10; iteration++) {
+            final FakeRemoteSegmentStore expected = randomFakeStore(randomIntBetween(20, 200), 3);
+            final Map<String, BlobMetadata> pins = new HashMap<>();
+            for (int i = randomIntBetween(1, 3); i > 0; i--) {
+                final String blobName = "snapshot" + i + "__" + (randomFrom(expected.params)[3] + randomFrom(0L, 1L, 500L));
+                pins.put(blobName, new PlainBlobMetadata(blobName, 100));
+            }
+            when(blobContainer.listBlobs()).thenReturn(pins);
+            updatePinnedTimstampTask.run();
+            assertFalse(RemoteStorePinnedTimestampService.getPinnedTimestamps().v2().isEmpty());
+            final FakeRemoteSegmentStore actual = expected.copy();
+            actual.maxPageSize = randomIntBetween(1, 50);
+            expected.directory().deleteStaleSegments(0);
+            assertTrue(actual.directory().deleteStaleSegmentsOfDeletedIndex(randomFrom(1L, Long.MAX_VALUE)));
+            assertSameRemoteState(expected, actual);
+        }
     }
 }

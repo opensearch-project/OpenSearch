@@ -10,6 +10,8 @@ package org.opensearch.common.blobstore;
 
 import org.opensearch.cluster.metadata.CryptoMetadata;
 import org.opensearch.common.CheckedBiConsumer;
+import org.opensearch.common.CheckedFunction;
+import org.opensearch.common.Nullable;
 import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.crypto.CryptoHandler;
 import org.opensearch.common.crypto.DecryptedRangedStreamProvider;
@@ -271,5 +273,30 @@ public class EncryptedBlobContainer<T, U> implements BlobContainer {
                 )
             )
             .collect(Collectors.toList());
+    }
+
+    @Override
+    public boolean listBlobsByPrefixInSortedOrderByPage(
+        String blobNamePrefix,
+        @Nullable String startAfter,
+        BlobNameSortOrder blobNameSortOrder,
+        CheckedFunction<List<BlobMetadata>, Boolean, IOException> pageConsumer
+    ) throws IOException {
+        return blobContainer.listBlobsByPrefixInSortedOrderByPage(
+            blobNamePrefix,
+            startAfter,
+            blobNameSortOrder,
+            page -> pageConsumer.apply(
+                page.stream()
+                    .map(
+                        blobMetadata -> (BlobMetadata) new EncryptedBlobMetadata<>(
+                            blobMetadata,
+                            cryptoHandler,
+                            getEncryptedHeaderContentSupplier(blobMetadata.name())
+                        )
+                    )
+                    .collect(Collectors.toList())
+            )
+        );
     }
 }

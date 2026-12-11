@@ -51,6 +51,7 @@ import org.opensearch.index.store.lockmanager.RemoteStoreMetadataLockManager;
 import org.opensearch.index.store.remote.FormatBlobRouter;
 import org.opensearch.index.store.remote.metadata.RemoteSegmentMetadata;
 import org.opensearch.index.store.remote.metadata.RemoteSegmentMetadataHandlerFactory;
+import org.opensearch.indices.RemoteStoreSettings;
 import org.opensearch.indices.replication.checkpoint.ReplicationCheckpoint;
 import org.opensearch.node.remotestore.RemoteStorePinnedTimestampService;
 import org.opensearch.threadpool.ThreadPool;
@@ -155,6 +156,9 @@ public final class RemoteSegmentStoreDirectory extends FilterDirectory implement
     private final AtomicLong metadataUploadCounter = new AtomicLong(0);
 
     public static final int METADATA_FILES_TO_FETCH = 10;
+
+    /** Compressed size of the names one pass of {@link #deleteStaleSegmentsOfDeletedIndex} deletes: about three million files. */
+    static final long DELETED_INDEX_CLEANUP_PLAN_BYTES = 32L * 1024 * 1024;
 
     public RemoteSegmentStoreDirectory(
         RemoteDirectory remoteDataDirectory,
@@ -1324,6 +1328,230 @@ public final class RemoteSegmentStoreDirectory extends FilterDirectory implement
         logger.debug("deletedSegmentFiles={}", deletedSegmentFiles);
     }
 
+    /**
+     * Deletes what {@code deleteStaleSegments(0)} deletes, but reads the listing page by page, decides each file with
+     * {@link SegmentMetadataCleanupScan} and keeps only the compressed names to delete. Nothing is deleted before the whole
+     * listing is checked. Past {@code planBytesLimit}, later passes list after the last planned name. Each pass reads the locks
+     * again before deleting; a new lock, or a pass that deletes nothing, stops the cleanup.
+     *
+     * @return false, without listing anything, if the metadata files cannot be listed page by page
+     */
+    boolean deleteStaleSegmentsOfDeletedIndex(long planBytesLimit) throws IOException {
+        Map<String, UploadedSegmentMetadata> activeSegmentFilesMetadataMap = null;
+        Set<String> activeSegmentRemoteFilenames = null;
+        Continuation continuation = null;
+        long filesToDelete = 0;
+        long planned = 0;
+        int passes = 0;
+        int deletedMetadataFiles = 0;
+        while (true) {
+            final CleanupPass pass = new CleanupPass(continuation, planBytesLimit);
+            try (CompressedNameList plan = pass.plan) {
+                final boolean listed = remoteMetadataDirectory.listFilesByPrefixInLexicographicOrderByPage(
+                    MetadataFilenameUtils.METADATA_PREFIX,
+                    pass.startAfter,
+                    pass::consume
+                );
+                if (listed == false) {
+                    if (continuation == null) {
+                        return false;
+                    }
+                    break;
+                }
+                passes++;
+                if (continuation == null) {
+                    filesToDelete = pass.deletable;
+                }
+                if (pass.scan == null || plan.size() == 0) {
+                    break;
+                }
+                if (lockFilesUnchanged(pass.lockedMetadataFiles) == false) {
+                    break;
+                }
+                if (activeSegmentRemoteFilenames == null) {
+                    activeSegmentFilesMetadataMap = new HashMap<>();
+                    activeSegmentRemoteFilenames = new HashSet<>();
+                    for (String metadataFile : pass.scan.filesToKeepSegmentsOf()) {
+                        Map<String, UploadedSegmentMetadata> segmentMetadataMap = readMetadataFile(metadataFile).getMetadata();
+                        activeSegmentFilesMetadataMap.putAll(segmentMetadataMap);
+                        activeSegmentRemoteFilenames.addAll(
+                            segmentMetadataMap.values().stream().map(metadata -> metadata.uploadedFilename).collect(Collectors.toSet())
+                        );
+                    }
+                }
+                final int deleted = deletePlannedMetadataFiles(plan, activeSegmentFilesMetadataMap, activeSegmentRemoteFilenames);
+                deletedMetadataFiles += deleted;
+                planned += plan.size();
+                if (pass.continuation == null || planned >= filesToDelete) {
+                    break;
+                }
+                if (deleted == 0) {
+                    logger.warn("Remote segment cleanup deleted none of {} planned metadata files, stopping", plan.size());
+                    break;
+                }
+                continuation = pass.continuation;
+            }
+        }
+        if (passes > 1) {
+            logger.info("Remote segment cleanup of a deleted index deleted {} metadata files in {} passes", deletedMetadataFiles, passes);
+        } else {
+            logger.debug("Remote segment cleanup of a deleted index deleted {} metadata files", deletedMetadataFiles);
+        }
+        return true;
+    }
+
+    /** The scan state right after the last planned file of a pass, for the next pass. */
+    private record Continuation(SegmentMetadataCleanupScan scan, Set<String> lockedMetadataFiles, String lastPlannedFile) {
+    }
+
+    /** One listing. The first pass reads the locks at the first file and lists to the end; a later pass stops once its plan is full. */
+    private final class CleanupPass {
+        private final long planBytesLimit;
+        private final String startAfter;
+        private final CompressedNameList plan = new CompressedNameList();
+        private SegmentMetadataCleanupScan scan;
+        private Set<String> lockedMetadataFiles;
+        private Continuation continuation;
+        private long deletable;
+
+        private CleanupPass(@Nullable Continuation previous, long planBytesLimit) {
+            this.planBytesLimit = planBytesLimit;
+            if (previous == null) {
+                this.startAfter = null;
+            } else {
+                this.startAfter = previous.lastPlannedFile();
+                this.scan = previous.scan();
+                this.lockedMetadataFiles = previous.lockedMetadataFiles();
+            }
+        }
+
+        private boolean consume(List<String> page) throws IOException {
+            if (page.isEmpty()) {
+                return true;
+            }
+            if (scan == null) {
+                try {
+                    lockedMetadataFiles = fetchLockedMetadataFiles();
+                } catch (Exception e) {
+                    logger.error("Exception while fetching segment metadata lock files, skipping deleteStaleSegments", e);
+                    return false;
+                }
+                scan = newCleanupScan(lockedMetadataFiles);
+            }
+            for (String metadataFile : page) {
+                if (startAfter != null && metadataFile.compareTo(startAfter) <= 0) {
+                    continue;
+                }
+                if (scan.next(metadataFile) == false) {
+                    continue;
+                }
+                deletable++;
+                if (continuation != null) {
+                    continue;
+                }
+                plan.add(metadataFile);
+                if (plan.compressedSizeInBytes() >= planBytesLimit) {
+                    continuation = new Continuation(scan.continuation(), lockedMetadataFiles, metadataFile);
+                    if (startAfter != null) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+    }
+
+    /** The plan was made with the locks read when the listing started; a lock added since must stop the deletion. */
+    private boolean lockFilesUnchanged(Set<String> lockedMetadataFiles) {
+        final Set<String> lockedNow;
+        try {
+            lockedNow = fetchLockedMetadataFiles();
+        } catch (Exception e) {
+            logger.error("Exception while fetching segment metadata lock files, skipping deleteStaleSegments", e);
+            return false;
+        }
+        if (lockedMetadataFiles.containsAll(lockedNow) == false) {
+            final Set<String> added = new HashSet<>(lockedNow);
+            added.removeAll(lockedMetadataFiles);
+            logger.warn(
+                "Segment metadata lock files {} were added during remote segment cleanup, skipping deletion until the next cleanup",
+                added
+            );
+            return false;
+        }
+        return true;
+    }
+
+    private SegmentMetadataCleanupScan newCleanupScan(Set<String> lockedMetadataFiles) {
+        Tuple<Long, Set<Long>> pinnedTimestampsState = RemoteStorePinnedTimestampService.getPinnedTimestamps();
+        Set<Long> pinnedTimestamps = new HashSet<>(pinnedTimestampsState.v2());
+        pinnedTimestamps.add(pinnedTimestampsState.v1());
+        long maximumAllowedTimestamp = pinnedTimestampsState.v1() - (2 * RemoteStoreSettings.getPinnedTimestampsLookbackInterval()
+            .getMillis());
+        return new SegmentMetadataCleanupScan(
+            RemoteStoreSettings.isPinnedTimestampsEnabled(),
+            pinnedTimestamps,
+            maximumAllowedTimestamp,
+            lockedMetadataFiles
+        );
+    }
+
+    private Set<String> fetchLockedMetadataFiles() throws IOException {
+        return ((RemoteStoreMetadataLockManager) mdLockManager).fetchLockedMetadataFiles(MetadataFilenameUtils.METADATA_PREFIX);
+    }
+
+    /**
+     * The delete loop of {@link #deleteStaleSegments(int)}, skipping only the segments of the last deleted file instead of all deleted
+     * so far: a segment is in consecutive metadata files, so the same deletes are sent, and a repeated delete is harmless.
+     * Returns the number of metadata files deleted.
+     */
+    private int deletePlannedMetadataFiles(
+        CompressedNameList plan,
+        Map<String, UploadedSegmentMetadata> activeSegmentFilesMetadataMap,
+        Set<String> activeSegmentRemoteFilenames
+    ) throws IOException {
+        int deleted = 0;
+        Set<String> previousFileSegments = Collections.emptySet();
+        try (CompressedNameList.Reader reader = plan.reader()) {
+            String next;
+            while ((next = reader.next()) != null) {
+                final String metadataFile = next;
+                Map<String, UploadedSegmentMetadata> staleSegmentFilesMetadataMap = readMetadataFile(metadataFile).getMetadata();
+                Set<String> staleSegmentRemoteFilenames = staleSegmentFilesMetadataMap.values()
+                    .stream()
+                    .map(metadata -> metadata.uploadedFilename)
+                    .collect(Collectors.toSet());
+                final Set<String> skip = previousFileSegments;
+                List<String> filesToDelete = staleSegmentRemoteFilenames.stream()
+                    .filter(file -> activeSegmentRemoteFilenames.contains(file) == false)
+                    .filter(file -> skip.contains(file) == false)
+                    .collect(Collectors.toList());
+                try {
+                    remoteDataDirectory.deleteFiles(filesToDelete);
+                } catch (IOException e) {
+                    logger.warn(
+                        () -> new ParameterizedMessage(
+                            "Exception while deleting segment files corresponding to metadata file {}. Deletion will be re-tried",
+                            metadataFile
+                        ),
+                        e
+                    );
+                    continue;
+                }
+                for (String file : filesToDelete) {
+                    if (!activeSegmentFilesMetadataMap.containsKey(getLocalSegmentFilename(file))) {
+                        removeUploadedSegment(getLocalSegmentFilename(file));
+                    }
+                }
+                logger.debug("Deleting stale metadata file {} from remote segment store", metadataFile);
+                remoteMetadataDirectory.deleteFile(metadataFile);
+                previousFileSegments = staleSegmentRemoteFilenames;
+                deleted++;
+            }
+        }
+        return deleted;
+    }
+
     public void deleteStaleSegmentsAsync(int lastNMetadataFilesToKeep) {
         deleteStaleSegmentsAsync(lastNMetadataFilesToKeep, ActionListener.wrap(r -> {}, e -> {}));
     }
@@ -1406,7 +1634,9 @@ public final class RemoteSegmentStoreDirectory extends FilterDirectory implement
             if (forceClean) {
                 remoteSegmentStoreDirectory.delete();
             } else {
-                remoteSegmentStoreDirectory.deleteStaleSegments(0);
+                if (remoteSegmentStoreDirectory.deleteStaleSegmentsOfDeletedIndex(DELETED_INDEX_CLEANUP_PLAN_BYTES) == false) {
+                    remoteSegmentStoreDirectory.deleteStaleSegments(0);
+                }
                 remoteSegmentStoreDirectory.deleteIfEmpty();
             }
         } catch (Exception e) {
