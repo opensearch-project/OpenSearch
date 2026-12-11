@@ -126,4 +126,9 @@ public class SearchTemplateRequestTests extends AbstractWireSerializingTestCase<
 
         assertEquals(expectedIndicesLength, randomRequest.indices().length);
     }
+
+    public void testSupportsRemoteIndices() {
+        assertTrue(new SearchTemplateRequest().supportsRemoteIndices());
+        assertTrue(new SearchTemplateRequest(new SearchRequest("remote:index")).supportsRemoteIndices());
+    }
 }

@@ -123,6 +123,14 @@ public class RankEvalRequest extends ActionRequest implements IndicesRequest.Rep
         return indicesOptions;
     }
 
+    /**
+     * True, as for the search requests that the evaluation runs.
+     */
+    @Override
+    public boolean supportsRemoteIndices() {
+        return true;
+    }
+
     public void indicesOptions(IndicesOptions indicesOptions) {
         this.indicesOptions = Objects.requireNonNull(indicesOptions, "indicesOptions must not be null");
     }
