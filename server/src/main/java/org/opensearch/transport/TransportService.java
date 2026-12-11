@@ -79,7 +79,6 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.UnknownHostException;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -1192,13 +1191,11 @@ public class TransportService extends AbstractLifecycleComponent
     private volatile Set<String> additionalActionPrefixes = Set.of();
 
     /**
-     * Registers additional valid action name prefixes before plugin handlers are constructed.
+     * Sets the complete set of additional action name prefixes at bootstrap, before plugin handlers are constructed.
      * Prefixes include the trailing {@code :} added by the action module.
      */
-    public synchronized void registerAdditionalActionPrefixes(Collection<String> prefixes) {
-        Set<String> combined = new HashSet<>(additionalActionPrefixes);
-        combined.addAll(prefixes);
-        additionalActionPrefixes = Set.copyOf(combined);
+    public void setAdditionalActionPrefixes(Set<String> prefixes) {
+        additionalActionPrefixes = Set.copyOf(prefixes);
     }
 
     protected void validateActionName(String actionName) {

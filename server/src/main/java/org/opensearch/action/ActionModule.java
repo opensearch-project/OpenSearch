@@ -665,13 +665,17 @@ public class ActionModule extends AbstractModule {
     }
 
     /**
-     * Returns custom namespaces explicitly declared by plugins at bootstrap.
+     * Returns the transport action prefixes for namespaces declared by plugins at bootstrap.
      * These prefixes describe naming conventions, not authorization or resource ownership.
      */
     public Set<String> getPluginActionPrefixes() {
+        return collectPluginActionPrefixes(actionPlugins);
+    }
+
+    static Set<String> collectPluginActionPrefixes(List<ActionPlugin> actionPlugins) {
         Set<String> prefixes = new HashSet<>();
         for (ActionPlugin plugin : actionPlugins) {
-            Set<String> namespaces = plugin.getTransportActionPrefixes();
+            Set<String> namespaces = plugin.getTransportActionNamespaces();
             if (namespaces == null) {
                 logger.warn("Ignoring null transport action namespaces from plugin [{}]", plugin.getClass().getName());
                 continue;

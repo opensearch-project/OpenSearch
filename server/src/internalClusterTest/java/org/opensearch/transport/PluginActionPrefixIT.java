@@ -56,7 +56,7 @@ public class PluginActionPrefixIT extends OpenSearchIntegTestCase {
 
     public static class DeclaredPrefixPlugin extends Plugin implements ActionPlugin {
         @Override
-        public Set<String> getTransportActionPrefixes() {
+        public Set<String> getTransportActionNamespaces() {
             return Set.of("example");
         }
 

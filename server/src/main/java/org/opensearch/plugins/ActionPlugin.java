@@ -91,10 +91,10 @@ public interface ActionPlugin {
      * OpenSearch adds the colon delimiter during validation and ignores invalid or built-in namespaces with a warning.
      * Declarations affect transport handler naming checks only.
      *
-     * @return the custom prefixes declared by this plugin
+     * @return the custom namespaces declared by this plugin
      */
     @ExperimentalApi
-    default Set<String> getTransportActionPrefixes() {
+    default Set<String> getTransportActionNamespaces() {
         return Set.of();
     }
 

@@ -61,6 +61,7 @@ import org.opensearch.tasks.TaskManager;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.TestThreadPool;
 import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.node.NodeClient;
 import org.opensearch.usage.UsageService;
 
@@ -81,6 +82,16 @@ import static org.hamcrest.Matchers.startsWith;
 import static org.mockito.Mockito.mock;
 
 public class ActionModuleTests extends OpenSearchTestCase {
+    public void testBuiltInActionNamesUseBuiltInPrefixes() {
+        List<String> invalidActionNames = ActionModule.setupActions(List.of())
+            .keySet()
+            .stream()
+            .filter(actionName -> TransportService.isValidActionName(actionName) == false)
+            .sorted()
+            .toList();
+        assertThat("Built-in action names with an unrecognized prefix", invalidActionNames, empty());
+    }
+
     public void testSetupActionsContainsKnownBuiltin() {
         assertThat(
             ActionModule.setupActions(emptyList()),
@@ -279,17 +290,26 @@ public class ActionModuleTests extends OpenSearchTestCase {
         }
     }
 
-    public void testGetPluginActionPrefixesIncludesExplicitDeclarationsWithoutActions() throws IOException {
+    public void testGetPluginActionPrefixesIncludesExplicitDeclarationsWithoutActions() {
         ActionPlugin plugin = new ActionPlugin() {
             @Override
-            public Set<String> getTransportActionPrefixes() {
+            public Set<String> getTransportActionNamespaces() {
                 return Set.of("report_definition", "report_instance");
             }
         };
-        assertThat(getPluginActionPrefixes(plugin), containsInAnyOrder("report_definition:", "report_instance:"));
+        ActionPlugin anotherPlugin = new ActionPlugin() {
+            @Override
+            public Set<String> getTransportActionNamespaces() {
+                return Set.of("monitor", "report_instance");
+            }
+        };
+        assertThat(
+            ActionModule.collectPluginActionPrefixes(List.of(plugin, anotherPlugin)),
+            containsInAnyOrder("monitor:", "report_definition:", "report_instance:")
+        );
     }
 
-    public void testGetPluginActionPrefixesDoesNotInferFromActionNames() throws IOException {
+    public void testGetPluginActionPrefixesDoesNotInferFromActionNames() {
         class FakeRequest extends ActionRequest {
             @Override
             public ActionRequestValidationException validate() {
@@ -310,45 +330,41 @@ public class ActionModuleTests extends OpenSearchTestCase {
                 return singletonList(new ActionHandler<>(new ActionType<>("report_instance:get", null), FakeTransportAction.class));
             }
         };
-        assertThat(getPluginActionPrefixes(plugin), empty());
+        assertThat(ActionModule.collectPluginActionPrefixes(List.of(plugin)), empty());
     }
 
-    public void testInvalidTransportActionNamespacesAreSkipped() throws IOException {
+    public void testInvalidTransportActionNamespacesAreSkipped() {
         String longestNamespace = "a".repeat(28);
         ActionPlugin plugin = new ActionPlugin() {
             @Override
-            public Set<String> getTransportActionPrefixes() {
+            public Set<String> getTransportActionNamespaces() {
                 return new HashSet<>(
-                    Arrays.asList("report_instance", longestNamespace, "a".repeat(29), "", "cluster", "two words", "bad:", null)
+                    Arrays.asList(
+                        "report_instance",
+                        longestNamespace,
+                        "a".repeat(29),
+                        "",
+                        "cluster",
+                        "indices",
+                        "internal",
+                        "views",
+                        "two words",
+                        "bad:",
+                        null
+                    )
                 );
             }
         };
 
-        assertThat(getPluginActionPrefixes(plugin), containsInAnyOrder("report_instance:", longestNamespace + ":"));
-    }
-
-    private Set<String> getPluginActionPrefixes(ActionPlugin plugin) throws IOException {
-        SettingsModule settings = new SettingsModule(Settings.EMPTY);
-        ThreadPool threadPool = new TestThreadPool(getTestName());
-        try {
-            ActionModule actionModule = new ActionModule(
-                settings.getSettings(),
-                new IndexNameExpressionResolver(threadPool.getThreadContext()),
-                settings.getIndexScopedSettings(),
-                settings.getClusterSettings(),
-                settings.getSettingsFilter(),
-                threadPool,
-                singletonList(plugin),
-                null,
-                null,
-                new UsageService(),
-                null,
-                new IdentityService(Settings.EMPTY, mock(ThreadPool.class), new ArrayList<>()),
-                new ExtensionsManager(Set.of(), new IdentityService(Settings.EMPTY, mock(ThreadPool.class), List.of()))
-            );
-            return actionModule.getPluginActionPrefixes();
-        } finally {
-            threadPool.shutdown();
-        }
+        ActionPlugin pluginWithNullNamespaces = new ActionPlugin() {
+            @Override
+            public Set<String> getTransportActionNamespaces() {
+                return null;
+            }
+        };
+        assertThat(
+            ActionModule.collectPluginActionPrefixes(List.of(plugin, pluginWithNullNamespaces)),
+            containsInAnyOrder("report_instance:", longestNamespace + ":")
+        );
     }
 }

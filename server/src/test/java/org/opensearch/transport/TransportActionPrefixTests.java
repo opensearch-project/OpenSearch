@@ -34,8 +34,7 @@ public class TransportActionPrefixTests extends OpenSearchTestCase {
             );
             TransportService other = MockTransportService.createNewService(Settings.EMPTY, Version.CURRENT, threadPool, NoopTracer.INSTANCE)
         ) {
-            service.registerAdditionalActionPrefixes(Set.of("report_instance:"));
-            service.registerAdditionalActionPrefixes(Set.of("report_definition:"));
+            service.setAdditionalActionPrefixes(Set.of("report_instance:", "report_definition:"));
             try (MockLogAppender appender = MockLogAppender.createForLoggers(LogManager.getLogger(TransportService.class))) {
                 appender.addExpectation(
                     new MockLogAppender.UnseenEventExpectation(
