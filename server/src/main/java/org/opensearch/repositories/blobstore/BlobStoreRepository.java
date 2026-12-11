@@ -4240,7 +4240,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
             final CryptoMetadata cryptoMetadata = resolveCryptoMetadata(indexMetadata);
 
             final Executor executor = threadPool.executor(ThreadPool.Names.SNAPSHOT);
-            // Sample the live maximum once per shard upload so a runtime resize applies to newly dispatched work.
+            // The snapshot pool can be resized at runtime.
             final int workers = Math.min(((ThreadPoolExecutor) executor).getMaximumPoolSize(), indexIncrementalFileCount);
             final ActionListener<Void> filesListener = fileQueueListener(filesToSnapshot, workers, allFilesUploadedListener);
             for (int i = 0; i < workers; ++i) {
