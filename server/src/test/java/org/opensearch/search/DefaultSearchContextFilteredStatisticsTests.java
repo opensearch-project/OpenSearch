@@ -13,12 +13,15 @@ import org.apache.lucene.document.Field;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryCachingPolicy;
 import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.search.similarities.BooleanSimilarity;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.opensearch.Version;
@@ -56,9 +59,12 @@ import org.opensearch.threadpool.ThreadPool;
 
 import java.io.IOException;
 import java.util.Collections;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
@@ -69,13 +75,12 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * How {@link DefaultSearchContext} uses an alias's scoring mode to decide which documents relevance statistics cover,
- * and what it scores with when they cannot be scoped.
+ * How {@link DefaultSearchContext} combines an alias filter with a caller-declared restriction to decide which
+ * documents relevance statistics cover, and what it scores with when they cannot be scoped.
  */
 public class DefaultSearchContextFilteredStatisticsTests extends OpenSearchTestCase {
 
     private static final Query ALIAS = new TermQuery(new Term("region", "x"));
-    /** A narrower filter, for the ceiling test. */
     private static final Query RESTRICTION = new TermQuery(new Term("dept", "visible"));
 
     private ThreadPool threadPool;
@@ -112,35 +117,88 @@ public class DefaultSearchContextFilteredStatisticsTests extends OpenSearchTestC
         }
     }
 
+    public void testRestrictionAloneScopesStatistics() throws IOException {
+        try (DefaultSearchContext context = context(null, -1)) {
+            context.visibleSubsetFilter(RESTRICTION);
+            assertEquals(RESTRICTION, context.filteredStatisticsFilter());
+            assertTrue(context.useFilteredStatistics());
+        }
+    }
+
     public void testFilteredStatsAliasAloneScopesToTheAlias() throws IOException {
         try (DefaultSearchContext context = context(AliasFilter.ScoringMode.FILTERED_STATS, -1)) {
+            // The alias filter is built here, before any hook can declare a restriction, as in a real request.
             context.preProcess(false);
             assertEquals(ALIAS, context.filteredStatisticsFilter());
             assertTrue(context.useFilteredStatistics());
         }
     }
 
-    public void testUnfilteredStatsAliasScopesNothing() throws IOException {
-        try (DefaultSearchContext context = context(AliasFilter.ScoringMode.UNFILTERED_STATS, -1)) {
+    public void testFilteredStatsAliasAndRestrictionScopeToBoth() throws IOException {
+        try (DefaultSearchContext context = context(AliasFilter.ScoringMode.FILTERED_STATS, -1)) {
+            // The alias filter is built here, before any hook can declare a restriction, as in a real request.
             context.preProcess(false);
-            assertNull("a unfiltered_stats alias does not scope statistics", context.filteredStatisticsFilter());
+            context.visibleSubsetFilter(RESTRICTION);
+            assertEquals(Set.of(ALIAS, RESTRICTION), filterClauses(context.filteredStatisticsFilter()));
+            assertTrue(context.useFilteredStatistics());
+        }
+    }
+
+    public void testUnfilteredStatsAliasLeavesTheRestrictionInCharge() throws IOException {
+        try (DefaultSearchContext context = context(AliasFilter.ScoringMode.UNFILTERED_STATS, -1)) {
+            // The alias filter is built here, before any hook can declare a restriction, as in a real request.
+            context.preProcess(false);
+            assertNull("a unfiltered_stats alias alone does not scope statistics", context.filteredStatisticsFilter());
             assertFalse(context.useFilteredStatistics());
+
+            context.visibleSubsetFilter(RESTRICTION);
+            assertEquals(RESTRICTION, context.filteredStatisticsFilter());
+            assertTrue(context.useFilteredStatistics());
         }
     }
 
     public void testNoStatsAliasSuppressesScoringSoNothingIsScoped() throws IOException {
         try (DefaultSearchContext context = context(AliasFilter.ScoringMode.NO_STATS, -1)) {
+            // The alias filter is built here, before any hook can declare a restriction, as in a real request.
             context.preProcess(false);
-            assertNull(context.filteredStatisticsFilter());
+            context.visibleSubsetFilter(RESTRICTION);
             assertFalse(context.useFilteredStatistics());
         }
     }
 
-    public void testFilteredStatsAliasWithinBudgetKeepsRelevanceScoring() throws IOException {
-        try (DefaultSearchContext context = context(AliasFilter.ScoringMode.FILTERED_STATS, 100)) {
+    public void testRepeatedDeclarationsNarrowEachOther() throws IOException {
+        Query second = new TermQuery(new Term("region", "y"));
+        try (DefaultSearchContext context = context(null, -1)) {
+            context.visibleSubsetFilter(RESTRICTION);
+            context.visibleSubsetFilter(second);
+            assertEquals(Set.of(RESTRICTION, second), filterClauses(context.filteredStatisticsFilter()));
+        }
+    }
+
+    public void testWithinBudgetKeepsRelevanceScoring() throws IOException {
+        try (DefaultSearchContext context = context(null, 100)) {
+            context.visibleSubsetFilter(RESTRICTION);
             context.preProcess(false);
             assertTrue(context.useFilteredStatistics());
             assertThat(context.query(), not(instanceOf(ConstantScoreQuery.class)));
+        }
+    }
+
+    public void testOverBudgetScoresWithConstantScore() throws IOException {
+        try (DefaultSearchContext context = context(null, 0)) {
+            context.visibleSubsetFilter(RESTRICTION);
+            context.preProcess(false);
+            assertFalse(context.useFilteredStatistics());
+            assertThat(context.query(), instanceOf(ConstantScoreQuery.class));
+        }
+    }
+
+    public void testOverBudgetDeclaredAfterTheQueryIsBuiltStillScoresWithConstantScore() throws IOException {
+        try (DefaultSearchContext context = context(null, 0)) {
+            context.preProcess(false);
+            assertThat(context.query(), not(instanceOf(ConstantScoreQuery.class)));
+            context.visibleSubsetFilter(RESTRICTION);
+            assertThat(context.query(), instanceOf(ConstantScoreQuery.class));
         }
     }
 
@@ -152,9 +210,11 @@ public class DefaultSearchContextFilteredStatisticsTests extends OpenSearchTestC
         }
     }
 
-    public void testRestrictsStatisticsFollowsTheAliasMode() throws IOException {
+    public void testRestrictsStatisticsFollowsTheAliasModeAndTheRestriction() throws IOException {
         try (DefaultSearchContext context = context(null, -1)) {
             assertFalse(context.restrictsStatistics());
+            context.visibleSubsetFilter(RESTRICTION);
+            assertTrue(context.restrictsStatistics());
         }
         try (DefaultSearchContext context = context(AliasFilter.ScoringMode.UNFILTERED_STATS, -1)) {
             assertFalse("unfiltered_stats keeps today's whole-index statistics", context.restrictsStatistics());
@@ -203,6 +263,15 @@ public class DefaultSearchContextFilteredStatisticsTests extends OpenSearchTestC
         }
     }
 
+    public void testDfsRestrictionOverBudgetShipsNoStatistics() throws IOException {
+        try (DefaultSearchContext context = context(null, 0)) {
+            context.visibleSubsetFilter(RESTRICTION);
+            runDfsWithScoringRescore(context);
+            assertEquals("a restricted shard over its ceiling must not ship statistics", 0, context.dfsResult().terms().length);
+            assertTrue(context.dfsResult().fieldStatistics().isEmpty());
+        }
+    }
+
     public void testDfsUnfilteredStatsShipsWholeShardStatistics() throws IOException {
         try (DefaultSearchContext context = context(AliasFilter.ScoringMode.UNFILTERED_STATS, -1)) {
             runDfsWithScoringRescore(context);
@@ -231,6 +300,15 @@ public class DefaultSearchContextFilteredStatisticsTests extends OpenSearchTestC
         context.addRescore(rescore);
         context.preProcess(false);
         new DfsPhase().execute(context);
+    }
+
+    private static Set<Query> filterClauses(Query query) {
+        assertThat(query, instanceOf(BooleanQuery.class));
+        BooleanQuery bool = (BooleanQuery) query;
+        for (BooleanClause clause : bool.clauses()) {
+            assertEquals("every clause must be non-scoring", BooleanClause.Occur.FILTER, clause.occur());
+        }
+        return bool.clauses().stream().map(BooleanClause::query).collect(Collectors.toSet());
     }
 
     /**
@@ -327,20 +405,68 @@ public class DefaultSearchContextFilteredStatisticsTests extends OpenSearchTestC
         return context;
     }
 
+    public void testOverBudgetConstantScoreQueryScoresEveryClauseWithoutStatistics() throws IOException {
+        try (DefaultSearchContext context = context(null, 0)) {
+            context.parsedQuery(new ParsedQuery(new ConstantScoreQuery(new TermQuery(new Term("body", "alpha")))));
+            context.visibleSubsetFilter(RESTRICTION);
+            context.preProcess(false);
+            assertFalse(context.useFilteredStatistics());
+            // Rescore and inner hits score through the searcher's similarity, so it must read no statistics either.
+            assertThat(context.searcher().getSimilarity(), instanceOf(BooleanSimilarity.class));
+        }
+    }
+
+    public void testARestrictionDeclaredAfterStatisticsAreComputedIsRejected() throws IOException {
+        try (DefaultSearchContext context = context(null, -1)) {
+            context.visibleSubsetFilter(RESTRICTION);
+            context.preProcess(false);
+            context.searcher().collectionStatistics("body");
+            IllegalStateException e = expectThrows(
+                IllegalStateException.class,
+                () -> context.visibleSubsetFilter(new TermQuery(new Term("dept", "other")))
+            );
+            assertThat(e.getMessage(), containsString("before the request reads any statistics"));
+        }
+    }
+
     public void testTheCeilingAdmitsAViewOfExactlyItsSize() throws IOException {
         // The ceiling compares against the filter's cost, which for a term is its document frequency.
         long matching;
         try (DefaultSearchContext probe = context(null, -1)) {
             matching = probe.searcher().getIndexReader().docFreq(new Term("dept", "visible"));
         }
-        try (DefaultSearchContext atCeiling = context(AliasFilter.ScoringMode.FILTERED_STATS, matching, RESTRICTION)) {
+        try (DefaultSearchContext atCeiling = context(null, matching)) {
+            atCeiling.visibleSubsetFilter(RESTRICTION);
             atCeiling.preProcess(false);
             assertTrue(atCeiling.useFilteredStatistics());
         }
-        try (DefaultSearchContext belowCeiling = context(AliasFilter.ScoringMode.FILTERED_STATS, matching - 1, RESTRICTION)) {
+        try (DefaultSearchContext belowCeiling = context(null, matching - 1)) {
+            belowCeiling.visibleSubsetFilter(RESTRICTION);
             belowCeiling.preProcess(false);
             assertFalse(belowCeiling.useFilteredStatistics());
         }
     }
 
+    /** A query that already read unscoped statistics must not be scored against a view declared after it. */
+    public void testARestrictionDeclaredAfterUnscopedStatisticsIsRejected() throws IOException {
+        try (DefaultSearchContext context = context(null, -1)) {
+            context.preProcess(false);
+            context.searcher().collectionStatistics("dept");
+            expectThrows(IllegalStateException.class, () -> context.visibleSubsetFilter(RESTRICTION));
+        }
+    }
+
+    /** A view narrowed under the ceiling after a fallback scores with BM25 again, not with the fallback similarity. */
+    public void testNarrowingUnderTheCeilingRestoresTheSimilarity() throws IOException {
+        // The alias admits 4 documents, over a ceiling of 3; with the restriction the view is 3, within it.
+        try (DefaultSearchContext context = context(AliasFilter.ScoringMode.FILTERED_STATS, 3)) {
+            context.preProcess(false);
+            assertFalse(context.useFilteredStatistics());
+            assertThat(context.searcher().getSimilarity(), instanceOf(BooleanSimilarity.class));
+            context.visibleSubsetFilter(RESTRICTION);
+            context.preProcess(true);
+            assertTrue(context.useFilteredStatistics());
+            assertThat(context.searcher().getSimilarity(), not(instanceOf(BooleanSimilarity.class)));
+        }
+    }
 }
