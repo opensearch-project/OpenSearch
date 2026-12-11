@@ -37,12 +37,6 @@ import java.io.IOException;
  * @opensearch.experimental
  */
 public class CreateWorkloadGroupRequest extends ClusterManagerNodeRequest<CreateWorkloadGroupRequest> {
-    /**
-     * Why a create or update that sets {@code queue} fails: the field is reserved for request queueing, which this version
-     * does not implement.
-     */
-    static final String QUEUEING_NOT_AVAILABLE = "request queueing ([queue]) is not available yet";
-
     private final WorkloadGroup workloadGroup;
 
     /**
@@ -68,27 +62,12 @@ public class CreateWorkloadGroupRequest extends ClusterManagerNodeRequest<Create
      */
     public static CreateWorkloadGroupRequest fromXContent(XContentParser parser) throws IOException {
         WorkloadGroup.Builder builder = WorkloadGroup.Builder.fromXContent(parser);
-        // Before build(), which drops the difference between an absent queue and {} or null: any of them present is rejected.
-        rejectQueueConfig(builder.getMutableWorkloadGroupFragment().getQueue() != null);
         return new CreateWorkloadGroupRequest(builder._id(UUIDs.randomBase64UUID()).updatedAt(Instant.now().getMillis()).build());
     }
 
     @Override
     public ActionRequestValidationException validate() {
-        // Also runs on the cluster manager for a request another node forwarded, which may be on a version that accepts a
-        // queue. The group is already normalized here, so only a non-empty queue is visible.
-        rejectQueueConfig(workloadGroup.getMutableWorkloadGroupFragment().getQueue().isEmpty() == false);
         return null;
-    }
-
-    /**
-     * Rejects a create or update request that sets the {@code queue} field, reserved for request queueing.
-     * @param present whether the request sets {@code queue}
-     */
-    static void rejectQueueConfig(boolean present) {
-        if (present) {
-            throw new IllegalArgumentException(QUEUEING_NOT_AVAILABLE);
-        }
     }
 
     /**

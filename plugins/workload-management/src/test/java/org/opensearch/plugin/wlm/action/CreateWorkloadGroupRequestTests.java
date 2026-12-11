@@ -8,13 +8,10 @@
 
 package org.opensearch.plugin.wlm.action;
 
-import org.opensearch.ExceptionsHelper;
 import org.opensearch.cluster.metadata.WorkloadGroup;
 import org.opensearch.common.io.stream.BytesStreamOutput;
 import org.opensearch.common.settings.Settings;
-import org.opensearch.common.xcontent.json.JsonXContent;
 import org.opensearch.core.common.io.stream.StreamInput;
-import org.opensearch.core.rest.RestStatus;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.VersionUtils;
 import org.opensearch.wlm.MutableWorkloadGroupFragment;
@@ -120,66 +117,5 @@ public class CreateWorkloadGroupRequestTests extends OpenSearchTestCase {
             Integer.valueOf(50),
             WorkloadGroupQueueSettings.SIZE_PER_BUCKET.get(restored.getWorkloadGroup().getMutableWorkloadGroupFragment().getQueue())
         );
-    }
-
-    // Request queueing is not available in this version: a create that sets queue, in any form, is rejected while it is
-    // parsed, before the queue could be validated, so the error never depends on what the queue holds.
-    public void testFromXContentRejectsAnyQueue() throws IOException {
-        for (String queue : List.of("{\"size_per_bucket\":50}", "{\"timeout\":\"30s\"}", "{\"size_per_bucket\":-1}", "{}", "null")) {
-            IllegalArgumentException e = expectThrows(
-                IllegalArgumentException.class,
-                () -> CreateWorkloadGroupRequest.fromXContent(createParser(JsonXContent.jsonXContent, createBody(",\"queue\":" + queue)))
-            );
-            assertEquals(queue, CreateWorkloadGroupRequest.QUEUEING_NOT_AVAILABLE, e.getMessage());
-            assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(e));
-        }
-        IllegalArgumentException arrayQueue = expectThrows(
-            IllegalArgumentException.class,
-            () -> CreateWorkloadGroupRequest.fromXContent(createParser(JsonXContent.jsonXContent, createBody(",\"queue\":[]")))
-        );
-        assertEquals("queue is not a valid array in WorkloadGroup", arrayQueue.getMessage());
-        CreateWorkloadGroupRequest withoutQueue = CreateWorkloadGroupRequest.fromXContent(
-            createParser(JsonXContent.jsonXContent, createBody(""))
-        );
-        assertEquals("throttled_group", withoutQueue.getWorkloadGroup().getName());
-        assertTrue(withoutQueue.getWorkloadGroup().getMutableWorkloadGroupFragment().getQueue().isEmpty());
-        assertNull(withoutQueue.validate());
-    }
-
-    // The backstop for a create another node forwarded, which may be on a version that accepts a queue: validate() runs on
-    // every node the request reaches, the cluster manager included.
-    public void testValidateRejectsAQueueDecodedFromTheWire() throws IOException {
-        WorkloadGroup queuedGroup = WorkloadGroup.builder()
-            .name("queued_group")
-            ._id("queued_group_id")
-            .mutableWorkloadGroupFragment(
-                new MutableWorkloadGroupFragment(
-                    ResiliencyMode.ENFORCED,
-                    Map.of(ResourceType.MEMORY, 0.5),
-                    Settings.EMPTY,
-                    Settings.builder().put("node_limit", 5).build(),
-                    Settings.builder().put("size_per_bucket", 50).build()
-                )
-            )
-            .updatedAt(1690934400000L)
-            .build();
-        CreateWorkloadGroupRequest decoded = copyOverTheWire(new CreateWorkloadGroupRequest(queuedGroup));
-        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, decoded::validate);
-        assertEquals(CreateWorkloadGroupRequest.QUEUEING_NOT_AVAILABLE, e.getMessage());
-
-        assertNull(copyOverTheWire(new CreateWorkloadGroupRequest(workloadGroupOne)).validate());
-    }
-
-    private static CreateWorkloadGroupRequest copyOverTheWire(CreateWorkloadGroupRequest request) throws IOException {
-        BytesStreamOutput out = new BytesStreamOutput();
-        request.writeTo(out);
-        return new CreateWorkloadGroupRequest(out.bytes().streamInput());
-    }
-
-    private static String createBody(String extraFields) {
-        return "{\"name\":\"throttled_group\",\"resiliency_mode\":\"enforced\",\"resource_limits\":{\"memory\":0.5},"
-            + "\"throttling\":{\"node_limit\":5}"
-            + extraFields
-            + "}";
     }
 }
