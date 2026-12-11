@@ -445,7 +445,9 @@ public class DataFormatAwareEngine implements Indexer, SearcherSupplierProvider 
             this.catalogSnapshotManager.bumpGeneration();
 
             this.lastRefreshedCheckpointListener = new LastRefreshedCheckpointListener(localCheckpointTracker);
-            this.refreshListeners.add(this.lastRefreshedCheckpointListener);
+            // Register right after versionMap and before internal refresh listeners (such as RemoteStoreRefreshListener)
+            // so that lastRefreshedCheckpoint() already reflects the newly refreshed snapshot when they run.
+            this.refreshListeners.add(1, this.lastRefreshedCheckpointListener);
 
             // Create and register stats cache as refresh listener
             this.statsCache = new CatalogSnapshotStatsCache(catalogSnapshotManager, store, engineConfig, () -> {

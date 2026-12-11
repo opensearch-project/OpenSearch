@@ -285,6 +285,11 @@ public final class RemoteStoreRefreshListener extends ReleasableRetryableRefresh
                     }
                 }
 
+                // Capture lastRefreshedCheckpoint BEFORE acquiring the catalog snapshot.
+                // lastRefreshedCheckpoint only advances after the refreshed reader/catalog snapshot has been
+                // published, so reading it first guarantees every operation up to lastRefreshedCheckpoint is
+                // present in catalogSnapshot even if a newer refresh overlaps this upload or retry.
+                final long lastRefreshedCheckpoint = indexShard.getIndexer().lastRefreshedCheckpoint();
                 try (GatedCloseable<CatalogSnapshot> catalogSnapshotRef = indexShard.getCatalogSnapshot()) {
                     // Clone to freeze lastCommitGeneration and other mutable state for the
                     // duration of this upload cycle. Without cloning, a concurrent flush can
@@ -304,9 +309,6 @@ public final class RemoteStoreRefreshListener extends ReleasableRetryableRefresh
                             )
                         );
                     }
-                    // Capture replication checkpoint before uploading the segments as upload can take some time and checkpoint can
-                    // move.
-                    long lastRefreshedCheckpoint = indexShard.getIndexer().lastRefreshedCheckpoint();
                     Collection<String> localSegmentsPostRefresh = catalogSnapshot.getFiles(true);
 
                     evictUploadedChecksums(localSegmentsPostRefresh);
@@ -321,7 +323,7 @@ public final class RemoteStoreRefreshListener extends ReleasableRetryableRefresh
                             try {
                                 logger.debug("New segments upload successful");
                                 // Start metadata file upload
-                                uploadMetadata(localSegmentsPostRefresh, catalogSnapshot, checkpoint);
+                                uploadMetadata(localSegmentsPostRefresh, catalogSnapshot, checkpoint, lastRefreshedCheckpoint);
                                 logger.debug("Metadata upload successful");
                                 clearStaleFilesFromLocalSegmentChecksumMap(localSegmentsPostRefresh);
                                 onSuccessfulSegmentsSync(
@@ -545,13 +547,13 @@ public final class RemoteStoreRefreshListener extends ReleasableRetryableRefresh
     void uploadMetadata(
         Collection<String> localSegmentsPostRefresh,
         CatalogSnapshot catalogSnapshot,
-        ReplicationCheckpoint replicationCheckpoint
+        ReplicationCheckpoint replicationCheckpoint,
+        long localCheckpoint
     ) throws IOException {
-        final long maxSeqNo = indexShard.getIndexer().currentOngoingRefreshCheckpoint();
         CatalogSnapshot catalogSnapshotCloned = catalogSnapshot.clone();
         Map<String, String> userData = new HashMap<>(catalogSnapshotCloned.getUserData());
-        userData.put(LOCAL_CHECKPOINT_KEY, String.valueOf(maxSeqNo));
-        userData.put(SequenceNumbers.MAX_SEQ_NO, Long.toString(maxSeqNo));
+        userData.put(LOCAL_CHECKPOINT_KEY, String.valueOf(localCheckpoint));
+        userData.put(SequenceNumbers.MAX_SEQ_NO, Long.toString(localCheckpoint));
         catalogSnapshotCloned.setUserData(userData, false);
 
         // Pass the serializer from the indexer. For DFA primary it delegates to the
