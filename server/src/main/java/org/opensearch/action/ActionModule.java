@@ -534,6 +534,7 @@ import org.opensearch.storage.action.tiering.status.transport.TransportGetTierin
 import org.opensearch.storage.action.tiering.status.transport.TransportListTieringStatusAction;
 import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.node.NodeClient;
 import org.opensearch.usage.UsageService;
 import org.opensearch.wlm.WorkloadGroupTask;
@@ -550,6 +551,7 @@ import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -564,6 +566,7 @@ import static java.util.Objects.requireNonNull;
 public class ActionModule extends AbstractModule {
 
     private static final Logger logger = LogManager.getLogger(ActionModule.class);
+    private static final Pattern ACTION_NAMESPACE = Pattern.compile("[a-zA-Z0-9_-]{1,28}");
 
     private final Settings settings;
     private final IndexNameExpressionResolver indexNameExpressionResolver;
@@ -666,9 +669,30 @@ public class ActionModule extends AbstractModule {
      * These prefixes describe naming conventions, not authorization or resource ownership.
      */
     public Set<String> getPluginActionPrefixes() {
-        return actionPlugins.stream()
-            .flatMap(plugin -> plugin.getTransportActionPrefixes().stream())
-            .collect(Collectors.toUnmodifiableSet());
+        Set<String> prefixes = new HashSet<>();
+        for (ActionPlugin plugin : actionPlugins) {
+            Set<String> namespaces = plugin.getTransportActionPrefixes();
+            if (namespaces == null) {
+                logger.warn("Ignoring null transport action namespaces from plugin [{}]", plugin.getClass().getName());
+                continue;
+            }
+            for (String namespace : namespaces) {
+                String prefix = namespace + ":";
+                if (namespace == null
+                    || ACTION_NAMESPACE.matcher(namespace).matches() == false
+                    || TransportService.VALID_ACTION_PREFIXES.stream().anyMatch(builtIn -> builtIn.startsWith(prefix))) {
+                    logger.warn(
+                        "Ignoring invalid transport action namespace [{}] from plugin [{}]. Expected 1 to 28 letters, digits, underscores,"
+                            + " or hyphens and a name outside the built-in namespaces.",
+                        namespace,
+                        plugin.getClass().getName()
+                    );
+                    continue;
+                }
+                prefixes.add(prefix);
+            }
+        }
+        return Set.copyOf(prefixes);
     }
 
     static Map<String, ActionHandler<?, ?>> setupActions(List<ActionPlugin> actionPlugins) {

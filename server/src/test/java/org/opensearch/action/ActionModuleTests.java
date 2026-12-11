@@ -66,6 +66,8 @@ import org.opensearch.usage.UsageService;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Supplier;
@@ -281,7 +283,7 @@ public class ActionModuleTests extends OpenSearchTestCase {
         ActionPlugin plugin = new ActionPlugin() {
             @Override
             public Set<String> getTransportActionPrefixes() {
-                return Set.of("report_definition:", "report_instance:");
+                return Set.of("report_definition", "report_instance");
             }
         };
         assertThat(getPluginActionPrefixes(plugin), containsInAnyOrder("report_definition:", "report_instance:"));
@@ -309,6 +311,20 @@ public class ActionModuleTests extends OpenSearchTestCase {
             }
         };
         assertThat(getPluginActionPrefixes(plugin), empty());
+    }
+
+    public void testInvalidTransportActionNamespacesAreSkipped() throws IOException {
+        String longestNamespace = "a".repeat(28);
+        ActionPlugin plugin = new ActionPlugin() {
+            @Override
+            public Set<String> getTransportActionPrefixes() {
+                return new HashSet<>(
+                    Arrays.asList("report_instance", longestNamespace, "a".repeat(29), "", "cluster", "two words", "bad:", null)
+                );
+            }
+        };
+
+        assertThat(getPluginActionPrefixes(plugin), containsInAnyOrder("report_instance:", longestNamespace + ":"));
     }
 
     private Set<String> getPluginActionPrefixes(ActionPlugin plugin) throws IOException {

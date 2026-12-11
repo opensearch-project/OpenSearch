@@ -86,10 +86,10 @@ public interface ActionPlugin {
     }
 
     /**
-     * Additional transport action namespaces accepted on this node for naming validation.
-     * Each prefix must use ASCII letters, digits, underscores, or hyphens, followed by a colon
-     * (for example, {@code report_instance:}). Built-in namespaces cannot be declared.
-     * A declaration does not register handlers, confer namespace ownership, or grant permissions.
+     * Additional namespaces exempt from transport action naming warnings on this node.
+     * Use 1 to 28 ASCII letters, digits, underscores, or hyphens (for example, {@code report_instance}).
+     * OpenSearch adds the colon delimiter during validation and ignores invalid or built-in namespaces with a warning.
+     * Declarations affect transport handler naming checks only.
      *
      * @return the custom prefixes declared by this plugin
      */

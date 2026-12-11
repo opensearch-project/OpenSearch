@@ -87,13 +87,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
-import java.util.regex.Pattern;
 
 /**
  * The main OpenSearch transport service
@@ -1189,23 +1189,15 @@ public class TransportService extends AbstractLifecycleComponent
         )
     );
 
-    private static final Pattern CUSTOM_ACTION_PREFIX = Pattern.compile("[a-zA-Z0-9_-]+:");
     private volatile Set<String> additionalActionPrefixes = Set.of();
 
     /**
      * Registers additional valid action name prefixes before plugin handlers are constructed.
-     * Each namespace must include its trailing {@code :}. This affects naming validation only, not authorization.
+     * Prefixes include the trailing {@code :} added by the action module.
      */
     public synchronized void registerAdditionalActionPrefixes(Collection<String> prefixes) {
         Set<String> combined = new HashSet<>(additionalActionPrefixes);
-        for (String prefix : prefixes) {
-            if (prefix == null
-                || CUSTOM_ACTION_PREFIX.matcher(prefix).matches() == false
-                || VALID_ACTION_PREFIXES.stream().anyMatch(builtIn -> builtIn.startsWith(prefix))) {
-                throw new IllegalArgumentException("Action prefix [" + prefix + "] must be a non-built-in namespace followed by ':'");
-            }
-            combined.add(prefix);
-        }
+        combined.addAll(prefixes);
         additionalActionPrefixes = Set.copyOf(combined);
     }
 
@@ -1214,8 +1206,9 @@ public class TransportService extends AbstractLifecycleComponent
         // for it. Maybe start with a deprecation layer
         Set<String> prefixes = additionalActionPrefixes;
         if (isValidActionName(actionName) == false && matchesCustomActionPrefix(actionName, prefixes) == false) {
-            String extra = prefixes.isEmpty() ? "" : ", " + prefixes;
-            logger.warn("invalid action name [" + actionName + "] must start with one of: " + VALID_ACTION_PREFIXES + extra);
+            Set<String> validPrefixes = new TreeSet<>(VALID_ACTION_PREFIXES);
+            validPrefixes.addAll(prefixes);
+            logger.warn("invalid action name [{}] must start with one of: {}", actionName, validPrefixes);
         }
     }
 
