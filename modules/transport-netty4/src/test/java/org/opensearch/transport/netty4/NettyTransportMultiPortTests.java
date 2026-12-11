@@ -132,7 +132,7 @@ public class NettyTransportMultiPortTests extends OpenSearchTestCase {
         }
     }
 
-    public void testStatsReportEventLoopPendingTasks() {
+    public void testStatsReportEventLoopPendingTasks() throws Exception {
         Settings settings = Settings.builder().put("network.host", host).put(TransportSettings.PORT.getKey(), 0).build();
 
         ThreadPool threadPool = new TestThreadPool("tst");
@@ -141,8 +141,9 @@ public class NettyTransportMultiPortTests extends OpenSearchTestCase {
             assertNull(transport.getStats().getEventLoopPendingTasks());
 
             transport.start();
+            // bind completes before the event loop runs the channel-active task it queued, so wait for that to drain;
             // a running task is not pending, so an idle transport reports an empty array
-            assertArrayEquals(new int[0], transport.getStats().getEventLoopPendingTasks());
+            assertBusy(() -> assertArrayEquals(new int[0], transport.getStats().getEventLoopPendingTasks()));
         } finally {
             terminate(threadPool);
         }

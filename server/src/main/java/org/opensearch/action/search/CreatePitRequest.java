@@ -142,6 +142,11 @@ public class CreatePitRequest extends ActionRequest implements IndicesRequest.Re
         return indicesOptions;
     }
 
+    @Override
+    public boolean supportsRemoteIndices() {
+        return true;
+    }
+
     public CreatePitRequest indicesOptions(IndicesOptions indicesOptions) {
         this.indicesOptions = Objects.requireNonNull(indicesOptions, "indicesOptions must not be null");
         return this;

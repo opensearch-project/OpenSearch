@@ -17,7 +17,8 @@ import java.io.Closeable;
  * Produces messages to the partitions of a pull-based index's stream. Shard N reads partition N, so a message
  * written to partition N is indexed by shard N.
  *
- * <p>Implementations must be thread-safe: writes for the same index may arrive concurrently.
+ * <p>Implementations must be thread-safe: writes for the same index may arrive concurrently. {@link #write} must not
+ * block the calling thread, and {@link #close} completes or fails the writes still pending.
  */
 @ExperimentalApi
 public interface IngestionWriter extends Closeable {
