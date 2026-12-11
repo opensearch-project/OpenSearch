@@ -46,8 +46,8 @@ import java.util.Set;
 
 /**
  * A TransportAction that self registers a handler into the transport service.
- * Use an {@link ActionType} constructor to register its legacy names as aliases of the canonical handler.
- * String constructors register only the supplied name.
+ * Subclasses that use an {@link ActionType} constructor register its legacy names for the top-level handler.
+ * Derived node, shard, and proxy handler names are outside this registration. String constructors register only the supplied name.
  *
  * @opensearch.internal
  */

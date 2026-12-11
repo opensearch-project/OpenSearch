@@ -33,6 +33,7 @@
 package org.opensearch.action.support;
 
 import org.opensearch.OpenSearchTimeoutException;
+import org.opensearch.action.ActionModule.DynamicActionRegistry;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.ActionRequestValidationException;
 import org.opensearch.action.ActionType;
@@ -47,6 +48,7 @@ import org.opensearch.tasks.TaskManager;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.TransportService;
+import org.opensearch.transport.client.node.NodeClient;
 import org.junit.After;
 import org.junit.Before;
 
@@ -56,6 +58,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -70,6 +73,7 @@ import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.notNullValue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockingDetails;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 public class TransportActionFilterChainTests extends OpenSearchTestCase {
@@ -266,15 +270,10 @@ public class TransportActionFilterChainTests extends OpenSearchTestCase {
         };
         PlainActionFuture<TestResponse> future = PlainActionFuture.newFuture();
 
-        org.opensearch.action.ActionModule.DynamicActionRegistry registry = new org.opensearch.action.ActionModule.DynamicActionRegistry();
+        DynamicActionRegistry registry = new DynamicActionRegistry();
         ActionType<TestResponse> legacyAction = new ActionType<>(legacyActionName, null);
-        registry.registerUnmodifiableActionMap(java.util.Map.of(action, transportAction, legacyAction, transportAction));
-        try (
-            org.opensearch.transport.client.node.NodeClient client = new org.opensearch.transport.client.node.NodeClient(
-                Settings.EMPTY,
-                threadPool
-            )
-        ) {
+        registry.registerUnmodifiableActionMap(Map.of(action, transportAction, legacyAction, transportAction));
+        try (NodeClient client = new NodeClient(Settings.EMPTY, threadPool)) {
             client.initialize(registry, () -> "local", null, null);
             Task task = client.executeLocally(legacyAction, new TestRequest(), future);
             assertEquals(canonicalActionName, task.getAction());
@@ -310,7 +309,7 @@ public class TransportActionFilterChainTests extends OpenSearchTestCase {
             .map(invocation -> (String) invocation.getArgument(0))
             .collect(Collectors.toSet());
         assertEquals(Set.of(canonicalActionName), registeredActionNames);
-        org.mockito.Mockito.verify(transportService).registerRequestHandlerAlias(legacyActionName, canonicalActionName);
+        verify(transportService).registerRequestHandlerAlias(legacyActionName, canonicalActionName);
     }
 
     private class RequestTestFilter implements ActionFilter {

@@ -494,6 +494,14 @@ public class NodeTests extends OpenSearchTestCase {
         assertThat(e.getMessage(), containsString("Pass the registered ActionType to the transport action constructor"));
     }
 
+    public void testNodeRejectsUndeclaredActionAliases() {
+        List<Class<? extends Plugin>> plugins = basePlugins();
+        plugins.add(UndeclaredActionAliasPlugin.class);
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> new MockNode(baseSettings().build(), plugins));
+        assertThat(e.getMessage(), containsString("declares legacy names []"));
+        assertThat(e.getMessage(), containsString("with legacy names [" + LEGACY_ACTION_NAME + "]"));
+    }
+
     public void testNodeRegistersConsistentActionAliases() throws IOException {
         List<Class<? extends Plugin>> plugins = basePlugins();
         plugins.add(ActionAliasPlugin.class);
@@ -515,6 +523,15 @@ public class NodeTests extends OpenSearchTestCase {
         @Override
         public List<ActionHandler<? extends ActionRequest, ? extends ActionResponse>> getActions() {
             return List.of(new ActionHandler<>(ACTION_WITH_ALIAS, AliasedTransportAction.class));
+        }
+    }
+
+    public static class UndeclaredActionAliasPlugin extends Plugin implements ActionPlugin {
+        @Override
+        public List<ActionHandler<? extends ActionRequest, ? extends ActionResponse>> getActions() {
+            return List.of(
+                new ActionHandler<>(new ActionType<>(ACTION_WITH_ALIAS.name(), ClusterHealthResponse::new), AliasedTransportAction.class)
+            );
         }
     }
 
