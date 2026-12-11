@@ -132,7 +132,7 @@ public class TermQueryWithDocIdAndQueryTests extends OpenSearchTestCase {
 
     // Forbidden reflection-based test removed. Instead, test the normal cache population path.
     public void testTermsLookupWithIdFetchSimulated() throws Exception {
-        TermsLookup termsLookup = new TermsLookup("classes", "101", "enrolled");
+        TermsLookup termsLookup = TermsLookup.byId("classes", "101", "enrolled");
         TermsQueryBuilder builder = new TermsQueryBuilder("student_id", null, termsLookup);
 
         // Setup mock client and QueryRewriteContext
@@ -157,7 +157,7 @@ public class TermQueryWithDocIdAndQueryTests extends OpenSearchTestCase {
     // Forbidden reflection-based test removed. Instead, test the normal cache population path.
     public void testTermsLookupWithQueryFetchSimulated() throws Exception {
         QueryBuilder subQuery = mock(QueryBuilder.class);
-        TermsLookup termsLookup = new TermsLookup("classes", null, "enrolled", subQuery);
+        TermsLookup termsLookup = TermsLookup.byQuery("classes", "enrolled", subQuery);
         TermsQueryBuilder builder = new TermsQueryBuilder("student_id", null, termsLookup);
 
         // Setup mock client and its admin/indices chain
@@ -190,7 +190,7 @@ public class TermQueryWithDocIdAndQueryTests extends OpenSearchTestCase {
 
     public void testDoToQueryThrowsWhenTermsNotFetched() {
         QueryBuilder subQuery = mock(QueryBuilder.class);
-        TermsLookup termsLookup = new TermsLookup("classes", null, "enrolled", subQuery);
+        TermsLookup termsLookup = TermsLookup.byQuery("classes", "enrolled", subQuery);
         TermsQueryBuilder builder = new TermsQueryBuilder("student_id", null, termsLookup);
 
         QueryShardContext context = mock(QueryShardContext.class);
@@ -230,7 +230,7 @@ public class TermQueryWithDocIdAndQueryTests extends OpenSearchTestCase {
     }
 
     public void testFetchIsCoveredWithTermsLookupId() throws Exception {
-        TermsLookup termsLookup = new TermsLookup("classes", "101", "enrolled");
+        TermsLookup termsLookup = TermsLookup.byId("classes", "101", "enrolled");
         TermsQueryBuilder builder = new TermsQueryBuilder("student_id", termsLookup);
 
         // Mock client and QueryRewriteContext
@@ -253,7 +253,7 @@ public class TermQueryWithDocIdAndQueryTests extends OpenSearchTestCase {
 
     public void testFetchIsCoveredWithTermsLookupQuery() throws Exception {
         QueryBuilder subQuery = mock(QueryBuilder.class);
-        TermsLookup termsLookup = new TermsLookup("classes", null, "enrolled", subQuery);
+        TermsLookup termsLookup = TermsLookup.byQuery("classes", "enrolled", subQuery);
         TermsQueryBuilder builder = new TermsQueryBuilder("student_id", termsLookup);
 
         Client client = mock(Client.class);
@@ -362,7 +362,7 @@ public class TermQueryWithDocIdAndQueryTests extends OpenSearchTestCase {
     public void testTermsLookupSubqueryTotalHitsExceedsFetchSize() throws Exception {
         // Setup a TermsLookup with a subquery
         QueryBuilder subQuery = mock(QueryBuilder.class);
-        TermsLookup termsLookup = new TermsLookup("classes", null, "enrolled", subQuery);
+        TermsLookup termsLookup = TermsLookup.byQuery("classes", "enrolled", subQuery);
         TermsQueryBuilder builder = new TermsQueryBuilder("student_id", null, termsLookup);
 
         // Mock the client, admin, indices, and search response chain
