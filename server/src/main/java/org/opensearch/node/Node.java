@@ -1484,7 +1484,8 @@ public class Node implements Closeable {
                 tracer
             );
             final Set<String> pluginActionPrefixes = actionModule.getPluginActionPrefixes();
-            transportService.registerAdditionalActionPrefixes(pluginActionPrefixes);
+            final boolean strictActionNameValidation = enforceTransportActionNames();
+            transportService.configureActionNameValidation(pluginActionPrefixes, strictActionNameValidation);
             final Optional<StreamTransportService> streamTransportService = streamTransport != null
                 ? Optional.of(
                     new StreamTransportService(
@@ -1500,7 +1501,9 @@ public class Node implements Closeable {
                     )
                 )
                 : Optional.empty();
-            streamTransportService.ifPresent(service -> service.registerAdditionalActionPrefixes(pluginActionPrefixes));
+            streamTransportService.ifPresent(
+                service -> service.configureActionNameValidation(pluginActionPrefixes, strictActionNameValidation)
+            );
 
             // Cluster-level (shared_limit) WLM throttle tier. Built here because it needs the transport service for
             // the owner round-trip; late-bound into the WorkloadGroupService (constructed earlier) so the two-tier
@@ -1972,6 +1975,13 @@ public class Node implements Closeable {
                 IOUtils.closeWhileHandlingException(resourcesToClose);
             }
         }
+    }
+
+    /**
+     * Whether invalid transport action names should fail handler registration. Used by the integration test harness.
+     */
+    protected boolean enforceTransportActionNames() {
+        return false;
     }
 
     protected TransportService newTransportService(

@@ -34,12 +34,7 @@ public class TransportActionPrefixTests extends OpenSearchTestCase {
             );
             TransportService other = MockTransportService.createNewService(Settings.EMPTY, Version.CURRENT, threadPool, NoopTracer.INSTANCE)
         ) {
-            service.registerAdditionalActionPrefixes(Set.of("report_instance:"));
-            service.registerAdditionalActionPrefixes(Set.of("report_definition:"));
-            expectThrows(IllegalArgumentException.class, () -> service.registerAdditionalActionPrefixes(Set.of("")));
-            expectThrows(IllegalArgumentException.class, () -> service.registerAdditionalActionPrefixes(Set.of("report")));
-            expectThrows(IllegalArgumentException.class, () -> service.registerAdditionalActionPrefixes(Set.of("invalid namespace:")));
-            expectThrows(IllegalArgumentException.class, () -> service.registerAdditionalActionPrefixes(Set.of("cluster:")));
+            service.configureActionNameValidation(Set.of("report_instance:", "report_definition:"), false);
             try (MockLogAppender appender = MockLogAppender.createForLoggers(LogManager.getLogger(TransportService.class))) {
                 appender.addExpectation(
                     new MockLogAppender.UnseenEventExpectation(
@@ -83,6 +78,12 @@ public class TransportActionPrefixTests extends OpenSearchTestCase {
                 other.validateActionName("report_instance:get");
                 appender.assertAllExpectationsMatched();
             }
+            service.configureActionNameValidation(Set.of("report_instance:"), true);
+            service.validateActionName("report_instance:get");
+            service.validateActionName("cluster:admin/example");
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> service.validateActionName("report_other:get"));
+            assertTrue(e.getMessage(), e.getMessage().contains("report_instance:"));
+            assertFalse(e.getMessage(), e.getMessage().contains("], ["));
         } finally {
             ThreadPool.terminate(threadPool, 10, TimeUnit.SECONDS);
         }

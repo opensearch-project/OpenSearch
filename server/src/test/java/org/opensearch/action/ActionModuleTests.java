@@ -66,6 +66,8 @@ import org.opensearch.usage.UsageService;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Supplier;
@@ -73,6 +75,7 @@ import java.util.function.Supplier;
 import static java.util.Collections.emptyList;
 import static java.util.Collections.singletonList;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasEntry;
 import static org.hamcrest.Matchers.startsWith;
@@ -309,6 +312,21 @@ public class ActionModuleTests extends OpenSearchTestCase {
             }
         };
         assertThat(getPluginActionPrefixes(plugin), empty());
+    }
+
+    public void testInvalidTransportActionPrefixIdentifiesDeclaringPlugin() {
+        for (String prefix : Arrays.asList("", "report", "invalid namespace:", "cluster:", null)) {
+            ActionPlugin plugin = new ActionPlugin() {
+                @Override
+                public Set<String> getTransportActionPrefixes() {
+                    return Collections.singleton(prefix);
+                }
+            };
+
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> getPluginActionPrefixes(plugin));
+            assertThat(e.getMessage(), containsString("Plugin [" + plugin.getClass().getName() + "]"));
+            assertThat(e.getMessage(), containsString("transport action prefix [" + prefix + "]"));
+        }
     }
 
     private Set<String> getPluginActionPrefixes(ActionPlugin plugin) throws IOException {
