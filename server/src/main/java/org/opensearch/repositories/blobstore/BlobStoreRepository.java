@@ -187,6 +187,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -4397,8 +4398,11 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
             final CryptoMetadata cryptoMetadata = resolveCryptoMetadata(indexMetadata);
 
             final Executor executor = threadPool.executor(ThreadPool.Names.SNAPSHOT);
-            // Start as many workers as fit into the snapshot pool at once at the most
-            final int workers = Math.min(threadPool.info(ThreadPool.Names.SNAPSHOT).getMax(), indexIncrementalFileCount);
+            // The snapshot pool can be resized at runtime.
+            final int maxWorkers = executor instanceof ThreadPoolExecutor pool
+                ? pool.getMaximumPoolSize()
+                : threadPool.info(ThreadPool.Names.SNAPSHOT).getMax();
+            final int workers = Math.min(maxWorkers, indexIncrementalFileCount);
             final ActionListener<Void> filesListener = fileQueueListener(filesToSnapshot, workers, allFilesUploadedListener);
             for (int i = 0; i < workers; ++i) {
                 executeOneFileSnapshot(
