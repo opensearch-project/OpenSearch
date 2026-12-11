@@ -269,7 +269,8 @@ public class IndexStoredRulePersistenceService implements RulePersistenceService
     @Override
     public void deleteRule(DeleteRuleRequest request, ActionListener<AcknowledgedResponse> listener) {
         try (ThreadContext.StoredContext context = stashContext()) {
-            DeleteRequest deleteRequest = new DeleteRequest(indexName).id(request.getRuleId());
+            DeleteRequest deleteRequest = new DeleteRequest(indexName).id(request.getRuleId())
+                .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
             client.delete(deleteRequest, ActionListener.wrap(deleteResponse -> {
                 boolean acknowledged = deleteResponse.getResult() == DocWriteResponse.Result.DELETED;
                 if (!acknowledged) {
