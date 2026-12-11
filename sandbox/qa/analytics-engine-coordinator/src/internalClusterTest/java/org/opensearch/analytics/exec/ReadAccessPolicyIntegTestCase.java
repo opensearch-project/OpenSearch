@@ -13,9 +13,11 @@ import org.opensearch.action.admin.indices.create.CreateIndexResponse;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.analytics.AnalyticsPlugin;
+import org.opensearch.analytics.spi.AnalyticsSearchBackendPlugin;
 import org.opensearch.arrow.allocator.ArrowBasePlugin;
 import org.opensearch.arrow.flight.transport.FlightStreamPlugin;
 import org.opensearch.be.datafusion.DataFusionPlugin;
+import org.opensearch.be.lucene.LuceneAnalyticsBackendPlugin;
 import org.opensearch.be.lucene.LucenePlugin;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.settings.Settings;
@@ -35,13 +37,14 @@ import org.opensearch.search.SearchHit;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.test.OpenSearchIntegTestCase;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 
 /**
  * Base class for the integration tests of the {@link IndexReadAccessPolicy} policies on composite indices with Parquet as
- * the primary data format and Lucene as a secondary data format.
+ * the primary data format and Lucene as a secondary data format, with the DataFusion and Lucene analytics backends.
  *
  * <p>In a secured cluster the security plugin supplies the policies. Subclasses install a test provider instead, so that
  * policy propagation and enforcement can be tested independently of the security plugin.
@@ -67,7 +70,18 @@ public abstract class ReadAccessPolicyIntegTestCase extends OpenSearchIntegTestC
     protected Collection<PluginInfo> additionalNodePlugins() {
         return List.of(
             classpathPlugin(FlightStreamPlugin.class, List.of(ArrowBasePlugin.class.getName())),
-            classpathPlugin(AnalyticsPlugin.class, Collections.emptyList()),
+            // Named as the analytics plugin, which the DataFusion plugin extends.
+            new PluginInfo(
+                AnalyticsPlugin.class.getName(),
+                "classpath plugin",
+                "NA",
+                Version.CURRENT,
+                "1.8",
+                AnalyticsWithLuceneBackendPlugin.class.getName(),
+                null,
+                Collections.emptyList(),
+                false
+            ),
             classpathPlugin(ParquetDataFormatPlugin.class, Collections.emptyList()),
             classpathPlugin(DataFusionPlugin.class, List.of(AnalyticsPlugin.class.getName()))
         );
@@ -154,6 +168,34 @@ public abstract class ReadAccessPolicyIntegTestCase extends OpenSearchIntegTestC
             }
         }
         return messages.toString();
+    }
+
+    /**
+     * The analytics plugin with the Lucene backend added directly. This emulates a node with both the DataFusion and
+     * the Lucene plugins installed, whose analytics plugin loads both backends. That setup cannot be modelled with the
+     * extension loading of plugins on the flat classpath of this test.
+     *
+     * <p>The analytics plugin loads the backends by SPI, through the classloader of each plugin that extends it. In an
+     * installed node, each plugin has its own classloader, which only sees its own backend. On the flat classpath, all
+     * plugins share one classloader, so the DataFusion plugin would also find the Lucene backend, whose constructor
+     * takes the Lucene plugin, and fail to create it. Therefore only the classes of the Lucene backend are on the
+     * classpath, without its SPI registration (see build.gradle), and its backend is added here.
+     */
+    public static class AnalyticsWithLuceneBackendPlugin extends AnalyticsPlugin {
+        @Override
+        public void loadExtensions(ExtensionLoader loader) {
+            super.loadExtensions(new ExtensionLoader() {
+                @Override
+                public <T> List<T> loadExtensions(Class<T> extensionPointType) {
+                    List<T> extensions = new ArrayList<>(loader.loadExtensions(extensionPointType));
+                    if (extensionPointType == AnalyticsSearchBackendPlugin.class) {
+                        // The backend only uses the data format of the plugin, which is the same for each instance.
+                        extensions.add(extensionPointType.cast(new LuceneAnalyticsBackendPlugin(new LucenePlugin())));
+                    }
+                    return extensions;
+                }
+            });
+        }
     }
 
     /**

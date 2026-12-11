@@ -17,6 +17,7 @@ import org.opensearch.cluster.metadata.ComposableIndexTemplate;
 import org.opensearch.cluster.metadata.DataStream;
 import org.opensearch.cluster.metadata.Template;
 import org.opensearch.common.compress.CompressedXContent;
+import org.opensearch.index.IndexModule;
 import org.opensearch.index.security.IndexReadAccessPolicy;
 import org.opensearch.index.security.ReadAccessPolicyProvider;
 import org.opensearch.plugins.AccessPolicyProviderPlugin;
@@ -24,6 +25,7 @@ import org.opensearch.plugins.Plugin;
 import org.opensearch.ppl.action.PPLResponse;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.builder.SearchSourceBuilder;
+import org.opensearch.test.FieldMaskingReader;
 import org.opensearch.test.OpenSearchIntegTestCase;
 
 import java.util.Collection;
@@ -41,6 +43,8 @@ import java.util.Set;
  *       operators.</li>
  *   <li>Each input of a join, an appended subsearch, a subsearch in a filter and a lookup table only exposes the fields
  *       visible in its own index.</li>
+ *   <li>Full-text predicates do not match the values of hidden fields, also if they select them by pattern or name
+ *       them in the query string.</li>
  *   <li>GET and MGET remove hidden fields from the returned source. GET resolves the document ID through Lucene and
  *       reads the row from Parquet.</li>
  * </ul>
@@ -56,6 +60,8 @@ public class FieldLevelReadAccessPolicyIT extends ReadAccessPolicyIntegTestCase 
     private static final String FIELD_RESTRICTED_DATA_STREAM_TEMPLATE = "analytics-fields-stream-template";
     private static final String GET_FIELD_RESTRICTED_INDEX = "analytics-get-fields-restricted";
     private static final String UNRESTRICTED_INDEX = "analytics-fields-unrestricted";
+    private static final String FULL_TEXT_RESTRICTED_INDEX = "analytics-full-text-restricted";
+    private static final String FULL_TEXT_UNRESTRICTED_INDEX = "analytics-full-text-unrestricted";
     private static final String GET_DOCUMENT_ID = "get-document";
 
     private static final String VISIBLE_AND_SECRET_MAPPING = "{\"properties\":{"
@@ -136,6 +142,13 @@ public class FieldLevelReadAccessPolicyIT extends ReadAccessPolicyIntegTestCase 
             );
             client().prepareIndex(UNRESTRICTED_INDEX).setId(GET_DOCUMENT_ID).setSource("tenant", "red", "category", "red-visible").get();
             refreshAndFlush(UNRESTRICTED_INDEX);
+        }
+        for (String index : List.of(FULL_TEXT_RESTRICTED_INDEX, FULL_TEXT_UNRESTRICTED_INDEX)) {
+            if (indexExists(index) == false) {
+                createAnalyticsIndex(index, "{\"properties\":{\"visible\":{\"type\":\"text\"},\"secret\":{\"type\":\"text\"}}}");
+                client().prepareIndex(index).setSource("visible", "shown", "secret", "hidden").get();
+                refreshAndFlush(index);
+            }
         }
         if (clusterService().state().metadata().getIndicesLookup().containsKey(FIELD_RESTRICTED_DATA_STREAM) == false) {
             createFieldRestrictedDataStream();
@@ -315,6 +328,29 @@ public class FieldLevelReadAccessPolicyIT extends ReadAccessPolicyIntegTestCase 
         );
     }
 
+    /**
+     * Full-text predicates can select fields by pattern, against the mapping of the index. The Lucene backend evaluates
+     * them on readers wrapped by the reader wrapper of the shard, which hides the fields, so the values of hidden fields
+     * match nothing. The unrestricted index with the same document shows that the predicates match the value without the
+     * restriction. A hidden field named in the query string fails as if it did not exist.
+     */
+    public void testFullTextPredicatesDoNotMatchHiddenFields() {
+        for (String fields : List.of("'*'", "'sec*'")) {
+            String predicate = "query_string([" + fields + "], 'hidden')";
+            assertEquals(predicate, 0, countFullTextMatches(FULL_TEXT_RESTRICTED_INDEX, predicate));
+            assertEquals(predicate, 1, countFullTextMatches(FULL_TEXT_UNRESTRICTED_INDEX, predicate));
+        }
+        assertEquals(1, countFullTextMatches(FULL_TEXT_RESTRICTED_INDEX, "query_string(['*'], 'shown')"));
+
+        String namedInQueryString = "query_string(['visible'], 'secret:hidden')";
+        assertDeniedFieldFailure("source = " + FULL_TEXT_RESTRICTED_INDEX + " | where " + namedInQueryString + " | fields visible");
+        assertEquals(1, countFullTextMatches(FULL_TEXT_UNRESTRICTED_INDEX, namedInQueryString));
+    }
+
+    private int countFullTextMatches(String index, String predicate) {
+        return executePpl("source = " + index + " | where " + predicate + " | fields visible").getRows().size();
+    }
+
     private void createFieldRestrictedDataStream() throws Exception {
         ComposableIndexTemplate template = new ComposableIndexTemplate(
             List.of(FIELD_RESTRICTED_DATA_STREAM),
@@ -360,6 +396,7 @@ public class FieldLevelReadAccessPolicyIT extends ReadAccessPolicyIntegTestCase 
         return FIELD_RESTRICTED_INDEX.equals(index)
             || OBJECT_FIELD_RESTRICTED_INDEX.equals(index)
             || GET_FIELD_RESTRICTED_INDEX.equals(index)
+            || FULL_TEXT_RESTRICTED_INDEX.equals(index)
             || index.startsWith(DataStream.BACKING_INDEX_PREFIX + FIELD_RESTRICTED_DATA_STREAM + "-");
     }
 
@@ -368,6 +405,16 @@ public class FieldLevelReadAccessPolicyIT extends ReadAccessPolicyIntegTestCase 
     }
 
     public static class TestAccessPolicyProviderPlugin extends Plugin implements AccessPolicyProviderPlugin {
+        /** Hides the fields that {@link #isFieldAllowed} denies from the readers of the shards, as the security plugin does. */
+        @Override
+        public void onIndexModule(IndexModule indexModule) {
+            if (hasFieldRestrictions(indexModule.getIndex().getName())) {
+                indexModule.setReaderWrapper(
+                    indexService -> reader -> new FieldMaskingReader("details.secret", new FieldMaskingReader("secret", reader))
+                );
+            }
+        }
+
         @Override
         public ReadAccessPolicyProvider getReadAccessPolicyProvider() {
             return new TestReadAccessPolicyProvider() {
