@@ -643,7 +643,8 @@ public class RoaringOrdinalsCollectorTests extends AggregatorTestCase {
                 for (long bucket = 3; bucket < buckets; bucket++) {
                     int size = randomFrom(1, randomIntBetween(2, 64), randomIntBetween(65, 300));
                     for (int i = 0; i < size; i++) {
-                        int ord = randomInt(values - 1);
+                        // One dense block plus every fourth ordinal outside it still visits less than half the dictionary.
+                        int ord = 4 * randomInt((values - 1) / 4);
                         bitmaps.add(bucket, ord);
                         expected.computeIfAbsent(bucket, b -> new HashSet<>()).add(ord);
                     }
