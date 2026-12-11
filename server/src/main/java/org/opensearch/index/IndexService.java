@@ -75,6 +75,7 @@ import org.opensearch.index.analysis.IndexAnalyzers;
 import org.opensearch.index.cache.IndexCache;
 import org.opensearch.index.cache.bitset.BitsetFilterCache;
 import org.opensearch.index.cache.filteredstats.FilteredStatsCache;
+import org.opensearch.index.cache.filteredstats.FilteredStatsWarmer;
 import org.opensearch.index.cache.filteredstats.IndicesFilteredStatsCache;
 import org.opensearch.index.cache.query.QueryCache;
 import org.opensearch.index.compositeindex.CompositeIndexSettings;
@@ -340,7 +341,8 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
             this.warmer = new IndexWarmer(
                 threadPool,
                 indexFieldData,
-                indicesBitsetFilterCache != null ? indicesBitsetFilterCache.createListener(threadPool) : null
+                indicesBitsetFilterCache != null ? indicesBitsetFilterCache.createListener(threadPool) : null,
+                new FilteredStatsWarmer(threadPool, filteredStatsCache)
             );
             this.indexCache = new IndexCache(indexSettings, queryCache, bitsetFilterCache, filteredStatsCache);
         } else {

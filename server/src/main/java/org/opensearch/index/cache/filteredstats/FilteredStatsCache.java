@@ -39,7 +39,7 @@ import java.util.function.Supplier;
  * <p>
  * Entries live in the node-level {@link IndicesFilteredStatsCache}, which bounds them in bytes across all indices and
  * drops a segment's entries when the segment closes. This class tracks what one index holds there, and which filters
- * and fields it uses so a warmer can pre-populate new segments.
+ * and fields it uses so {@link FilteredStatsWarmer} can pre-populate new segments.
  *
  * @opensearch.experimental
  */
@@ -162,8 +162,14 @@ public final class FilteredStatsCache extends AbstractIndexComponent implements 
      * cache has seen in use, so the first query to touch a newly refreshed or merged segment does not pay the
      * O(visible postings) build itself. Best-effort: any failure is logged and skipped, because warming is an
      * optimization and the query path recomputes on a miss anyway.
+     *
+     * @param searcher a searcher over the reader that holds {@code ctx}, used to rewrite and weigh each filter
+     * @param ctx the segment to warm
+     * @return how many in-use filters were warmed for the segment and how many failed
      */
-    public void warm(IndexSearcher searcher, LeafReaderContext ctx) {
+    public WarmResult warm(IndexSearcher searcher, LeafReaderContext ctx) {
+        int warmed = 0;
+        int failed = 0;
         for (Map.Entry<Query, Set<String>> entry : inUse.entrySet()) {
             final Query filter = entry.getKey();
             try {
@@ -174,16 +180,28 @@ public final class FilteredStatsCache extends AbstractIndexComponent implements 
                     () -> VisibleSubsetStatistics.computeVisibleDocs(weight, ctx, nestedParents.get())
                 );
                 final BitSet visible = segment.visibleDocs();
-                if (visible == null) {
-                    continue;
+                if (visible != null) {
+                    for (String field : entry.getValue()) {
+                        segment.field(field, () -> VisibleSubsetStatistics.computeFieldContribution(ctx, visible, field));
+                    }
                 }
-                for (String field : entry.getValue()) {
-                    segment.field(field, () -> VisibleSubsetStatistics.computeFieldContribution(ctx, visible, field));
-                }
+                warmed++;
             } catch (IOException | RuntimeException e) {
+                failed++;
                 logger.debug(() -> "failed to warm filtered statistics for filter [" + filter + "]", e);
             }
         }
+        return new WarmResult(warmed, failed);
+    }
+
+    /**
+     * What one {@link #warm} call did for a segment.
+     *
+     * @param warmed in-use filters whose entries are now cached for the segment
+     * @param failed in-use filters that could not be warmed; the query path computes them on a miss
+     */
+    @ExperimentalApi
+    public record WarmResult(int warmed, int failed) {
     }
 
     /** Bytes this index currently holds in the node-level cache. */
