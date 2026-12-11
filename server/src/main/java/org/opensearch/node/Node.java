@@ -1947,8 +1947,13 @@ public class Node implements Closeable {
             resourcesToClose.add(injector.getInstance(PeerRecoverySourceService.class));
             this.pluginLifecycleComponents = Collections.unmodifiableList(pluginLifecycleComponents);
             DynamicActionRegistry dynamicActionRegistry = actionModule.getDynamicActionRegistry();
-            dynamicActionRegistry.registerUnmodifiableActionMap(injector.getInstance(new Key<Map<ActionType, TransportAction>>() {
-            }));
+            Map<ActionType, TransportAction> transportActions = injector.getInstance(new Key<Map<ActionType, TransportAction>>() {
+            });
+            List<TransportService> transportServices = new ArrayList<>();
+            transportServices.add(transportService);
+            streamTransportService.ifPresent(transportServices::add);
+            actionModule.validateActionAliases(transportActions, transportServices);
+            dynamicActionRegistry.registerUnmodifiableActionMap(transportActions);
             client.initialize(
                 dynamicActionRegistry,
                 () -> clusterService.localNode().getId(),

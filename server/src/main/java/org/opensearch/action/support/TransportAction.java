@@ -202,7 +202,10 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
         requestFilterChain.proceed(task, actionName, request, listener);
     }
 
-    Set<String> legacyActionNames() {
+    /**
+     * Returns the legacy names available to this action's filters.
+     */
+    public final Set<String> legacyActionNames() {
         return legacyActionNames;
     }
 

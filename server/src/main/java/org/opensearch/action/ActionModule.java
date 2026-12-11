@@ -534,6 +534,7 @@ import org.opensearch.storage.action.tiering.status.transport.TransportGetTierin
 import org.opensearch.storage.action.tiering.status.transport.TransportListTieringStatusAction;
 import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.node.NodeClient;
 import org.opensearch.usage.UsageService;
 import org.opensearch.wlm.WorkloadGroupTask;
@@ -1188,6 +1189,49 @@ public class ActionModule extends AbstractModule {
 
     public ActionFilters getActionFilters() {
         return actionFilters;
+    }
+
+    /**
+     * Checks that action aliases agree across local dispatch, filtering and transport handler lookup during node bootstrap.
+     */
+    public void validateActionAliases(Map<ActionType, TransportAction> transportActions, List<TransportService> transportServices) {
+        for (Map.Entry<String, ActionHandler<?, ?>> entry : actions.entrySet()) {
+            ActionType<?> action = entry.getValue().getAction();
+            if (entry.getKey().equals(action.name()) == false) {
+                continue;
+            }
+            TransportAction<?, ?> transportAction = transportActions.get(action);
+            Set<String> aliases = action.legacyActionNames();
+            if (aliases.isEmpty() && transportAction.legacyActionNames().isEmpty()) {
+                continue;
+            }
+            if (action.name().equals(transportAction.actionName) == false || aliases.equals(transportAction.legacyActionNames()) == false) {
+                throw new IllegalStateException(
+                    "Action ["
+                        + action.name()
+                        + "] declares legacy names "
+                        + aliases
+                        + " but its transport action uses ["
+                        + transportAction.actionName
+                        + "] with legacy names "
+                        + transportAction.legacyActionNames()
+                        + ". Pass the registered ActionType to the transport action constructor."
+                );
+            }
+            for (TransportService transportService : transportServices) {
+                var handler = transportService.getRequestHandler(action.name());
+                if (handler == null) {
+                    continue;
+                }
+                for (String alias : aliases) {
+                    if (transportService.getRequestHandler(alias) != handler) {
+                        throw new IllegalStateException(
+                            "Legacy action [" + alias + "] must use the same transport handler as [" + action.name() + "]"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     public DynamicActionRegistry getDynamicActionRegistry() {
