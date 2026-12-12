@@ -89,7 +89,7 @@ public class RestRequest implements ToXContent.Params {
     private final Map<String, String> params;
     private final Map<String, List<String>> headers;
     private final String rawPath;
-    private final Set<String> consumedParams = new HashSet<>();
+    private final Consumption consumption;
     private final SetOnce<MediaType> mediaType = new SetOnce<>();
     private final HttpChannel httpChannel;
 
@@ -100,12 +100,16 @@ public class RestRequest implements ToXContent.Params {
         return matchedRoute;
     }
 
-    private boolean contentConsumed = false;
+    // The channel and routed handler consume different parts of the same HTTP request.
+    private static final class Consumption {
+        final Set<String> params = new HashSet<>();
+        boolean content;
+    }
 
     private final long requestId;
 
     public boolean isContentConsumed() {
-        return contentConsumed;
+        return consumption.content;
     }
 
     protected RestRequest(
@@ -145,13 +149,14 @@ public class RestRequest implements ToXContent.Params {
         this.headers = Collections.unmodifiableMap(headers);
         this.requestId = requestId;
         this.matchedRoute = null;
+        this.consumption = new Consumption();
     }
 
     protected RestRequest(RestRequest restRequest) {
         this(restRequest, restRequest.matchedRoute);
     }
 
-    // Routing continues the same request, including parameters already consumed by the channel.
+    // Only routed views share consumption with the channel. Standalone copies start with fresh tracking.
     RestRequest(RestRequest request, RestHandler.Route route) {
         this.xContentRegistry = request.getXContentRegistry();
         this.params = request.params();
@@ -162,8 +167,7 @@ public class RestRequest implements ToXContent.Params {
         this.requestId = request.getRequestId();
         this.mediaType.set(request.getMediaType());
         this.matchedRoute = route;
-        this.consumedParams.addAll(request.consumedParams);
-        this.contentConsumed = request.contentConsumed;
+        this.consumption = route == null ? new Consumption() : request.consumption;
     }
 
     /**
@@ -305,7 +309,7 @@ public class RestRequest implements ToXContent.Params {
     }
 
     protected BytesReference content(final boolean contentConsumed) {
-        this.contentConsumed = this.contentConsumed | contentConsumed;
+        consumption.content |= contentConsumed;
         return httpRequest.content();
     }
 
@@ -378,13 +382,13 @@ public class RestRequest implements ToXContent.Params {
 
     @Override
     public final String param(String key) {
-        consumedParams.add(key);
+        consumption.params.add(key);
         return params.get(key);
     }
 
     @Override
     public final String param(String key, String defaultValue) {
-        consumedParams.add(key);
+        consumption.params.add(key);
         String value = params.get(key);
         if (value == null) {
             return defaultValue;
@@ -418,7 +422,7 @@ public class RestRequest implements ToXContent.Params {
      * @return the list of currently consumed parameters.
      */
     public List<String> consumedParams() {
-        return new ArrayList<>(consumedParams);
+        return new ArrayList<>(consumption.params);
     }
 
     /**
@@ -428,7 +432,7 @@ public class RestRequest implements ToXContent.Params {
      * @return the list of currently unconsumed parameters.
      */
     List<String> unconsumedParams() {
-        return params.keySet().stream().filter(p -> !consumedParams.contains(p)).collect(Collectors.toList());
+        return params.keySet().stream().filter(p -> !consumption.params.contains(p)).collect(Collectors.toList());
     }
 
     public float paramAsFloat(String key, float defaultValue) {
@@ -436,6 +440,10 @@ public class RestRequest implements ToXContent.Params {
         if (sValue == null) {
             return defaultValue;
         }
+        return parseFloatParam(key, sValue);
+    }
+
+    static float parseFloatParam(String key, String sValue) {
         try {
             return Float.parseFloat(sValue);
         } catch (NumberFormatException e) {
@@ -448,6 +456,10 @@ public class RestRequest implements ToXContent.Params {
         if (sValue == null) {
             return defaultValue;
         }
+        return parseIntParam(key, sValue);
+    }
+
+    static int parseIntParam(String key, String sValue) {
         try {
             return Integer.parseInt(sValue);
         } catch (NumberFormatException e) {
@@ -460,6 +472,10 @@ public class RestRequest implements ToXContent.Params {
         if (sValue == null) {
             return defaultValue;
         }
+        return parseLongParam(key, sValue);
+    }
+
+    static long parseLongParam(String key, String sValue) {
         try {
             return Long.parseLong(sValue);
         } catch (NumberFormatException e) {
@@ -469,13 +485,16 @@ public class RestRequest implements ToXContent.Params {
 
     @Override
     public boolean paramAsBoolean(String key, boolean defaultValue) {
-        String rawParam = param(key);
-        // Treat empty string as true because that allows the presence of the url parameter to mean "turn this on"
-        if (rawParam != null && rawParam.length() == 0) {
+        Boolean value = parseBooleanParam(param(key));
+        return value == null ? defaultValue : value;
+    }
+
+    static Boolean parseBooleanParam(String raw) {
+        // A bare flag such as ?pretty enables it. Whitespace alone uses the caller's default.
+        if (raw != null && raw.isEmpty()) {
             return true;
-        } else {
-            return Booleans.parseBoolean(rawParam, defaultValue);
         }
+        return Booleans.parseBoolean(raw, (Boolean) null);
     }
 
     @Override

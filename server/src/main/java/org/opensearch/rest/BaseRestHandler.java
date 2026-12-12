@@ -140,14 +140,8 @@ public abstract class BaseRestHandler implements RestHandler {
         if (declaredParameters.isEmpty()) {
             return;
         }
-        final Set<String> seen = new HashSet<>();
         final SortedSet<String> missing = new TreeSet<>();
         for (RestParameter<?> parameter : declaredParameters) {
-            if (seen.add(parameter.getKey()) == false) {
-                throw new IllegalStateException(
-                    "handler [" + getName() + "] declares parameter [" + parameter.getKey() + "] more than once"
-                );
-            }
             if (parameter.isRequired() && request.hasParam(parameter.getKey()) == false) {
                 missing.add(parameter.getKey());
             }

@@ -7,7 +7,6 @@
  */
 package org.opensearch.rest;
 
-import org.opensearch.common.Booleans;
 import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.common.Strings;
@@ -32,7 +31,7 @@ import static org.opensearch.core.common.unit.ByteSizeValue.parseBytesSizeValue;
  * without {@link Property#Required} are optional and return {@code null} when absent. A handler can
  * pass an action request's default to {@link RestRequest#param(RestParameter, Object)}.
  * <pre>{@code
- * static final RestParameter<String> INDEX = RestParameter.simpleString("index", Property.Required, Property.Path);
+ * static final RestParameter<String> INDEX = RestParameter.simpleString("index", Property.Path);
  * static final RestParameter<Boolean> LOCAL = RestParameter.boolParam("local");
  * static final RestParameter<TimeValue> TIMEOUT = RestParameter.timeValue("timeout");
  *
@@ -63,7 +62,7 @@ public final class RestParameter<T> {
         Required,
 
         /**
-         * The parameter is a path parameter. Absence means the parameter is a query parameter.
+         * Path parameters are always required. Absence means the parameter is a query parameter.
          * Optionality of a path segment is expressed by registering more than one route.
          */
         Path,
@@ -88,6 +87,9 @@ public final class RestParameter<T> {
         for (Property property : Objects.requireNonNull(properties, "parameter properties must not be null")) {
             parsed.add(Objects.requireNonNull(property, "parameter property must not be null"));
         }
+        if (parsed.contains(Property.Path)) {
+            parsed.add(Property.Required);
+        }
         this.properties = Collections.unmodifiableSet(parsed);
     }
 
@@ -103,28 +105,28 @@ public final class RestParameter<T> {
      * {@link RestRequest#paramAsBoolean(String, boolean)}.
      */
     public static RestParameter<Boolean> boolParam(String key, Property... properties) {
-        return new RestParameter<>(key, raw -> parseBoolean(raw, false), properties);
+        return new RestParameter<>(key, RestRequest::parseBooleanParam, properties);
     }
 
     /**
      * An integer parameter.
      */
     public static RestParameter<Integer> intParam(String key, Property... properties) {
-        return new RestParameter<>(key, raw -> parseInt(key, raw), properties);
+        return new RestParameter<>(key, raw -> RestRequest.parseIntParam(key, raw), properties);
     }
 
     /**
      * A long parameter.
      */
     public static RestParameter<Long> longParam(String key, Property... properties) {
-        return new RestParameter<>(key, raw -> parseLong(key, raw), properties);
+        return new RestParameter<>(key, raw -> RestRequest.parseLongParam(key, raw), properties);
     }
 
     /**
      * A float parameter.
      */
     public static RestParameter<Float> floatParam(String key, Property... properties) {
-        return new RestParameter<>(key, raw -> parseFloat(key, raw), properties);
+        return new RestParameter<>(key, raw -> RestRequest.parseFloatParam(key, raw), properties);
     }
 
     /**
@@ -170,7 +172,7 @@ public final class RestParameter<T> {
      *
      * @throws IllegalArgumentException if the value cannot be parsed
      */
-    public T get(RestRequest request) {
+    T get(RestRequest request) {
         String raw = request.param(key);
         return raw == null ? null : parser.apply(raw);
     }
@@ -197,37 +199,6 @@ public final class RestParameter<T> {
 
     public Set<Property> properties() {
         return properties;
-    }
-
-    private static Boolean parseBoolean(String raw, boolean defaultValue) {
-        if (raw != null && raw.length() == 0) {
-            return true;
-        }
-        return Booleans.parseBoolean(raw, defaultValue);
-    }
-
-    private static Integer parseInt(String key, String raw) {
-        try {
-            return Integer.parseInt(raw);
-        } catch (NumberFormatException e) {
-            throw new IllegalArgumentException("failed to parse int parameter [" + key + "] with value [" + raw + "]", e);
-        }
-    }
-
-    private static Long parseLong(String key, String raw) {
-        try {
-            return Long.parseLong(raw);
-        } catch (NumberFormatException e) {
-            throw new IllegalArgumentException("failed to parse long parameter [" + key + "] with value [" + raw + "]", e);
-        }
-    }
-
-    private static Float parseFloat(String key, String raw) {
-        try {
-            return Float.parseFloat(raw);
-        } catch (NumberFormatException e) {
-            throw new IllegalArgumentException("failed to parse float parameter [" + key + "] with value [" + raw + "]", e);
-        }
     }
 
     private static <E extends Enum<E>> E parseEnum(String key, Class<E> clazz, String raw) {

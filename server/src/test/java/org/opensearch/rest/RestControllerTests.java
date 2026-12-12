@@ -261,7 +261,7 @@ public class RestControllerTests extends OpenSearchTestCase {
 
             @Override
             protected RestChannelConsumer prepareRequest(RestRequest request, NodeClient client) {
-                requestedIndices.add(index.get(request));
+                requestedIndices.add(request.param(index));
                 return channel -> channel.sendResponse(new BytesRestResponse(RestStatus.OK, ""));
             }
 
