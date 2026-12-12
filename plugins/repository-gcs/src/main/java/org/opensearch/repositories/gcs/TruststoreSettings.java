@@ -9,7 +9,6 @@
 package org.opensearch.repositories.gcs;
 
 import org.opensearch.core.common.Strings;
-import org.opensearch.core.common.settings.SecureString;
 
 import java.nio.file.Path;
 
@@ -17,7 +16,7 @@ import java.nio.file.Path;
  * Encapsulates truststore configuration for Google Cloud Storage client.
  * Provides validation and convenient access to truststore settings.
  */
-public record TruststoreSettings(Path path, String type, SecureString password) {
+public record TruststoreSettings(Path path, String type, char[] password) {
 
     public static final TruststoreSettings NO_TRUSTSTORE_SETTINGS = new TruststoreSettings(null, null, null);
 
@@ -25,4 +24,8 @@ public record TruststoreSettings(Path path, String type, SecureString password) 
         return path != null && Strings.hasText(type);
     }
 
+    @Override
+    public String toString() {
+        return "TruststoreSettings[path=" + path + ", type=" + type + ", password=" + (password != null ? "****" : null) + "]";
+    }
 }

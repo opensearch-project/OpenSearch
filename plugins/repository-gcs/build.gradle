@@ -80,6 +80,13 @@ dependencies {
   runtimeOnly "com.google.oauth-client:google-oauth-client:1.39.0"
   implementation "com.google.api-client:google-api-client:2.9.2"
   implementation "com.google.http-client:google-http-client:2.2.0"
+
+  implementation "com.google.http-client:google-http-client-apache-v5:2.2.0"
+
+  implementation "org.apache.httpcomponents.core5:httpcore5:${versions.httpcore5}"
+  implementation "org.apache.httpcomponents.core5:httpcore5-h2:${versions.httpcore5}"
+  implementation "org.apache.httpcomponents.client5:httpclient5:${versions.httpclient5}"
+
   runtimeOnly "com.google.http-client:google-http-client-gson:2.2.0"
   runtimeOnly "com.google.http-client:google-http-client-appengine:2.2.0"
   runtimeOnly "com.google.http-client:google-http-client-jackson2:2.2.0"
@@ -236,6 +243,12 @@ thirdPartyAudit {
     'io.opentelemetry.sdk.metrics.export.PeriodicMetricReaderBuilder',
     'io.opentelemetry.sdk.resources.Resource',
     // optional apache http client dependencies
+    'com.aayushatharva.brotli4j.decoder.DecoderJNI$Status',
+    'com.aayushatharva.brotli4j.decoder.DecoderJNI$Wrapper',
+    'com.aayushatharva.brotli4j.encoder.Encoder$Mode',
+    'com.aayushatharva.brotli4j.encoder.EncoderJNI$Operation',
+    'com.aayushatharva.brotli4j.encoder.EncoderJNI$Wrapper',
+    'org.apache.commons.compress.compressors.CompressorStreamFactory',
     'org.apache.http.ConnectionReuseStrategy',
     'org.apache.http.Header',
     'org.apache.http.HttpEntity',
