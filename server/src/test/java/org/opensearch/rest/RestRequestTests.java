@@ -62,10 +62,17 @@ import static org.mockito.Mockito.when;
 
 public class RestRequestTests extends OpenSearchTestCase {
     public void testCopyPreservesMatchedRoute() {
-        RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withPath("/detectors/1").build();
+        RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withPath("/detectors/a%2Fb")
+            .withParams(singletonMap("pretty", "true"))
+            .build();
+        request.param("pretty");
         RestHandler.Route route = new RestHandler.Route(RestRequest.Method.PUT, "/detectors/{id}");
-        request.setMatchedRoute(route);
-        assertSame(route, new RestRequest(request).matchedRoute());
+        RestRequest routed = new RestRequest(request, route);
+        assertNull(request.matchedRoute());
+        assertEquals(request.getRequestId(), routed.getRequestId());
+        assertEquals("/detectors/a%2Fb", routed.rawPath());
+        assertTrue(routed.unconsumedParams().isEmpty());
+        assertSame(route, new RestRequest(routed).matchedRoute());
     }
 
     public void testContentConsumesContent() {

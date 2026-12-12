@@ -78,12 +78,11 @@ final class RestMethodHandlers implements MethodHandlers {
         return this;
     }
 
-    RestHandler.Route getRoute(RestRequest.Method method) {
-        RegisteredRoute registered = methodHandlers.get(method);
-        return registered == null ? null : registered.route();
+    RegisteredRoute getRegisteredRoute(RestRequest.Method method) {
+        return methodHandlers.get(method);
     }
 
-    private record RegisteredRoute(RestHandler.Route route, RestHandler handler) {
+    record RegisteredRoute(RestHandler.Route route, RestHandler handler) {
     }
 
     /**

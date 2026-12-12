@@ -332,7 +332,8 @@ public class RestController implements HttpServerTransport.Dispatcher {
         }
     }
 
-    private void dispatchRequest(RestRequest request, RestChannel channel, RestHandler handler) throws Exception {
+    private void dispatchRequest(RestRequest request, RestChannel channel, RestMethodHandlers.RegisteredRoute match) throws Exception {
+        RestHandler handler = match.handler();
         final int contentLength = request.content().length();
         final MediaType mediaType = request.getMediaType();
         if (contentLength > 0) {
@@ -394,7 +395,8 @@ public class RestController implements HttpServerTransport.Dispatcher {
                 client.threadPool().getThreadContext().putHeader(SYSTEM_INDEX_ACCESS_CONTROL_HEADER_KEY, Boolean.FALSE.toString());
             }
 
-            handler.handleRequest(request, responseChannel, client);
+            RestRequest routed = match.route().parameters().isEmpty() ? request : new RestRequest(request, match.route());
+            handler.handleRequest(routed, responseChannel, client);
         } catch (Exception e) {
             responseChannel.sendResponse(new BytesRestResponse(responseChannel, e));
         }
@@ -472,20 +474,14 @@ public class RestController implements HttpServerTransport.Dispatcher {
             // Loop through all possible handlers, attempting to dispatch the request
             Iterator<RestMethodHandlers> allHandlers = getAllRestMethodHandlers(request.params(), rawPath);
             while (allHandlers.hasNext()) {
-                final RestHandler handler;
                 final RestMethodHandlers handlers = allHandlers.next();
-                if (handlers == null) {
-                    handler = null;
-                } else {
-                    handler = handlers.getHandler(requestMethod);
-                }
-                if (handler == null) {
+                final var match = handlers == null ? null : handlers.getRegisteredRoute(requestMethod);
+                if (match == null) {
                     if (handleNoHandlerFound(rawPath, requestMethod, uri, channel)) {
                         return;
                     }
                 } else {
-                    request.setMatchedRoute(handlers.getRoute(requestMethod));
-                    dispatchRequest(request, channel, handler);
+                    dispatchRequest(request, channel, match);
                     return;
                 }
             }

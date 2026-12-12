@@ -94,12 +94,7 @@ public class RestRequest implements ToXContent.Params {
     private final HttpChannel httpChannel;
 
     private HttpRequest httpRequest;
-    private RestHandler.Route matchedRoute;
-
-    // Set by the router; the registered template distinguishes routes sharing a handler or HTTP method.
-    void setMatchedRoute(RestHandler.Route route) {
-        matchedRoute = route;
-    }
+    private final RestHandler.Route matchedRoute;
 
     RestHandler.Route matchedRoute() {
         return matchedRoute;
@@ -149,19 +144,26 @@ public class RestRequest implements ToXContent.Params {
         this.rawPath = path;
         this.headers = Collections.unmodifiableMap(headers);
         this.requestId = requestId;
+        this.matchedRoute = null;
     }
 
     protected RestRequest(RestRequest restRequest) {
-        this(
-            restRequest.getXContentRegistry(),
-            restRequest.params(),
-            restRequest.path(),
-            restRequest.getHeaders(),
-            restRequest.getHttpRequest(),
-            restRequest.getHttpChannel(),
-            restRequest.getRequestId()
-        );
-        this.matchedRoute = restRequest.matchedRoute;
+        this(restRequest, restRequest.matchedRoute);
+    }
+
+    // Routing continues the same request, including parameters already consumed by the channel.
+    RestRequest(RestRequest request, RestHandler.Route route) {
+        this.xContentRegistry = request.getXContentRegistry();
+        this.params = request.params();
+        this.rawPath = request.rawPath();
+        this.headers = request.getHeaders();
+        this.httpRequest = request.getHttpRequest();
+        this.httpChannel = request.getHttpChannel();
+        this.requestId = request.getRequestId();
+        this.mediaType.set(request.getMediaType());
+        this.matchedRoute = route;
+        this.consumedParams.addAll(request.consumedParams);
+        this.contentConsumed = request.contentConsumed;
     }
 
     /**

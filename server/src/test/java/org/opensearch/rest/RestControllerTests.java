@@ -335,6 +335,7 @@ public class RestControllerTests extends OpenSearchTestCase {
                     restController.dispatchRequest(request, channel, context);
                 }
                 assertTrue(channel.getSendResponseCalled());
+                assertNull(request.matchedRoute());
                 assertEquals(before + (status == RestStatus.OK ? 1 : 0), consumed.size());
                 if (status == RestStatus.BAD_REQUEST) {
                     assertThat(
