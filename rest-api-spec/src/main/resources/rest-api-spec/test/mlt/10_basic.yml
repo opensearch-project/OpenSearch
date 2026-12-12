@@ -40,3 +40,57 @@
                 fields: ["title"]
 
   - match: {hits.total: 0}
+
+---
+"mlt with null field throws 400":
+  - skip:
+      version: " - 3.10.99"
+      reason: "This fix is in 3.11.0"
+  - do:
+      indices.create:
+        index: test_2
+
+  - do:
+      catch: bad_request
+      search:
+        index: test_2
+        body:
+          query:
+            more_like_this:
+              like: "howdy"
+              fields: ["title", null]
+
+  - match: { status: 400 }
+  - match: { error.type: parsing_exception }
+  - match: { error.reason: "[more_like_this] field name in [fields] cannot be null" }
+
+  - do:
+      catch: bad_request
+      search:
+        index: test_2
+        body:
+          query:
+            more_like_this:
+              like:
+                -
+                  _id: 1
+                  fields: ["title", null]
+
+  - match: { status: 400 }
+  - match: { error.type: parsing_exception }
+  - match: { error.reason: "[more_like_this] field name in [fields] cannot be null" }
+
+  - do:
+      catch: bad_request
+      search:
+        index: test_2
+        body:
+          query:
+            more_like_this:
+              like: "howdy"
+              fields: ["title"]
+              stop_words: ["a", null]
+
+  - match: { status: 400 }
+  - match: { error.type: parsing_exception }
+  - match: { error.reason: "[more_like_this] stop word in [stop_words] cannot be null" }

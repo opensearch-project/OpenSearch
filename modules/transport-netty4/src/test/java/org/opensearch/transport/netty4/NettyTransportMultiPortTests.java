@@ -132,9 +132,34 @@ public class NettyTransportMultiPortTests extends OpenSearchTestCase {
         }
     }
 
+    public void testStatsReportEventLoopPendingTasks() throws Exception {
+        Settings settings = Settings.builder().put("network.host", host).put(TransportSettings.PORT.getKey(), 0).build();
+
+        ThreadPool threadPool = new TestThreadPool("tst");
+        try (TcpTransport transport = newTransport(settings, threadPool, new SharedGroupFactory(settings))) {
+            // there is no event loop before the transport has started
+            assertNull(transport.getStats().getEventLoopPendingTasks());
+
+            transport.start();
+            // bind completes before the event loop runs the channel-active task it queued, so wait for that to drain;
+            // a running task is not pending, so an idle transport reports an empty array
+            assertBusy(() -> assertArrayEquals(new int[0], transport.getStats().getEventLoopPendingTasks()));
+        } finally {
+            terminate(threadPool);
+        }
+    }
+
     private TcpTransport startTransport(Settings settings, ThreadPool threadPool) {
+        TcpTransport transport = newTransport(settings, threadPool, new SharedGroupFactory(settings));
+        transport.start();
+
+        assertThat(transport.lifecycleState(), is(Lifecycle.State.STARTED));
+        return transport;
+    }
+
+    private TcpTransport newTransport(Settings settings, ThreadPool threadPool, SharedGroupFactory groupFactory) {
         PageCacheRecycler recycler = new MockPageCacheRecycler(Settings.EMPTY);
-        TcpTransport transport = new Netty4Transport(
+        return new Netty4Transport(
             settings,
             Version.CURRENT,
             threadPool,
@@ -142,12 +167,8 @@ public class NettyTransportMultiPortTests extends OpenSearchTestCase {
             recycler,
             new NamedWriteableRegistry(Collections.emptyList()),
             new NoneCircuitBreakerService(),
-            new SharedGroupFactory(settings),
+            groupFactory,
             NoopTracer.INSTANCE
         );
-        transport.start();
-
-        assertThat(transport.lifecycleState(), is(Lifecycle.State.STARTED));
-        return transport;
     }
 }

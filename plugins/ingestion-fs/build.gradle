@@ -7,8 +7,21 @@
  */
 
 apply plugin: 'opensearch.internal-cluster-test'
+apply plugin: 'opensearch.yaml-rest-test'
 
 opensearchplugin {
   description = 'Pull-based ingestion plugin to read from local files for testing'
   classname = 'org.opensearch.plugin.ingestion.fs.FilePlugin'
+}
+
+restResources {
+  restApi {
+    includeCore '_common', 'cluster', 'indices', 'ingestion', 'nodes'
+  }
+}
+
+testClusters.yamlRestTest {
+  numberOfNodes = 2
+  // the tests write the stream files under path.repo, which every module on every node may read and write
+  setting 'path.repo', "${buildDir}/cluster/shared/ingestion-stream"
 }

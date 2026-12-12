@@ -164,6 +164,7 @@ import org.opensearch.index.IndexModule;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.index.IndexingPressureService;
 import org.opensearch.index.IngestionConsumerFactory;
+import org.opensearch.index.IngestionWriterFactory;
 import org.opensearch.index.SegmentReplicationStatsTracker;
 import org.opensearch.index.analysis.AnalysisRegistry;
 import org.opensearch.index.autoforcemerge.AutoForceMergeManager;
@@ -176,6 +177,7 @@ import org.opensearch.index.mapper.MappingTransformerRegistry;
 import org.opensearch.index.recovery.RemoteStoreRestoreService;
 import org.opensearch.index.remote.RemoteIndexPathUploader;
 import org.opensearch.index.remote.RemoteStoreStatsTrackerFactory;
+import org.opensearch.index.security.ReadAccessPolicyService;
 import org.opensearch.index.store.DefaultCompositeDirectoryFactory;
 import org.opensearch.index.store.DefaultDataFormatAwareStoreDirectoryFactory;
 import org.opensearch.index.store.IndexStoreListener;
@@ -195,6 +197,7 @@ import org.opensearch.indices.breaker.BreakerSettings;
 import org.opensearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.opensearch.indices.cluster.IndicesClusterStateService;
 import org.opensearch.indices.pollingingest.IngestionPayloadDecoderRegistry;
+import org.opensearch.indices.pollingingest.IngestionWriterService;
 import org.opensearch.indices.pollingingest.XContentIngestionPayloadDecoder;
 import org.opensearch.indices.recovery.PeerRecoverySourceService;
 import org.opensearch.indices.recovery.PeerRecoveryTargetService;
@@ -226,6 +229,7 @@ import org.opensearch.persistent.PersistentTasksService;
 import org.opensearch.plugin.stats.AnalyticsBackendTaskCancellationStats;
 import org.opensearch.plugin.stats.NativeAllocatorPoolStats;
 import org.opensearch.plugin.stats.NativeAllocatorStatsRegistry;
+import org.opensearch.plugins.AccessPolicyProviderPlugin;
 import org.opensearch.plugins.ActionPlugin;
 import org.opensearch.plugins.AnalysisPlugin;
 import org.opensearch.plugins.BlockCacheRegistry;
@@ -281,6 +285,7 @@ import org.opensearch.search.backpressure.SearchBackpressureService;
 import org.opensearch.search.backpressure.settings.SearchBackpressureSettings;
 import org.opensearch.search.deciders.ConcurrentSearchRequestDecider;
 import org.opensearch.search.fetch.FetchPhase;
+import org.opensearch.search.indexaware.IndexAwareSearchRequestProcessor;
 import org.opensearch.search.pipeline.SearchPipelineService;
 import org.opensearch.search.query.QueryPhase;
 import org.opensearch.snapshots.InternalSnapshotsInfoService;
@@ -969,6 +974,18 @@ public class Node implements Closeable {
             pluginsService.filterPlugins(IngestionConsumerPlugin.class)
                 .forEach(plugin -> ingestionConsumerFactories.putAll(plugin.getIngestionConsumerFactories()));
 
+            // collect ingestion writer factories from plugins; the service holds the writers of write-enabled indices
+            final Map<String, IngestionWriterFactory> ingestionWriterFactories = new HashMap<>();
+            pluginsService.filterPlugins(IngestionConsumerPlugin.class)
+                .forEach(plugin -> ingestionWriterFactories.putAll(plugin.getIngestionWriterFactories()));
+            final IngestionWriterService ingestionWriterService = new IngestionWriterService(
+                ingestionWriterFactories,
+                clusterService::state,
+                threadPool.generic()
+            );
+            clusterService.addListener(ingestionWriterService);
+            resourcesToClose.add(ingestionWriterService);
+
             // build ingestion payload decoder registry
             final IngestionPayloadDecoderRegistry.Builder registryBuilder = IngestionPayloadDecoderRegistry.builder()
                 .register(XContentIngestionPayloadDecoder.NAME, XContentIngestionPayloadDecoder.Factory.INSTANCE);
@@ -1101,6 +1118,9 @@ public class Node implements Closeable {
             CacheService cacheService = cacheModule.getCacheService();
 
             final SegmentReplicator segmentReplicator = new SegmentReplicator(threadPool);
+            final ReadAccessPolicyService readAccessPolicyService = new ReadAccessPolicyService(
+                pluginsService.filterPlugins(AccessPolicyProviderPlugin.class)
+            );
             final IndicesService indicesService = new IndicesService(
                 settings,
                 pluginsService,
@@ -1139,7 +1159,8 @@ public class Node implements Closeable {
                 compositeIndexSettings,
                 segmentReplicator::startReplication,
                 segmentReplicator::getSegmentReplicationStats,
-                dataFormatRegistry
+                dataFormatRegistry,
+                readAccessPolicyService
             );
 
             final IngestService ingestService = new IngestService(
@@ -1212,6 +1233,7 @@ public class Node implements Closeable {
             final MetadataDataStreamsService metadataDataStreamsService = new MetadataDataStreamsService(clusterService);
 
             final DefaultPluginComponentRegistry pluginComponentRegistry = new DefaultPluginComponentRegistry();
+            pluginComponentRegistry.register(readAccessPolicyService);
             pluginComponentRegistry.register(new FieldFilterProvider(indicesService.getFieldFilter()));
             pluginComponentRegistry.register(dataFormatRegistry);
             final List<Object> pluginComponents = new ArrayList<>();
@@ -1235,6 +1257,7 @@ public class Node implements Closeable {
                 }
                 pluginComponents.addAll(components);
             }
+            readAccessPolicyService.initialize();
             final NativeAllocator nativeAllocator = pluginComponentRegistry.getComponent(NativeAllocator.class).orElse(null);
             pluginComponentRegistry.seal();
 
@@ -1299,13 +1322,14 @@ public class Node implements Closeable {
 
             final WorkloadGroupsStateAccessor workloadGroupsStateAccessor = new WorkloadGroupsStateAccessor();
 
+            final WorkloadGroupTaskCancellationService workloadGroupTaskCancellationService = new WorkloadGroupTaskCancellationService(
+                workloadManagementSettings,
+                new MaximumResourceTaskSelectionStrategy(),
+                workloadGroupResourceUsageTrackerService,
+                workloadGroupsStateAccessor
+            );
             final WorkloadGroupService workloadGroupService = new WorkloadGroupService(
-                new WorkloadGroupTaskCancellationService(
-                    workloadManagementSettings,
-                    new MaximumResourceTaskSelectionStrategy(),
-                    workloadGroupResourceUsageTrackerService,
-                    workloadGroupsStateAccessor
-                ),
+                workloadGroupTaskCancellationService,
                 clusterService,
                 threadPool,
                 workloadManagementSettings,
@@ -1507,9 +1531,12 @@ public class Node implements Closeable {
                 transportService
             );
             workloadGroupService.setSharedThrottleService(workloadGroupSharedThrottleService);
-            // Admits searches and scroll pages against WLM throttles; the search actions depend only on the core interface.
+            // WLM cancels breaching tasks and their descendants through the TaskManager, which the transport service owns.
+            workloadGroupTaskCancellationService.setTaskManager(transportService.getTaskManager());
+            // Admits searches against WLM resource limits and throttles, and scroll pages against throttles; the search actions
+            // depend only on the core interface.
             final SearchExecutionGate searchExecutionGate = new SearchExecutionGate(
-                new WorkloadGroupSearchAdmission(workloadGroupService, clusterService, transportService.getTaskManager())
+                new WorkloadGroupSearchAdmission(workloadGroupService, transportService.getTaskManager())
             );
 
             TopNSearchTasksLogger taskConsumer = new TopNSearchTasksLogger(settings, settingsModule.getClusterSettings());
@@ -1730,7 +1757,8 @@ public class Node implements Closeable {
                 taskResourceTrackingService,
                 searchModule.getConcurrentSearchRequestDeciderFactories(),
                 searchModule.getPluginProfileMetricsProviders(),
-                workloadGroupService
+                workloadGroupService,
+                searchModule.getIndexAwareSearchRequestProcessors()
             );
 
             final List<PersistentTasksExecutor<?>> tasksExecutors = pluginsService.filterPlugins(PersistentTaskPlugin.class)
@@ -1773,6 +1801,7 @@ public class Node implements Closeable {
                 b.bind(NodeService.class).toInstance(nodeService);
                 b.bind(NamedXContentRegistry.class).toInstance(xContentRegistry);
                 b.bind(PluginsService.class).toInstance(pluginsService);
+                b.bind(ReadAccessPolicyService.class).toInstance(readAccessPolicyService);
                 b.bind(Client.class).toInstance(client);
                 b.bind(NodeClient.class).toInstance(client);
                 b.bind(Environment.class).toInstance(this.environment);
@@ -1786,6 +1815,7 @@ public class Node implements Closeable {
                 b.bind(ScriptService.class).toInstance(scriptService);
                 b.bind(AnalysisRegistry.class).toInstance(analysisModule.getAnalysisRegistry());
                 b.bind(IngestService.class).toInstance(ingestService);
+                b.bind(IngestionWriterService.class).toInstance(ingestionWriterService);
                 b.bind(SearchPipelineService.class).toInstance(searchPipelineService);
                 b.bind(DeploymentStateService.class).toInstance(deploymentStateService);
                 b.bind(DeploymentManagerService.class).toInstance(deploymentManagerService);
@@ -2300,6 +2330,7 @@ public class Node implements Closeable {
         toClose.add(injector.getInstance(IndicesClusterStateService.class));
         toClose.add(() -> stopWatch.stop().start("indices"));
         toClose.add(injector.getInstance(IndicesService.class));
+        toClose.add(injector.getInstance(IngestionWriterService.class));
         // close filter/fielddata caches after indices
         toClose.add(injector.getInstance(IndicesStore.class));
         toClose.add(injector.getInstance(PeerRecoverySourceService.class));
@@ -2512,7 +2543,8 @@ public class Node implements Closeable {
         TaskResourceTrackingService taskResourceTrackingService,
         Collection<ConcurrentSearchRequestDecider.Factory> concurrentSearchDeciderFactories,
         List<SearchPlugin.ProfileMetricsProvider> pluginProfilers,
-        WorkloadGroupService workloadGroupService
+        WorkloadGroupService workloadGroupService,
+        List<IndexAwareSearchRequestProcessor> indexAwareSearchRequestProcessors
     ) {
         return new SearchService(
             clusterService,
@@ -2528,7 +2560,8 @@ public class Node implements Closeable {
             taskResourceTrackingService,
             concurrentSearchDeciderFactories,
             pluginProfilers,
-            workloadGroupService
+            workloadGroupService,
+            indexAwareSearchRequestProcessors
         );
     }
 

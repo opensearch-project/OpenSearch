@@ -224,6 +224,31 @@ public class Netty4HttpServerTransportTests extends OpenSearchTestCase {
         }
     }
 
+    public void testStatsReportEventLoopPendingTasks() throws Exception {
+        final Settings settings = createSettings();
+        try (
+            Netty4HttpServerTransport transport = new Netty4HttpServerTransport(
+                settings,
+                networkService,
+                bigArrays,
+                threadPool,
+                xContentRegistry(),
+                new NullDispatcher(),
+                clusterSettings,
+                new SharedGroupFactory(settings),
+                NoopTracer.INSTANCE
+            )
+        ) {
+            // there is no event loop before the transport has started
+            assertNull(transport.stats().getEventLoopPendingTasks());
+
+            transport.start();
+            // bind completes before the event loop runs the channel-active task it queued, so wait for that to drain;
+            // a running task is not pending, so an idle transport reports an empty array
+            assertBusy(() -> assertArrayEquals(new int[0], transport.stats().getEventLoopPendingTasks()));
+        }
+    }
+
     public void testBindUnavailableAddress() {
         Settings initialSettings = createSettings();
         try (
@@ -305,7 +330,7 @@ public class Netty4HttpServerTransportTests extends OpenSearchTestCase {
             final TransportAddress remoteAddress = randomFrom(transport.boundAddress().boundAddresses());
 
             try (Netty4HttpClient client = Netty4HttpClient.http()) {
-                final String url = "/" + new String(new byte[maxInitialLineLength], Charset.forName("UTF-8"));
+                final String url = "/" + new String("_").repeat(maxInitialLineLength);
                 final FullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, url);
 
                 final FullHttpResponse response = client.send(remoteAddress.address(), request);

@@ -53,6 +53,7 @@ import org.opensearch.action.admin.indices.stats.StatusCounterStats;
 import org.opensearch.action.search.SearchRequestStats;
 import org.opensearch.action.search.SearchType;
 import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.metadata.AliasMetadata;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.node.DiscoveryNode;
@@ -144,6 +145,7 @@ import org.opensearch.index.refresh.RefreshStats;
 import org.opensearch.index.remote.RemoteStoreStatsTrackerFactory;
 import org.opensearch.index.remote.RemoteStoreUtils;
 import org.opensearch.index.search.stats.SearchStats;
+import org.opensearch.index.security.ReadAccessPolicyProvider;
 import org.opensearch.index.seqno.RetentionLeaseStats;
 import org.opensearch.index.seqno.RetentionLeaseSyncer;
 import org.opensearch.index.seqno.SeqNoStats;
@@ -491,6 +493,7 @@ public class IndicesService extends AbstractLifecycleComponent
     private volatile List<SearchStatsContributor> searchStatsContributors = Collections.emptyList();
     private final ClusterMergeSchedulerConfig clusterMergeSchedulerConfig;
     private final DataFormatRegistry dataFormatRegistry;
+    private final ReadAccessPolicyProvider readAccessPolicyProvider;
     private final Map<String, org.opensearch.index.store.DataFormatAwareStoreDirectoryFactory> dataFormatAwareStoreDirectoryFactories;
 
     @Override
@@ -538,7 +541,8 @@ public class IndicesService extends AbstractLifecycleComponent
         CompositeIndexSettings compositeIndexSettings,
         Consumer<IndexShard> replicator,
         Function<ShardId, ReplicationStats> segmentReplicationStatsProvider,
-        DataFormatRegistry dataFormatRegistry
+        DataFormatRegistry dataFormatRegistry,
+        ReadAccessPolicyProvider readAccessPolicyProvider
     ) {
         this.settings = settings;
         this.threadPool = threadPool;
@@ -694,6 +698,7 @@ public class IndicesService extends AbstractLifecycleComponent
                 this::onClusterLevelForceMergeMBPerSecUpdate
             );
         this.dataFormatRegistry = dataFormatRegistry;
+        this.readAccessPolicyProvider = Objects.requireNonNull(readAccessPolicyProvider, "readAccessPolicyProvider must not be null");
     }
 
     @InternalApi
@@ -766,7 +771,8 @@ public class IndicesService extends AbstractLifecycleComponent
             null,
             null,
             null,
-            new DataFormatRegistry(pluginsService)
+            new DataFormatRegistry(pluginsService),
+            ReadAccessPolicyProvider.unrestricted()
         );
     }
 
@@ -1199,7 +1205,8 @@ public class IndicesService extends AbstractLifecycleComponent
             storeFactories,
             nodeCacheService,
             compositeIndexSettings,
-            dataFormatAwareStoreDirectoryFactories
+            dataFormatAwareStoreDirectoryFactories,
+            readAccessPolicyProvider
         );
         for (IndexingOperationListener operationListener : indexingOperationListeners) {
             indexModule.addIndexOperationListener(operationListener);
@@ -1346,7 +1353,8 @@ public class IndicesService extends AbstractLifecycleComponent
             storeFactories,
             nodeCacheService,
             compositeIndexSettings,
-            dataFormatAwareStoreDirectoryFactories
+            dataFormatAwareStoreDirectoryFactories,
+            readAccessPolicyProvider
         );
         pluginsService.onIndexModule(indexModule);
         return indexModule.newIndexMapperService(xContentRegistry, mapperRegistry, scriptService, dataFormatRegistry);
@@ -2345,7 +2353,22 @@ public class IndicesService extends AbstractLifecycleComponent
         };
         IndexMetadata indexMetadata = state.metadata().index(index);
         String[] aliases = indexNameExpressionResolver.filteringAliases(state, index, resolvedExpressions);
-        return new AliasFilter(ShardSearchRequest.parseAliasFilter(filterParser, indexMetadata, aliases), aliases);
+        // The strongest mode any alias in the set asks for wins, because a request reaching several aliases must not
+        // score over documents that any one of them excludes: no_stats outranks the historical unfiltered_stats.
+        AliasFilter.ScoringMode scoringMode = AliasFilter.ScoringMode.UNFILTERED_STATS;
+        if (aliases != null && indexMetadata != null) {
+            for (String alias : aliases) {
+                AliasMetadata aliasMetadata = indexMetadata.getAliases().get(alias);
+                if (aliasMetadata == null) {
+                    continue;
+                }
+                if (AliasFilter.ScoringMode.NO_STATS.value().equals(aliasMetadata.scoringMode())) {
+                    scoringMode = AliasFilter.ScoringMode.NO_STATS;
+                    break;
+                }
+            }
+        }
+        return new AliasFilter(ShardSearchRequest.parseAliasFilter(filterParser, indexMetadata, aliases), scoringMode, aliases);
     }
 
     /**

@@ -108,28 +108,102 @@ public abstract class AliasAction {
         @Nullable
         final Boolean isHidden;
 
-        /**
-         * Build the operation.
-         */
-        public Add(
-            String index,
-            String alias,
-            @Nullable String filter,
-            @Nullable String indexRouting,
-            @Nullable String searchRouting,
-            @Nullable Boolean writeIndex,
-            @Nullable Boolean isHidden
-        ) {
-            super(index);
-            if (false == Strings.hasText(alias)) {
+        @Nullable
+        private final String scoringMode;
+
+        private Add(Builder builder) {
+            super(builder.index);
+            if (false == Strings.hasText(builder.alias)) {
                 throw new IllegalArgumentException("[alias] is required");
             }
-            this.alias = alias;
-            this.filter = filter;
-            this.indexRouting = indexRouting;
-            this.searchRouting = searchRouting;
-            this.writeIndex = writeIndex;
-            this.isHidden = isHidden;
+            if (builder.scoringMode != null && Strings.hasText(builder.filter) == false) {
+                throw new IllegalArgumentException("[scoring_mode] requires a [filter] on alias [" + builder.alias + "]");
+            }
+            this.alias = builder.alias;
+            this.filter = builder.filter;
+            this.indexRouting = builder.indexRouting;
+            this.searchRouting = builder.searchRouting;
+            this.writeIndex = builder.writeIndex;
+            this.isHidden = builder.isHidden;
+            this.scoringMode = builder.scoringMode;
+        }
+
+        /**
+         * Starts an operation that adds {@code alias} to {@code index}; every other property is optional.
+         *
+         * @param index the index to add the alias to
+         * @param alias the alias name
+         * @return a builder for the operation
+         */
+        public static Builder builder(String index, String alias) {
+            return new Builder(index, alias);
+        }
+
+        /**
+         * Builds an {@link Add} operation.
+         *
+         * @opensearch.internal
+         */
+        public static final class Builder {
+            private final String index;
+            private final String alias;
+            private String filter;
+            private String indexRouting;
+            private String searchRouting;
+            private Boolean writeIndex;
+            private Boolean isHidden;
+            private String scoringMode;
+
+            private Builder(String index, String alias) {
+                this.index = index;
+                this.alias = alias;
+            }
+
+            /** Sets the alias filter as a JSON query. */
+            public Builder filter(@Nullable String filter) {
+                this.filter = filter;
+                return this;
+            }
+
+            /** Sets the routing used when indexing through the alias. */
+            public Builder indexRouting(@Nullable String indexRouting) {
+                this.indexRouting = indexRouting;
+                return this;
+            }
+
+            /** Sets the routing used when searching through the alias. */
+            public Builder searchRouting(@Nullable String searchRouting) {
+                this.searchRouting = searchRouting;
+                return this;
+            }
+
+            /** Sets whether the index is the write index of the alias. */
+            public Builder writeIndex(@Nullable Boolean writeIndex) {
+                this.writeIndex = writeIndex;
+                return this;
+            }
+
+            /** Sets whether the alias is hidden. */
+            public Builder isHidden(@Nullable Boolean isHidden) {
+                this.isHidden = isHidden;
+                return this;
+            }
+
+            /** Sets the scoring mode; it requires a filter. */
+            public Builder scoringMode(@Nullable String scoringMode) {
+                this.scoringMode = scoringMode;
+                return this;
+            }
+
+            /**
+             * Builds the operation.
+             *
+             * @return the operation
+             * @throws IllegalArgumentException if the alias is empty, or a scoring mode is set without a filter
+             */
+            public Add build() {
+                return new Add(this);
+            }
         }
 
         /**
@@ -160,6 +234,11 @@ public abstract class AliasAction {
             return isHidden;
         }
 
+        @Nullable
+        public String getScoringMode() {
+            return scoringMode;
+        }
+
         @Override
         boolean removeIndex() {
             return false;
@@ -175,6 +254,7 @@ public abstract class AliasAction {
                 .searchRouting(searchRouting)
                 .writeIndex(writeIndex)
                 .isHidden(isHidden)
+                .scoringMode(scoringMode)
                 .build();
 
             // Check if this alias already exists

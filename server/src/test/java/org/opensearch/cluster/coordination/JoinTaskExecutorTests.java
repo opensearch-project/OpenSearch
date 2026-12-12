@@ -35,28 +35,39 @@ import org.opensearch.Version;
 import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.ClusterStateTaskExecutor;
+import org.opensearch.cluster.OpenSearchAllocationTestCase;
 import org.opensearch.cluster.decommission.DecommissionAttribute;
 import org.opensearch.cluster.decommission.DecommissionAttributeMetadata;
 import org.opensearch.cluster.decommission.DecommissionStatus;
 import org.opensearch.cluster.decommission.NodeDecommissionedException;
+import org.opensearch.cluster.metadata.AliasMetadata;
+import org.opensearch.cluster.metadata.ComposableIndexTemplate;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.metadata.RepositoriesMetadata;
 import org.opensearch.cluster.metadata.RepositoryMetadata;
+import org.opensearch.cluster.metadata.Template;
 import org.opensearch.cluster.metadata.View;
 import org.opensearch.cluster.metadata.ViewMetadata;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodeRole;
 import org.opensearch.cluster.node.DiscoveryNodes;
+import org.opensearch.cluster.routing.IndexRoutingTable;
 import org.opensearch.cluster.routing.RerouteService;
+import org.opensearch.cluster.routing.RoutingTable;
+import org.opensearch.cluster.routing.ShardRouting;
+import org.opensearch.cluster.routing.ShardRoutingState;
+import org.opensearch.cluster.routing.TestShardRouting;
 import org.opensearch.cluster.routing.allocation.AllocationService;
 import org.opensearch.common.SetOnce;
 import org.opensearch.common.UUIDs;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.node.remotestore.RemoteStoreNodeService;
 import org.opensearch.repositories.RepositoriesService;
 import org.opensearch.repositories.RepositoryMissingException;
 import org.opensearch.repositories.blobstore.BlobStoreRepository;
+import org.opensearch.search.internal.AliasFilter;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.VersionUtils;
 
@@ -368,6 +379,53 @@ public class JoinTaskExecutorTests extends OpenSearchTestCase {
     public void testIsBecomeClusterManagerTask() {
         JoinTaskExecutor.Task joinTaskOfClusterManager = JoinTaskExecutor.newBecomeClusterManagerTask();
         assertThat(joinTaskOfClusterManager.isBecomeClusterManagerTask(), is(true));
+    }
+
+    public void testPreservesPrimaryTermsWhenBecomingClusterManager() throws Exception {
+        final DiscoveryNode nodeA = new DiscoveryNode("node-a", buildNewFakeTransportAddress(), Version.CURRENT);
+        final DiscoveryNode nodeB = new DiscoveryNode("node-b", buildNewFakeTransportAddress(), Version.CURRENT);
+        final DiscoveryNode restartedA = new DiscoveryNode(nodeA.getId(), nodeA.getAddress(), Version.CURRENT);
+        assertNotEquals(nodeA.getEphemeralId(), restartedA.getEphemeralId());
+
+        final ShardId shardId = new ShardId("test", UUIDs.base64UUID(), 0);
+        final ShardRouting primary = TestShardRouting.newShardRouting(shardId, nodeA.getId(), true, ShardRoutingState.STARTED);
+        final ShardRouting replica = TestShardRouting.newShardRouting(shardId, nodeB.getId(), false, ShardRoutingState.STARTED);
+        final IndexMetadata indexMetadata = IndexMetadata.builder(shardId.getIndexName())
+            .settings(settings(Version.CURRENT).put(IndexMetadata.SETTING_INDEX_UUID, shardId.getIndex().getUUID()))
+            .numberOfShards(1)
+            .numberOfReplicas(1)
+            .primaryTerm(0, 1L)
+            .putInSyncAllocationIds(0, Set.of(primary.allocationId().getId(), replica.allocationId().getId()))
+            .build();
+        final ClusterState currentState = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(DiscoveryNodes.builder().add(nodeA).add(nodeB).localNodeId(nodeB.getId()))
+            .metadata(Metadata.builder().put(indexMetadata, false))
+            .routingTable(
+                RoutingTable.builder().add(IndexRoutingTable.builder(shardId.getIndex()).addShard(primary).addShard(replica)).build()
+            )
+            .build();
+
+        final RerouteService rerouteService = (reason, priority, listener) -> listener.onResponse(null);
+        final JoinTaskExecutor joinTaskExecutor = new JoinTaskExecutor(
+            Settings.EMPTY,
+            OpenSearchAllocationTestCase.createAllocationService(Settings.EMPTY),
+            logger,
+            rerouteService,
+            new RemoteStoreNodeService(() -> null, null),
+            node -> true
+        );
+        final JoinTaskExecutor.Task join = new JoinTaskExecutor.Task(restartedA, "node A restarted");
+        final ClusterStateTaskExecutor.ClusterTasksResult<JoinTaskExecutor.Task> result = joinTaskExecutor.execute(
+            currentState,
+            List.of(JoinTaskExecutor.newBecomeClusterManagerTask(), join, JoinTaskExecutor.newFinishElectionTask())
+        );
+
+        assertTrue(result.executionResults.get(join).isSuccess());
+        final ShardRouting promotedPrimary = result.resultingState.routingTable().shardRoutingTable(shardId).primaryShard();
+        assertTrue(promotedPrimary.started());
+        assertEquals(nodeB.getId(), promotedPrimary.currentNodeId());
+        assertEquals(replica.allocationId(), promotedPrimary.allocationId());
+        assertEquals(2L, result.resultingState.metadata().index("test").primaryTerm(0));
     }
 
     public void testJoinClusterWithNoDecommission() {
@@ -1864,5 +1922,78 @@ public class JoinTaskExecutorTests extends OpenSearchTestCase {
         settings.put(BlobStoreRepository.SYSTEM_REPOSITORY_SETTING.getKey(), true);
 
         return new RepositoryMetadata(name, type, settings.build());
+    }
+
+    private static IndexMetadata indexWithAlias(Version created, String scoringMode) {
+        return IndexMetadata.builder("scoped_idx")
+            .settings(settings(created))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .putAlias(AliasMetadata.builder("scoped").filter("{\"match_all\":{}}").scoringMode(scoringMode))
+            .build();
+    }
+
+    public void testNodeThatCannotReadAStoredScoringModeIsRejected() {
+        final Version older = VersionUtils.getPreviousVersion(AliasFilter.SCORING_MODE_VERSION);
+        Metadata withIndexMode = Metadata.builder().put(indexWithAlias(older, "no_stats"), false).build();
+        Template template = new Template(
+            null,
+            null,
+            Map.of("scoped", AliasMetadata.builder("scoped").filter("{\"match_all\":{}}").scoringMode("no_stats").build())
+        );
+        Metadata withTemplateMode = Metadata.builder()
+            .put("composable", new ComposableIndexTemplate(List.of("scoped-*"), template, null, null, null, null, null))
+            .build();
+        for (Metadata metadata : List.of(withIndexMode, withTemplateMode)) {
+            IllegalStateException e = expectThrows(
+                IllegalStateException.class,
+                () -> JoinTaskExecutor.ensureScoringModeCompatibility(older, metadata)
+            );
+            assertThat(e.getMessage(), containsString("[scoring_mode] on alias [scoped]"));
+            JoinTaskExecutor.ensureScoringModeCompatibility(AliasFilter.SCORING_MODE_VERSION, metadata);
+        }
+        JoinTaskExecutor.ensureScoringModeCompatibility(older, Metadata.builder().put(indexWithAlias(older, null), false).build());
+    }
+
+    public void testJoinOfANodeThatCannotReadAStoredScoringModeFails() throws Exception {
+        final AllocationService allocationService = mock(AllocationService.class);
+        when(allocationService.adaptAutoExpandReplicas(any())).then(invocationOnMock -> invocationOnMock.getArguments()[0]);
+        final RemoteStoreNodeService remoteStoreNodeService = mock(RemoteStoreNodeService.class);
+        when(remoteStoreNodeService.updateRepositoriesMetadata(any(), any())).thenReturn(new RepositoriesMetadata(Collections.emptyList()));
+        final JoinTaskExecutor joinTaskExecutor = new JoinTaskExecutor(
+            Settings.EMPTY,
+            allocationService,
+            logger,
+            (reason, priority, listener) -> listener.onResponse(null),
+            remoteStoreNodeService,
+            node -> true
+        );
+        final Version older = VersionUtils.getPreviousVersion(AliasFilter.SCORING_MODE_VERSION);
+        final DiscoveryNode clusterManagerNode = new DiscoveryNode(UUIDs.base64UUID(), buildNewFakeTransportAddress(), Version.CURRENT);
+        final ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(
+                DiscoveryNodes.builder()
+                    .add(clusterManagerNode)
+                    .localNodeId(clusterManagerNode.getId())
+                    .clusterManagerNodeId(clusterManagerNode.getId())
+            )
+            .metadata(Metadata.builder().put(indexWithAlias(older, "no_stats"), false))
+            .build();
+
+        final DiscoveryNode oldNode = new DiscoveryNode(UUIDs.base64UUID(), buildNewFakeTransportAddress(), older);
+        ClusterStateTaskExecutor.TaskResult rejected = joinTaskExecutor.execute(
+            clusterState,
+            List.of(new JoinTaskExecutor.Task(oldNode, "test"))
+        ).executionResults.values().iterator().next();
+        assertFalse(rejected.isSuccess());
+        assertThat(rejected.getFailure().getMessage(), containsString("[scoring_mode] on alias [scoped]"));
+
+        final DiscoveryNode newNode = new DiscoveryNode(UUIDs.base64UUID(), buildNewFakeTransportAddress(), Version.CURRENT);
+        assertTrue(
+            joinTaskExecutor.execute(clusterState, List.of(new JoinTaskExecutor.Task(newNode, "test"))).executionResults.values()
+                .iterator()
+                .next()
+                .isSuccess()
+        );
     }
 }
