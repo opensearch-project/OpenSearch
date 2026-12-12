@@ -284,7 +284,7 @@ public class SearchAsYouTypeFieldMapperTests extends MapperTestCase {
     }
 
     public void testMultiFields() throws IOException {
-        for (int shingleSize = 2; shingleSize < 4; shingleSize++) {
+        for (int shingleSize = 2; shingleSize <= 4; shingleSize++) {
             assertMultiField(shingleSize);
         }
     }
@@ -307,7 +307,7 @@ public class SearchAsYouTypeFieldMapperTests extends MapperTestCase {
         assertEquals(path, prefixFieldType.parentField);
         assertEquals(path, prefixFieldType.generatedFieldOwner());
         assertNull(mapperService.fieldType(path).generatedFieldOwner());
-        for (int i = 2; i < shingleSize; i++) {
+        for (int i = 2; i <= shingleSize; i++) {
             String name = path + "._" + i + "gram";
             fields.add(name);
             fieldType = mapperService.fieldType(name);

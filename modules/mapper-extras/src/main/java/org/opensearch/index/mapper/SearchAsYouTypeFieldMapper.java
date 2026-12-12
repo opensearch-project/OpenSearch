@@ -234,7 +234,6 @@ public class SearchAsYouTypeFieldMapper extends ParametrizedFieldMapper {
                 final int shingleSize = i + 2;
                 FieldType shingleft = new FieldType(fieldType);
                 shingleft.setStored(false);
-                String fieldName = getShingleFieldName(buildFullName(context), shingleSize);
                 // wrap the root field's index, search, and search quote analyzers with shingles
                 final SearchAsYouTypeAnalyzer shingleIndexWrapper = SearchAsYouTypeAnalyzer.withShingle(
                     indexAnalyzer.analyzer(),
@@ -256,7 +255,7 @@ public class SearchAsYouTypeFieldMapper extends ParametrizedFieldMapper {
                     shingleSearchWrapper,
                     shingleSearchQuoteWrapper
                 );
-                final ShingleFieldType shingleFieldType = new ShingleFieldType(fieldName, fullName, shingleSize, textSearchInfo);
+                final ShingleFieldType shingleFieldType = new ShingleFieldType(fullName, shingleSize, textSearchInfo);
                 shingleFieldType.setIndexAnalyzer(new NamedAnalyzer(indexAnalyzer.name(), AnalyzerScope.INDEX, shingleIndexWrapper));
                 shingleFieldType.setPrefixFieldType(prefixFieldType);
                 shingleFieldTypes[i] = shingleFieldType;
@@ -554,8 +553,8 @@ public class SearchAsYouTypeFieldMapper extends ParametrizedFieldMapper {
         private final String parentField;
         PrefixFieldType prefixFieldType;
 
-        ShingleFieldType(String name, String parentField, int shingleSize, TextSearchInfo textSearchInfo) {
-            super(name, true, false, false, textSearchInfo, Collections.emptyMap());
+        ShingleFieldType(String parentField, int shingleSize, TextSearchInfo textSearchInfo) {
+            super(getShingleFieldName(parentField, shingleSize), true, false, false, textSearchInfo, Collections.emptyMap());
             this.shingleSize = shingleSize;
             this.parentField = parentField;
         }
