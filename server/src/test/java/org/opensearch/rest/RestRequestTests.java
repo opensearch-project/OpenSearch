@@ -75,6 +75,22 @@ public class RestRequestTests extends OpenSearchTestCase {
         assertSame(route, new RestRequest(routed).matchedRoute());
     }
 
+    public void testRoutedRequestSharesConsumptionWithChannelRequest() {
+        RestRequest original = new FakeRestRequest();
+        original.params().put("id", "1");
+        original.params().put("pretty", "true");
+        RestRequest routed = new RestRequest(original, new RestHandler.Route(RestRequest.Method.GET, "/{id}"));
+        routed.param("id");
+        assertEquals(List.of("pretty"), original.unconsumedParams());
+        original.param("pretty");
+        assertTrue(routed.unconsumedParams().isEmpty());
+        routed.content();
+        assertTrue(original.isContentConsumed());
+        RestRequest standalone = new RestRequest(original);
+        assertFalse(standalone.isContentConsumed());
+        assertTrue(standalone.consumedParams().isEmpty());
+    }
+
     public void testContentConsumesContent() {
         runConsumesContentTest(RestRequest::content, true);
     }

@@ -41,7 +41,7 @@ public class RestParameterTests extends OpenSearchTestCase {
         RestParameter<String> index = RestParameter.simpleString("index", Property.Required, Property.Path);
         FakeRestRequest request = new FakeRestRequest();
 
-        assertThat(index.get(request), nullValue());
+        assertThat(request.param(index), nullValue());
         assertTrue(index.isRequired());
         assertTrue(index.isPath());
     }
@@ -50,21 +50,49 @@ public class RestParameterTests extends OpenSearchTestCase {
         RestParameter<String> metric = RestParameter.simpleString("metric");
         FakeRestRequest request = new FakeRestRequest();
 
-        assertThat(metric.get(request), nullValue());
+        assertThat(request.param(metric), nullValue());
         assertFalse(metric.isRequired());
         assertFalse(metric.isPath());
 
         request.params().put("metric", "docs");
-        assertThat(metric.get(request), equalTo("docs"));
+        assertThat(request.param(metric), equalTo("docs"));
         assertTrue(request.consumedParams().contains("metric"));
     }
 
-    public void testBooleanEmptyValueMeansTrue() {
+    public void testBooleanMatchesLegacyAccessor() {
         RestParameter<Boolean> local = RestParameter.boolParam("local");
         FakeRestRequest request = new FakeRestRequest();
+        for (boolean fallback : List.of(true, false)) {
+            request.params().clear();
+            assertEquals(fallback, request.param(local, fallback).booleanValue());
+            for (String raw : List.of("", "  ", "true", "false")) {
+                request.params().put("local", raw);
+                assertEquals(request.paramAsBoolean("local", fallback), request.param(local, fallback).booleanValue());
+            }
+        }
+        request.params().put("local", " ");
+        assertNull(request.param(local));
+        assertTrue(request.param(local, true));
+        assertFalse(request.param(local, false));
         request.params().put("local", "");
+        assertTrue(request.param(local, false));
+        request.params().put("local", "invalid");
+        expectThrows(IllegalArgumentException.class, () -> request.param(local, true));
+    }
 
-        assertThat(local.get(request), equalTo(true));
+    public void testRouteRejectsDuplicateKeys() {
+        var parameters = List.<RestParameter<?>>of(RestParameter.simpleString("size"), RestParameter.intParam("size"));
+        expectThrows(IllegalArgumentException.class, () -> new RestHandler.Route(RestRequest.Method.GET, "/_search", parameters));
+    }
+
+    public void testPathDeclarationMustMatchTemplate() {
+        var index = RestParameter.simpleString("index", Property.Path);
+        assertTrue(index.isRequired());
+        expectThrows(IllegalArgumentException.class, () -> new RestHandler.Route(RestRequest.Method.GET, "/_search", List.of(index)));
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new RestHandler.Route(RestRequest.Method.GET, "/{index}/_search", List.of(RestParameter.simpleString("index")))
+        );
     }
 
     public void testTypedRestRequestAccessorUsesActionDefaultWhenAbsent() {
@@ -83,17 +111,17 @@ public class RestParameterTests extends OpenSearchTestCase {
         FakeRestRequest request = new FakeRestRequest();
         request.params().put("size", "nope");
 
-        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> size.get(request));
-        assertThat(e.getMessage(), containsString("failed to parse int parameter [size]"));
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> request.param(size));
+        assertThat(e.getMessage(), containsString("Failed to parse int parameter [size]"));
     }
 
     public void testStringArraySplitsAndReturnsNullWhenAbsent() {
         RestParameter<String[]> indices = RestParameter.stringArray("index", Property.Path);
-        assertThat(indices.get(new FakeRestRequest()), nullValue());
+        assertThat(new FakeRestRequest().param(indices), nullValue());
 
         FakeRestRequest request = new FakeRestRequest();
         request.params().put("index", "a,b");
-        assertThat(indices.get(request), equalTo(new String[] { "a", "b" }));
+        assertThat(request.param(indices), equalTo(new String[] { "a", "b" }));
     }
 
     public void testByteSizeAndEnum() {
@@ -103,11 +131,11 @@ public class RestParameterTests extends OpenSearchTestCase {
         request.params().put("max_size", "1b");
         request.params().put("unit", "SECONDS");
 
-        assertThat(size.get(request), equalTo(new ByteSizeValue(1)));
-        assertThat(unit.get(request), equalTo(TimeUnit.SECONDS));
+        assertThat(request.param(size), equalTo(new ByteSizeValue(1)));
+        assertThat(request.param(unit), equalTo(TimeUnit.SECONDS));
 
         request.params().put("unit", "not-a-unit");
-        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> unit.get(request));
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> request.param(unit));
         assertThat(e.getMessage(), containsString("as [TimeUnit]"));
     }
 

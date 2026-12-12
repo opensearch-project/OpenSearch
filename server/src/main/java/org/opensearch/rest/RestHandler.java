@@ -40,6 +40,7 @@ import org.opensearch.transport.client.node.NodeClient;
 
 import java.util.Collections;
 import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -251,11 +252,33 @@ public interface RestHandler {
         @ExperimentalApi
         public Route(Method method, String path, List<RestParameter<?>> parameters, Property... properties) {
             this.parameters = List.copyOf(parameters);
+            validateParameters(method, path, this.parameters);
             this.path = path;
             this.method = method;
             EnumSet<Property> routeProperties = EnumSet.noneOf(Property.class);
             Collections.addAll(routeProperties, Objects.requireNonNull(properties, "Route properties must not be null"));
             this.properties = Collections.unmodifiableSet(routeProperties);
+        }
+
+        private static void validateParameters(Method method, String path, List<RestParameter<?>> parameters) {
+            if (parameters.isEmpty()) {
+                return;
+            }
+            Set<String> keys = new HashSet<>();
+            List<String> segments = List.of(path.split("/"));
+            for (RestParameter<?> parameter : parameters) {
+                String key = parameter.getKey();
+                if (keys.add(key) == false) {
+                    throw new IllegalArgumentException(
+                        "route [" + method + " " + path + "] declares parameter [" + key + "] more than once"
+                    );
+                }
+                if (parameter.isPath() != segments.contains("{" + key + "}")) {
+                    throw new IllegalArgumentException(
+                        "parameter [" + key + "] has inconsistent path metadata for route [" + method + " " + path + "]"
+                    );
+                }
+            }
         }
 
         /**

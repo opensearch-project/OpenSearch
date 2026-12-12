@@ -333,12 +333,12 @@ public class BaseRestHandlerTests extends OpenSearchTestCase {
 
             @Override
             public List<Route> routes() {
-                return List.of(new Route(RestRequest.Method.GET, "/", List.of(index, local)));
+                return List.of(new Route(RestRequest.Method.GET, "/{index}", List.of(index, local)));
             }
 
             @Override
             protected RestChannelConsumer prepareRequest(RestRequest request, NodeClient client) {
-                index.get(request);
+                request.param(index);
                 return channel -> executed.set(true);
             }
 
@@ -378,7 +378,7 @@ public class BaseRestHandlerTests extends OpenSearchTestCase {
 
             @Override
             protected RestChannelConsumer prepareRequest(RestRequest request, NodeClient client) {
-                assertTrue(local.get(request));
+                assertTrue(request.param(local));
                 assertEquals("value", request.param("legacy"));
                 return channel -> executed.set(true);
             }
@@ -418,7 +418,7 @@ public class BaseRestHandlerTests extends OpenSearchTestCase {
                 return List.of(
                     new Route(
                         RestRequest.Method.GET,
-                        "/",
+                        "/{index}/{id}",
                         List.of(
                             RestParameter.simpleString("index", RestParameter.Property.Required, RestParameter.Property.Path),
                             RestParameter.simpleString("id", RestParameter.Property.Required, RestParameter.Property.Path)
@@ -459,7 +459,7 @@ public class BaseRestHandlerTests extends OpenSearchTestCase {
 
             @Override
             protected RestChannelConsumer prepareRequest(RestRequest request, NodeClient client) {
-                index.get(request);
+                request.param(index);
                 return channel -> {};
             }
 

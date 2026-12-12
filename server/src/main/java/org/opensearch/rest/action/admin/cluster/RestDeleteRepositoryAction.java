@@ -47,7 +47,6 @@ import java.util.List;
 import static java.util.Collections.singletonList;
 import static org.opensearch.rest.RestParameter.Property.Deprecated;
 import static org.opensearch.rest.RestParameter.Property.Path;
-import static org.opensearch.rest.RestParameter.Property.Required;
 import static org.opensearch.rest.RestRequest.Method.DELETE;
 import static org.opensearch.transport.client.Requests.deleteRepositoryRequest;
 
@@ -60,7 +59,7 @@ public class RestDeleteRepositoryAction extends BaseRestHandler {
 
     private static final DeprecationLogger deprecationLogger = DeprecationLogger.getLogger(RestDeleteRepositoryAction.class);
 
-    private static final RestParameter<String> REPOSITORY = RestParameter.simpleString("repository", Required, Path);
+    private static final RestParameter<String> REPOSITORY = RestParameter.simpleString("repository", Path);
     private static final RestParameter<TimeValue> TIMEOUT = RestParameter.timeValue("timeout");
     private static final RestParameter<TimeValue> CLUSTER_MANAGER_TIMEOUT = RestParameter.timeValue("cluster_manager_timeout");
     private static final RestParameter<TimeValue> MASTER_TIMEOUT = RestParameter.timeValue("master_timeout", Deprecated);
