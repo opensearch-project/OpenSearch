@@ -640,7 +640,7 @@ public class SearchPhaseControllerTests extends OpenSearchTestCase {
         }
     }
 
-    public void testMergeFetchProfilesKeepsQueryPhaseQueueWait() {
+    public void testMergeFetchProfilesKeepsBothPhaseQueueWaits() {
         SearchPhaseController searchPhaseController = new SearchPhaseController(
             writableRegistry(),
             r -> InternalAggregationTestCase.emptyReduceContextBuilder()
@@ -661,7 +661,8 @@ public class SearchPhaseControllerTests extends OpenSearchTestCase {
             new AggregationProfileShardResult(Collections.emptyList()),
             new FetchProfileShardResult(Collections.emptyList()),
             new NetworkTime(5L, 10L),
-            queryQueueWaitNanos
+            queryQueueWaitNanos,
+            -1L
         );
         SearchProfileShardResults queryProfiles = new SearchProfileShardResults(
             Collections.singletonMap(shardTarget.toString(), queryProfile)
@@ -682,6 +683,7 @@ public class SearchPhaseControllerTests extends OpenSearchTestCase {
                 new AggregationProfileShardResult(Collections.emptyList()),
                 new FetchProfileShardResult(Arrays.asList(fetchPhase)),
                 new NetworkTime(2L, 3L),
+                -1L,
                 fetchQueueWaitNanos
             )
         );
@@ -690,7 +692,8 @@ public class SearchPhaseControllerTests extends OpenSearchTestCase {
 
         ProfileShardResult mergedProfile = merged.getShardResults().get(shardTarget.toString());
         assertEquals("Fetch profile should be merged in", 1, mergedProfile.getFetchProfileResult().getFetchProfileResults().size());
-        assertEquals("Queue wait should survive the merge from the query phase", queryQueueWaitNanos, mergedProfile.getQueueWaitNanos());
+        assertEquals("Query phase queue wait should survive the merge", queryQueueWaitNanos, mergedProfile.getQueryQueueWaitNanos());
+        assertEquals("Fetch phase queue wait should survive the merge", fetchQueueWaitNanos, mergedProfile.getFetchQueueWaitNanos());
     }
 
     public void testMergeFetchProfilesWithNullQueryProfiles() {

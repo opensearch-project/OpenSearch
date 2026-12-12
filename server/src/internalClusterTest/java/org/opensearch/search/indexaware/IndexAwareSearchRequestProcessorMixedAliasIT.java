@@ -236,11 +236,18 @@ public class IndexAwareSearchRequestProcessorMixedAliasIT extends OpenSearchInte
                     listener.onResponse(source.query(QueryBuilders.matchAllQuery()));
                 } else {
                     // The caller's query object is reused as it is, inside a new bool: it is not modified.
+                    List<String> enumerated = new ArrayList<>(marked);
+                    enumerated.addAll(unmarked);
                     BoolQueryBuilder perIndex = QueryBuilders.boolQuery()
                         .should(
                             QueryBuilders.boolQuery().filter(QueryBuilders.termsQuery("_index", marked)).must(QueryBuilders.matchAllQuery())
                         )
                         .should(QueryBuilders.boolQuery().filter(QueryBuilders.termsQuery("_index", unmarked)).must(source.query()))
+                        // Every clause above is limited to an index this processor was told about. An index
+                        // it was not told about would satisfy none of them and answer with nothing at all,
+                        // so the last alternative is the caller's own query for any other index. See
+                        // IndexAwareSearchRequestProcessor's javadoc on scoping a rewrite by _index.
+                        .should(QueryBuilders.boolQuery().mustNot(QueryBuilders.termsQuery("_index", enumerated)).must(source.query()))
                         .minimumShouldMatch(1);
                     listener.onResponse(source.query(perIndex));
                 }

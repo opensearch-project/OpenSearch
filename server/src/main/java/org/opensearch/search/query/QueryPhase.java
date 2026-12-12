@@ -165,7 +165,7 @@ public class QueryPhase {
             ProfileShardResult shardResults = SearchProfileShardResults.buildShardResults(
                 searchContext.getProfilers(),
                 searchContext.request(),
-                searchContext.getTask() == null ? -1L : searchContext.getTask().getQueueWaitNanos()
+                searchContext.getTask() == null ? -1L : searchContext.getTask().getQueryQueueWaitNanos()
             );
             searchContext.queryResult().profileResults(shardResults);
         }
