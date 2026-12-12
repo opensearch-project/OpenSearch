@@ -162,7 +162,7 @@ public class WlmAutoTaggingIT extends ParameterizedStaticSettingsOpenSearchInteg
         return plugins;
     }
 
-    private FeatureType featureType() {
+    static FeatureType featureType() {
         return internalCluster().getInstance(AutoTaggingRegistry.class, internalCluster().getClusterManagerName())
             .getFeatureType(WorkloadGroupFeatureType.NAME);
     }
@@ -498,7 +498,7 @@ public class WlmAutoTaggingIT extends ParameterizedStaticSettingsOpenSearchInteg
     }
 
     // Helper functions
-    private void createRule(String ruleId, String ruleName, String indexPattern, FeatureType featureType, String workloadGroupId)
+    protected void createRule(String ruleId, String ruleName, String indexPattern, FeatureType featureType, String workloadGroupId)
         throws Exception {
         Rule rule = new Rule(
             ruleId,
@@ -513,13 +513,13 @@ public class WlmAutoTaggingIT extends ParameterizedStaticSettingsOpenSearchInteg
             .get();
     }
 
-    private void setWlmMode(String mode) throws Exception {
+    protected void setWlmMode(String mode) throws Exception {
         Settings.Builder settings = Settings.builder().put("wlm.workload_group.mode", mode);
         ClusterUpdateSettingsRequest request = new ClusterUpdateSettingsRequest().persistentSettings(settings);
         internalCluster().client(internalCluster().getClusterManagerName()).admin().cluster().updateSettings(request).get();
     }
 
-    private WorkloadGroup createWorkloadGroup(String name, String id) {
+    protected WorkloadGroup createWorkloadGroup(String name, String id) {
         return new WorkloadGroup(
             name,
             id,
@@ -531,7 +531,7 @@ public class WlmAutoTaggingIT extends ParameterizedStaticSettingsOpenSearchInteg
         );
     }
 
-    private void indexDocument(String indexName) {
+    protected void indexDocument(String indexName) {
         assertAcked(
             internalCluster().client(internalCluster().getClusterManagerName())
                 .admin()
@@ -549,7 +549,7 @@ public class WlmAutoTaggingIT extends ParameterizedStaticSettingsOpenSearchInteg
         assertEquals(DocWriteResponse.Result.CREATED, response.getResult());
     }
 
-    private int getCompletions(String groupId) throws Exception {
+    protected int getCompletions(String groupId) throws Exception {
         WlmStatsResponse response = getWlmStatsResponse(null, new String[] { groupId }, null);
         validateResponse(response, new String[] { groupId }, null);
         return extractTotalCompletions(response.toString(), groupId);
@@ -793,6 +793,13 @@ public class WlmAutoTaggingIT extends ParameterizedStaticSettingsOpenSearchInteg
          */
         public TestWorkloadManagementPlugin() {}
 
+        /**
+         * Registers additional attributes and their extractors with the feature type
+         * @param attributes attributes and their priorities
+         * @param extensions extractors for the attributes
+         */
+        protected void registerAttributes(Map<Attribute, Integer> attributes, Map<Attribute, AttributeExtractorExtension> extensions) {}
+
         @Override
         public Collection<Object> createComponents(
             Client client,
@@ -807,7 +814,9 @@ public class WlmAutoTaggingIT extends ParameterizedStaticSettingsOpenSearchInteg
             IndexNameExpressionResolver indexNameExpressionResolver,
             Supplier<RepositoriesService> repositoriesServiceSupplier
         ) {
-            featureType = new WorkloadGroupFeatureType(new WorkloadGroupFeatureValueValidator(clusterService), new HashMap<>());
+            Map<Attribute, Integer> attributes = new HashMap<>();
+            registerAttributes(attributes, attributeExtractorExtensions);
+            featureType = new WorkloadGroupFeatureType(new WorkloadGroupFeatureValueValidator(clusterService), attributes);
             RuleEntityParser parser = new XContentRuleParser(featureType);
             AttributeValueStoreFactory attributeValueStoreFactory = new AttributeValueStoreFactory(
                 featureType,

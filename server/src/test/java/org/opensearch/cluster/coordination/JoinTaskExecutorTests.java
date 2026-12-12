@@ -35,26 +35,39 @@ import org.opensearch.Version;
 import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.ClusterStateTaskExecutor;
+import org.opensearch.cluster.OpenSearchAllocationTestCase;
 import org.opensearch.cluster.decommission.DecommissionAttribute;
 import org.opensearch.cluster.decommission.DecommissionAttributeMetadata;
 import org.opensearch.cluster.decommission.DecommissionStatus;
 import org.opensearch.cluster.decommission.NodeDecommissionedException;
+import org.opensearch.cluster.metadata.AliasMetadata;
+import org.opensearch.cluster.metadata.ComposableIndexTemplate;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.metadata.RepositoriesMetadata;
 import org.opensearch.cluster.metadata.RepositoryMetadata;
+import org.opensearch.cluster.metadata.Template;
+import org.opensearch.cluster.metadata.View;
+import org.opensearch.cluster.metadata.ViewMetadata;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodeRole;
 import org.opensearch.cluster.node.DiscoveryNodes;
+import org.opensearch.cluster.routing.IndexRoutingTable;
 import org.opensearch.cluster.routing.RerouteService;
+import org.opensearch.cluster.routing.RoutingTable;
+import org.opensearch.cluster.routing.ShardRouting;
+import org.opensearch.cluster.routing.ShardRoutingState;
+import org.opensearch.cluster.routing.TestShardRouting;
 import org.opensearch.cluster.routing.allocation.AllocationService;
 import org.opensearch.common.SetOnce;
 import org.opensearch.common.UUIDs;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.node.remotestore.RemoteStoreNodeService;
 import org.opensearch.repositories.RepositoriesService;
 import org.opensearch.repositories.RepositoryMissingException;
 import org.opensearch.repositories.blobstore.BlobStoreRepository;
+import org.opensearch.search.internal.AliasFilter;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.VersionUtils;
 
@@ -65,10 +78,12 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.opensearch.common.util.FeatureFlags.REMOTE_STORE_MIGRATION_EXPERIMENTAL;
 import static org.opensearch.node.remotestore.RemoteStoreNodeAttribute.REMOTE_STORE_CLUSTER_STATE_REPOSITORY_NAME_ATTRIBUTE_KEY;
+import static org.opensearch.node.remotestore.RemoteStoreNodeAttribute.REMOTE_STORE_MODE_KEY;
 import static org.opensearch.node.remotestore.RemoteStoreNodeAttribute.REMOTE_STORE_REPOSITORY_SETTINGS_ATTRIBUTE_KEY_PREFIX;
 import static org.opensearch.node.remotestore.RemoteStoreNodeAttribute.REMOTE_STORE_REPOSITORY_TYPE_ATTRIBUTE_KEY_FORMAT;
 import static org.opensearch.node.remotestore.RemoteStoreNodeAttribute.REMOTE_STORE_ROUTING_TABLE_REPOSITORY_NAME_ATTRIBUTE_KEY;
@@ -82,8 +97,10 @@ import static org.opensearch.test.VersionUtils.maxCompatibleVersion;
 import static org.opensearch.test.VersionUtils.randomCompatibleVersion;
 import static org.opensearch.test.VersionUtils.randomOpenSearchVersion;
 import static org.opensearch.test.VersionUtils.randomVersionBetween;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.mock;
@@ -208,7 +225,8 @@ public class JoinTaskExecutorTests extends OpenSearchTestCase {
             allocationService,
             logger,
             rerouteService,
-            remoteStoreNodeService
+            remoteStoreNodeService,
+            node -> true
         );
 
         final DiscoveryNode clusterManagerNode = new DiscoveryNode(UUIDs.base64UUID(), buildNewFakeTransportAddress(), Version.CURRENT);
@@ -246,12 +264,168 @@ public class JoinTaskExecutorTests extends OpenSearchTestCase {
         assertThat(result.resultingState.getNodes().get(actualNode.getId()).getRoles(), equalTo(actualNode.getRoles()));
     }
 
+    public void testRejectsJoinOfNewNodeThatIsNoLongerConnected() throws Exception {
+        // A join can be validated and queued while a node-left task for the same node is still being computed. The
+        // node-left apply then closes the connection to the node. The queued join must be rejected, or the node would
+        // be added without a connection and removed again by its first follower check.
+        final AllocationService allocationService = mock(AllocationService.class);
+        when(allocationService.adaptAutoExpandReplicas(any())).then(invocationOnMock -> invocationOnMock.getArguments()[0]);
+        final RerouteService rerouteService = (reason, priority, listener) -> listener.onResponse(null);
+        final RemoteStoreNodeService remoteStoreNodeService = mock(RemoteStoreNodeService.class);
+        when(remoteStoreNodeService.updateRepositoriesMetadata(any(), any())).thenReturn(new RepositoriesMetadata(Collections.emptyList()));
+
+        final DiscoveryNode clusterManagerNode = new DiscoveryNode(UUIDs.base64UUID(), buildNewFakeTransportAddress(), Version.CURRENT);
+        final DiscoveryNode existingNode = new DiscoveryNode(UUIDs.base64UUID(), buildNewFakeTransportAddress(), Version.CURRENT);
+        final DiscoveryNode connectedNode = new DiscoveryNode(UUIDs.base64UUID(), buildNewFakeTransportAddress(), Version.CURRENT);
+        final DiscoveryNode disconnectedNode = new DiscoveryNode(UUIDs.base64UUID(), buildNewFakeTransportAddress(), Version.CURRENT);
+
+        final JoinTaskExecutor joinTaskExecutor = new JoinTaskExecutor(
+            Settings.EMPTY,
+            allocationService,
+            logger,
+            rerouteService,
+            remoteStoreNodeService,
+            node -> node.equals(disconnectedNode) == false
+        );
+
+        final ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(
+                DiscoveryNodes.builder()
+                    .add(clusterManagerNode)
+                    .localNodeId(clusterManagerNode.getId())
+                    .clusterManagerNodeId(clusterManagerNode.getId())
+                    .add(existingNode)
+            )
+            .build();
+
+        final JoinTaskExecutor.Task existingTask = new JoinTaskExecutor.Task(existingNode, "test");
+        final JoinTaskExecutor.Task connectedTask = new JoinTaskExecutor.Task(connectedNode, "test");
+        final JoinTaskExecutor.Task disconnectedTask = new JoinTaskExecutor.Task(disconnectedNode, "test");
+        final ClusterStateTaskExecutor.ClusterTasksResult<JoinTaskExecutor.Task> result = joinTaskExecutor.execute(
+            clusterState,
+            List.of(existingTask, connectedTask, disconnectedTask)
+        );
+
+        assertThat(result.executionResults.entrySet(), hasSize(3));
+        assertTrue(result.executionResults.get(existingTask).isSuccess());
+        assertTrue(result.executionResults.get(connectedTask).isSuccess());
+        final ClusterStateTaskExecutor.TaskResult disconnectedResult = result.executionResults.get(disconnectedTask);
+        assertFalse(disconnectedResult.isSuccess());
+        assertThat(disconnectedResult.getFailure(), instanceOf(IllegalStateException.class));
+        assertThat(disconnectedResult.getFailure().getMessage(), containsString("no longer connected to joining node"));
+
+        assertTrue(result.resultingState.getNodes().nodeExists(connectedNode));
+        assertFalse(result.resultingState.getNodes().nodeExists(disconnectedNode));
+    }
+
+    @SuppressWarnings("removal")
+    public void testDropsViewMetadataOnceAllNodesAreUpgraded() throws Exception {
+        final DiscoveryNode clusterManagerNode = new DiscoveryNode(UUIDs.base64UUID(), buildNewFakeTransportAddress(), Version.V_3_10_0);
+        final DiscoveryNode joiningNode = new DiscoveryNode(UUIDs.base64UUID(), buildNewFakeTransportAddress(), Version.V_3_10_0);
+
+        final ClusterState result = joinNodeToClusterWithViewMetadata(clusterManagerNode, joiningNode);
+
+        assertNull(result.metadata().custom(ViewMetadata.TYPE));
+    }
+
+    @SuppressWarnings("removal")
+    public void testKeepsViewMetadataWhileOlderNodesRemain() throws Exception {
+        final DiscoveryNode clusterManagerNode = new DiscoveryNode(UUIDs.base64UUID(), buildNewFakeTransportAddress(), Version.V_3_10_0);
+        final DiscoveryNode joiningNode = new DiscoveryNode(UUIDs.base64UUID(), buildNewFakeTransportAddress(), Version.V_3_9_0);
+
+        final ClusterState result = joinNodeToClusterWithViewMetadata(clusterManagerNode, joiningNode);
+
+        assertNotNull(result.metadata().custom(ViewMetadata.TYPE));
+    }
+
+    @SuppressWarnings("removal")
+    private ClusterState joinNodeToClusterWithViewMetadata(DiscoveryNode clusterManagerNode, DiscoveryNode joiningNode) throws Exception {
+        final AllocationService allocationService = mock(AllocationService.class);
+        when(allocationService.adaptAutoExpandReplicas(any())).then(invocationOnMock -> invocationOnMock.getArguments()[0]);
+        final RerouteService rerouteService = (reason, priority, listener) -> listener.onResponse(null);
+        final RemoteStoreNodeService remoteStoreNodeService = mock(RemoteStoreNodeService.class);
+        when(remoteStoreNodeService.updateRepositoriesMetadata(any(), any())).thenReturn(new RepositoriesMetadata(Collections.emptyList()));
+        final JoinTaskExecutor joinTaskExecutor = new JoinTaskExecutor(
+            Settings.EMPTY,
+            allocationService,
+            logger,
+            rerouteService,
+            remoteStoreNodeService,
+            node -> true
+        );
+
+        final View view = new View("logs", "all logs", 1L, 1L, Set.of(new View.Target("logs-*")));
+        final ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(
+                DiscoveryNodes.builder()
+                    .add(clusterManagerNode)
+                    .localNodeId(clusterManagerNode.getId())
+                    .clusterManagerNodeId(clusterManagerNode.getId())
+            )
+            .metadata(Metadata.builder().putCustom(ViewMetadata.TYPE, new ViewMetadata(Map.of("logs", view))))
+            .build();
+
+        final ClusterStateTaskExecutor.ClusterTasksResult<JoinTaskExecutor.Task> result = joinTaskExecutor.execute(
+            clusterState,
+            List.of(new JoinTaskExecutor.Task(joiningNode, "test"))
+        );
+        assertTrue(result.executionResults.values().iterator().next().isSuccess());
+        return result.resultingState;
+    }
+
     /**
      * Validate isBecomeClusterManagerTask() can identify "become cluster manager task" properly
      */
     public void testIsBecomeClusterManagerTask() {
         JoinTaskExecutor.Task joinTaskOfClusterManager = JoinTaskExecutor.newBecomeClusterManagerTask();
         assertThat(joinTaskOfClusterManager.isBecomeClusterManagerTask(), is(true));
+    }
+
+    public void testPreservesPrimaryTermsWhenBecomingClusterManager() throws Exception {
+        final DiscoveryNode nodeA = new DiscoveryNode("node-a", buildNewFakeTransportAddress(), Version.CURRENT);
+        final DiscoveryNode nodeB = new DiscoveryNode("node-b", buildNewFakeTransportAddress(), Version.CURRENT);
+        final DiscoveryNode restartedA = new DiscoveryNode(nodeA.getId(), nodeA.getAddress(), Version.CURRENT);
+        assertNotEquals(nodeA.getEphemeralId(), restartedA.getEphemeralId());
+
+        final ShardId shardId = new ShardId("test", UUIDs.base64UUID(), 0);
+        final ShardRouting primary = TestShardRouting.newShardRouting(shardId, nodeA.getId(), true, ShardRoutingState.STARTED);
+        final ShardRouting replica = TestShardRouting.newShardRouting(shardId, nodeB.getId(), false, ShardRoutingState.STARTED);
+        final IndexMetadata indexMetadata = IndexMetadata.builder(shardId.getIndexName())
+            .settings(settings(Version.CURRENT).put(IndexMetadata.SETTING_INDEX_UUID, shardId.getIndex().getUUID()))
+            .numberOfShards(1)
+            .numberOfReplicas(1)
+            .primaryTerm(0, 1L)
+            .putInSyncAllocationIds(0, Set.of(primary.allocationId().getId(), replica.allocationId().getId()))
+            .build();
+        final ClusterState currentState = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(DiscoveryNodes.builder().add(nodeA).add(nodeB).localNodeId(nodeB.getId()))
+            .metadata(Metadata.builder().put(indexMetadata, false))
+            .routingTable(
+                RoutingTable.builder().add(IndexRoutingTable.builder(shardId.getIndex()).addShard(primary).addShard(replica)).build()
+            )
+            .build();
+
+        final RerouteService rerouteService = (reason, priority, listener) -> listener.onResponse(null);
+        final JoinTaskExecutor joinTaskExecutor = new JoinTaskExecutor(
+            Settings.EMPTY,
+            OpenSearchAllocationTestCase.createAllocationService(Settings.EMPTY),
+            logger,
+            rerouteService,
+            new RemoteStoreNodeService(() -> null, null),
+            node -> true
+        );
+        final JoinTaskExecutor.Task join = new JoinTaskExecutor.Task(restartedA, "node A restarted");
+        final ClusterStateTaskExecutor.ClusterTasksResult<JoinTaskExecutor.Task> result = joinTaskExecutor.execute(
+            currentState,
+            List.of(JoinTaskExecutor.newBecomeClusterManagerTask(), join, JoinTaskExecutor.newFinishElectionTask())
+        );
+
+        assertTrue(result.executionResults.get(join).isSuccess());
+        final ShardRouting promotedPrimary = result.resultingState.routingTable().shardRoutingTable(shardId).primaryShard();
+        assertTrue(promotedPrimary.started());
+        assertEquals(nodeB.getId(), promotedPrimary.currentNodeId());
+        assertEquals(replica.allocationId(), promotedPrimary.allocationId());
+        assertEquals(2L, result.resultingState.metadata().index("test").primaryTerm(0));
     }
 
     public void testJoinClusterWithNoDecommission() {
@@ -310,7 +484,8 @@ public class JoinTaskExecutorTests extends OpenSearchTestCase {
             allocationService,
             logger,
             rerouteService,
-            remoteStoreNodeService
+            remoteStoreNodeService,
+            node -> true
         );
 
         final DiscoveryNode clusterManagerNode = new DiscoveryNode(UUIDs.base64UUID(), buildNewFakeTransportAddress(), Version.CURRENT);
@@ -555,6 +730,75 @@ public class JoinTaskExecutorTests extends OpenSearchTestCase {
         assertTrue(e.getMessage().equals("a non remote store node [" + joiningNode + "] is trying to join a remote " + "store cluster"));
     }
 
+    public void testJoinClusterWithSegmentsOnlyNodeJoiningSegmentsOnlyCluster() {
+        ClusterState currentState = clusterStateWithSingleNode(segmentsOnlyNodeAttributes(SEGMENT_REPO));
+        DiscoveryNode joiningNode = newDiscoveryNode(segmentsOnlyNodeAttributes(SEGMENT_REPO));
+        JoinTaskExecutor.ensureNodesCompatibility(joiningNode, currentState.getNodes(), currentState.metadata());
+    }
+
+    /**
+     * A segments_only node has no cluster state repository, so it is not a {@code DiscoveryNode#isRemoteStoreNode()}.
+     * The checks below are the ones that predicate used to gate, which left a segments_only cluster accepting any
+     * node at all.
+     */
+    public void testPreventJoinClusterWithSegmentsOnlyNodeWithDifferentRepositoryJoining() {
+        ClusterState currentState = clusterStateWithSingleNode(segmentsOnlyNodeAttributes(SEGMENT_REPO));
+        DiscoveryNode joiningNode = newDiscoveryNode(segmentsOnlyNodeAttributes("a-different-segment-repo"));
+        Exception e = assertThrows(
+            IllegalStateException.class,
+            () -> JoinTaskExecutor.ensureNodesCompatibility(joiningNode, currentState.getNodes(), currentState.metadata())
+        );
+        assertTrue(e.getMessage().contains("incompatible node attributes"));
+    }
+
+    public void testPreventJoinClusterWithNonRemoteStoreNodeJoiningSegmentsOnlyCluster() {
+        ClusterState currentState = clusterStateWithSingleNode(segmentsOnlyNodeAttributes(SEGMENT_REPO));
+        DiscoveryNode joiningNode = newDiscoveryNode(Collections.emptyMap());
+        Exception e = assertThrows(
+            IllegalStateException.class,
+            () -> JoinTaskExecutor.ensureNodesCompatibility(joiningNode, currentState.getNodes(), currentState.metadata())
+        );
+        assertEquals("a non remote store node [" + joiningNode + "] is trying to join a remote store cluster", e.getMessage());
+    }
+
+    /**
+     * The two kinds of remote store node have different durability semantics, and {@code IndexSettings#isTranslogDurableInRemoteStore}
+     * reads the node attribute, so a shard that moved between them would change which copy of its operations is the
+     * durable one.
+     */
+    public void testPreventJoinClusterWithRemoteStoreNodeJoiningSegmentsOnlyCluster() {
+        ClusterState currentState = clusterStateWithSingleNode(segmentsOnlyNodeAttributes(SEGMENT_REPO));
+        DiscoveryNode joiningNode = newDiscoveryNode(remoteStoreNodeAttributes(SEGMENT_REPO, TRANSLOG_REPO));
+        Exception e = assertThrows(
+            IllegalStateException.class,
+            () -> JoinTaskExecutor.ensureNodesCompatibility(joiningNode, currentState.getNodes(), currentState.metadata())
+        );
+        assertTrue(e.getMessage().contains("incompatible node attributes"));
+    }
+
+    public void testPreventJoinClusterWithSegmentsOnlyNodeJoiningRemoteStoreCluster() {
+        ClusterState currentState = clusterStateWithSingleNode(remoteStoreNodeAttributes(SEGMENT_REPO, TRANSLOG_REPO));
+        DiscoveryNode joiningNode = newDiscoveryNode(segmentsOnlyNodeAttributes(SEGMENT_REPO));
+        Exception e = assertThrows(
+            IllegalStateException.class,
+            () -> JoinTaskExecutor.ensureNodesCompatibility(joiningNode, currentState.getNodes(), currentState.metadata())
+        );
+        assertTrue(e.getMessage().contains("incompatible node attributes"));
+    }
+
+    private ClusterState clusterStateWithSingleNode(Map<String, String> attributes) {
+        final DiscoveryNode existingNode = new DiscoveryNode(
+            UUIDs.base64UUID(),
+            buildNewFakeTransportAddress(),
+            attributes,
+            DiscoveryNodeRole.BUILT_IN_ROLES,
+            Version.CURRENT
+        );
+        return ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(DiscoveryNodes.builder().add(existingNode).localNodeId(existingNode.getId()).build())
+            .build();
+    }
+
     public void testPreventJoinClusterWithRemoteStoreNodeWithPartialAttributesJoiningRemoteStoreCluster() {
         Map<String, String> existingNodeAttributes = remoteStoreNodeAttributes(SEGMENT_REPO, TRANSLOG_REPO);
         Map<String, String> remoteStoreNodeAttributes = remoteStoreNodeAttributes(SEGMENT_REPO, TRANSLOG_REPO);
@@ -757,7 +1001,8 @@ public class JoinTaskExecutorTests extends OpenSearchTestCase {
             allocationService,
             logger,
             rerouteService,
-            remoteStoreNodeService
+            remoteStoreNodeService,
+            node -> true
         );
 
         final DiscoveryNode clusterManagerNode = new DiscoveryNode(
@@ -802,7 +1047,8 @@ public class JoinTaskExecutorTests extends OpenSearchTestCase {
             allocationService,
             logger,
             rerouteService,
-            remoteStoreNodeService
+            remoteStoreNodeService,
+            node -> true
         );
 
         final DiscoveryNode clusterManagerNode = new DiscoveryNode(
@@ -865,7 +1111,8 @@ public class JoinTaskExecutorTests extends OpenSearchTestCase {
             allocationService,
             logger,
             rerouteService,
-            remoteStoreNodeService
+            remoteStoreNodeService,
+            node -> true
         );
 
         final DiscoveryNode clusterManagerNode = new DiscoveryNode(
@@ -910,7 +1157,8 @@ public class JoinTaskExecutorTests extends OpenSearchTestCase {
             allocationService,
             logger,
             rerouteService,
-            remoteStoreNodeService
+            remoteStoreNodeService,
+            node -> true
         );
 
         final DiscoveryNode clusterManagerNode = new DiscoveryNode(
@@ -971,7 +1219,8 @@ public class JoinTaskExecutorTests extends OpenSearchTestCase {
             allocationService,
             logger,
             rerouteService,
-            remoteStoreNodeService
+            remoteStoreNodeService,
+            node -> true
         );
 
         final DiscoveryNode clusterManagerNode = new DiscoveryNode(
@@ -1041,7 +1290,8 @@ public class JoinTaskExecutorTests extends OpenSearchTestCase {
             allocationService,
             logger,
             rerouteService,
-            remoteStoreNodeService
+            remoteStoreNodeService,
+            node -> true
         );
 
         final DiscoveryNode clusterManagerNode = new DiscoveryNode(
@@ -1106,7 +1356,8 @@ public class JoinTaskExecutorTests extends OpenSearchTestCase {
             allocationService,
             logger,
             rerouteService,
-            remoteStoreNodeService
+            remoteStoreNodeService,
+            node -> true
         );
 
         final DiscoveryNode clusterManagerNode = new DiscoveryNode(
@@ -1388,7 +1639,8 @@ public class JoinTaskExecutorTests extends OpenSearchTestCase {
             allocationService,
             logger,
             rerouteService,
-            remoteStoreNodeService
+            remoteStoreNodeService,
+            node -> true
         );
 
         final DiscoveryNode clusterManagerNode = new DiscoveryNode(
@@ -1524,6 +1776,30 @@ public class JoinTaskExecutorTests extends OpenSearchTestCase {
         return remoteStoreNodeAttributes(segmentRepoName, translogRepoName, CLUSTER_STATE_REPO);
     }
 
+    /** A segment repository and deliberately no translog or cluster state repository, which is what segments_only is. */
+    private Map<String, String> segmentsOnlyNodeAttributes(String segmentRepoName) {
+        String segmentRepositoryTypeAttributeKey = String.format(
+            Locale.getDefault(),
+            REMOTE_STORE_REPOSITORY_TYPE_ATTRIBUTE_KEY_FORMAT,
+            segmentRepoName
+        );
+        String segmentRepositorySettingsAttributeKeyPrefix = String.format(
+            Locale.getDefault(),
+            REMOTE_STORE_REPOSITORY_SETTINGS_ATTRIBUTE_KEY_PREFIX,
+            segmentRepoName
+        );
+
+        return new HashMap<>() {
+            {
+                put(REMOTE_STORE_MODE_KEY, "segments_only");
+                put(REMOTE_STORE_SEGMENT_REPOSITORY_NAME_ATTRIBUTE_KEY, segmentRepoName);
+                put(segmentRepositoryTypeAttributeKey, "s3");
+                put(segmentRepositorySettingsAttributeKeyPrefix + "bucket", "segment_bucket");
+                put(segmentRepositorySettingsAttributeKeyPrefix + "base_path", "/segment/path");
+            }
+        };
+    }
+
     private Map<String, String> remoteStoreNodeAttributes(String segmentRepoName, String translogRepoName, String clusterStateRepo) {
         String segmentRepositoryTypeAttributeKey = String.format(
             Locale.getDefault(),
@@ -1646,5 +1922,78 @@ public class JoinTaskExecutorTests extends OpenSearchTestCase {
         settings.put(BlobStoreRepository.SYSTEM_REPOSITORY_SETTING.getKey(), true);
 
         return new RepositoryMetadata(name, type, settings.build());
+    }
+
+    private static IndexMetadata indexWithAlias(Version created, String scoringMode) {
+        return IndexMetadata.builder("scoped_idx")
+            .settings(settings(created))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .putAlias(AliasMetadata.builder("scoped").filter("{\"match_all\":{}}").scoringMode(scoringMode))
+            .build();
+    }
+
+    public void testNodeThatCannotReadAStoredScoringModeIsRejected() {
+        final Version older = VersionUtils.getPreviousVersion(AliasFilter.SCORING_MODE_VERSION);
+        Metadata withIndexMode = Metadata.builder().put(indexWithAlias(older, "no_stats"), false).build();
+        Template template = new Template(
+            null,
+            null,
+            Map.of("scoped", AliasMetadata.builder("scoped").filter("{\"match_all\":{}}").scoringMode("no_stats").build())
+        );
+        Metadata withTemplateMode = Metadata.builder()
+            .put("composable", new ComposableIndexTemplate(List.of("scoped-*"), template, null, null, null, null, null))
+            .build();
+        for (Metadata metadata : List.of(withIndexMode, withTemplateMode)) {
+            IllegalStateException e = expectThrows(
+                IllegalStateException.class,
+                () -> JoinTaskExecutor.ensureScoringModeCompatibility(older, metadata)
+            );
+            assertThat(e.getMessage(), containsString("[scoring_mode] on alias [scoped]"));
+            JoinTaskExecutor.ensureScoringModeCompatibility(AliasFilter.SCORING_MODE_VERSION, metadata);
+        }
+        JoinTaskExecutor.ensureScoringModeCompatibility(older, Metadata.builder().put(indexWithAlias(older, null), false).build());
+    }
+
+    public void testJoinOfANodeThatCannotReadAStoredScoringModeFails() throws Exception {
+        final AllocationService allocationService = mock(AllocationService.class);
+        when(allocationService.adaptAutoExpandReplicas(any())).then(invocationOnMock -> invocationOnMock.getArguments()[0]);
+        final RemoteStoreNodeService remoteStoreNodeService = mock(RemoteStoreNodeService.class);
+        when(remoteStoreNodeService.updateRepositoriesMetadata(any(), any())).thenReturn(new RepositoriesMetadata(Collections.emptyList()));
+        final JoinTaskExecutor joinTaskExecutor = new JoinTaskExecutor(
+            Settings.EMPTY,
+            allocationService,
+            logger,
+            (reason, priority, listener) -> listener.onResponse(null),
+            remoteStoreNodeService,
+            node -> true
+        );
+        final Version older = VersionUtils.getPreviousVersion(AliasFilter.SCORING_MODE_VERSION);
+        final DiscoveryNode clusterManagerNode = new DiscoveryNode(UUIDs.base64UUID(), buildNewFakeTransportAddress(), Version.CURRENT);
+        final ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(
+                DiscoveryNodes.builder()
+                    .add(clusterManagerNode)
+                    .localNodeId(clusterManagerNode.getId())
+                    .clusterManagerNodeId(clusterManagerNode.getId())
+            )
+            .metadata(Metadata.builder().put(indexWithAlias(older, "no_stats"), false))
+            .build();
+
+        final DiscoveryNode oldNode = new DiscoveryNode(UUIDs.base64UUID(), buildNewFakeTransportAddress(), older);
+        ClusterStateTaskExecutor.TaskResult rejected = joinTaskExecutor.execute(
+            clusterState,
+            List.of(new JoinTaskExecutor.Task(oldNode, "test"))
+        ).executionResults.values().iterator().next();
+        assertFalse(rejected.isSuccess());
+        assertThat(rejected.getFailure().getMessage(), containsString("[scoring_mode] on alias [scoped]"));
+
+        final DiscoveryNode newNode = new DiscoveryNode(UUIDs.base64UUID(), buildNewFakeTransportAddress(), Version.CURRENT);
+        assertTrue(
+            joinTaskExecutor.execute(clusterState, List.of(new JoinTaskExecutor.Task(newNode, "test"))).executionResults.values()
+                .iterator()
+                .next()
+                .isSuccess()
+        );
     }
 }

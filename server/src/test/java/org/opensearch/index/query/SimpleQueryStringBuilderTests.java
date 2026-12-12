@@ -55,6 +55,7 @@ import org.apache.lucene.tests.analysis.MockSynonymAnalyzer;
 import org.apache.lucene.tests.util.TestUtil;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.core.common.ParsingException;
 import org.opensearch.index.search.SimpleQueryStringQueryParser;
 import org.opensearch.test.AbstractQueryTestCase;
 
@@ -426,6 +427,19 @@ public class SimpleQueryStringBuilderTests extends AbstractQueryTestCase<SimpleQ
         assertEquals(json, 1, parsed.fuzzyPrefixLength());
         assertEquals(json, 5, parsed.fuzzyMaxExpansions());
         assertEquals(json, false, parsed.fuzzyTranspositions());
+    }
+
+    public void testNullFieldInFieldsArray() {
+        String json = """
+            {
+              "simple_query_string" : {
+                "query" : "test",
+                "fields" : [ "field1", null, "field2" ]
+              }
+            }""";
+
+        ParsingException e = expectThrows(ParsingException.class, () -> parseQuery(json));
+        assertEquals("[simple_query_string] field name in [fields] cannot be null", e.getMessage());
     }
 
     public void testMinimumShouldMatch() throws IOException {

@@ -33,7 +33,9 @@
 package org.opensearch.action.search;
 
 import org.opensearch.common.MemoizedSupplier;
+import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.annotation.PublicApi;
+import org.opensearch.common.lease.Releasable;
 import org.opensearch.core.tasks.TaskId;
 import org.opensearch.search.fetch.ShardFetchSearchRequest;
 import org.opensearch.search.internal.ShardSearchRequest;
@@ -41,7 +43,10 @@ import org.opensearch.tasks.SearchBackpressureTask;
 import org.opensearch.wlm.WorkloadGroupTask;
 
 import java.util.Map;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
+
+import static org.opensearch.search.SearchService.NO_TIMEOUT;
 
 /**
  * Task storing information about a currently running search shard request.
@@ -51,8 +56,22 @@ import java.util.function.Supplier;
  */
 @PublicApi(since = "1.0.0")
 public class SearchShardTask extends WorkloadGroupTask implements SearchBackpressureTask {
+    /**
+     * The phase that receives the wait for one executor dispatch. A query dispatch may include an inline fetch.
+     */
+    @ExperimentalApi
+    public enum QueueWaitAttribution {
+        QUERY,
+        FETCH
+    }
+
     // generating metadata in a lazy way since source can be quite big
     private final MemoizedSupplier<String> metadataSupplier;
+
+    // Volatile because the slow log and profile consumers are not guaranteed to run on the worker thread that
+    // wrote the value.
+    private volatile long queryQueueWaitNanos = -1;
+    private volatile long fetchQueueWaitNanos = -1;
 
     public SearchShardTask(long id, String type, String action, String description, TaskId parentTaskId, Map<String, String> headers) {
         this(id, type, action, description, parentTaskId, headers, () -> "");
@@ -71,8 +90,55 @@ public class SearchShardTask extends WorkloadGroupTask implements SearchBackpres
         this.metadataSupplier = new MemoizedSupplier<>(metadataSupplier);
     }
 
+    public SearchShardTask(
+        long id,
+        String type,
+        String action,
+        String description,
+        TaskId parentTaskId,
+        Map<String, String> headers,
+        Supplier<String> metadataSupplier,
+        LongSupplier nanoTimeSupplier
+    ) {
+        super(id, type, action, description, parentTaskId, headers, NO_TIMEOUT, nanoTimeSupplier);
+        this.metadataSupplier = new MemoizedSupplier<>(metadataSupplier);
+    }
+
     public String getTaskMetadata() {
         return metadataSupplier.get();
+    }
+
+    /**
+     * Query dispatch queue wait in nanos, or -1 if it was not measured.
+     */
+    public long getQueryQueueWaitNanos() {
+        return queryQueueWaitNanos;
+    }
+
+    /**
+     * Fetch dispatch queue wait in nanos, or -1 if it was not measured. An inline fetch shares the query dispatch
+     * and has no separate queue wait.
+     */
+    public long getFetchQueueWaitNanos() {
+        return fetchQueueWaitNanos;
+    }
+
+    /**
+     * Starts measuring how long this task waits before a worker picks it up. Call on the dispatching thread and
+     * release on the worker thread, since the interval being measured is the handoff between the two.
+     *
+     * @param attribution the phase that receives the measured queue wait
+     */
+    public Releasable createQueueTimer(QueueWaitAttribution attribution) {
+        final long dispatchedAt = getElapsedTime();
+        return switch (attribution) {
+            case QUERY -> () -> queryQueueWaitNanos = queueWaitSince(dispatchedAt);
+            case FETCH -> () -> fetchQueueWaitNanos = queueWaitSince(dispatchedAt);
+        };
+    }
+
+    private long queueWaitSince(long dispatchedAt) {
+        return Math.max(0L, getElapsedTime() - dispatchedAt);
     }
 
     @Override

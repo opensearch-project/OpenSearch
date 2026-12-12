@@ -91,9 +91,17 @@ public class BlobStoreTransferService implements TransferService {
         CryptoMetadata cryptoMetadata
     ) throws IOException {
         BlobPath blobPath = (BlobPath) remoteTransferPath;
+        Map<String, String> metadata = buildTransferFileMetadata(fileSnapshot);
         try (InputStream inputStream = fileSnapshot.inputStream()) {
             blobStore.blobContainer(blobPath)
-                .writeBlobWithMetadata(fileSnapshot.getName(), inputStream, fileSnapshot.getContentLength(), true, null, cryptoMetadata);
+                .writeBlobWithMetadata(
+                    fileSnapshot.getName(),
+                    inputStream,
+                    fileSnapshot.getContentLength(),
+                    true,
+                    metadata,
+                    cryptoMetadata
+                );
         }
     }
 
@@ -173,6 +181,21 @@ public class BlobStoreTransferService implements TransferService {
         return metadata;
     }
 
+    private Map<String, String> buildTransferFileMetadata(TransferFileSnapshot fileSnapshot) throws IOException {
+        InputStream metadataInputStream = fileSnapshot.getMetadataFileInputStream();
+        if (metadataInputStream == null) {
+            return null;
+        }
+        ensureBlobMetadataEnabled();
+        return buildTransferFileMetadata(metadataInputStream);
+    }
+
+    private void ensureBlobMetadataEnabled() {
+        if (blobStore.isBlobMetadataEnabled() == false) {
+            throw new IllegalStateException("Blob metadata is not enabled for the configured blob store");
+        }
+    }
+
     private void uploadBlob(
         TransferFileSnapshot fileSnapshot,
         ActionListener<TransferFileSnapshot> listener,
@@ -182,10 +205,7 @@ public class BlobStoreTransferService implements TransferService {
     ) {
 
         try {
-            Map<String, String> metadata = null;
-            if (fileSnapshot.getMetadataFileInputStream() != null) {
-                metadata = buildTransferFileMetadata(fileSnapshot.getMetadataFileInputStream());
-            }
+            Map<String, String> metadata = buildTransferFileMetadata(fileSnapshot);
 
             // Length and part streams both come from the snapshot, so a subclass that transforms the bytes
             // (e.g. decrypting a client-side encrypted translog) is honoured without the transfer service
@@ -271,7 +291,7 @@ public class BlobStoreTransferService implements TransferService {
     @Override
     @ExperimentalApi
     public InputStreamWithMetadata downloadBlobWithMetadata(Iterable<String> path, String fileName) throws IOException {
-        assert blobStore.isBlobMetadataEnabled();
+        ensureBlobMetadataEnabled();
         return blobStore.blobContainer((BlobPath) path).readBlobWithMetadata(fileName);
     }
 
@@ -280,16 +300,18 @@ public class BlobStoreTransferService implements TransferService {
         blobStore.blobContainer((BlobPath) path).deleteBlobsIgnoringIfNotExists(fileNames);
     }
 
+    // The async methods below must always complete the listener exactly once: callers such as the deleted-index
+    // translog cleanup keep per-shard state reserved until they hear back, and an exception that escaped to the pool's
+    // uncaught handler (BlobStoreException, AlreadyClosedException, an SDK runtime exception) would leave that state
+    // reserved for good. ActionListener.completeWith routes failures of the work to onFailure without also catching
+    // exceptions thrown by the listener's own onResponse.
+
     @Override
     public void deleteBlobsAsync(String threadpoolName, Iterable<String> path, List<String> fileNames, ActionListener<Void> listener) {
-        threadPool.executor(threadpoolName).execute(() -> {
-            try {
-                deleteBlobs(path, fileNames);
-                listener.onResponse(null);
-            } catch (IOException e) {
-                listener.onFailure(e);
-            }
-        });
+        threadPool.executor(threadpoolName).execute(() -> ActionListener.completeWith(listener, () -> {
+            deleteBlobs(path, fileNames);
+            return null;
+        }));
     }
 
     @Override
@@ -299,14 +321,10 @@ public class BlobStoreTransferService implements TransferService {
 
     @Override
     public void deleteAsync(String threadpoolName, Iterable<String> path, ActionListener<Void> listener) {
-        threadPool.executor(threadpoolName).execute(() -> {
-            try {
-                delete(path);
-                listener.onResponse(null);
-            } catch (IOException e) {
-                listener.onFailure(e);
-            }
-        });
+        threadPool.executor(threadpoolName).execute(() -> ActionListener.completeWith(listener, () -> {
+            delete(path);
+            return null;
+        }));
     }
 
     @Override
@@ -321,13 +339,7 @@ public class BlobStoreTransferService implements TransferService {
 
     @Override
     public void listFoldersAsync(String threadpoolName, Iterable<String> path, ActionListener<Set<String>> listener) {
-        threadPool.executor(threadpoolName).execute(() -> {
-            try {
-                listener.onResponse(listFolders(path));
-            } catch (IOException e) {
-                listener.onFailure(e);
-            }
-        });
+        threadPool.executor(threadpoolName).execute(() -> ActionListener.completeWith(listener, () -> listFolders(path)));
     }
 
     public void listAllInSortedOrder(Iterable<String> path, String filenamePrefix, int limit, ActionListener<List<BlobMetadata>> listener) {
@@ -345,7 +357,18 @@ public class BlobStoreTransferService implements TransferService {
         int limit,
         ActionListener<List<BlobMetadata>> listener
     ) {
-        threadPool.executor(threadpoolName).execute(() -> { listAllInSortedOrder(path, filenamePrefix, limit, listener); });
+        threadPool.executor(threadpoolName).execute(() -> {
+            // BlobContainer#listBlobsByPrefixInSortedOrder completes the listener itself (on success and on failure);
+            // only resolving the container is unguarded, so only that part is wrapped here.
+            final BlobContainer blobContainer;
+            try {
+                blobContainer = blobStore.blobContainer((BlobPath) path);
+            } catch (Exception e) {
+                listener.onFailure(e);
+                return;
+            }
+            blobContainer.listBlobsByPrefixInSortedOrder(filenamePrefix, limit, LEXICOGRAPHIC, listener);
+        });
     }
 
     private static long computeChecksum(byte[] bytes, String resourceDescription) throws ChecksumCombinationException {

@@ -55,3 +55,41 @@ setup:
   - match: { status: 400 }
   - match: { error.type: parsing_exception }
   - match: { error.reason: "[query_string] field name in [fields] cannot be null" }
+
+---
+"Multi match with null field throws 400":
+  - skip:
+      version: " - 3.10.99"
+      reason: "This fix is in 3.11.0"
+  - do:
+      catch: bad_request
+      search:
+        index: test
+        body:
+          query:
+            multi_match:
+              query: "red"
+              fields: ["color", null, "shape"]
+
+  - match: { status: 400 }
+  - match: { error.type: parsing_exception }
+  - match: { error.reason: "[multi_match] field name in [fields] cannot be null" }
+
+---
+"Simple query string with null field throws 400":
+  - skip:
+      version: " - 3.10.99"
+      reason: "This fix is in 3.11.0"
+  - do:
+      catch: bad_request
+      search:
+        index: test
+        body:
+          query:
+            simple_query_string:
+              query: "red"
+              fields: ["color", null, "shape"]
+
+  - match: { status: 400 }
+  - match: { error.type: parsing_exception }
+  - match: { error.reason: "[simple_query_string] field name in [fields] cannot be null" }

@@ -50,15 +50,21 @@ public final class ApproximateScoreQuery extends Query {
             return originalQuery.rewrite(indexSearcher);
         }
         Query rewritten = resolvedQuery.rewrite(indexSearcher);
-        if (rewritten != resolvedQuery) {
-            resolvedQuery = rewritten;
+        if (rewritten == resolvedQuery) {
+            return this;
         }
-        return this;
+        // Don't mutate: concurrent segment search slices share this instance
+        ApproximateScoreQuery rewrittenQuery = new ApproximateScoreQuery(originalQuery, approximationQuery);
+        rewrittenQuery.resolvedQuery = rewritten;
+        return rewrittenQuery;
     }
 
     public void setContext(SearchContext context) {
-        resolvedQuery = approximationQuery.canApproximate(context) ? approximationQuery : originalQuery;
-    };
+        // Resolve once so a later call can't undo the rewrite
+        if (resolvedQuery == null) {
+            resolvedQuery = approximationQuery.canApproximate(context) ? approximationQuery : originalQuery;
+        }
+    }
 
     @Override
     public String toString(String s) {
