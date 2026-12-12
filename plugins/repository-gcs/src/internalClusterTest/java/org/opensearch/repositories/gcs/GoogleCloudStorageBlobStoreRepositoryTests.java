@@ -307,10 +307,19 @@ public class GoogleCloudStorageBlobStoreRepositoryTests extends OpenSearchMockAP
                             long getLargeBlobThresholdInBytes() {
                                 return ByteSizeUnit.MB.toBytes(1);
                             }
+
+                            @Override
+                            boolean isStreamingResumableUploadEnabled() {
+                                return TestGoogleCloudStoragePlugin.this.isStreamingResumableUploadEnabled();
+                            }
                         };
                     }
                 }
             );
+        }
+
+        protected boolean isStreamingResumableUploadEnabled() {
+            return false;
         }
     }
 
