@@ -81,9 +81,9 @@ public class RuleFrameworkPlugin extends Plugin implements ExtensiblePlugin, Act
     @Override
     public List<NamedWriteableRegistry.Entry> getNamedWriteables() {
         return ruleFrameworkExtensions.stream().map(extension -> {
-            // Components are created after readers are registered, so defer obtaining the instance.
-            Supplier<FeatureType> featureTypeSupplier = extension.getFeatureTypeSupplier();
-            return new NamedWriteableRegistry.Entry(FeatureType.class, extension.getFeatureTypeName(), in -> featureTypeSupplier.get());
+            // Readers are registered before components exist. Resolve the same instance used for REST requests at read time.
+            String name = extension.getFeatureTypeName();
+            return new NamedWriteableRegistry.Entry(FeatureType.class, name, in -> autoTaggingRegistry.getFeatureType(name));
         }).toList();
     }
 

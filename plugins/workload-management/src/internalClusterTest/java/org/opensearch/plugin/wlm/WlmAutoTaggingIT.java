@@ -814,9 +814,8 @@ public class WlmAutoTaggingIT extends ParameterizedStaticSettingsOpenSearchInteg
             IndexNameExpressionResolver indexNameExpressionResolver,
             Supplier<RepositoriesService> repositoriesServiceSupplier
         ) {
-            Map<Attribute, Integer> attributes = new HashMap<>();
-            registerAttributes(attributes, attributeExtractorExtensions);
-            featureType = new WorkloadGroupFeatureType(new WorkloadGroupFeatureValueValidator(clusterService), attributes);
+            registerAttributes(orderedAttributes, attributeExtractorExtensions);
+            featureType = new WorkloadGroupFeatureType(new WorkloadGroupFeatureValueValidator(clusterService), orderedAttributes);
             RuleEntityParser parser = new XContentRuleParser(featureType);
             AttributeValueStoreFactory attributeValueStoreFactory = new AttributeValueStoreFactory(
                 featureType,

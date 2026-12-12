@@ -82,6 +82,7 @@ public class RuleFrameworkPluginTests extends OpenSearchTestCase {
             out.writeString("test_feature");
             try (var in = new NamedWriteableAwareStreamInput(out.bytes().streamInput(), readers)) {
                 assertSame(feature.get(), FeatureType.from(in));
+                assertEquals(1, lookups.get());
                 assertEquals(0, in.available());
             }
         }
