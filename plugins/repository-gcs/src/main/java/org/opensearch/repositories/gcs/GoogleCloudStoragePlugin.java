@@ -139,7 +139,10 @@ public class GoogleCloudStoragePlugin extends Plugin implements RepositoryPlugin
             GoogleCloudStorageClientSettings.PROXY_PASSWORD_SETTING,
             GoogleCloudStorageClientSettings.TRUSTSTORE_PATH_SETTING,
             GoogleCloudStorageClientSettings.TRUSTSTORE_PASSWORD_SETTING,
-            GoogleCloudStorageClientSettings.TRUSTSTORE_TYPE_SETTING
+            GoogleCloudStorageClientSettings.TRUSTSTORE_TYPE_SETTING,
+            GoogleCloudStorageClientSettings.CONNECT_TIME_TO_LEAVE_SETTING,
+            GoogleCloudStorageClientSettings.MAX_CONNECTION_TOTAL_SETTING,
+            GoogleCloudStorageClientSettings.MAX_CONNECTION_PER_ROUTE_SETTING
         );
     }
 

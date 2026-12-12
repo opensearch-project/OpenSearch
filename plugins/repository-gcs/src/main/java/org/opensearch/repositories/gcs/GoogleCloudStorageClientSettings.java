@@ -31,8 +31,23 @@
 
 package org.opensearch.repositories.gcs;
 
+import com.google.api.client.googleapis.GoogleUtils;
+import com.google.api.client.http.HttpTransport;
+import com.google.api.client.http.apache.v5.Apache5HttpTransport;
 import com.google.api.services.storage.StorageScopes;
+import com.google.auth.http.HttpTransportFactory;
 import com.google.auth.oauth2.ServiceAccountCredentials;
+import org.apache.hc.client5.http.auth.AuthScope;
+import org.apache.hc.client5.http.auth.UsernamePasswordCredentials;
+import org.apache.hc.client5.http.config.ConnectionConfig;
+import org.apache.hc.client5.http.config.RequestConfig;
+import org.apache.hc.client5.http.impl.auth.BasicCredentialsProvider;
+import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
+import org.apache.hc.client5.http.ssl.ClientTlsStrategyBuilder;
+import org.apache.hc.core5.http.HttpHost;
+import org.apache.hc.core5.ssl.SSLContextBuilder;
+import org.apache.hc.core5.util.Timeout;
+import org.opensearch.common.crypto.FipsApprovedOnlyMode;
 import org.opensearch.common.settings.SecureSetting;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Settings;
@@ -46,16 +61,23 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.Proxy;
 import java.net.URI;
 import java.net.UnknownHostException;
-import java.util.Collection;
+import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Function;
 
+import static org.opensearch.common.settings.Setting.intSetting;
 import static org.opensearch.common.settings.Setting.timeSetting;
 
 /**
@@ -63,16 +85,11 @@ import static org.opensearch.common.settings.Setting.timeSetting;
  * @param credential the credentials used by the client to connect to the Storage endpoint.
  * @param endpoint the Storage endpoint URL the client should talk to. Null value sets the default.
  * @param projectId the Google project ID overriding the default way to infer it. Null value sets the default.
- * @param connectTimeout the timeout to establish a connection
- * @param readTimeout the timeout to read data from an established connection
- * @param applicationName the Storage client application name
- * @param tokenUri the token server URI. This leases access tokens in the oauth flow.
- * @param proxySettings the GCS SDK Proxy settings.
- * @param truststoreSettings the GCS SDK Truststore settings.
+ * @param applicationName the Storage client application name.
+ * @param httpTransport HTTP transport.
  */
 public record GoogleCloudStorageClientSettings(ServiceAccountCredentials credential, String endpoint, String projectId,
-    TimeValue connectTimeout, TimeValue readTimeout, String applicationName, URI tokenUri, ProxySettings proxySettings,
-    TruststoreSettings truststoreSettings) {
+    String applicationName, HttpTransport httpTransport) {
 
     private static final String PREFIX = "gcs.client.";
 
@@ -124,6 +141,34 @@ public record GoogleCloudStorageClientSettings(ServiceAccountCredentials credent
         key -> timeSetting(key, TimeValue.ZERO, TimeValue.MINUS_ONE, Setting.Property.NodeScope)
     );
 
+    /**
+     * The time to leave a connection alive. A value of {@code -1} corresponds to an infinite timeout. A value of {@code 0}
+     * corresponds to the default timeout of the Google Cloud Storage Java Library.
+     */
+    static final Setting.AffixSetting<TimeValue> CONNECT_TIME_TO_LEAVE_SETTING = Setting.affixKeySetting(
+        PREFIX,
+        "connect_time_to_leave",
+        key -> timeSetting(key, TimeValue.ZERO, TimeValue.MINUS_ONE, Setting.Property.NodeScope)
+    );
+
+    /**
+     * Sets maximum total connection value, min value is 10 default is 200
+     */
+    static final Setting.AffixSetting<Integer> MAX_CONNECTION_TOTAL_SETTING = Setting.affixKeySetting(
+        PREFIX,
+        "max_connection_total",
+        key -> intSetting(key, 200, 10, Setting.Property.NodeScope)
+    );
+
+    /**
+     * Sets maximum connection per route value, min value is 2 default is 20
+     */
+    static final Setting.AffixSetting<Integer> MAX_CONNECTION_PER_ROUTE_SETTING = Setting.affixKeySetting(
+        PREFIX,
+        "max_connection_per_route",
+        key -> intSetting(key, 20, 2, Setting.Property.NodeScope)
+    );
+
     /** Name used by the client when it uses the Google Cloud JSON API. */
     static final Setting.AffixSetting<String> APPLICATION_NAME_SETTING = Setting.affixKeySetting(
         PREFIX,
@@ -155,7 +200,7 @@ public record GoogleCloudStorageClientSettings(ServiceAccountCredentials credent
     static final Setting.AffixSetting<Integer> PROXY_PORT_SETTING = Setting.affixKeySetting(
         PREFIX,
         "proxy.port",
-        key -> Setting.intSetting(key, 0, 0, (1 << 16) - 1, Setting.Property.NodeScope)
+        key -> intSetting(key, 0, 0, (1 << 16) - 1, Setting.Property.NodeScope)
     );
 
     /** The username of a proxy to connect */
@@ -193,13 +238,6 @@ public record GoogleCloudStorageClientSettings(ServiceAccountCredentials credent
         key -> Setting.simpleString(key, Setting.Property.NodeScope)
     );
 
-    public String resolvedProjectId() {
-        if (Strings.hasLength(projectId)) {
-            return projectId();
-        }
-        return credential != null ? credential.getProjectId() : null;
-    }
-
     public static Map<String, GoogleCloudStorageClientSettings> load(final Settings settings) {
         final Map<String, GoogleCloudStorageClientSettings> clients = new HashMap<>();
         for (final String clientName : settings.getGroups(PREFIX).keySet()) {
@@ -214,16 +252,13 @@ public record GoogleCloudStorageClientSettings(ServiceAccountCredentials credent
     }
 
     static GoogleCloudStorageClientSettings getClientSettings(final Settings settings, final String clientName) {
+        final var httpTransport = createHttpTransport(settings, clientName);
         return new GoogleCloudStorageClientSettings(
-            loadCredential(settings, clientName),
+            loadCredential(settings, clientName, httpTransport),
             getConfigValue(settings, clientName, ENDPOINT_SETTING),
             getConfigValue(settings, clientName, PROJECT_ID_SETTING),
-            getConfigValue(settings, clientName, CONNECT_TIMEOUT_SETTING),
-            getConfigValue(settings, clientName, READ_TIMEOUT_SETTING),
             getConfigValue(settings, clientName, APPLICATION_NAME_SETTING),
-            getConfigValue(settings, clientName, TOKEN_URI_SETTING),
-            validateAndCreateProxySettings(settings, clientName),
-            validateAndCreateTruststoreSettings(settings, clientName)
+            httpTransport
         );
     }
 
@@ -231,58 +266,170 @@ public record GoogleCloudStorageClientSettings(ServiceAccountCredentials credent
         final Proxy.Type proxyType = getConfigValue(settings, clientName, PROXY_TYPE_SETTING);
         final String proxyHost = getConfigValue(settings, clientName, PROXY_HOST_SETTING);
         final int proxyPort = getConfigValue(settings, clientName, PROXY_PORT_SETTING);
-        final SecureString proxyUserName = getConfigValue(settings, clientName, PROXY_USERNAME_SETTING);
-        final SecureString proxyPassword = getConfigValue(settings, clientName, PROXY_PASSWORD_SETTING);
-        // Validate proxy settings
-        if (proxyType == Proxy.Type.DIRECT
-            && (proxyPort != 0 || Strings.hasText(proxyHost) || Strings.hasText(proxyUserName) || Strings.hasText(proxyPassword))) {
-            throw new SettingsException(
-                "Google Cloud Storage proxy port or host or username or password have been set but proxy type is not defined."
-            );
-        }
-        if (proxyType != Proxy.Type.DIRECT && (proxyPort == 0 || Strings.isEmpty(proxyHost))) {
-            throw new SettingsException("Google Cloud Storage proxy type has been set but proxy host or port is not defined.");
-        }
-        if (proxyType == Proxy.Type.DIRECT) {
-            return ProxySettings.NO_PROXY_SETTINGS;
-        }
+        try (
+            final SecureString proxyUserName = getConfigValue(settings, clientName, PROXY_USERNAME_SETTING);
+            final SecureString proxyPassword = getConfigValue(settings, clientName, PROXY_PASSWORD_SETTING)
+        ) {
+            if (proxyType == Proxy.Type.DIRECT
+                && (proxyPort != 0 || Strings.hasText(proxyHost) || Strings.hasText(proxyUserName) || Strings.hasText(proxyPassword))) {
+                throw new SettingsException(
+                    "Google Cloud Storage proxy port or host or username or password have been set but proxy type is not defined."
+                );
+            }
+            if (proxyType != Proxy.Type.DIRECT && (proxyPort == 0 || Strings.isEmpty(proxyHost))) {
+                throw new SettingsException("Google Cloud Storage proxy type has been set but proxy host or port is not defined.");
+            }
+            if (proxyType == Proxy.Type.DIRECT) {
+                return ProxySettings.NO_PROXY_SETTINGS;
+            }
 
-        try {
-            final InetAddress proxyHostAddress = InetAddress.getByName(proxyHost);
-            return new ProxySettings(proxyType, proxyHostAddress, proxyPort, proxyUserName.toString(), proxyPassword.toString());
-        } catch (final UnknownHostException e) {
-            throw new SettingsException("Google Cloud Storage proxy host is unknown.", e);
+            try {
+                final var proxyHostAddress = new InetSocketAddress(InetAddress.getByName(proxyHost), proxyPort);
+                final var password = (proxyPassword != null)
+                    ? Arrays.copyOf(proxyPassword.getChars(), proxyPassword.length())
+                    : new char[0];
+                return new ProxySettings(proxyType, proxyHostAddress, proxyUserName.toString(), password);
+            } catch (final UnknownHostException e) {
+                throw new SettingsException("Google Cloud Storage proxy host is unknown.", e);
+            }
         }
     }
 
     static TruststoreSettings validateAndCreateTruststoreSettings(final Settings settings, final String clientName) {
         final String truststorePathString = getConfigValue(settings, clientName, TRUSTSTORE_PATH_SETTING);
         final String truststoreType = getConfigValue(settings, clientName, TRUSTSTORE_TYPE_SETTING);
-        final SecureString truststorePassword = getConfigValue(settings, clientName, TRUSTSTORE_PASSWORD_SETTING);
-        final SecureString password = (truststorePassword != null) ? truststorePassword : new SecureString(new char[0]);
-        final boolean hasPath = Strings.hasText(truststorePathString);
-        final boolean hasType = Strings.hasText(truststoreType);
-        final boolean hasPassword = Strings.hasText(password);
+        try (final SecureString truststorePassword = getConfigValue(settings, clientName, TRUSTSTORE_PASSWORD_SETTING)) {
+            final var password = (truststorePassword != null)
+                ? Arrays.copyOf(truststorePassword.getChars(), truststorePassword.length())
+                : new char[0];
+            final boolean hasPath = Strings.hasText(truststorePathString);
+            final boolean hasType = Strings.hasText(truststoreType);
 
-        if (!hasPath && !hasType && !hasPassword) {
-            return TruststoreSettings.NO_TRUSTSTORE_SETTINGS;
+            if (!hasPath && !hasType && password.length == 0) {
+                return TruststoreSettings.NO_TRUSTSTORE_SETTINGS;
+            }
+            if (!hasType) {
+                throw new SettingsException(
+                    "Google Cloud Storage truststore type is missing. Use '"
+                        + TRUSTSTORE_TYPE_SETTING.getConcreteSettingForNamespace(clientName).getKey()
+                        + "' setting to configure the truststore type."
+                );
+            }
+            if (!hasPath) {
+                throw new SettingsException(
+                    "Google Cloud Storage truststore path is missing. Use '"
+                        + TRUSTSTORE_PATH_SETTING.getConcreteSettingForNamespace(clientName).getKey()
+                        + "' setting to configure the truststore path."
+                );
+            }
+
+            return new TruststoreSettings(Path.of(truststorePathString), truststoreType, password);
         }
-        if (!hasType) {
-            throw new SettingsException(
-                "Google Cloud Storage truststore type is missing. Use '"
-                    + TRUSTSTORE_TYPE_SETTING.getConcreteSettingForNamespace(clientName).getKey()
-                    + "' setting to configure the truststore type."
-            );
-        }
-        if (!hasPath) {
-            throw new SettingsException(
-                "Google Cloud Storage truststore path is missing. Use '"
-                    + TRUSTSTORE_PATH_SETTING.getConcreteSettingForNamespace(clientName).getKey()
-                    + "' setting to configure the truststore path."
-            );
+    }
+
+    private static HttpTransport createHttpTransport(final Settings settings, final String clientName) {
+        return AccessController.doPrivilegedChecked(() -> {
+            try {
+                final var proxySettings = validateAndCreateProxySettings(settings, clientName);
+                final var truststoreSettings = validateAndCreateTruststoreSettings(settings, clientName);
+
+                final var httpClientBuilder = Apache5HttpTransport.newDefaultHttpClientBuilder();
+                httpClientBuilder.setDefaultRequestConfig(
+                    RequestConfig.custom()
+                        .setConnectionRequestTimeout(toTimeout(getConfigValue(settings, clientName, READ_TIMEOUT_SETTING)))
+                        .build()
+                );
+                final var connectionManagerBuilder = PoolingHttpClientConnectionManagerBuilder.create()
+                    .setMaxConnTotal(getConfigValue(settings, clientName, MAX_CONNECTION_TOTAL_SETTING))
+                    .setMaxConnPerRoute(getConfigValue(settings, clientName, MAX_CONNECTION_PER_ROUTE_SETTING))
+                    .setDefaultConnectionConfig(
+                        ConnectionConfig.custom()
+                            .setConnectTimeout(toTimeout(getConfigValue(settings, clientName, CONNECT_TIMEOUT_SETTING)))
+                            .setTimeToLive(toTimeout(getConfigValue(settings, clientName, CONNECT_TIME_TO_LEAVE_SETTING)))
+                            .build()
+                    );
+                if (truststoreSettings != TruststoreSettings.NO_TRUSTSTORE_SETTINGS) {
+                    connectionManagerBuilder.setTlsSocketStrategy(
+                        ClientTlsStrategyBuilder.create()
+                            .setSslContext(
+                                SSLContextBuilder.create()
+                                    .setKeyStoreType(truststoreSettings.type())
+                                    .loadTrustMaterial(truststoreSettings.path(), truststoreSettings.password())
+                                    .build()
+                            )
+                            .buildClassic()
+                    );
+                } else if (FipsApprovedOnlyMode.isActive()) {
+                    connectionManagerBuilder.setTlsSocketStrategy(
+                        ClientTlsStrategyBuilder.create()
+                            .setSslContext(
+                                SSLContextBuilder.create().loadTrustMaterial(createFipsCompliantGoogleTrustStore(), null).build()
+                            )
+                            .buildClassic()
+                    );
+                }
+
+                if (proxySettings != ProxySettings.NO_PROXY_SETTINGS) {
+                    if (proxySettings.type() == Proxy.Type.HTTP) {
+                        final var proxyHost = new HttpHost(proxySettings.host(), proxySettings.port());
+                        httpClientBuilder.setProxy(proxyHost);
+                        if (proxySettings.authenticated()) {
+                            final var credentialsProvider = new BasicCredentialsProvider();
+                            credentialsProvider.setCredentials(
+                                new AuthScope(proxyHost),
+                                new UsernamePasswordCredentials(proxySettings.username(), proxySettings.password())
+                            );
+                            httpClientBuilder.setDefaultCredentialsProvider(credentialsProvider);
+                        }
+                    }
+                }
+                return new Apache5HttpTransport(httpClientBuilder.setConnectionManager(connectionManagerBuilder.build()).build());
+            } catch (GeneralSecurityException e) {
+                throw new UncheckedIOException(new IOException("Failed to configure HTTP transport security", e));
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        });
+    }
+
+    private static KeyStore createFipsCompliantGoogleTrustStore() throws GeneralSecurityException, IOException {
+        // Use BCFKS KeyStore type which is required for FIPS mode
+        KeyStore trustStore = KeyStore.getInstance("BCFKS", "BCFIPS");
+        // Initialize empty BCFKS trust store
+        trustStore.load(null, null);
+
+        // Load Google's built-in default trust store
+        // FIXME this needs to be fix, since getCertificateTrustStore is deprecated
+        KeyStore googleDefaultStore = GoogleUtils.getCertificateTrustStore();
+        Enumeration<String> aliases = googleDefaultStore.aliases();
+
+        // Copy all certificate entries into the FIPS-compliant BCFKS trust store
+        while (aliases.hasMoreElements()) {
+            String alias = aliases.nextElement();
+            if (googleDefaultStore.isCertificateEntry(alias)) {
+                trustStore.setCertificateEntry(alias, googleDefaultStore.getCertificate(alias));
+            }
         }
 
-        return new TruststoreSettings(java.nio.file.Path.of(truststorePathString), truststoreType, password);
+        return trustStore;
+    }
+
+    /**
+     * Converts timeout values from the settings to a timeout value for the Google
+     * Cloud SDK
+     **/
+    static Timeout toTimeout(final TimeValue timeout) {
+        // Null or zero in settings means the default timeout
+        if (timeout == null || TimeValue.ZERO.equals(timeout)) {
+            // null value means using the default value
+            return null;
+        }
+        // -1 means infinite timeout
+        if (TimeValue.MINUS_ONE.equals(timeout)) {
+            // 0 is the infinite timeout expected by Google Cloud SDK
+            return Timeout.INFINITE;
+        }
+        return Timeout.ofMilliseconds(Math.toIntExact(timeout.getMillis()));
     }
 
     /**
@@ -297,7 +444,7 @@ public record GoogleCloudStorageClientSettings(ServiceAccountCredentials credent
      * @return the {@link ServiceAccountCredentials} to use for the given client,
      *         {@code null} if no service account is defined.
      */
-    static ServiceAccountCredentials loadCredential(final Settings settings, final String clientName) {
+    static ServiceAccountCredentials loadCredential(final Settings settings, final String clientName, final HttpTransport httpTransport) {
         try {
             if (CREDENTIALS_FILE_SETTING.getConcreteSettingForNamespace(clientName).exists(settings) == false) {
                 // explicitly returning null here so that the default credential
@@ -305,11 +452,18 @@ public record GoogleCloudStorageClientSettings(ServiceAccountCredentials credent
                 return null;
             }
             try (InputStream credStream = CREDENTIALS_FILE_SETTING.getConcreteSettingForNamespace(clientName).get(settings)) {
-                final Collection<String> scopes = Collections.singleton(StorageScopes.DEVSTORAGE_FULL_CONTROL);
                 return AccessController.doPrivilegedChecked(() -> {
-                    final ServiceAccountCredentials credentials = ServiceAccountCredentials.fromStream(credStream);
+                    final HttpTransportFactory httpTransportFactory = () -> httpTransport;
+                    ServiceAccountCredentials credentials = ServiceAccountCredentials.fromStream(credStream, httpTransportFactory);
                     if (credentials.createScopedRequired()) {
-                        return (ServiceAccountCredentials) credentials.createScoped(scopes);
+                        credentials = (ServiceAccountCredentials) credentials.createScoped(Set.of(StorageScopes.DEVSTORAGE_FULL_CONTROL));
+                    }
+                    // override token server URI
+                    final URI tokenServerUri = getConfigValue(settings, clientName, TOKEN_URI_SETTING);
+                    if (Strings.hasLength(tokenServerUri.toString())) {
+                        // Rebuild the service account credentials in order to use a custom Token url.
+                        // This is mostly used for testing purpose.
+                        credentials = credentials.toBuilder().setTokenServerUri(tokenServerUri).build();
                     }
                     return credentials;
                 });
