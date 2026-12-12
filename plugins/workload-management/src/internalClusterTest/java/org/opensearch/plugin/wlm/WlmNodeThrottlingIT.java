@@ -37,19 +37,13 @@ import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.indices.TermsLookup;
-import org.opensearch.plugin.wlm.rule.WorkloadGroupFeatureType;
 import org.opensearch.plugins.ActionPlugin;
 import org.opensearch.plugins.Plugin;
 import org.opensearch.plugins.PluginsService;
 import org.opensearch.rest.RestHeaderDefinition;
 import org.opensearch.rule.RuleAttribute;
-import org.opensearch.rule.RuleFrameworkPlugin;
-import org.opensearch.rule.RulePersistenceServiceRegistry;
-import org.opensearch.rule.RuleRoutingServiceRegistry;
 import org.opensearch.rule.action.CreateRuleAction;
 import org.opensearch.rule.action.CreateRuleRequest;
-import org.opensearch.rule.autotagging.AutoTaggingRegistry;
-import org.opensearch.rule.autotagging.AutoTaggingRegistryTestUtils;
 import org.opensearch.rule.autotagging.FeatureType;
 import org.opensearch.rule.autotagging.Rule;
 import org.opensearch.script.MockScriptPlugin;
@@ -69,7 +63,6 @@ import org.opensearch.wlm.stats.WlmStats;
 import org.opensearch.wlm.stats.WorkloadGroupStats.WorkloadGroupStatsHolder;
 import org.joda.time.Instant;
 import org.junit.After;
-import org.junit.Before;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -106,28 +99,9 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
     protected Collection<Class<? extends Plugin>> nodePlugins() {
         List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
         plugins.add(WlmAutoTaggingIT.TestWorkloadManagementPlugin.class);
-        plugins.add(RuleFrameworkPlugin.class);
         plugins.add(ScriptedBlockPlugin.class);
         plugins.add(TestPrincipalPlugin.class);
         return plugins;
-    }
-
-    @Before
-    public void registerFeatureTypeIfMissingOnAllNodes() {
-        // The registry is JVM-static but each test gets a new cluster, so re-register this cluster's feature type.
-        FeatureType featureType = WlmAutoTaggingIT.TestWorkloadManagementPlugin.featureType;
-        AutoTaggingRegistryTestUtils.replaceFeatureType(featureType);
-
-        for (String node : internalCluster().getNodeNames()) {
-            RulePersistenceServiceRegistry persistenceRegistry = internalCluster().getInstance(RulePersistenceServiceRegistry.class, node);
-            RuleRoutingServiceRegistry routingRegistry = internalCluster().getInstance(RuleRoutingServiceRegistry.class, node);
-            try {
-                routingRegistry.getRuleRoutingService(featureType);
-            } catch (IllegalArgumentException ex) {
-                persistenceRegistry.register(featureType, WlmAutoTaggingIT.TestWorkloadManagementPlugin.rulePersistenceService);
-                routingRegistry.register(featureType, WlmAutoTaggingIT.TestWorkloadManagementPlugin.ruleRoutingService);
-            }
-        }
     }
 
     @After
@@ -146,7 +120,7 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
         WorkloadGroup workloadGroup = createThrottledWorkloadGroup("throttle_test_group", workloadGroupId, 1);
         updateWorkloadGroupInClusterState(PUT, workloadGroup);
 
-        FeatureType featureType = AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME);
+        FeatureType featureType = WlmAutoTaggingIT.featureType();
         createRule(ruleId, "throttle rule", indexName, featureType, workloadGroupId);
 
         indexDocument(indexName);
@@ -203,7 +177,7 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
         WorkloadGroup workloadGroup = createThrottledWorkloadGroup("scroll_throttle_test_group", workloadGroupId, 1);
         updateWorkloadGroupInClusterState(PUT, workloadGroup);
 
-        FeatureType featureType = AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME);
+        FeatureType featureType = WlmAutoTaggingIT.featureType();
         createRule(ruleId, "scroll throttle rule", indexName, featureType, workloadGroupId);
 
         indexDocument(indexName);
@@ -260,7 +234,7 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
         WorkloadGroup workloadGroup = createThrottledWorkloadGroup("pit_throttle_test_group", workloadGroupId, 1);
         updateWorkloadGroupInClusterState(PUT, workloadGroup);
 
-        FeatureType featureType = AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME);
+        FeatureType featureType = WlmAutoTaggingIT.featureType();
         createRule(ruleId, "pit throttle rule", indexName, featureType, workloadGroupId);
 
         indexDocument(indexName);
@@ -324,7 +298,7 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
         WorkloadGroup workloadGroup = createThrottledWorkloadGroup("user_throttle_test_group", workloadGroupId, 1, "username");
         updateWorkloadGroupInClusterState(PUT, workloadGroup);
 
-        FeatureType featureType = AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME);
+        FeatureType featureType = WlmAutoTaggingIT.featureType();
         // Rule validation reads applied cluster state, so wait for the group before creating the rule.
         assertBusy(() -> {
             boolean present = client().admin()
@@ -396,7 +370,7 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
         WorkloadGroup workloadGroup = createThrottledWorkloadGroup("role_throttle_test_group", workloadGroupId, 1, "role");
         updateWorkloadGroupInClusterState(PUT, workloadGroup);
 
-        FeatureType featureType = AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME);
+        FeatureType featureType = WlmAutoTaggingIT.featureType();
         assertBusy(() -> {
             boolean present = client().admin()
                 .cluster()
@@ -529,7 +503,7 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
             TimeUnit.SECONDS
         );
 
-        FeatureType featureType = AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME);
+        FeatureType featureType = WlmAutoTaggingIT.featureType();
         createRule(ruleId, "nested rule", indexName, featureType, workloadGroupId);
 
         indexDocument(indexName);
