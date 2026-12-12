@@ -1004,30 +1004,37 @@ public class ClusterManagerService extends AbstractLifecycleComponent {
         }
         final ThreadContext threadContext = threadPool.getThreadContext();
         final Supplier<ThreadContext.StoredContext> supplier = threadContext.newRestorableContext(true);
+        List<Batcher.UpdateTask> safeTasks = Collections.emptyList();
         try (ThreadContext.StoredContext ignore = threadContext.stashContext()) {
             ThreadContextAccess.doPrivilegedVoid(threadContext::markAsSystemContext);
 
-            List<Batcher.UpdateTask> safeTasks = tasks.entrySet()
+            safeTasks = tasks.entrySet()
                 .stream()
                 .map(e -> taskBatcher.new UpdateTask(config.priority(), source, e.getKey(), safe(e.getValue(), supplier), executor))
                 .collect(Collectors.toList());
             taskBatcher.submitTasks(safeTasks, config.timeout());
         } catch (OpenSearchRejectedExecutionException e) {
-            // ignore cases where we are shutting down..., there is really nothing interesting
-            // to be done here...
+            // The executor shut down after the lifecycle check above. Take the tasks out of the batcher so they are not leaked,
+            // and fail them so their listeners complete.
+            final List<TaskBatcher.BatchedTask> removed = taskBatcher.removeRejected(safeTasks);
             if (!lifecycle.stoppedOrClosed()) {
                 throw e;
+            }
+            for (TaskBatcher.BatchedTask task : removed) {
+                notifyNoLongerClusterManager(source, ((Batcher.UpdateTask) task).listener);
             }
         }
     }
 
     private static void notifyNoLongerClusterManager(String source, Map<?, ClusterStateTaskListener> tasks) {
-        for (ClusterStateTaskListener listener : tasks.values()) {
-            try {
-                listener.onNoLongerClusterManager(source);
-            } catch (Exception inner) {
-                logger.debug(() -> new ParameterizedMessage("failed to notify listener of [{}] on shutdown", source), inner);
-            }
+        tasks.values().forEach(listener -> notifyNoLongerClusterManager(source, listener));
+    }
+
+    private static void notifyNoLongerClusterManager(String source, ClusterStateTaskListener listener) {
+        try {
+            listener.onNoLongerClusterManager(source);
+        } catch (Exception inner) {
+            logger.debug(() -> new ParameterizedMessage("failed to notify listener of [{}] on shutdown", source), inner);
         }
     }
 

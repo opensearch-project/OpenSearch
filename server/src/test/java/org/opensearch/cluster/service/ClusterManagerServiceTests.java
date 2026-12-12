@@ -1819,6 +1819,36 @@ public class ClusterManagerServiceTests extends OpenSearchTestCase {
         }
     }
 
+    public void testTaskRejectedByExecutorShutdownRaceFails() {
+        try (ClusterManagerService clusterManagerService = createClusterManagerService(true)) {
+            final PlainActionFuture<Void> result = new PlainActionFuture<>();
+            final ClusterStateTaskListener listener = new ClusterStateTaskListener() {
+                @Override
+                public void onFailure(String source, Exception e) {
+                    result.onFailure(e);
+                }
+            };
+            // stop() runs after submitStateUpdateTasks checked the lifecycle but before the tasks reach the executor
+            final Map<String, ClusterStateTaskListener> tasks = new HashMap<>(Map.of("task", listener)) {
+                @Override
+                public Set<Map.Entry<String, ClusterStateTaskListener>> entrySet() {
+                    clusterManagerService.stop();
+                    return super.entrySet();
+                }
+            };
+            clusterManagerService.submitStateUpdateTasks(
+                "racing-with-stop",
+                tasks,
+                ClusterStateTaskConfig.build(Priority.NORMAL),
+                (currentState, taskList) -> {
+                    throw new AssertionError("task must not execute after stop");
+                }
+            );
+            assertTrue(result.isDone());
+            expectThrows(NotClusterManagerException.class, result::actionGet);
+        }
+    }
+
     /**
      * Returns the cluster state that the cluster-manager service uses (and that is provided by the discovery layer)
      */
