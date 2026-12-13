@@ -340,6 +340,8 @@ public class TransportScaleIndexAction extends TransportClusterManagerNodeAction
         private final String index;
         private final Map<Index, ClusterBlock> blockedIndices;
         private final ActionListener<AcknowledgedResponse> listener;
+        private boolean aborted;
+        private Exception failure;
 
         AddBlockClusterStateUpdateTask(
             String index,
@@ -356,15 +358,28 @@ public class TransportScaleIndexAction extends TransportClusterManagerNodeAction
         public ClusterState execute(final ClusterState currentState) {
             IndexMetadata indexMetadata = currentState.metadata().index(index);
             try {
-                validator.validateScalePrerequisites(indexMetadata, index, listener, true);
+                if (!validator.validateScalePrerequisites(indexMetadata, index, listener, true)) {
+                    // The validator has already notified the listener of the failure;
+                    // do not add the temporary block or proceed with the scale down.
+                    aborted = true;
+                    return currentState;
+                }
                 return scaleIndexClusterStateBuilder.buildScaleDownState(currentState, index, blockedIndices);
             } catch (Exception e) {
+                aborted = true;
+                failure = e;
                 return currentState;
             }
         }
 
         @Override
         public void clusterStateProcessed(String source, ClusterState oldState, ClusterState newState) {
+            if (aborted) {
+                if (failure != null) {
+                    listener.onFailure(failure);
+                }
+                return;
+            }
             if (oldState == newState) {
                 listener.onResponse(new AcknowledgedResponse(true));
                 return;

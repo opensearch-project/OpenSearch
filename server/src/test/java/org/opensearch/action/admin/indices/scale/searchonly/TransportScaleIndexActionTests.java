@@ -750,6 +750,43 @@ public class TransportScaleIndexActionTests extends OpenSearchTestCase {
         verify(listener).onFailure(testException);
     }
 
+
+    public void testAddBlockTaskAbortsWhenValidationFails() {
+        String indexName = "test_index";
+        @SuppressWarnings("unchecked")
+        ActionListener<AcknowledgedResponse> listener = mock(ActionListener.class);
+        Map<Index, ClusterBlock> blockedIndices = new HashMap<>();
+
+        // Remote store is not enabled, so scale-down validation must fail.
+        Settings indexSettings = Settings.builder()
+            .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
+            .put(IndexMetadata.SETTING_NUMBER_OF_SEARCH_REPLICAS, 1)
+            .build();
+        IndexMetadata indexMetadata = IndexMetadata.builder(indexName)
+            .settings(indexSettings)
+            .numberOfShards(1)
+            .numberOfReplicas(1)
+            .build();
+        ClusterState initialState = ClusterState.builder(new ClusterName("test"))
+            .metadata(Metadata.builder().put(indexMetadata, true).build())
+            .build();
+
+        TransportScaleIndexAction.AddBlockClusterStateUpdateTask task = action.new AddBlockClusterStateUpdateTask(
+            indexName, blockedIndices, listener
+        );
+
+        ClusterState resultState = task.execute(initialState);
+        assertSame(initialState, resultState);
+        assertTrue(blockedIndices.isEmpty());
+        verify(listener, times(1)).onFailure(any(Exception.class));
+
+        // The listener was already notified by the validator; it must not be
+        // completed a second time with a success response.
+        task.clusterStateProcessed("test", initialState, resultState);
+        verify(listener, times(0)).onResponse(any());
+        verify(listener, times(1)).onFailure(any(Exception.class));
+    }
+
     public void testFinalizeScaleDownTaskFailure() {
         // Mock dependencies
         String indexName = "test_index";
