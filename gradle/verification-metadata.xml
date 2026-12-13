@@ -7,6 +7,12 @@
          <trust group="opensearch-distribution"/>
          <trust group="opensearch-distribution-snapshot"/>
          <trust group="org.opensearch.query"/>
+         <!-- start work-around for https://youtrack.jetbrains.com/issue/IDEA-258328 -->
+         <trust file=".*-javadoc[.]jar" regex="true"/>
+         <trust file=".*-sources[.]jar" regex="true"/>
+         <trust file="gradle-[0-9.]+-src.zip" regex="true"/>
+         <trust file="groovy-[a-z]*-?[0-9.]+.pom" regex="true"/>
+         <!-- end work-around for https://youtrack.jetbrains.com/issue/IDEA-258328 -->
       </trusted-artifacts>
    </configuration>
    <components>
