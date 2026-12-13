@@ -118,4 +118,7 @@ public class RankEvalRequestTests extends AbstractWireSerializingTestCase<RankEv
         return mutation;
     }
 
+    public void testSupportsRemoteIndices() {
+        assertTrue(createTestInstance().supportsRemoteIndices());
+    }
 }

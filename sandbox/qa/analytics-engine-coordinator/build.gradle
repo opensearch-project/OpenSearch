@@ -131,6 +131,7 @@ configurations.all {
     force "net.minidev:json-smart:2.5.2"
     force "org.apache.httpcomponents.client5:httpclient5:${versions.httpclient5}"
     force "org.apache.httpcomponents.core5:httpcore5:${versions.httpcore5}"
+    force "org.apache.httpcomponents.core5:httpcore5-h2:${versions.httpcore5}"
     force "com.squareup.okhttp3:okhttp:4.12.0"
     force "org.jetbrains.kotlin:kotlin-stdlib:1.8.21"
     force "org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.8.21"
