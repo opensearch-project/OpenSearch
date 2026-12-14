@@ -43,6 +43,7 @@ import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.action.ActionResponse;
 import org.opensearch.core.common.io.stream.StreamOutput;
 import org.opensearch.node.Node;
+import org.opensearch.ratelimitting.admissioncontrol.enums.AdmissionControlActionType;
 import org.opensearch.tasks.Task;
 import org.opensearch.tasks.TaskManager;
 import org.opensearch.test.OpenSearchTestCase;
@@ -71,6 +72,8 @@ import java.util.stream.Collectors;
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.notNullValue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.verify;
@@ -310,6 +313,39 @@ public class TransportActionFilterChainTests extends OpenSearchTestCase {
             .collect(Collectors.toSet());
         assertEquals(Set.of(canonicalActionName), registeredActionNames);
         verify(transportService).registerRequestHandlerAlias(legacyActionName, canonicalActionName);
+    }
+
+    public void testLegacyActionNamesWithCustomHandlerSettings() {
+        String legacyName = "legacy:action";
+        ActionType<TestResponse> action = new ActionType<>("canonical:action", null, Set.of(legacyName));
+        TransportService transportService = mock(TransportService.class);
+        when(transportService.getTaskManager()).thenReturn(mock(TaskManager.class));
+
+        new HandledTransportAction<TestRequest, TestResponse>(
+            action,
+            false,
+            AdmissionControlActionType.SEARCH,
+            transportService,
+            new ActionFilters(Set.of()),
+            input -> new TestRequest(),
+            ThreadPool.Names.SEARCH
+        ) {
+            @Override
+            protected void doExecute(Task task, TestRequest request, ActionListener<TestResponse> listener) {
+                listener.onResponse(new TestResponse());
+            }
+        };
+
+        verify(transportService).registerRequestHandler(
+            eq(action.name()),
+            eq(ThreadPool.Names.SEARCH),
+            eq(false),
+            eq(false),
+            eq(AdmissionControlActionType.SEARCH),
+            any(),
+            any()
+        );
+        verify(transportService).registerRequestHandlerAlias(legacyName, action.name());
     }
 
     private class RequestTestFilter implements ActionFilter {

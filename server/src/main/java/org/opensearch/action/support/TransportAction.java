@@ -37,6 +37,7 @@ import org.apache.logging.log4j.Logger;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.ActionRequestValidationException;
 import org.opensearch.action.ActionType;
+import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.lease.Releasables;
@@ -205,6 +206,7 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
     /**
      * Returns the legacy names available to this action's filters.
      */
+    @ExperimentalApi
     public final Set<String> legacyActionNames() {
         return legacyActionNames;
     }

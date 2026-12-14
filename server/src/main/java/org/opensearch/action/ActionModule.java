@@ -1193,6 +1193,8 @@ public class ActionModule extends AbstractModule {
 
     /**
      * Checks that action aliases agree across local dispatch and filtering during node bootstrap.
+     * Only actions registered with this module are checked. Transport actions constructed outside the registry
+     * can still expose legacy names to their filters without undergoing this validation.
      * Local-only actions need no transport handler. Where a canonical handler is registered, its aliases must resolve to it.
      *
      * @param transportActions the local action bindings

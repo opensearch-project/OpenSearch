@@ -67,8 +67,32 @@ public abstract class HandledTransportAction<Request extends ActionRequest, Resp
         ActionFilters actionFilters,
         Writeable.Reader<Request> requestReader
     ) {
+        this(action, true, null, transportService, actionFilters, requestReader, ThreadPool.Names.SAME);
+    }
+
+    /**
+     * Registers one transport handler for the canonical name and all legacy names. Requests received
+     * under any of these names use the same executor, circuit breaker and admission control settings.
+     *
+     * @param action the canonical action and its registered legacy names
+     * @param canTripCircuitBreaker whether incoming requests are subject to the circuit breaker
+     * @param admissionControlActionType admission control category, or {@code null} when none is specified
+     * @param transportService the service in which to register the handler
+     * @param actionFilters filters applied before executing the action
+     * @param requestReader reader for incoming transport requests
+     * @param executor executor used for incoming requests
+     */
+    protected HandledTransportAction(
+        ActionType<Response> action,
+        boolean canTripCircuitBreaker,
+        AdmissionControlActionType admissionControlActionType,
+        TransportService transportService,
+        ActionFilters actionFilters,
+        Writeable.Reader<Request> requestReader,
+        String executor
+    ) {
         super(action, actionFilters, transportService.getTaskManager());
-        registerRequestHandlers(transportService, ThreadPool.Names.SAME, true, null, requestReader);
+        registerRequestHandlers(transportService, executor, canTripCircuitBreaker, admissionControlActionType, requestReader);
     }
 
     protected HandledTransportAction(
