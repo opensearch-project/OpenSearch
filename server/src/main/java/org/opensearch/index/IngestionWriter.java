@@ -25,7 +25,8 @@ public interface IngestionWriter extends Closeable {
 
     /**
      * Produces one message to a partition. The listener completes once the stream has acknowledged the message,
-     * with the message's position in that partition, or fails if the message could not be written.
+     * with the message's position in that partition, or fails if the message could not be written. The listener may be
+     * called on the stream client's own thread; callers keep the work done there short.
      *
      * @param partition the partition to write to
      * @param key       the message key

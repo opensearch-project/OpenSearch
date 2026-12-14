@@ -33,6 +33,7 @@ import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.inject.Inject;
 import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.util.concurrent.AbstractRunnable;
 import org.opensearch.common.xcontent.XContentHelper;
 import org.opensearch.common.xcontent.json.JsonXContent;
 import org.opensearch.core.action.ActionListener;
@@ -301,6 +302,32 @@ public class TransportIngestionBulkAction extends HandledTransportAction<Ingesti
             respond.run();
             return;
         }
+        // a writer's client may answer on its own thread, such as a Kafka producer's I/O thread: the response is built and
+        // sent from this node's threads, in the request's context, so that thread is not held and response headers are kept
+        final Runnable respondInContext = threadPool.getThreadContext().preserveContext(respond);
+        final Thread caller = Thread.currentThread();
+        final Runnable respondFromWriter = () -> {
+            if (Thread.currentThread() == caller) {
+                respondInContext.run(); // answered while the writes were issued
+                return;
+            }
+            threadPool.executor(ThreadPool.Names.WRITE).execute(new AbstractRunnable() {
+                @Override
+                public boolean isForceExecution() {
+                    return true; // the response must be sent even when the queue is full
+                }
+
+                @Override
+                protected void doRun() {
+                    respondInContext.run();
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    logger.warn(new ParameterizedMessage("failed to send the ingestion write response for index [{}]", index.getName()), e);
+                }
+            });
+        };
         final IngestionWriter writer;
         try {
             writer = ingestionWriterService.getWriter(indexMetadata);
@@ -372,7 +399,7 @@ public class TransportIngestionBulkAction extends HandledTransportAction<Ingesti
                         responses,
                         outstanding,
                         timer,
-                        respond
+                        respondFromWriter
                     );
                 }
 
@@ -388,7 +415,7 @@ public class TransportIngestionBulkAction extends HandledTransportAction<Ingesti
                         responses,
                         outstanding,
                         timer,
-                        respond
+                        respondFromWriter
                     );
                 }
             });

@@ -66,7 +66,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.IntConsumer;
 import java.util.function.LongSupplier;
@@ -518,6 +520,31 @@ public class TransportIngestionBulkActionTests extends OpenSearchTestCase {
         assertEquals(RestStatus.BAD_REQUEST, response.getItems().get(2).status());
         assertEquals(IngestionBulkItemResponse.Result.ACCEPTED, response.getItems().get(3).getResult());
         assertEquals(1, writer.writes.size());
+    }
+
+    public void testTheResponseIsSentFromThisNodesThreadsInTheRequestsContext() throws Exception {
+        writer.hold = true;
+        ThreadContext threadContext = threadPool.getThreadContext();
+        AtomicReference<String> respondingThread = new AtomicReference<>();
+        AtomicReference<List<String>> responseHeader = new AtomicReference<>();
+        PlainActionFuture<IngestionBulkResponse> future = new PlainActionFuture<>();
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            threadContext.addResponseHeader("request", "kept");
+            action.doExecute(null, oneDocument(), ActionListener.wrap(response -> {
+                respondingThread.set(Thread.currentThread().getName());
+                responseHeader.set(threadContext.getResponseHeaders().get("request"));
+                future.onResponse(response);
+            }, future::onFailure));
+        }
+        assertBusy(() -> assertEquals(1, writer.writes.size()));
+        // the stream's client answers on its own thread, as a Kafka producer's I/O thread does
+        Thread io = new Thread(writer::releaseAll, "stream-client-io");
+        io.start();
+        io.join(10_000);
+
+        future.get(10, TimeUnit.SECONDS);
+        assertThat("not sent from the client's thread", respondingThread.get(), containsString("[" + ThreadPool.Names.WRITE + "]"));
+        assertEquals("the request's response headers are kept", List.of("kept"), responseHeader.get());
     }
 
     public void testIndexingPressureRejectsTheRequest() {
