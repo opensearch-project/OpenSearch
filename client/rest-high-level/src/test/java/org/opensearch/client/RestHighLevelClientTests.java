@@ -855,6 +855,11 @@ public class RestHighLevelClientTests extends OpenSearchTestCase {
             "cluster.allocation_explain",
             // New settings discovery API is available through the low-level client, not the deprecated high-level client.
             "cluster.describe_settings",
+            "indices.describe_settings",
+            // The ingestion write API is available through the low-level client, not the deprecated high-level client.
+            "ingestion.bulk",
+            "ingestion.index",
+            "ingestion.delete",
             "cluster.pending_tasks",
             "cluster.reroute",
             "cluster.state",

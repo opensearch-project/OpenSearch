@@ -64,6 +64,9 @@ public class RestCreateWorkloadGroupAction extends BaseRestHandler {
         nonPluginSettingValuesProvider.ensureWlmEnabled(getName());
         try (XContentParser parser = request.contentParser()) {
             CreateWorkloadGroupRequest createWorkloadGroupRequest = CreateWorkloadGroupRequest.fromXContent(parser);
+            createWorkloadGroupRequest.clusterManagerNodeTimeout(
+                request.paramAsTime("cluster_manager_timeout", createWorkloadGroupRequest.clusterManagerNodeTimeout())
+            );
             return channel -> client.execute(
                 CreateWorkloadGroupAction.INSTANCE,
                 createWorkloadGroupRequest,

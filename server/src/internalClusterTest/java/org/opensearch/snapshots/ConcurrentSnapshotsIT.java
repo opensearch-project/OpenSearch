@@ -36,6 +36,7 @@ import org.opensearch.action.StepListener;
 import org.opensearch.action.admin.cluster.node.tasks.list.ListTasksRequest;
 import org.opensearch.action.admin.cluster.snapshots.create.CreateSnapshotResponse;
 import org.opensearch.action.admin.cluster.snapshots.get.GetSnapshotsRequest;
+import org.opensearch.action.admin.cluster.snapshots.restore.RestoreSnapshotResponse;
 import org.opensearch.action.admin.cluster.snapshots.status.SnapshotStatus;
 import org.opensearch.action.admin.cluster.snapshots.status.SnapshotsStatusResponse;
 import org.opensearch.action.support.GroupedActionListener;
@@ -64,6 +65,7 @@ import org.opensearch.test.InternalTestCluster;
 import org.opensearch.test.OpenSearchIntegTestCase;
 import org.opensearch.test.disruption.NetworkDisruption;
 import org.opensearch.test.transport.MockTransportService;
+import org.opensearch.threadpool.ThreadPool;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -75,6 +77,7 @@ import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 import static org.opensearch.cluster.metadata.IndexMetadata.SETTING_NUMBER_OF_REPLICAS;
@@ -105,6 +108,67 @@ public class ConcurrentSnapshotsIT extends AbstractSnapshotIntegTestCase {
     @Override
     protected Settings nodeSettings(int nodeOrdinal) {
         return Settings.builder().put(super.nodeSettings(nodeOrdinal)).put(AbstractDisruptionTestCase.DEFAULT_SETTINGS).build();
+    }
+
+    public void testRestoreWaitsForBlockedSnapshotByDefault() throws Exception {
+        assertRestoreWithBlockedSnapshot(false);
+    }
+
+    public void testDedicatedRestorePoolBypassesBlockedSnapshot() throws Exception {
+        assertRestoreWithBlockedSnapshot(true);
+    }
+
+    private void assertRestoreWithBlockedSnapshot(boolean dedicatedPool) throws Exception {
+        String node = internalCluster().startNode(Settings.builder().put("thread_pool.snapshot.max", 1));
+        createRepository("source", "fs");
+        createRepository("destination", "mock");
+        createIndexWithContent("index-b");
+        createSnapshot("source", "snapshot-b", List.of("index-b"));
+        assertAcked(client().admin().indices().prepareDelete("index-b"));
+        createIndexWithContent("index-a");
+
+        String setting = BlobStoreRepository.USE_DEDICATED_RESTORE_POOL.getKey();
+        if (dedicatedPool) {
+            assertAcked(clusterAdmin().prepareUpdateSettings().setPersistentSettings(Settings.builder().put(setting, true)));
+        }
+        try {
+            // Only the destination is blocked. The source can serve B's files throughout the test.
+            blockDataNode("destination", node);
+            var upload = startFullSnapshot("destination", "snapshot-a");
+            try {
+                waitForBlock(node, "destination", TimeValue.timeValueSeconds(30));
+                var restore = clusterAdmin().prepareRestoreSnapshot("source", "snapshot-b")
+                    .setIndices("index-b")
+                    .setWaitForCompletion(true)
+                    .execute();
+                if (dedicatedPool) {
+                    assertIndexBRestored(restore);
+                    assertFalse(upload.isDone());
+                } else {
+                    ThreadPool threadPool = internalCluster().getInstance(ThreadPool.class, node);
+                    ThreadPoolExecutor snapshotPool = (ThreadPoolExecutor) threadPool.executor(ThreadPool.Names.SNAPSHOT);
+                    assertBusy(() -> {
+                        assertEquals(1, snapshotPool.getActiveCount());
+                        assertFalse(snapshotPool.getQueue().isEmpty());
+                    });
+                    assertFalse(restore.isDone());
+                    unblockNode("destination", node);
+                    assertIndexBRestored(restore);
+                }
+            } finally {
+                unblockNode("destination", node);
+            }
+            assertSuccessful(upload);
+        } finally {
+            if (dedicatedPool) {
+                assertAcked(clusterAdmin().prepareUpdateSettings().setPersistentSettings(Settings.builder().putNull(setting)));
+            }
+        }
+    }
+
+    private void assertIndexBRestored(ActionFuture<RestoreSnapshotResponse> restore) throws Exception {
+        assertEquals(1, restore.get(30, TimeUnit.SECONDS).getRestoreInfo().successfulShards());
+        assertEquals("bar", client().prepareGet("index-b", "some_id").get().getSourceAsMap().get("foo"));
     }
 
     public void testLongRunningSnapshotAllowsConcurrentSnapshot() throws Exception {

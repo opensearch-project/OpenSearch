@@ -8,7 +8,6 @@
 package org.opensearch.transport.grpc.proto.request.search.query;
 
 import org.opensearch.core.xcontent.XContentParser;
-import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.indices.TermsLookup;
 import org.opensearch.transport.grpc.spi.QueryBuilderProtoConverterRegistry;
 
@@ -53,27 +52,17 @@ public class TermsLookupProtoUtils {
         String index = termsLookupProto.getIndex();
         String path = termsLookupProto.getPath();
 
-        String id = null;
-        QueryBuilder query = null;
-
-        switch (termsLookupProto.getTermsLookupCase()) {
-            case ID_2:
-                id = termsLookupProto.getId2();
-                break;
-            case QUERY:
+        TermsLookup termsLookup = switch (termsLookupProto.getTermsLookupCase()) {
+            case ID_2 -> TermsLookup.byId(index, termsLookupProto.getId2(), path);
+            case QUERY -> {
                 if (registry == null) {
                     throw new IllegalArgumentException("A query converter registry is required to parse a query-based terms lookup");
                 }
-                query = registry.fromProto(termsLookupProto.getQuery());
-                break;
-            case TERMSLOOKUP_NOT_SET:
-            default:
-                // Backwards compatibility: fall back to the deprecated `id` field.
-                id = termsLookupProto.getId();
-                break;
-        }
-
-        TermsLookup termsLookup = new TermsLookup(index, id, path, query);
+                yield TermsLookup.byQuery(index, path, registry.fromProto(termsLookupProto.getQuery()));
+            }
+            // Backwards compatibility: fall back to the deprecated `id` field.
+            case TERMSLOOKUP_NOT_SET -> TermsLookup.byId(index, termsLookupProto.getId(), path);
+        };
 
         if (termsLookupProto.hasRouting()) {
             termsLookup.routing(termsLookupProto.getRouting());

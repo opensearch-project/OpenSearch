@@ -100,6 +100,11 @@ dependencies {
   testImplementation "org.apache.kerby:kerby-xdr:${versions.kerberos}"
   testImplementation "org.apache.kerby:kerby-asn1:${versions.kerberos}"
   testImplementation "org.apache.kerby:kerby-util:${versions.kerberos}"
+
+  // In FIPS mode the test JVMs only have the providers declared in fips_java.security, so TLS (S3, Testcontainers) needs
+  // BouncyCastle FIPS on the test classpath: the same jars a FIPS distribution has in lib/. internalClusterTest inherits
+  // them from the test runtime classpath.
+  testFipsRuntimeOnly libs.bundles.bouncycastle
 }
 
 internalClusterTest {

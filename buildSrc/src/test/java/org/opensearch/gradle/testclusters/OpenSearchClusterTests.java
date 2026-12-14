@@ -9,6 +9,7 @@
 package org.opensearch.gradle.testclusters;
 
 import org.opensearch.gradle.test.GradleUnitTestCase;
+import org.gradle.api.GradleException;
 import org.gradle.api.NamedDomainObjectContainer;
 import org.gradle.api.Project;
 import org.gradle.testfixtures.ProjectBuilder;
@@ -160,6 +161,75 @@ public class OpenSearchClusterTests extends GradleUnitTestCase {
         List<OpenSearchNode> nodes = List.copyOf(cluster.getNodes());
         assertEquals(List.of("9200", "9201"), nodes.stream().map(OpenSearchNode::getHttpPort).collect(Collectors.toList()));
         assertEquals(List.of("9300", "9301"), nodes.stream().map(OpenSearchNode::getTransportPort).collect(Collectors.toList()));
+    }
+
+    public void testRunTaskSeedsFromTheRunningClusterWithAnOffset() {
+        Project project = ProjectBuilder.builder().build();
+        OpenSearchCluster cluster = cluster(project);
+        cluster.setFirstNodeIndex(2);
+        cluster.setNumberOfNodes(2);
+        RunTask run = project.getTasks().create("run", RunTask.class);
+        run.useCluster(project, cluster);
+
+        run.beforeStart();
+
+        // runTask-2 and runTask-3 join the cluster of runTask-0 and runTask-1, which listen on 9300 and 9301
+        for (OpenSearchNode node : cluster.getNodes()) {
+            assertEquals("127.0.0.1:9300,127.0.0.1:9301", node.settings.get("discovery.seed_hosts"));
+        }
+    }
+
+    public void testRunTaskSeedsFromItsFirstNodeWithoutAnOffset() {
+        Project project = ProjectBuilder.builder().build();
+        OpenSearchCluster cluster = cluster(project);
+        cluster.setNumberOfNodes(2);
+        RunTask run = project.getTasks().create("run", RunTask.class);
+        run.useCluster(project, cluster);
+
+        run.beforeStart();
+
+        for (OpenSearchNode node : cluster.getNodes()) {
+            assertEquals("127.0.0.1:9300", node.settings.get("discovery.seed_hosts"));
+        }
+    }
+
+    public void testRunTaskRejectsAnOffsetWithATransportPort() {
+        Project project = ProjectBuilder.builder().build();
+        OpenSearchCluster cluster = cluster(project);
+        cluster.setFirstNodeIndex(2);
+        RunTask run = project.getTasks().create("run", RunTask.class);
+        run.useCluster(project, cluster);
+        System.setProperty("tests.opensearch.transport.port", "9400");
+
+        try {
+            GradleException e = expectThrows(GradleException.class, run::beforeStart);
+            assertEquals(
+                "-PstartNode cannot be combined with tests.opensearch.transport.port: nodes numbered from an offset take their "
+                    + "transport ports from the offset and join the cluster on the default ports",
+                e.getMessage()
+            );
+        } finally {
+            System.clearProperty("tests.opensearch.transport.port");
+        }
+    }
+
+    public void testRunTaskSeedHostsCanBeOverridden() {
+        Project project = ProjectBuilder.builder().build();
+        OpenSearchCluster cluster = cluster(project);
+        cluster.setFirstNodeIndex(2);
+        RunTask run = project.getTasks().create("run", RunTask.class);
+        run.useCluster(project, cluster);
+        System.setProperty("tests.opensearch.discovery.seed_hosts", "127.0.0.1:9500");
+
+        try {
+            run.beforeStart();
+
+            for (OpenSearchNode node : cluster.getNodes()) {
+                assertEquals("127.0.0.1:9500", node.settings.get("discovery.seed_hosts"));
+            }
+        } finally {
+            System.clearProperty("tests.opensearch.discovery.seed_hosts");
+        }
     }
 
     public void testRunTaskWithPortOverridesInSingleNode() {
