@@ -78,6 +78,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -181,21 +182,25 @@ public class SearchAsYouTypeFieldMapperTests extends MapperTestCase {
     }
 
     public void testGeneratedFieldOwners() throws IOException {
+        String mapping = """
+            {
+              "properties": {
+                "details": {
+                  "properties": {
+                    "title": {
+                      "type": "search_as_you_type",
+                      "max_shingle_size": %d,
+                      "fields": {
+                        "raw": { "type": "keyword" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            """;
         for (int maxShingleSize = 2; maxShingleSize <= 4; maxShingleSize++) {
-            final int size = maxShingleSize;
-            MapperService mapperService = createMapperService(mapping(b -> {
-                b.startObject("details").startObject("properties");
-                b.startObject("title")
-                    .field("type", "search_as_you_type")
-                    .field("max_shingle_size", size)
-                    .startObject("fields")
-                    .startObject("raw")
-                    .field("type", "keyword")
-                    .endObject()
-                    .endObject()
-                    .endObject();
-                b.endObject().endObject();
-            }));
+            MapperService mapperService = createMapperService("_doc", String.format(Locale.ROOT, mapping, maxShingleSize));
             assertNull(mapperService.fieldType("details.title").generatedFieldOwner());
             assertNull(mapperService.fieldType("details.title.raw").generatedFieldOwner());
             assertEquals("details.title", mapperService.fieldType("details.title._index_prefix").generatedFieldOwner());
