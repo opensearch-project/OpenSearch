@@ -15,6 +15,8 @@ import org.apache.lucene.queries.spans.SpanMultiTermQueryWrapper;
 import org.apache.lucene.queries.spans.SpanQuery;
 import org.apache.lucene.search.MultiTermQuery;
 import org.apache.lucene.search.Query;
+import org.opensearch.common.Nullable;
+import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.common.geo.ShapeRelation;
 import org.opensearch.common.time.DateMathParser;
@@ -78,6 +80,13 @@ public abstract class FilterFieldType extends MappedFieldType {
     @Override
     public String name() {
         return delegate.name();
+    }
+
+    @Override
+    @ExperimentalApi
+    @Nullable
+    public String generatedFieldOwner() {
+        return delegate.generatedFieldOwner();
     }
 
     @Override

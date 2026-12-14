@@ -436,6 +436,14 @@ public class TextFieldMapperTests extends MapperTestCase {
         assertNull(mapperService.fieldType("details.title.raw").generatedFieldOwner());
         assertNull(mapperService.fieldType("copied").generatedFieldOwner());
         assertNull(mapperService.fieldType("ordinary._index_prefix").generatedFieldOwner());
+
+        FilterFieldType wrapped = new FilterFieldType(mapperService.fieldType("details.title._index_prefix")) {
+            @Override
+            public String typeName() {
+                return delegate.typeName();
+            }
+        };
+        assertEquals("details.title", wrapped.generatedFieldOwner());
     }
 
     public void testPositionIncrementGapOnIndexPrefixField() throws IOException {
