@@ -855,6 +855,15 @@ public class RestoreService implements ClusterStateApplier {
                         String renamedIndexName,
                         ClusterState currentState
                     ) {
+                        // remote segment and translog paths are keyed by index uuid, so reusing one can collide with old remote data
+                        if (isRemoteStoreBackedRestore(snapshotIndexMetadata, currentState)) {
+                            throw new SnapshotRestoreException(
+                                snapshot,
+                                "cannot restore index ["
+                                    + renamedIndexName
+                                    + "] with preserve_index_uuid: not supported for remote-store backed indices"
+                            );
+                        }
                         final String indexUuid = snapshotIndexMetadata.getIndexUUID();
                         if (indexUuid == null || IndexMetadata.INDEX_UUID_NA_VALUE.equals(indexUuid)) {
                             throw new SnapshotRestoreException(
@@ -879,6 +888,13 @@ public class RestoreService implements ClusterStateApplier {
                             }
                         }
                         return indexUuid;
+                    }
+
+                    private boolean isRemoteStoreBackedRestore(IndexMetadata snapshotIndexMetadata, ClusterState currentState) {
+                        return snapshotIndexMetadata.getSettings().getAsBoolean(SETTING_REMOTE_STORE_ENABLED, false)
+                            || RemoteStoreNodeAttribute.isRemoteDataAttributePresent(clusterService.getSettings())
+                            || currentState.nodes().getNodes().values().stream().anyMatch(DiscoveryNode::isRemoteSegmentStoreNode)
+                            || RemoteStoreNodeService.isMigratingToRemoteStore(clusterSettings);
                     }
 
                     private void populateIgnoredShards(String index, final Set<Integer> ignoreShards) {

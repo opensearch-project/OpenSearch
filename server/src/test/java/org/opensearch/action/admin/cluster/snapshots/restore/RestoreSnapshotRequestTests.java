@@ -33,6 +33,7 @@
 package org.opensearch.action.admin.cluster.snapshots.restore;
 
 import org.opensearch.Version;
+import org.opensearch.action.ActionRequestValidationException;
 import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.core.common.bytes.BytesReference;
@@ -203,5 +204,25 @@ public class RestoreSnapshotRequestTests extends AbstractWireSerializingTestCase
         assertFalse(new RestoreSnapshotRequest("repo", "snap").source(source).preserveIndexUuid());
 
         assertFalse(new RestoreSnapshotRequest("repo", "snap").source(new HashMap<>()).preserveIndexUuid());
+    }
+
+    public void testPreserveIndexUuidRejectedWithRemoteSnapshotStorageType() {
+        RestoreSnapshotRequest request = new RestoreSnapshotRequest("repo", "snap").preserveIndexUuid(true)
+            .storageType(RestoreSnapshotRequest.StorageType.REMOTE_SNAPSHOT);
+        ActionRequestValidationException e = request.validate();
+        assertNotNull(e);
+        assertEquals(1, e.validationErrors().size());
+        assertTrue(e.validationErrors().get(0).contains("preserve_index_uuid"));
+        assertTrue(e.validationErrors().get(0).contains("storage_type [remote_snapshot]"));
+    }
+
+    public void testPreserveIndexUuidAcceptedWithLocalStorageType() {
+        assertNull(new RestoreSnapshotRequest("repo", "snap").preserveIndexUuid(true).validate());
+        assertNull(
+            new RestoreSnapshotRequest("repo", "snap").preserveIndexUuid(true)
+                .storageType(RestoreSnapshotRequest.StorageType.LOCAL)
+                .validate()
+        );
+        assertNull(new RestoreSnapshotRequest("repo", "snap").storageType(RestoreSnapshotRequest.StorageType.REMOTE_SNAPSHOT).validate());
     }
 }

@@ -287,6 +287,12 @@ public class RestoreSnapshotRequest extends ClusterManagerNodeRequest<RestoreSna
                 validationException
             );
         }
+        if (preserveIndexUuid && storageType == StorageType.REMOTE_SNAPSHOT) {
+            validationException = addValidationError(
+                "preserve_index_uuid is not supported with storage_type [" + StorageType.REMOTE_SNAPSHOT + "]",
+                validationException
+            );
+        }
         return validationException;
     }
 
