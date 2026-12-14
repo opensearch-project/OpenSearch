@@ -115,6 +115,47 @@ public class RestWlmStatsActionTests extends OpenSearchTestCase {
         assertEquals(1, table.getRows().size());
     }
 
+    // The queue columns follow TOTAL_WOULD_THROTTLE, as the queue stats follow total_would_throttle in _wlm/stats.
+    public void testQueueColumns() {
+        Table table = action.createTableWithHeaders(null, true);
+        List<String> columns = table.getHeaders()
+            .stream()
+            .map(header -> header.value.toString())
+            .filter(header -> "|".equals(header) == false)
+            .collect(Collectors.toList());
+        int wouldThrottle = columns.indexOf("TOTAL_WOULD_THROTTLE");
+        assertEquals(
+            List.of("QUEUE_CURRENT", "QUEUE_REJECTIONS", "QUEUE_COMPLETIONS", "QUEUE_WAIT_TIME_IN_MILLIS", "CPU_USAGE"),
+            columns.subList(wouldThrottle + 1, wouldThrottle + 6)
+        );
+        assertEquals("Queries Currently Queued", table.findHeaderByName("QUEUE_CURRENT").attr.get("desc"));
+        assertEquals("Queries Rejected Because The Queue Was Full", table.findHeaderByName("QUEUE_REJECTIONS").attr.get("desc"));
+        assertEquals("Queries That Left The Queue", table.findHeaderByName("QUEUE_COMPLETIONS").attr.get("desc"));
+        assertEquals(
+            "Total Time Queries Spent Queued In Milliseconds",
+            table.findHeaderByName("QUEUE_WAIT_TIME_IN_MILLIS").attr.get("desc")
+        );
+
+        WorkloadGroupStats.WorkloadGroupStatsHolder stats = new WorkloadGroupStats.WorkloadGroupStatsHolder(
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            new HashMap<>()
+        );
+        action.addRow(table, "node1", "group1", stats);
+        assertEquals(7L, table.getAsMap().get("QUEUE_CURRENT").get(0).value);
+        assertEquals(8L, table.getAsMap().get("QUEUE_REJECTIONS").get(0).value);
+        assertEquals(9L, table.getAsMap().get("QUEUE_COMPLETIONS").get(0).value);
+        assertEquals(10L, table.getAsMap().get("QUEUE_WAIT_TIME_IN_MILLIS").get(0).value);
+    }
+
     public void testAddFooterRow() {
         Table table = action.createTableWithHeaders(null, true);
         // Derive the width from the headers rather than hardcoding it, so adding a column cannot silently desync.

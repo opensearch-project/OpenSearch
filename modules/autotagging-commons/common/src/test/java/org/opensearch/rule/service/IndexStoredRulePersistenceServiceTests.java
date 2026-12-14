@@ -16,6 +16,7 @@ import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.search.SearchRequestBuilder;
 import org.opensearch.action.search.SearchResponse;
+import org.opensearch.action.support.WriteRequest;
 import org.opensearch.action.support.clustermanager.AcknowledgedResponse;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.Metadata;
@@ -413,6 +414,16 @@ public class IndexStoredRulePersistenceServiceTests extends OpenSearchTestCase {
         listenerCaptor.getValue().onFailure(new DocumentMissingException(new ShardId(TEST_INDEX_NAME, "_na_", 0), ruleId));
 
         verify(listener).onFailure(any(ResourceNotFoundException.class));
+    }
+
+    public void testDeleteRule_refreshesIndexImmediately() {
+        DeleteRuleRequest request = new DeleteRuleRequest(_ID_ONE, RuleTestUtils.MockRuleFeatureType.INSTANCE);
+        ArgumentCaptor<DeleteRequest> requestCaptor = ArgumentCaptor.forClass(DeleteRequest.class);
+
+        rulePersistenceService.deleteRule(request, mock(ActionListener.class));
+
+        verify(client).delete(requestCaptor.capture(), any());
+        assertEquals(WriteRequest.RefreshPolicy.IMMEDIATE, requestCaptor.getValue().getRefreshPolicy());
     }
 
     public void testConcurrentUpdateDuplicateRules() throws InterruptedException {

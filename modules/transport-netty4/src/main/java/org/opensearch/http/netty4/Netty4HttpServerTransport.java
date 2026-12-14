@@ -362,6 +362,15 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
     }
 
     @Override
+    protected int[] eventLoopPendingTasks() {
+        SharedGroupFactory.SharedGroup group = sharedGroup;
+        if (group == null) {
+            return null;
+        }
+        return Netty4Utils.collectPendingTasks(group.getLowLevelGroup());
+    }
+
+    @Override
     public void onException(HttpChannel channel, Exception cause) {
         if (cause instanceof ReadTimeoutException) {
             super.onException(channel, new HttpReadTimeoutException(readTimeoutMillis, cause));

@@ -126,9 +126,14 @@ public class FsProbeTests extends OpenSearchTestCase {
     public void testFsCacheInfo() throws IOException {
         Settings settings = Settings.builder().put("node.roles", "warm").build();
         try (NodeEnvironment env = newNodeEnvironment(settings)) {
-            ByteSizeValue gbByteSizeValue = new ByteSizeValue(1, ByteSizeUnit.GB);
-            env.fileCacheNodePath().fileCacheReservedSize = gbByteSizeValue;
-            FileCache fileCache = FileCacheFactory.createConcurrentLRUFileCache(gbByteSizeValue.getBytes(), 16);
+            // The reservation must fit in the usable space: otherwise FsProbe clamps available to 0 and the assertions below
+            // do not hold. testFsInfoWhenFileCacheOccupied covers that case.
+            final long usableSpace = adjustForHugeFilesystems(env.fileCacheNodePath().fileStore.getUsableSpace());
+            final long reservedBytes = Math.min(new ByteSizeValue(1, ByteSizeUnit.GB).getBytes(), usableSpace / 2);
+            assumeTrue("not enough usable space to reserve a file cache", reservedBytes > 0);
+            ByteSizeValue reservedSize = new ByteSizeValue(reservedBytes, ByteSizeUnit.BYTES);
+            env.fileCacheNodePath().fileCacheReservedSize = reservedSize;
+            FileCache fileCache = FileCacheFactory.createConcurrentLRUFileCache(reservedSize.getBytes(), 16);
             FsProbe probe = new FsProbe(env, fileCache);
             FsInfo stats = probe.stats(null);
             assertNotNull(stats);
