@@ -629,7 +629,7 @@ public class SearchTransportService {
             ThreadPool.Names.SAME,
             ShardFetchRequest::new,
             (request, channel, task) -> {
-                searchService.executeFetchPhase(
+                searchService.executeScrollFetchPhase(
                     request,
                     (SearchShardTask) task,
                     new ChannelActionListener<>(channel, FETCH_ID_SCROLL_ACTION_NAME, request)

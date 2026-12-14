@@ -1040,8 +1040,6 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 logger.trace("Query phase failed", e);
                 // we handle the failure in the failure listener below
                 throw e;
-            } finally {
-                taskResourceTrackingService.writeTaskResourceUsage(task, clusterService.localNode().getId());
             }
         }, wrapFailureListener(listener, readerContext, markAsUsed));
     }
@@ -1124,8 +1122,6 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 logger.trace("Fetch phase failed", e);
                 // we handle the failure in the failure listener below
                 throw e;
-            } finally {
-                taskResourceTrackingService.writeTaskResourceUsage(task, clusterService.localNode().getId());
             }
         }, wrapFailureListener(listener, readerContext, markAsUsed));
     }
@@ -1139,6 +1135,24 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         SearchShardTask task,
         ActionListener<FetchSearchResult> listener,
         String executorName
+    ) {
+        executeFetchPhase(request, task, listener, executorName, true);
+    }
+
+    /**
+     * Executes the fetch phase of a scroll request. Unlike {@link #executeFetchPhase(ShardFetchRequest, SearchShardTask, ActionListener)},
+     * the task resource usage is not written to the response headers, because the coordinating node does not consume it for scrolls.
+     */
+    public void executeScrollFetchPhase(ShardFetchRequest request, SearchShardTask task, ActionListener<FetchSearchResult> listener) {
+        executeFetchPhase(request, task, listener, null, false);
+    }
+
+    private void executeFetchPhase(
+        ShardFetchRequest request,
+        SearchShardTask task,
+        ActionListener<FetchSearchResult> listener,
+        String executorName,
+        boolean writeTaskResourceUsage
     ) {
         final ReaderContext readerContext = findReaderContext(request.contextId(), request);
         final ShardSearchRequest shardSearchRequest = readerContext.getShardSearchRequest(request.getShardSearchRequest());
@@ -1174,7 +1188,9 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 // we handle the failure in the failure listener below
                 throw e;
             } finally {
-                taskResourceTrackingService.writeTaskResourceUsage(task, clusterService.localNode().getId());
+                if (writeTaskResourceUsage) {
+                    taskResourceTrackingService.writeTaskResourceUsage(task, clusterService.localNode().getId());
+                }
             }
         }, wrapFailureListener(listener, readerContext, markAsUsed));
     }
