@@ -30,6 +30,7 @@ import org.opensearch.index.engine.DataFormatAwareEngine;
 import org.opensearch.index.engine.EngineBackedIndexer;
 import org.opensearch.index.engine.EngineException;
 import org.opensearch.index.engine.InternalEngine;
+import org.opensearch.index.engine.exec.Indexer;
 import org.opensearch.index.engine.exec.coord.CatalogSnapshot;
 import org.opensearch.index.remote.RemoteSegmentTransferTracker;
 import org.opensearch.index.seqno.SequenceNumbers;
@@ -160,9 +161,14 @@ public final class RemoteStoreRefreshListener extends ReleasableRetryableRefresh
      */
     @Override
     protected boolean performAfterRefreshWithPermit(boolean didRefresh) {
+        return performAfterRefreshWithPermit(didRefresh, false);
+    }
+
+    @Override
+    protected boolean performAfterRefreshWithPermit(boolean didRefresh, boolean isRetry) {
         boolean successful;
         if (shouldSync(didRefresh, false)) {
-            successful = syncSegments();
+            successful = syncSegments(isRetry);
         } else {
             successful = true;
         }
@@ -221,7 +227,7 @@ public final class RemoteStoreRefreshListener extends ReleasableRetryableRefresh
     /*
      @return false if retry is needed
      */
-    private boolean syncSegments() {
+    private boolean syncSegments(boolean isRetry) {
         if (isReadyForUpload() == false) {
             // Following check is required to enable retry and make sure that we do not lose this refresh event
             // When primary shard is restored from remote store, the recovery happens first followed by changing
@@ -285,11 +291,16 @@ public final class RemoteStoreRefreshListener extends ReleasableRetryableRefresh
                     }
                 }
 
-                // Capture lastRefreshedCheckpoint BEFORE acquiring the catalog snapshot.
-                // lastRefreshedCheckpoint only advances after the refreshed reader/catalog snapshot has been
-                // published, so reading it first guarantees every operation up to lastRefreshedCheckpoint is
-                // present in catalogSnapshot even if a newer refresh overlaps this upload or retry.
-                final long lastRefreshedCheckpoint = indexShard.getIndexer().lastRefreshedCheckpoint();
+                // Capture checkpoints BEFORE acquiring the catalog snapshot.
+                // On a retry, ReferenceManager's refresh lock is not held so a newer refresh's beforeRefresh()
+                // may have already advanced currentOngoingRefreshCheckpoint() before publishing its segments.
+                // Use lastRefreshedCheckpoint() on retries (which only advances after the new snapshot is
+                // published), and capture before getCatalogSnapshot() so every operation up to the recorded
+                // local checkpoint is guaranteed to be present in catalogSnapshot even if a newer refresh
+                // overlaps this upload or retry.
+                final Indexer indexer = indexShard.getIndexer();
+                final long lastRefreshedCheckpoint = indexer.lastRefreshedCheckpoint();
+                final long metadataLocalCheckpoint = isRetry ? lastRefreshedCheckpoint : indexer.currentOngoingRefreshCheckpoint();
                 try (GatedCloseable<CatalogSnapshot> catalogSnapshotRef = indexShard.getCatalogSnapshot()) {
                     // Clone to freeze lastCommitGeneration and other mutable state for the
                     // duration of this upload cycle. Without cloning, a concurrent flush can
@@ -323,7 +334,7 @@ public final class RemoteStoreRefreshListener extends ReleasableRetryableRefresh
                             try {
                                 logger.debug("New segments upload successful");
                                 // Start metadata file upload
-                                uploadMetadata(localSegmentsPostRefresh, catalogSnapshot, checkpoint, lastRefreshedCheckpoint);
+                                uploadMetadata(localSegmentsPostRefresh, catalogSnapshot, checkpoint, metadataLocalCheckpoint);
                                 logger.debug("Metadata upload successful");
                                 clearStaleFilesFromLocalSegmentChecksumMap(localSegmentsPostRefresh);
                                 onSuccessfulSegmentsSync(

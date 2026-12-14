@@ -1424,6 +1424,39 @@ public class RemoteStoreRefreshListenerTests extends IndexShardTestCase {
         }
     }
 
+    public void testRetryUploadIgnoresPendingCheckpointFromOverlappingRefresh() throws Exception {
+        setup(true, 3);
+        assertEquals(2L, indexShard.getIndexer().lastRefreshedCheckpoint());
+
+        AtomicReference<Map<String, String>> uploadedUserData = new AtomicReference<>();
+        // Simulate a newer refresh having entered beforeRefresh() (advancing currentOngoingRefreshCheckpoint to 3)
+        // before publishing its segments while a retry of the previous refresh (lastRefreshedCheckpoint=2) runs.
+        Indexer delegatingIndexer = mock(Indexer.class, delegatesTo(indexShard.getIndexer()));
+        doReturn(2L).when(delegatingIndexer).lastRefreshedCheckpoint();
+        doReturn(3L).when(delegatingIndexer).currentOngoingRefreshCheckpoint();
+
+        IndexShard spyShard = spy(indexShard);
+        doReturn(delegatingIndexer).when(spyShard).getIndexer();
+        doAnswer(invocation -> {
+            org.opensearch.common.CheckedFunction<CatalogSnapshot, byte[], IOException> realSerializer = indexShard
+                .catalogSnapshotToRemoteMetadataSerializer();
+            return (org.opensearch.common.CheckedFunction<CatalogSnapshot, byte[], IOException>) snapshot -> {
+                uploadedUserData.set(new HashMap<>(snapshot.getUserData()));
+                return realSerializer.apply(snapshot);
+            };
+        }).when(spyShard).catalogSnapshotToRemoteMetadataSerializer();
+
+        RemoteStoreRefreshListener listener = newRefreshListenerFor(spyShard);
+        try {
+            assertTrue(listener.performAfterRefreshWithPermit(true, true));
+            assertNotNull("Expected metadata upload to occur", uploadedUserData.get());
+            assertEquals("2", uploadedUserData.get().get(SequenceNumbers.LOCAL_CHECKPOINT_KEY));
+            assertEquals("2", uploadedUserData.get().get(SequenceNumbers.MAX_SEQ_NO));
+        } finally {
+            listener.drainRefreshes();
+        }
+    }
+
     private void indexAndRefreshWithoutFlush(int iterations) throws IOException {
         for (int i = 0; i < iterations; i++) {
             indexDocs(10 + (i * 5), 5);
