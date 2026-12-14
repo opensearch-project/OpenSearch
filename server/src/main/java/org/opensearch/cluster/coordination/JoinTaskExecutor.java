@@ -270,6 +270,7 @@ public class JoinTaskExecutor implements ClusterStateTaskExecutor<JoinTaskExecut
             }
             results.success(joinTask);
         }
+        final ClusterState nodeJoinState = newState.nodes(nodesBuilder).build();
         RepositoriesMetadata repositoriesMetadata = new RepositoriesMetadata(new ArrayList<>(repositories.values()));
         if (nodesChanged) {
             rerouteService.reroute(
@@ -294,15 +295,15 @@ public class JoinTaskExecutor implements ClusterStateTaskExecutor<JoinTaskExecut
 
                 // if VotingConfigExclusions did get updated
                 if (newVotingConfigExclusions.equals(currentVotingConfigExclusions) == false) {
-                    CoordinationMetadata.Builder coordMetadataBuilder = CoordinationMetadata.builder(currentState.coordinationMetadata())
+                    CoordinationMetadata.Builder coordMetadataBuilder = CoordinationMetadata.builder(nodeJoinState.coordinationMetadata())
                         .clearVotingConfigExclusions();
                     newVotingConfigExclusions.forEach(coordMetadataBuilder::addVotingConfigExclusion);
-                    Metadata newMetadata = Metadata.builder(currentState.metadata())
+                    Metadata newMetadata = Metadata.builder(nodeJoinState.metadata())
                         .coordinationMetadata(coordMetadataBuilder.build())
                         .build();
                     return results.build(
                         allocationService.adaptAutoExpandReplicas(
-                            newState.nodes(nodesBuilder)
+                            ClusterState.builder(nodeJoinState)
                                 .metadata(updateMetadataWithRepositoriesMetadata(newMetadata, repositoriesMetadata))
                                 .build()
                         )
@@ -312,8 +313,8 @@ public class JoinTaskExecutor implements ClusterStateTaskExecutor<JoinTaskExecut
 
             return results.build(
                 allocationService.adaptAutoExpandReplicas(
-                    newState.nodes(nodesBuilder)
-                        .metadata(updateMetadataWithRepositoriesMetadata(currentState.metadata(), repositoriesMetadata))
+                    ClusterState.builder(nodeJoinState)
+                        .metadata(updateMetadataWithRepositoriesMetadata(nodeJoinState.metadata(), repositoriesMetadata))
                         .build()
                 )
             );
@@ -321,7 +322,9 @@ public class JoinTaskExecutor implements ClusterStateTaskExecutor<JoinTaskExecut
             // we must return a new cluster state instance to force publishing. This is important
             // for the joining node to finalize its join and set us as a cluster-manager
             return results.build(
-                newState.metadata(updateMetadataWithRepositoriesMetadata(currentState.metadata(), repositoriesMetadata)).build()
+                ClusterState.builder(nodeJoinState)
+                    .metadata(updateMetadataWithRepositoriesMetadata(nodeJoinState.metadata(), repositoriesMetadata))
+                    .build()
             );
         }
     }

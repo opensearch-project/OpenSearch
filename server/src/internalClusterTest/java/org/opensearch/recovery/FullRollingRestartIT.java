@@ -49,12 +49,14 @@ import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.indices.recovery.RecoveryState;
+import org.opensearch.test.InternalTestCluster.RestartCallback;
 import org.opensearch.test.OpenSearchIntegTestCase.ClusterScope;
 import org.opensearch.test.OpenSearchIntegTestCase.Scope;
 import org.opensearch.test.ParameterizedStaticSettingsOpenSearchIntegTestCase;
 
 import java.util.Collection;
 
+import static org.opensearch.cluster.metadata.IndexMetadata.SETTING_NUMBER_OF_REPLICAS;
 import static org.opensearch.index.query.QueryBuilders.matchAllQuery;
 import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertHitCount;
 
@@ -81,6 +83,65 @@ public class FullRollingRestartIT extends ParameterizedStaticSettingsOpenSearchI
     @Override
     protected int numberOfReplicas() {
         return 1;
+    }
+
+    public void testWritesAfterPrimaryNodeRestarts() throws Exception {
+        internalCluster().startClusterManagerOnlyNode();
+        internalCluster().startDataOnlyNodes(2);
+        createIndex("test", Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1).put(SETTING_NUMBER_OF_REPLICAS, 1).build());
+        ensureGreen();
+
+        long originalTerm = client().prepareIndex("test").setId("before").setSource("value", "before restart").get().getPrimaryTerm();
+        refreshAndWaitForReplication("test");
+        String originalReplica = replicaNodeName("test");
+        internalCluster().restartNode(primaryNodeName("test"));
+
+        ensureStableCluster(3);
+        ensureGreen(TimeValue.timeValueSeconds(60));
+        assertEquals(originalReplica, primaryNodeName("test"));
+        assertEquals("before restart", client().prepareGet("test", "before").get().getSourceAsMap().get("value"));
+        long recoveredTerm = client().prepareIndex("test").setId("after").setSource("value", "after restart").get().getPrimaryTerm();
+        assertTrue("writes on the promoted replica must use a newer primary term", recoveredTerm > originalTerm);
+    }
+
+    public void testClusterRecoversWhenDataNodeRejoinsBeforeFormerClusterManager() throws Exception {
+        internalCluster().startNodes(2);
+        String dataNode = internalCluster().startDataOnlyNode();
+        ensureStableCluster(3);
+        String originalManager = internalCluster().getClusterManagerName();
+        TimeValue timeout = TimeValue.timeValueSeconds(60);
+
+        createIndex(
+            "test",
+            Settings.builder()
+                .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+                .put(SETTING_NUMBER_OF_REPLICAS, 1)
+                .put(UnassignedInfo.INDEX_DELAYED_NODE_LEFT_TIMEOUT_SETTING.getKey(), "0s")
+                .build()
+        );
+        ensureGreen(timeout);
+        client().prepareIndex("test").setId("1").setSource("value", "before restart").get();
+        refreshAndWaitForReplication("test");
+
+        internalCluster().restartNode(originalManager, new RestartCallback() {
+            @Override
+            public Settings onNodeStopped(String nodeName) throws Exception {
+                ensureStableCluster(2);
+                ensureGreen(timeout);
+                String successor = internalCluster().getClusterManagerName();
+                assertNotEquals(nodeName, successor);
+
+                // The successor stays elected while the data-only node restarts with its existing data.
+                internalCluster().restartNode(dataNode);
+                ensureStableCluster(2);
+                assertEquals(successor, internalCluster().getClusterManagerName());
+                return Settings.EMPTY;
+            }
+        });
+
+        ensureStableCluster(3);
+        ensureGreen(timeout);
+        assertEquals("before restart", client().prepareGet("test", "1").get().getSourceAsMap().get("value"));
     }
 
     public void testFullRollingRestart() throws Exception {
