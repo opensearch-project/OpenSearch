@@ -278,6 +278,17 @@ public class RemoteStoreSettings {
     );
 
     /**
+     * Whether the remote segment cleanup of a deleted index lists the metadata files page by page, where the repository supports it.
+     * When false, it lists them all at once. Read when each cleanup task starts.
+     */
+    public static final Setting<Boolean> CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_PAGED_LISTING_ENABLED = Setting.boolSetting(
+        "cluster.remote_store.snapshot_cleanup.paged_listing.enabled",
+        true,
+        Property.NodeScope,
+        Property.Dynamic
+    );
+
+    /**
      * Controls the ServerSideEncryption Settings.
      */
     public static final Setting<Boolean> CLUSTER_SERVER_SIDE_ENCRYPTION_ENABLED = Setting.boolSetting(
@@ -299,6 +310,7 @@ public class RemoteStoreSettings {
     private static volatile boolean isPinnedTimestampsEnabled;
     private static volatile TimeValue pinnedTimestampsSchedulerInterval;
     private static volatile TimeValue pinnedTimestampsLookbackInterval;
+    private static volatile boolean snapshotCleanupPagedListingEnabled;
     private final String translogPathFixedPrefix;
     private final String segmentsPathFixedPrefix;
     private volatile int uploadedSegmentsCleanupThreshold;
@@ -363,6 +375,12 @@ public class RemoteStoreSettings {
         clusterSettings.addSettingsUpdateConsumer(
             CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_COALESCE_ENABLED,
             this::setSnapshotCleanupCoalesceEnabled
+        );
+
+        snapshotCleanupPagedListingEnabled = clusterSettings.get(CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_PAGED_LISTING_ENABLED);
+        clusterSettings.addSettingsUpdateConsumer(
+            CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_PAGED_LISTING_ENABLED,
+            RemoteStoreSettings::setSnapshotCleanupPagedListingEnabled
         );
 
         flushOnUncommittedSegmentsEnabled = CLUSTER_REMOTE_STORE_FLUSH_ON_UNCOMMITTED_SEGMENTS_ENABLED.get(settings);
@@ -491,6 +509,14 @@ public class RemoteStoreSettings {
 
     private void setSnapshotCleanupCoalesceEnabled(boolean snapshotCleanupCoalesceEnabled) {
         this.snapshotCleanupCoalesceEnabled = snapshotCleanupCoalesceEnabled;
+    }
+
+    public static boolean isSnapshotCleanupPagedListingEnabled() {
+        return snapshotCleanupPagedListingEnabled;
+    }
+
+    private static void setSnapshotCleanupPagedListingEnabled(boolean snapshotCleanupPagedListingEnabled) {
+        RemoteStoreSettings.snapshotCleanupPagedListingEnabled = snapshotCleanupPagedListingEnabled;
     }
 
     public boolean isFlushOnUncommittedSegmentsEnabled() {

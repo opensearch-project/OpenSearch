@@ -1634,7 +1634,8 @@ public final class RemoteSegmentStoreDirectory extends FilterDirectory implement
             if (forceClean) {
                 remoteSegmentStoreDirectory.delete();
             } else {
-                if (remoteSegmentStoreDirectory.deleteStaleSegmentsOfDeletedIndex(DELETED_INDEX_CLEANUP_PLAN_BYTES) == false) {
+                if (RemoteStoreSettings.isSnapshotCleanupPagedListingEnabled() == false
+                    || remoteSegmentStoreDirectory.deleteStaleSegmentsOfDeletedIndex(DELETED_INDEX_CLEANUP_PLAN_BYTES) == false) {
                     remoteSegmentStoreDirectory.deleteStaleSegments(0);
                 }
                 remoteSegmentStoreDirectory.deleteIfEmpty();

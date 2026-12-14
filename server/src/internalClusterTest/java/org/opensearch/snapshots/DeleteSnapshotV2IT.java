@@ -768,7 +768,7 @@ public class DeleteSnapshotV2IT extends AbstractSnapshotIntegTestCase {
         assertBusy(() -> assertFalse(Files.exists(translogPath)), 30, TimeUnit.SECONDS);
     }
 
-    /** Deleting one of two snapshots of a deleted index cleans without force clean, on a repository that lists page by page. */
+    /** Cleanup of a deleted index lists page by page where the repository can, and all at once after the setting turns that off. */
     public void testRemoteStoreCleanupForDeletedIndexListedPageByPageKeepsDataOfRemainingSnapshot() throws Exception {
         disableRepoConsistencyCheck("Remote store repository is being used in the test");
         PagedListingFsRepositoryPlugin.PAGES.set(0);
@@ -796,14 +796,14 @@ public class DeleteSnapshotV2IT extends AbstractSnapshotIntegTestCase {
         ensureGreen(indexName);
         for (int round = 1; round <= 6; round++) {
             indexDocsAndRefresh(indexName, 0, 5 * round);
-            if (round == 3) {
+            if (round == 2 || round == 4) {
                 keepPinnedTimestampSchedulerUpdated();
-                createSnapshot(snapshotRepoName, "snap1");
+                createSnapshot(snapshotRepoName, "snap" + round / 2);
             }
         }
         final long docCount = getCountForIndex(indexName);
         keepPinnedTimestampSchedulerUpdated();
-        createSnapshot(snapshotRepoName, "snap2");
+        createSnapshot(snapshotRepoName, "snap3");
 
         final String indexUUID = resolveIndex(indexName).getUUID();
         final Path metadataPath = Path.of(String.valueOf(remoteStoreRepoPath), indexUUID, "0", "segments", "metadata");
@@ -818,11 +818,19 @@ public class DeleteSnapshotV2IT extends AbstractSnapshotIntegTestCase {
         final ThreadPoolExecutor purge = (ThreadPoolExecutor) internalCluster().getInstance(ThreadPool.class, clusterManagerName)
             .executor(ThreadPool.Names.REMOTE_PURGE);
         assertBusy(() -> assertEquals(0, purge.getActiveCount() + purge.getQueue().size()), 60, TimeUnit.SECONDS);
+        final int pages = PagedListingFsRepositoryPlugin.PAGES.get();
+        assertThat(pages, greaterThan(1));
+        final String pagedListing = RemoteStoreSettings.CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_PAGED_LISTING_ENABLED.getKey();
+        assertAcked(client().admin().cluster().prepareUpdateSettings().setPersistentSettings(Settings.builder().put(pagedListing, false)));
+        final int metadataFilesLeft = fileCountOrZero(metadataPath);
+        deleteSnapshot(internalCluster().clusterManagerClient(), snapshotRepoName, "snap2");
+        assertBusy(() -> assertThat(fileCountOrZero(metadataPath), lessThan(metadataFilesLeft)), 60, TimeUnit.SECONDS);
+        assertBusy(() -> assertEquals(0, purge.getActiveCount() + purge.getQueue().size()), 60, TimeUnit.SECONDS);
+        assertEquals(pages, PagedListingFsRepositoryPlugin.PAGES.get());
 
-        client().admin().cluster().prepareRestoreSnapshot(snapshotRepoName, "snap2").setIndices(indexName).setWaitForCompletion(true).get();
+        client().admin().cluster().prepareRestoreSnapshot(snapshotRepoName, "snap3").setIndices(indexName).setWaitForCompletion(true).get();
         ensureGreen(indexName);
         assertDocCount(indexName, docCount);
-        assertThat(PagedListingFsRepositoryPlugin.PAGES.get(), greaterThan(1));
     }
 
     private void createSnapshot(String repoName, String snapshotName) {

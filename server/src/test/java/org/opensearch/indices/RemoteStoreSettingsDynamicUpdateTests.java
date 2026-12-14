@@ -242,4 +242,16 @@ public class RemoteStoreSettingsDynamicUpdateTests extends OpenSearchTestCase {
             assertEquals(new ByteSizeValue(1, ByteSizeUnit.BYTES), remoteStoreSettings.getFlushOnUncommittedSegmentsThresholdSize());
         }
     }
+
+    public void testSnapshotCleanupPagedListingEnabled() {
+        assertTrue(RemoteStoreSettings.isSnapshotCleanupPagedListingEnabled());
+        clusterSettings.applySettings(
+            Settings.builder().put(RemoteStoreSettings.CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_PAGED_LISTING_ENABLED.getKey(), false).build()
+        );
+        assertFalse(RemoteStoreSettings.isSnapshotCleanupPagedListingEnabled());
+        new RemoteStoreSettings(Settings.EMPTY, clusterSettings);
+        assertFalse("a settings object created after the update keeps it", RemoteStoreSettings.isSnapshotCleanupPagedListingEnabled());
+        clusterSettings.applySettings(Settings.EMPTY);
+        assertTrue(RemoteStoreSettings.isSnapshotCleanupPagedListingEnabled());
+    }
 }
