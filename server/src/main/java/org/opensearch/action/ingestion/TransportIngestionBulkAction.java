@@ -21,6 +21,7 @@ import org.opensearch.action.RoutingMissingException;
 import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.ingest.IngestActionForwarder;
 import org.opensearch.action.support.ActionFilters;
+import org.opensearch.action.support.ContextPreservingActionListener;
 import org.opensearch.action.support.HandledTransportAction;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.block.ClusterBlockException;
@@ -289,44 +290,61 @@ public class TransportIngestionBulkAction extends HandledTransportAction<Ingesti
         final Metadata metadata = clusterService.state().metadata();
         final AtomicInteger outstanding = new AtomicInteger(slots.size());
         final AtomicBoolean responded = new AtomicBoolean();
+        // a writer's client may answer on its own thread and the timeout fires on a generic one: every path answers in the
+        // request's context, so its response headers are kept
+        final ActionListener<IngestionBulkResponse> listenerInContext = ContextPreservingActionListener.wrapPreservingContext(
+            listener,
+            threadPool.getThreadContext()
+        );
         final Runnable respond = () -> {
             if (responded.compareAndSet(false, true)) {
-                List<IngestionBulkItemResponse> result = new ArrayList<>(items.size());
-                for (int slot = 0; slot < items.size(); slot++) {
-                    result.add(responses.get(slot));
+                final IngestionBulkResponse response;
+                try {
+                    List<IngestionBulkItemResponse> result = new ArrayList<>(items.size());
+                    for (int slot = 0; slot < items.size(); slot++) {
+                        result.add(responses.get(slot));
+                    }
+                    response = new IngestionBulkResponse(result, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
+                } catch (Exception e) {
+                    listenerInContext.onFailure(e);
+                    return;
                 }
-                listener.onResponse(new IngestionBulkResponse(result, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos)));
+                listenerInContext.onResponse(response);
             }
         };
         if (slots.isEmpty()) {
             respond.run();
             return;
         }
-        // a writer's client may answer on its own thread, such as a Kafka producer's I/O thread: the response is built and
-        // sent from this node's threads, in the request's context, so that thread is not held and response headers are kept
-        final Runnable respondInContext = threadPool.getThreadContext().preserveContext(respond);
+        // a Kafka producer, for example, answers on its single I/O thread: the response is built and sent from this node's
+        // threads, so that thread is not held
         final Thread caller = Thread.currentThread();
         final Runnable respondFromWriter = () -> {
             if (Thread.currentThread() == caller) {
-                respondInContext.run(); // answered while the writes were issued
+                respond.run(); // answered while the writes were issued
                 return;
             }
-            threadPool.executor(ThreadPool.Names.WRITE).execute(new AbstractRunnable() {
-                @Override
-                public boolean isForceExecution() {
-                    return true; // the response must be sent even when the queue is full
-                }
+            try {
+                threadPool.executor(ThreadPool.Names.WRITE).execute(new AbstractRunnable() {
+                    @Override
+                    public boolean isForceExecution() {
+                        return true; // the response must be sent even when the queue is full
+                    }
 
-                @Override
-                protected void doRun() {
-                    respondInContext.run();
-                }
+                    @Override
+                    protected void doRun() {
+                        respond.run();
+                    }
 
-                @Override
-                public void onFailure(Exception e) {
-                    logger.warn(new ParameterizedMessage("failed to send the ingestion write response for index [{}]", index.getName()), e);
-                }
-            });
+                    @Override
+                    public void onFailure(Exception e) {
+                        // not run: answer from this thread rather than not at all
+                        respond.run();
+                    }
+                });
+            } catch (Exception e) {
+                respond.run();
+            }
         };
         final IngestionWriter writer;
         try {
@@ -355,6 +373,9 @@ public class TransportIngestionBulkAction extends HandledTransportAction<Ingesti
 
         // writes are issued in request order, so operations on the same document reach their partition in order
         for (Integer slot : slots) {
+            if (responded.get()) {
+                break; // timed out: the remaining items already have their timeout response
+            }
             final DocWriteRequest<?> item = items.get(slot);
             final int partition;
             final byte[] message;

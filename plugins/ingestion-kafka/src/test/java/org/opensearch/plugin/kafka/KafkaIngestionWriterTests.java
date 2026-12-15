@@ -9,6 +9,7 @@
 package org.opensearch.plugin.kafka;
 
 import org.apache.kafka.clients.producer.BufferExhaustedException;
+import org.apache.kafka.clients.producer.Callback;
 import org.apache.kafka.clients.producer.MockProducer;
 import org.apache.kafka.clients.producer.Producer;
 import org.apache.kafka.clients.producer.ProducerConfig;
@@ -17,6 +18,8 @@ import org.apache.kafka.common.Cluster;
 import org.apache.kafka.common.Node;
 import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.config.ConfigException;
+import org.apache.kafka.common.errors.NetworkException;
+import org.apache.kafka.common.errors.NotEnoughReplicasException;
 import org.apache.kafka.common.errors.RecordTooLargeException;
 import org.apache.kafka.common.errors.TimeoutException;
 import org.apache.kafka.common.errors.TopicAuthorizationException;
@@ -49,6 +52,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -92,6 +98,36 @@ public class KafkaIngestionWriterTests extends OpenSearchTestCase {
         assertWriteFails(new TopicAuthorizationException(Set.of("orders")), null, RestStatus.FORBIDDEN);
         assertWriteFails(new RecordTooLargeException("too large"), null, RestStatus.REQUEST_ENTITY_TOO_LARGE);
         assertWriteFails(new IllegalStateException("broken"), null, RestStatus.INTERNAL_SERVER_ERROR);
+        // retriable errors reported after the message was queued
+        assertWriteFails(new NotEnoughReplicasException("not enough"), OpenSearchStatusException.class, RestStatus.SERVICE_UNAVAILABLE);
+        assertWriteFails(new NetworkException("disconnected"), OpenSearchStatusException.class, RestStatus.SERVICE_UNAVAILABLE);
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testErrorsBeforeTheMessageIsQueuedSayItWasNotSent() throws Exception {
+        Producer<String, byte[]> producer = mock(Producer.class);
+        when(producer.partitionsFor("orders")).thenReturn(partitionInfos(3));
+        try (IngestionWriter writer = new KafkaWriterFactory(properties -> producer).createWriter(index(3, Settings.EMPTY))) {
+            // no metadata or buffer space within max.block.ms: Kafka calls back before send() returns
+            doAnswer(invocation -> {
+                invocation.<Callback>getArgument(1).onCompletion(null, new TimeoutException("not present in metadata"));
+                return null;
+            }).when(producer).send(any(), any());
+            PlainActionFuture<IngestionShardPointer> timedOut = new PlainActionFuture<>();
+            writer.write(1, "1", bytes("{}"), timedOut);
+            ExecutionException e = expectThrows(ExecutionException.class, timedOut::get);
+            assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(e.getCause()));
+            assertThat(e.getCause().getMessage(), containsString("was not sent"));
+
+            // a producer closed while the writer is replaced
+            // stubbed without calling send(), which would run the answer above
+            doThrow(new IllegalStateException("Cannot perform operation after producer has been closed")).when(producer).send(any(), any());
+            PlainActionFuture<IngestionShardPointer> closed = new PlainActionFuture<>();
+            writer.write(1, "1", bytes("{}"), closed);
+            e = expectThrows(ExecutionException.class, closed::get);
+            assertEquals(RestStatus.SERVICE_UNAVAILABLE, ExceptionsHelper.status(e.getCause()));
+            assertThat(e.getCause().getMessage(), containsString("the writer is closed"));
+        }
     }
 
     public void testATimeoutSaysTheMessageMayStillBeWritten() throws Exception {
@@ -288,12 +324,18 @@ public class KafkaIngestionWriterTests extends OpenSearchTestCase {
         });
     }
 
-    private static MockProducer<String, byte[]> producer(int partitions, boolean autoComplete) {
+    private static List<PartitionInfo> partitionInfos(int partitions) {
         Node node = new Node(0, "localhost", 9092);
         List<PartitionInfo> infos = new ArrayList<>();
         for (int i = 0; i < partitions; i++) {
             infos.add(new PartitionInfo("orders", i, node, new Node[] { node }, new Node[] { node }));
         }
+        return infos;
+    }
+
+    private static MockProducer<String, byte[]> producer(int partitions, boolean autoComplete) {
+        Node node = new Node(0, "localhost", 9092);
+        List<PartitionInfo> infos = partitionInfos(partitions);
         Cluster cluster = new Cluster("test", List.of(node), infos, Collections.emptySet(), Collections.emptySet());
         return new MockProducer<>(cluster, autoComplete, null, new StringSerializer(), new ByteArraySerializer());
     }

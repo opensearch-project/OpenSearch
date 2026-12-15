@@ -34,6 +34,7 @@ import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.util.concurrent.AbstractRunnable;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.common.xcontent.XContentHelper;
 import org.opensearch.common.xcontent.XContentType;
@@ -56,6 +57,7 @@ import org.opensearch.ingest.IngestServiceTests;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.TestThreadPool;
 import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.threadpool.ThreadPoolStats;
 import org.opensearch.transport.TransportService;
 import org.junit.After;
 import org.junit.Before;
@@ -66,6 +68,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -545,6 +548,85 @@ public class TransportIngestionBulkActionTests extends OpenSearchTestCase {
         future.get(10, TimeUnit.SECONDS);
         assertThat("not sent from the client's thread", respondingThread.get(), containsString("[" + ThreadPool.Names.WRITE + "]"));
         assertEquals("the request's response headers are kept", List.of("kept"), responseHeader.get());
+    }
+
+    public void testTheResponseIsSentEvenWhenTheHandOffIsRejected() throws Exception {
+        // the first task, the request itself, runs; handing the response off is rejected as OpenSearch executors do
+        ThreadPool rejecting = spy(threadPool);
+        AtomicInteger writeTasks = new AtomicInteger();
+        ExecutorService writePool = threadPool.executor(ThreadPool.Names.WRITE);
+        doAnswer(invocation -> {
+            if (writeTasks.incrementAndGet() == 1) {
+                return writePool;
+            }
+            ExecutorService rejectingPool = mock(ExecutorService.class);
+            doAnswer(execute -> {
+                execute.<AbstractRunnable>getArgument(0).onRejection(new OpenSearchRejectedExecutionException("rejected"));
+                return null;
+            }).when(rejectingPool).execute(any());
+            return rejectingPool;
+        }).when(rejecting).executor(ThreadPool.Names.WRITE);
+        writer.hold = true;
+        PlainActionFuture<IngestionBulkResponse> future = new PlainActionFuture<>();
+        newAction(rejecting).doExecute(null, oneDocument(), future);
+        assertBusy(() -> assertEquals(1, writer.writes.size()));
+        Thread io = new Thread(writer::releaseAll, "stream-client-io");
+        io.start();
+        io.join(10_000);
+        assertFalse("the client gets its response", future.get(10, TimeUnit.SECONDS).hasFailures());
+    }
+
+    public void testTheTimeoutAnswersInTheRequestsContext() throws Exception {
+        writer.hold = true;
+        ThreadContext threadContext = threadPool.getThreadContext();
+        AtomicReference<List<String>> responseHeader = new AtomicReference<>();
+        PlainActionFuture<IngestionBulkResponse> future = new PlainActionFuture<>();
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            threadContext.addResponseHeader("request", "kept");
+            action.doExecute(null, oneDocument().timeout(TimeValue.timeValueMillis(100)), ActionListener.wrap(response -> {
+                responseHeader.set(threadContext.getResponseHeaders().get("request"));
+                future.onResponse(response);
+            }, future::onFailure));
+        }
+        assertFailure(future.get(10, TimeUnit.SECONDS).getItems().get(0), RestStatus.GATEWAY_TIMEOUT, "did not complete within");
+        assertEquals(List.of("kept"), responseHeader.get());
+    }
+
+    public void testNothingIsSentAfterTheRequestTimedOut() throws Exception {
+        // the first send blocks past the request's timeout, as a send waiting for buffer space does
+        AtomicInteger calls = new AtomicInteger();
+        writer.beforeWrite = () -> {
+            if (calls.incrementAndGet() == 1) {
+                try {
+                    Thread.sleep(500);
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                }
+            }
+        };
+        IngestionBulkRequest request = new IngestionBulkRequest(INDEX).timeout(TimeValue.timeValueMillis(100));
+        for (int i = 0; i < 5; i++) {
+            request.add(new IndexRequest(INDEX).id(Integer.toString(i)).source(Map.of("item", "book"), XContentType.JSON));
+        }
+        IngestionBulkResponse response = execute(request);
+        // the request answered at its timeout while the first send still waited; once that send returns, the loop stops
+        assertBusy(() -> {
+            assertEquals(1, writer.writes.size());
+            assertEquals(0, activeTasks(ThreadPool.Names.WRITE));
+        });
+        assertEquals(1, calls.get());
+        for (int i = 1; i < 5; i++) {
+            assertFailure(response.getItems().get(i), RestStatus.GATEWAY_TIMEOUT, "did not complete within");
+        }
+    }
+
+    private int activeTasks(String pool) {
+        for (ThreadPoolStats.Stats stats : threadPool.stats()) {
+            if (stats.getName().equals(pool)) {
+                return stats.getActive();
+            }
+        }
+        throw new AssertionError("no thread pool [" + pool + "]");
     }
 
     public void testIndexingPressureRejectsTheRequest() {
