@@ -31,10 +31,10 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.search.TermStatistics;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.CharsRef;
 import org.apache.lucene.util.FixedBitSet;
-import org.apache.lucene.util.SmallFloat;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.io.IOException;
@@ -118,11 +118,7 @@ public class VisibleSubsetStatisticsTests extends OpenSearchTestCase {
         }
     }
 
-    /**
-     * Field length comes from norms, each counted at the middle of its bucket: close to Lucene for long documents,
-     * and shorter for stacked tokens, which norms do not count. A field without frequencies stays exact.
-     */
-    public void testFieldLengthFromNormsIsCloseForLongDocumentsAndShortForStackedTokens() throws IOException {
+    public void testLongDocumentsAndStackedTokensMatchPhysicalIndex() throws IOException {
         List<Document> docs = corpus();
         List<Document> visibleOnly = new ArrayList<>();
         for (Document doc : docs) {
@@ -136,27 +132,71 @@ public class VisibleSubsetStatisticsTests extends OpenSearchTestCase {
             Directory refDir = newDirectory();
             DirectoryReader reference = index(refDir, visibleOnly)
         ) {
-            Query view = new TermQuery(new Term("dept", "visible"));
-            long[] body = scoped(reader, view, "body");
-            long[] bodyExpected = lucene(reference, "body");
-            assertEquals("body docCount", bodyExpected[0], body[0]);
-            assertEquals("body length within 1%", bodyExpected[1], body[1], bodyExpected[1] * 0.01);
-            long[] stacked = scoped(reader, view, "stacked");
-            long[] stackedExpected = lucene(reference, "stacked");
-            assertEquals("stacked docCount", stackedExpected[0], stacked[0]);
-            assertTrue("stacked tokens read shorter", stacked[1] < stackedExpected[1] && stacked[1] >= stacked[0]);
-            assertArrayEquals("no frequencies: exact", lucene(reference, "docs_only"), scoped(reader, view, "docs_only"));
+            for (String field : FIELDS) {
+                assertArrayEquals(lucene(reference, field), scoped(reader, new TermQuery(new Term("dept", "visible")), field));
+            }
         }
     }
 
-    public void testANormCountsAsTheMiddleOfItsBucket() {
-        for (int length = 1; length < 24; length++) {
-            assertEquals(2L * length, VisibleSubsetStatistics.normLengthTimesTwo(SmallFloat.intToByte4(length)));
+    /**
+     * The term and field counts walk the postings and the visible documents together. On random views of random data
+     * with stacked tokens, every count equals the count of an index that holds only the view's documents.
+     */
+    public void testIntersectedCountsMatchAPhysicallyFilteredIndexOnRandomViews() throws IOException {
+        for (int round = 0; round < 5; round++) {
+            List<Document> docs = new ArrayList<>();
+            List<Document> visibleOnly = new ArrayList<>();
+            int share = 1 + random().nextInt(9);
+            int count = 50 + random().nextInt(400);
+            for (int i = 0; i < count; i++) {
+                StringBuilder text = new StringBuilder();
+                int length = 1 + random().nextInt(60);
+                for (int t = 0; t < length; t++) {
+                    text.append(random().nextInt(6) == 0 ? "car" : "w" + random().nextInt(30)).append(' ');
+                }
+                boolean visible = random().nextInt(10) < share;
+                Document doc = new Document();
+                doc.add(new StringField("dept", visible ? "visible" : "hidden", Field.Store.NO));
+                doc.add(new TextField("body", text.toString(), Field.Store.NO));
+                doc.add(new TextField("stacked", text.toString(), Field.Store.NO));
+                doc.add(new Field("docs_only", text.toString(), DOCS_ONLY));
+                docs.add(doc);
+                if (visible) {
+                    visibleOnly.add(doc);
+                }
+            }
+            if (visibleOnly.isEmpty()) {
+                continue;
+            }
+            Query view = new TermQuery(new Term("dept", "visible"));
+            try (
+                Directory dir = newDirectory();
+                DirectoryReader reader = index(dir, docs);
+                Directory refDir = newDirectory();
+                DirectoryReader reference = index(refDir, visibleOnly)
+            ) {
+                VisibleSubsetStatistics stats = new VisibleSubsetStatistics(
+                    new IndexSearcher(reader),
+                    mock(SearchContext.class),
+                    view,
+                    () -> {}
+                );
+                for (String field : FIELDS) {
+                    assertArrayEquals(field, lucene(reference, field), scoped(reader, view, field));
+                    for (String word : new String[] { "car", "automobile", "w0", "w7", "w29" }) {
+                        Term term = new Term(field, word);
+                        TermStatistics actual = stats.termStatistics(term);
+                        int expectedDocFreq = reference.docFreq(term);
+                        if (expectedDocFreq == 0) {
+                            assertNull(field + ":" + word, actual);
+                        } else {
+                            assertEquals(field + ":" + word + " docFreq", expectedDocFreq, actual.docFreq());
+                            assertEquals(field + ":" + word + " totalTermFreq", reference.totalTermFreq(term), actual.totalTermFreq());
+                        }
+                    }
+                }
+            }
         }
-        byte norm = SmallFloat.intToByte4(1000);
-        long low = SmallFloat.byte4ToInt(norm);
-        long high = SmallFloat.byte4ToInt((byte) (Byte.toUnsignedInt(norm) + 1)) - 1;
-        assertEquals(low + high, VisibleSubsetStatistics.normLengthTimesTwo(norm));
     }
 
     /** The statistics of a view read only its documents, so documents outside it can change without moving them. */
