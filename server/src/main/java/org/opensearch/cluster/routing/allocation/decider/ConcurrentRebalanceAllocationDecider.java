@@ -34,7 +34,10 @@ package org.opensearch.cluster.routing.allocation.decider;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.opensearch.cluster.routing.RoutingNode;
+import org.opensearch.cluster.routing.RoutingPool;
 import org.opensearch.cluster.routing.ShardRouting;
+import org.opensearch.cluster.routing.ShardRoutingState;
 import org.opensearch.cluster.routing.allocation.RoutingAllocation;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Setting;
@@ -52,6 +55,10 @@ import org.opensearch.common.settings.Settings;
  * {@code cluster.routing.allocation.cluster_concurrent_rebalance}. Iff this
  * setting is set to {@code -1} the number of concurrent re-balance operations
  * are unlimited.
+ * <p>
+ * Relocations of {@link RoutingPool#REMOTE_CAPABLE} shards off remote capable nodes have a separate budget,
+ * {@code cluster.routing.allocation.cluster_concurrent_remote_capable_rebalance}. The remote shards balancer runs
+ * after the local shards balancer, so with one shared budget a busy local pool would leave none for remote shards.
  *
  * @opensearch.internal
  */
@@ -68,15 +75,34 @@ public class ConcurrentRebalanceAllocationDecider extends AllocationDecider {
         Property.Dynamic,
         Property.NodeScope
     );
+    public static final Setting<Integer> CLUSTER_ROUTING_ALLOCATION_CLUSTER_CONCURRENT_REMOTE_CAPABLE_REBALANCE_SETTING = Setting
+        .intSetting("cluster.routing.allocation.cluster_concurrent_remote_capable_rebalance", 2, -1, Property.Dynamic, Property.NodeScope);
+
     private volatile int clusterConcurrentRebalance;
+    private volatile int clusterConcurrentRemoteCapableRebalance;
 
     public ConcurrentRebalanceAllocationDecider(Settings settings, ClusterSettings clusterSettings) {
         this.clusterConcurrentRebalance = CLUSTER_ROUTING_ALLOCATION_CLUSTER_CONCURRENT_REBALANCE_SETTING.get(settings);
-        logger.debug("using [cluster_concurrent_rebalance] with [{}]", clusterConcurrentRebalance);
+        this.clusterConcurrentRemoteCapableRebalance = CLUSTER_ROUTING_ALLOCATION_CLUSTER_CONCURRENT_REMOTE_CAPABLE_REBALANCE_SETTING.get(
+            settings
+        );
+        logger.debug(
+            "using [cluster_concurrent_rebalance] with [{}], [cluster_concurrent_remote_capable_rebalance] with [{}]",
+            clusterConcurrentRebalance,
+            clusterConcurrentRemoteCapableRebalance
+        );
         clusterSettings.addSettingsUpdateConsumer(
             CLUSTER_ROUTING_ALLOCATION_CLUSTER_CONCURRENT_REBALANCE_SETTING,
             this::setClusterConcurrentRebalance
         );
+        clusterSettings.addSettingsUpdateConsumer(
+            CLUSTER_ROUTING_ALLOCATION_CLUSTER_CONCURRENT_REMOTE_CAPABLE_REBALANCE_SETTING,
+            this::setClusterConcurrentRemoteCapableRebalance
+        );
+    }
+
+    private void setClusterConcurrentRemoteCapableRebalance(int concurrentRebalance) {
+        clusterConcurrentRemoteCapableRebalance = concurrentRebalance;
     }
 
     private void setClusterConcurrentRebalance(int concurrentRebalance) {
@@ -85,6 +111,9 @@ public class ConcurrentRebalanceAllocationDecider extends AllocationDecider {
 
     @Override
     public Decision canRebalance(ShardRouting shardRouting, RoutingAllocation allocation) {
+        if (isRemoteCapableShardOnRemoteCapableNode(shardRouting, allocation)) {
+            return canRebalanceRemoteCapable(allocation);
+        }
         return canRebalance(allocation);
     }
 
@@ -94,6 +123,10 @@ public class ConcurrentRebalanceAllocationDecider extends AllocationDecider {
             return allocation.decision(Decision.YES, NAME, "unlimited concurrent rebalances are allowed");
         }
         int relocatingShards = allocation.routingNodes().getRelocatingShardCount();
+        if (relocatingShards >= clusterConcurrentRebalance) {
+            // relocations between remote capable nodes have their own budget and must not use up this one
+            relocatingShards -= relocatingRemoteCapableShards(allocation);
+        }
         if (relocatingShards >= clusterConcurrentRebalance) {
             return allocation.decision(
                 Decision.THROTTLE,
@@ -111,5 +144,56 @@ public class ConcurrentRebalanceAllocationDecider extends AllocationDecider {
             clusterConcurrentRebalance,
             relocatingShards
         );
+    }
+
+    private Decision canRebalanceRemoteCapable(RoutingAllocation allocation) {
+        if (clusterConcurrentRemoteCapableRebalance == -1) {
+            return allocation.decision(Decision.YES, NAME, "unlimited concurrent remote capable rebalances are allowed");
+        }
+        int relocatingShards = relocatingRemoteCapableShards(allocation);
+        if (relocatingShards >= clusterConcurrentRemoteCapableRebalance) {
+            return allocation.decision(
+                Decision.THROTTLE,
+                NAME,
+                "reached the limit of concurrently rebalancing remote capable shards [%d], cluster setting [%s=%d]",
+                relocatingShards,
+                CLUSTER_ROUTING_ALLOCATION_CLUSTER_CONCURRENT_REMOTE_CAPABLE_REBALANCE_SETTING.getKey(),
+                clusterConcurrentRemoteCapableRebalance
+            );
+        }
+        return allocation.decision(
+            Decision.YES,
+            NAME,
+            "below threshold [%d] for concurrent remote capable rebalances, current remote capable rebalance shard count [%d]",
+            clusterConcurrentRemoteCapableRebalance,
+            relocatingShards
+        );
+    }
+
+    private static boolean isRemoteCapableShardOnRemoteCapableNode(ShardRouting shard, RoutingAllocation allocation) {
+        if (shard.assignedToNode() == false || allocation.nodes().getWarmNodes().containsKey(shard.currentNodeId()) == false) {
+            return false;
+        }
+        return RoutingPool.REMOTE_CAPABLE.equals(RoutingPool.getShardPool(shard, allocation));
+    }
+
+    /**
+     * Counts the relocations of remote capable shards whose source is a remote capable node. A remote capable shard
+     * leaving a local only node, as in a hot to warm migration, is not counted here.
+     */
+    private static int relocatingRemoteCapableShards(RoutingAllocation allocation) {
+        int count = 0;
+        for (String nodeId : allocation.nodes().getWarmNodes().keySet()) {
+            RoutingNode node = allocation.routingNodes().node(nodeId);
+            if (node == null || node.numberOfShardsWithState(ShardRoutingState.RELOCATING) == 0) {
+                continue;
+            }
+            for (ShardRouting shard : node.shardsWithState(ShardRoutingState.RELOCATING)) {
+                if (RoutingPool.REMOTE_CAPABLE.equals(RoutingPool.getShardPool(shard, allocation))) {
+                    count++;
+                }
+            }
+        }
+        return count;
     }
 }
