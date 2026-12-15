@@ -495,6 +495,11 @@ public class SearchRequest extends ActionRequest implements IndicesRequest.Repla
         return true;
     }
 
+    @Override
+    public boolean supportsRemoteIndices() {
+        return true;
+    }
+
     /**
      * Returns whether network round-trips should be minimized when executing cross-cluster search requests.
      * Defaults to <code>true</code>.

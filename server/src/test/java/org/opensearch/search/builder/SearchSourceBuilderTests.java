@@ -53,6 +53,10 @@ import org.opensearch.index.query.RandomQueryBuilder;
 import org.opensearch.index.query.Rewriteable;
 import org.opensearch.script.Script;
 import org.opensearch.search.AbstractSearchTestCase;
+import org.opensearch.search.aggregations.AggregationBuilders;
+import org.opensearch.search.aggregations.PipelineAggregationBuilder;
+import org.opensearch.search.aggregations.PipelineAggregatorBuilders;
+import org.opensearch.search.aggregations.metrics.MaxAggregationBuilder;
 import org.opensearch.search.rescore.QueryRescorerBuilder;
 import org.opensearch.search.sort.FieldSortBuilder;
 import org.opensearch.search.sort.ScoreSortBuilder;
@@ -178,6 +182,8 @@ public class SearchSourceBuilderTests extends AbstractSearchTestCase {
         copy.derivedField("a_derived_field", "keyword", new Script("'x'"));
         copy.ext(List.of());
         copy.stats(List.of("a_stats_group"));
+        copy.aggregation(AggregationBuilders.max("an_agg").field("a_field"));
+        copy.storedField("a_stored_field");
 
         assertNull(original.sorts());
         assertNull(original.rescores());
@@ -188,6 +194,81 @@ public class SearchSourceBuilderTests extends AbstractSearchTestCase {
         assertNull(original.getDerivedFields());
         assertEquals(List.of(), original.ext());
         assertNull(original.stats());
+        assertNull(original.aggregations());
+        assertNull(original.storedFields());
+    }
+
+    // aggregation() and storedField() add through a container rather than a list, and lazily create it.
+    // When the original already has one, the copy must get a container of its own, or the addition lands
+    // in the original's. An _msearch whose items share one source, or an in-JVM caller that resends the
+    // same SearchRequest, would otherwise accumulate one aggregation per send -- or throw, since two
+    // sibling aggregations cannot have the same name.
+    public void testCopyForRewriteIsolatesAnExistingAggregationsBuilder() {
+        SearchSourceBuilder original = new SearchSourceBuilder().aggregation(AggregationBuilders.max("original_agg").field("a_field"));
+
+        SearchSourceBuilder copy = SearchSourceBuilder.copyForRewrite(original);
+        copy.aggregation(AggregationBuilders.min("added_agg").field("a_field"));
+
+        assertEquals(1, original.aggregations().count());
+        assertEquals(2, copy.aggregations().count());
+        // Adding the same name again on a second copy does not throw: the original never grew.
+        SearchSourceBuilder secondCopy = SearchSourceBuilder.copyForRewrite(original);
+        secondCopy.aggregation(AggregationBuilders.min("added_agg").field("a_field"));
+        assertEquals(1, original.aggregations().count());
+    }
+
+    public void testCopyForRewriteIsolatesAnExistingStoredFieldsContext() {
+        SearchSourceBuilder original = new SearchSourceBuilder().storedField("original_field");
+
+        SearchSourceBuilder copy = SearchSourceBuilder.copyForRewrite(original);
+        copy.storedField("added_field");
+
+        assertEquals(List.of("original_field"), original.storedFields().fieldNames());
+        assertEquals(List.of("original_field", "added_field"), copy.storedFields().fieldNames());
+    }
+
+    // The container is the copy's own, but the aggregation builders in it are the original's instances.
+    public void testCopyForRewriteSharesAggregationBuilderInstances() {
+        MaxAggregationBuilder aggregation = AggregationBuilders.max("an_agg").field("a_field");
+        SearchSourceBuilder original = new SearchSourceBuilder().aggregation(aggregation);
+
+        SearchSourceBuilder copy = SearchSourceBuilder.copyForRewrite(original);
+
+        assertNotSame(original.aggregations(), copy.aggregations());
+        assertSame(aggregation, copy.aggregations().getAggregatorFactories().iterator().next());
+    }
+
+    public void testCopyForRewriteGivesTheCopyItsOwnStoredFieldsContext() {
+        SearchSourceBuilder original = new SearchSourceBuilder().storedField("a_field");
+
+        SearchSourceBuilder copy = SearchSourceBuilder.copyForRewrite(original);
+
+        assertNotSame(original.storedFields(), copy.storedFields());
+        assertEquals(original.storedFields(), copy.storedFields());
+    }
+
+    // A pipeline aggregation is carried over too, and stays the original's instance.
+    public void testCopyForRewriteCopiesPipelineAggregations() {
+        PipelineAggregationBuilder pipeline = PipelineAggregatorBuilders.maxBucket("a_pipeline", "an_agg>_count");
+        SearchSourceBuilder original = new SearchSourceBuilder().aggregation(AggregationBuilders.terms("an_agg").field("a_field"))
+            .aggregation(pipeline);
+
+        SearchSourceBuilder copy = SearchSourceBuilder.copyForRewrite(original);
+
+        assertEquals(original.aggregations().count(), copy.aggregations().count());
+        assertSame(pipeline, copy.aggregations().getPipelineAggregatorFactories().iterator().next());
+    }
+
+    // _none_ cannot be combined with other fields, so a copy of it must stay a "fetch nothing" context
+    // rather than becoming an empty list of names that a later addition would quietly fill.
+    public void testCopyForRewriteKeepsAStoredFieldsNoneContext() {
+        SearchSourceBuilder original = new SearchSourceBuilder().storedField("_none_");
+
+        SearchSourceBuilder copy = SearchSourceBuilder.copyForRewrite(original);
+
+        assertFalse(copy.storedFields().fetchFields());
+        assertNull(copy.storedFields().fieldNames());
+        expectThrows(IllegalArgumentException.class, () -> copy.storedField("a_field"));
     }
 
     // The elements lists hold, and the top-level query/postFilter/aggregations/slice, are still the

@@ -110,6 +110,7 @@ import org.opensearch.index.remote.RemoteStoreStatsTrackerFactory;
 import org.opensearch.index.remote.RemoteStoreUtils;
 import org.opensearch.index.remote.RemoteTranslogTransferTracker;
 import org.opensearch.index.replication.TestReplicationSource;
+import org.opensearch.index.security.ReadAccessPolicyProvider;
 import org.opensearch.index.seqno.ReplicationTracker;
 import org.opensearch.index.seqno.RetentionLeaseSyncer;
 import org.opensearch.index.seqno.SequenceNumbers;
@@ -256,6 +257,13 @@ public abstract class IndexShardTestCase extends OpenSearchTestCase {
         primaryTerm = randomIntBetween(1, 100); // use random but fixed term for creating shards
         clusterService = createClusterService(threadPool);
         failOnShardFailures();
+    }
+
+    /**
+     * Returns the read-access policy provider of the shards created by this test case. Unrestricted by default.
+     */
+    protected ReadAccessPolicyProvider readAccessPolicyProvider() {
+        return ReadAccessPolicyProvider.unrestricted();
     }
 
     protected ThreadPool setUpThreadPool() {
@@ -817,7 +825,8 @@ public abstract class IndexShardTestCase extends OpenSearchTestCase {
                 mergedSegmentPublisher,
                 ReferencedSegmentsPublisher.EMPTY,
                 Collections.emptyMap(),
-                null // TODO
+                null, // TODO
+                readAccessPolicyProvider()
             );
             indexShard.addShardFailureCallback(DEFAULT_SHARD_FAILURE_HANDLER);
             if (remoteStoreStatsTrackerFactory != null) {

@@ -610,7 +610,14 @@ public class RemoteFsTranslog extends Translog implements RemoteStoreFenceOwners
                     }
                     final TranslogReader reader = current.closeIntoReader();
                     readers.add(reader);
-                    copyCheckpointTo(location.resolve(getCommitCheckpointFileName(current.getGeneration())));
+                    // Remote-backed: skip the commit-checkpoint fsync. It otherwise runs under the exclusive
+                    // writeLock and its directory fsync forces a filesystem journal commit that blocks every
+                    // Translog#add (readLock), producing a rotating node-wide write stall under load. It is also
+                    // redundant - the referenced generation data is not fsynced locally for remote translog.
+                    copyCheckpointTo(
+                        location.resolve(getCommitCheckpointFileName(current.getGeneration())),
+                        indexSettings().isTranslogDurableInRemoteStore() == false
+                    );
                     if (closed.get() == false) {
                         logger.trace("Creating new writer for gen: [{}]", current.getGeneration() + 1);
                         current = createWriter(current.getGeneration() + 1);

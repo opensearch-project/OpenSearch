@@ -48,6 +48,7 @@ import org.opensearch.action.search.DeletePitResponse;
 import org.opensearch.action.search.ListPitInfo;
 import org.opensearch.action.search.PitSearchContextIdForNode;
 import org.opensearch.action.search.SearchShardTask;
+import org.opensearch.action.search.SearchShardTask.QueueWaitAttribution;
 import org.opensearch.action.search.SearchType;
 import org.opensearch.action.search.UpdatePitContextRequest;
 import org.opensearch.action.search.UpdatePitContextResponse;
@@ -800,7 +801,13 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             @Override
             public void onResponse(ShardSearchRequest rewritten) {
                 // fork the execution in the search thread pool
-                runAsync(getExecutor(executorName, shard), () -> executeDfsPhase(request, task, keepStatesInContext), listener);
+                runAsync(
+                    getExecutor(executorName, shard),
+                    task,
+                    QueueWaitAttribution.QUERY,
+                    () -> executeDfsPhase(request, task, keepStatesInContext),
+                    listener
+                );
             }
 
             @Override
@@ -893,6 +900,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 // fork the execution in the search thread pool
                 runAsync(
                     getExecutor(executorName, shard),
+                    task,
+                    QueueWaitAttribution.QUERY,
                     () -> executeQueryPhase(orig, task, keepStatesInContext, isStreamSearch, listener),
                     listener
                 );
@@ -913,8 +922,22 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         }
     }
 
-    private <T> void runAsync(Executor executor, CheckedSupplier<T, Exception> executable, ActionListener<T> listener) {
-        executor.execute(ActionRunnable.supply(listener, executable::get));
+    /**
+     * Forks shard level execution onto the given search executor, recording on the task how long it waited in
+     * that executor's queue.
+     */
+    private <T> void runAsync(
+        Executor executor,
+        SearchShardTask task,
+        QueueWaitAttribution attribution,
+        CheckedSupplier<T, Exception> executable,
+        ActionListener<T> listener
+    ) {
+        final Releasable queueTimer = task.createQueueTimer(attribution);
+        executor.execute(ActionRunnable.supply(listener, () -> {
+            queueTimer.close();
+            return executable.get();
+        }));
     }
 
     private SearchPhaseResult executeQueryPhase(
@@ -972,7 +995,11 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             shortcutDocIdsToLoad(context);
             fetchPhase.execute(context);
             if (context.getProfilers() != null) {
-                ProfileShardResult shardResults = SearchProfileShardResults.buildShardResults(context.getProfilers(), context.request());
+                ProfileShardResult shardResults = SearchProfileShardResults.buildShardResults(
+                    context.getProfilers(),
+                    context.request(),
+                    context.getTask().getQueryQueueWaitNanos()
+                );
                 context.queryResult().profileResults(shardResults);
             }
             if (reader.singleSession()) {
@@ -997,7 +1024,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             freeReaderContext(readerContext.id());
             throw e;
         }
-        runAsync(getExecutor(null, readerContext.indexShard()), () -> {
+        runAsync(getExecutor(null, readerContext.indexShard()), task, QueueWaitAttribution.QUERY, () -> {
             final ShardSearchRequest shardSearchRequest = readerContext.getShardSearchRequest(null);
             try (
                 SearchContext searchContext = createContext(readerContext, shardSearchRequest, task, false);
@@ -1023,7 +1050,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         final ReaderContext readerContext = findReaderContext(request.contextId(), request.shardSearchRequest());
         final ShardSearchRequest shardSearchRequest = readerContext.getShardSearchRequest(request.shardSearchRequest());
         final Releasable markAsUsed = readerContext.markAsUsed(getKeepAlive(shardSearchRequest));
-        runAsync(getExecutor(null, readerContext.indexShard()), () -> {
+        runAsync(getExecutor(null, readerContext.indexShard()), task, QueueWaitAttribution.QUERY, () -> {
             readerContext.setAggregatedDfs(request.dfs());
             try (
                 SearchContext searchContext = createContext(readerContext, shardSearchRequest, task, true);
@@ -1078,7 +1105,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             freeReaderContext(readerContext.id());
             throw e;
         }
-        runAsync(getExecutor(null, readerContext.indexShard()), () -> {
+        // This scroll dispatch runs query first and fetches inline on the same worker.
+        runAsync(getExecutor(null, readerContext.indexShard()), task, QueueWaitAttribution.QUERY, () -> {
             final ShardSearchRequest shardSearchRequest = readerContext.getShardSearchRequest(null);
             try (
                 SearchContext searchContext = createContext(readerContext, shardSearchRequest, task, false);
@@ -1115,7 +1143,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         final ReaderContext readerContext = findReaderContext(request.contextId(), request);
         final ShardSearchRequest shardSearchRequest = readerContext.getShardSearchRequest(request.getShardSearchRequest());
         final Releasable markAsUsed = readerContext.markAsUsed(getKeepAlive(shardSearchRequest));
-        runAsync(getExecutor(executorName, readerContext.indexShard()), () -> {
+        runAsync(getExecutor(executorName, readerContext.indexShard()), task, QueueWaitAttribution.FETCH, () -> {
             try (SearchContext searchContext = createFetchContext(readerContext, shardSearchRequest, task)) {
                 if (request.lastEmittedDoc() != null) {
                     searchContext.scrollContext().lastEmittedDoc = request.lastEmittedDoc();
@@ -1130,7 +1158,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                     if (searchContext.getProfilers() != null) {
                         ProfileShardResult shardResults = SearchProfileShardResults.buildFetchOnlyShardResults(
                             searchContext.getProfilers(),
-                            searchContext.request()
+                            searchContext.request(),
+                            searchContext.getTask().getFetchQueueWaitNanos()
                         );
                         searchContext.fetchResult().profileResults(shardResults);
                     }
