@@ -39,6 +39,7 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.TermStatistics;
 import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.index.query.ParsedQuery;
+import org.opensearch.search.internal.AliasFilter;
 import org.opensearch.search.internal.ContextIndexSearcher;
 import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.rescore.RescoreContext;
@@ -113,6 +114,12 @@ public class DfsPhase {
                 }
             }
 
+            if (scoresWithoutStatistics(context)) {
+                // A no_stats alias scores without corpus statistics. Its whole-shard numbers must not reach the
+                // coordinator, where they would change the scores of shards that scope their statistics.
+                stats.clear();
+                fieldStatistics.clear();
+            }
             Term[] terms = stats.keySet().toArray(new Term[0]);
             TermStatistics[] termStatistics = new TermStatistics[terms.length];
             for (int i = 0; i < terms.length; i++) {
@@ -128,4 +135,8 @@ public class DfsPhase {
         }
     }
 
+    private static boolean scoresWithoutStatistics(SearchContext context) {
+        AliasFilter aliasFilter = context.request() == null ? null : context.request().getAliasFilter();
+        return context.aliasFilter() != null && aliasFilter != null && aliasFilter.getScoringMode() == AliasFilter.ScoringMode.NO_STATS;
+    }
 }
