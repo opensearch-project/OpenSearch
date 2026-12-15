@@ -199,6 +199,10 @@ final class VisibleSubsetStatistics {
      */
     private boolean scoresWithBm25(String field) {
         Similarity similarity = searcher.getSimilarity();
+        // With a visible subset the searcher wraps its similarity to drop placeholder statistics; the wrapped one decides.
+        if (similarity instanceof VisibleSubsetSimilarity visible) {
+            similarity = visible.delegate();
+        }
         if (similarity instanceof PerFieldSimilarityWrapper perField) {
             similarity = perField.get(field);
         }
