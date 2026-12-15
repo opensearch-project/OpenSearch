@@ -157,6 +157,11 @@ public class TranslogTransferManager {
         return fence == null || fence.revertOwnership(primaryTerm);
     }
 
+    /** Whether uploads through this manager are gated by a remote store fence. */
+    public boolean hasFence() {
+        return fence != null;
+    }
+
     /**
      * Whether a strictly higher primary term has taken the fence, i.e. this copy has been superseded. Always
      * {@code false} when fencing is disabled, so callers gate on it without having to know whether the feature is on.

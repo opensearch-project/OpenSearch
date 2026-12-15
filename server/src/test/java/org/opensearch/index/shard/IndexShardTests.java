@@ -3106,6 +3106,38 @@ public class IndexShardTests extends IndexShardTestCase {
         closeShards(target);
     }
 
+    /**
+     * Without remote store fencing, a write whose translog sync meets a closed translog is still reported to its
+     * listener as a success: a local translog fsyncs on close, so "already closed" means "already synced". Only a
+     * fenced shard treats it as a failure, because a translog closed by a refused upload has synced nothing.
+     */
+    public void testWriteSyncAgainstAClosedTranslogIsReportedAsSuccessWithoutFencing() throws Exception {
+        IndexShard shard = newStartedShard(true);
+        try {
+            Engine.IndexResult result = indexDoc(shard, "_doc", "1");
+            Translog.Location location = result.getTranslogLocation();
+            assertNotNull(location);
+            Translog translog = getTranslog(shard);
+            translog.close();
+            expectThrows(AlreadyClosedException.class, () -> translog.ensureSynced(location));
+
+            AtomicReference<Exception> reported = new AtomicReference<>(new IllegalStateException("listener not called"));
+            CountDownLatch called = new CountDownLatch(1);
+            shard.sync(location, e -> {
+                reported.set(e);
+                called.countDown();
+            });
+            assertTrue(called.await(30, TimeUnit.SECONDS));
+            assertNull("the write listener was told the sync failed: " + reported.get(), reported.get());
+        } finally {
+            try {
+                closeShards(shard);
+            } catch (Exception e) {
+                // the translog was closed underneath the engine
+            }
+        }
+    }
+
     public void testSyncSegmentsFromGivenRemoteSegmentStore() throws IOException {
         String remoteStorePath = createTempDir().toString();
         IndexShard source = newStartedShard(

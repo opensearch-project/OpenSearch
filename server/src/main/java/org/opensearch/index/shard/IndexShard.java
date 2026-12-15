@@ -273,6 +273,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -506,7 +507,8 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             threadPool,
             this::getIndexer,
             indexSettings.isTranslogDurableInRemoteStore(),
-            () -> getRemoteTranslogUploadBufferInterval(remoteStoreSettings::getClusterRemoteTranslogBufferInterval)
+            () -> getRemoteTranslogUploadBufferInterval(remoteStoreSettings::getClusterRemoteTranslogBufferInterval),
+            indexSettings::isRemoteStoreFencingEnabled
         );
         this.mergedSegmentTransferTracker = new MergedSegmentTransferTracker();
         this.mapperService = mapperService;
@@ -5714,7 +5716,8 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         ThreadPool threadPool,
         Supplier<Indexer> engineSupplier,
         boolean bufferAsyncIoProcessor,
-        Supplier<TimeValue> bufferIntervalSupplier
+        Supplier<TimeValue> bufferIntervalSupplier,
+        BooleanSupplier remoteStoreFencingEnabled
     ) {
         assert bufferAsyncIoProcessor == false || Objects.nonNull(bufferIntervalSupplier)
             : "If bufferAsyncIoProcessor is true, then the bufferIntervalSupplier needs to be non null";
@@ -5725,6 +5728,16 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             } catch (AlreadyClosedException ex) {
                 // that's fine since we already synced everything on engine close - this also is conform with the methods
                 // documentation
+                // Not so under remote store fencing. There an acknowledgement means the store accepted the operation,
+                // and a shard that closes after losing the fence closed WITHOUT syncing: the store refused its upload.
+                // "Already closed" then proves nothing, and treating it as synced lets a superseded primary acknowledge
+                // writes the new primary will never see. Fail the request; a write that did land is retried safely.
+                if (remoteStoreFencingEnabled.getAsBoolean()) {
+                    throw new IOException(
+                        "translog sync not confirmed: the shard closed before the remote store accepted this operation",
+                        ex
+                    );
+                }
             } catch (IOException ex) { // if this fails we are in deep shit - fail the request
                 logger.debug("failed to sync translog", ex);
                 throw ex;
