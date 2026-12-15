@@ -276,7 +276,8 @@ public class CompoundProcessor implements Processor {
         final long startTimeInNanos = relativeTimeProvider.getAsLong();
         // A request to terminate that is already pending when this processor starts was made by a processor that completed earlier, such
         // as a previous iteration of a foreach processor, which does not cut its loop short. Handling the failure of this processor
-        // discards only its own request, so the pending one is put back when the on_failure processors have run.
+        // discards only its own request, so the pending one is put back when the on_failure processors are done, even if one of them
+        // fails.
         final boolean terminationPending = ingestDocument.isPipelineTerminated();
         metric.before();
         processor.execute(ingestDocument, (result, e) -> {
@@ -296,7 +297,7 @@ public class CompoundProcessor implements Processor {
                             0,
                             ingestDocument,
                             compoundProcessorException,
-                            terminationPending ? keepingTerminationRequest(handler) : handler
+                            terminationPending ? keepingTerminationRequest(ingestDocument, handler) : handler
                         );
                     }
                 }
@@ -324,9 +325,18 @@ public class CompoundProcessor implements Processor {
         }
     }
 
-    /** Sets the request to terminate again on the document that the handler is given, after the on_failure processors cleared it. */
-    private static BiConsumer<IngestDocument, Exception> keepingTerminationRequest(BiConsumer<IngestDocument, Exception> handler) {
+    /**
+     * Sets the request to terminate again after the on_failure processors cleared it. It goes back on the document that the failed
+     * processor was given even when an on_failure processor fails and the handler gets no document: a processor that encloses this one
+     * and is configured with {@code ignore_failure} counts the failed processor as completed and carries on with that document, so it
+     * has to find the request. (When an on_failure processor drops the document, nothing reads the request any more.)
+     */
+    private static BiConsumer<IngestDocument, Exception> keepingTerminationRequest(
+        IngestDocument ingestDocument,
+        BiConsumer<IngestDocument, Exception> handler
+    ) {
         return (result, e) -> {
+            ingestDocument.terminatePipeline();
             if (result != null) {
                 result.terminatePipeline();
             }

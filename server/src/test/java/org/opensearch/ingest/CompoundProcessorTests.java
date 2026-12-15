@@ -1074,8 +1074,8 @@ public class CompoundProcessorTests extends OpenSearchTestCase {
     }
 
     public void testOnFailureProcessorDropsTheDocumentWhileARequestIsPending() {
-        // the request that was pending before the failed processor ran is put back on the document that the on_failure processors hand
-        // back, but there is no document when one of them drops it: the document stays dropped, and the remaining ones do not run
+        // when an on_failure processor drops the document while a request is pending, the document stays dropped and the remaining
+        // on_failure processors do not run
         ingestDocument.terminatePipeline();
         TestProcessor failing = new TestProcessor(new RuntimeException("boom"));
         TestProcessor dropper = new TestProcessor("", "drop", null, doc -> null);
@@ -1097,6 +1097,41 @@ public class CompoundProcessorTests extends OpenSearchTestCase {
         assertThat(failing.getInvokedCounter(), equalTo(1));
         assertThat(dropper.getInvokedCounter(), equalTo(1));
         assertThat(onFailureLast.getInvokedCounter(), equalTo(0));
+        assertThat(ingestDocument.getIngestMetadata().isEmpty(), is(true));
+    }
+
+    public void testOnFailureProcessorFailsWhileARequestIsPending() {
+        // when an on_failure processor fails, the failure goes to the handler without a document, but the request that was pending
+        // before the failed processor ran is still put back on the document: an enclosing processor configured with ignore_failure
+        // carries on with this same document, and has to find the request
+        ingestDocument.terminatePipeline();
+        TestProcessor failing = new TestProcessor(new RuntimeException("boom"));
+        TestProcessor failingOnFailure = new TestProcessor(new RuntimeException("on_failure boom"));
+        TestProcessor onFailureLast = new TestProcessor(doc -> {});
+        CompoundProcessor wrapped = new CompoundProcessor(
+            false,
+            singletonList(failing),
+            Arrays.asList(failingOnFailure, onFailureLast),
+            ZERO_CLOCK
+        );
+
+        IngestDocument[] result = new IngestDocument[] { ingestDocument };
+        Exception[] failure = new Exception[1];
+        int[] handlerCalls = new int[1];
+        wrapped.execute(ingestDocument, (r, e) -> {
+            handlerCalls[0]++;
+            result[0] = r;
+            failure[0] = e;
+        });
+
+        assertThat(handlerCalls[0], equalTo(1));
+        assertThat(result[0], nullValue());
+        assertThat(failure[0], notNullValue());
+        assertThat(failure[0].getCause().getMessage(), equalTo("on_failure boom"));
+        assertThat(failing.getInvokedCounter(), equalTo(1));
+        assertThat(failingOnFailure.getInvokedCounter(), equalTo(1));
+        assertThat(onFailureLast.getInvokedCounter(), equalTo(0));
+        assertThat(ingestDocument.isPipelineTerminated(), is(true));
         assertThat(ingestDocument.getIngestMetadata().isEmpty(), is(true));
     }
 

@@ -79,7 +79,7 @@ public final class IngestDocument {
     private final Set<String> executedPipelines = new LinkedHashSet<>();
 
     // Set by a processor that wants the pipeline that is currently executing this document to stop. This is execution state, not
-    // document state: it is not copied, and not part of equals/hashCode. It is cleared by Pipeline when the pipeline completes.
+    // document state: it is not copied, and not part of equals/hashCode. See clearPipelineTermination for who clears it.
     private boolean pipelineTerminated = false;
 
     public IngestDocument(String index, String id, String routing, Long version, VersionType versionType, Map<String, Object> source) {
@@ -823,7 +823,8 @@ public final class IngestDocument {
      * <p>
      * The request is cleared by the {@link Pipeline} that observes it, when that pipeline completes. A processor that runs other
      * processors itself, such as {@code foreach}, does not clear it: the processors that it runs share this document, so the request
-     * takes effect when that processor has completed.
+     * takes effect when that processor has completed. A request made by a processor that then fails is discarded when {@code on_failure}
+     * processors handle the failure, because that processor did not complete; with {@code ignore_failure} it is kept.
      */
     public void terminatePipeline() {
         this.pipelineTerminated = true;
@@ -838,8 +839,11 @@ public final class IngestDocument {
     }
 
     /**
-     * Clears the request made through {@link #terminatePipeline()}. Only {@link Pipeline} calls this, once the pipeline that the request
-     * applied to has completed, so that the request cannot leak into a calling pipeline or into a pipeline that runs later.
+     * Clears the request made through {@link #terminatePipeline()}. {@link Pipeline} calls this once the pipeline that the request applied
+     * to has completed, so that the request cannot leak into a calling pipeline or into a pipeline that runs later, and when it starts,
+     * to set aside a request of the pipeline that called it, which it puts back when it completes. {@link CompoundProcessor} calls it
+     * before its {@code on_failure} processors run, to discard the request of the processor that failed; a request that an earlier
+     * processor made is put back when they are done.
      */
     void clearPipelineTermination() {
         this.pipelineTerminated = false;

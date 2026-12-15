@@ -370,6 +370,51 @@ public class ForEachProcessorTests extends OpenSearchTestCase {
         assertThat(ingestDocument.isPipelineTerminated(), is(true));
     }
 
+    public void testIgnoreFailureKeepsTheRequestOfAnEarlierIterationWhenAnOnFailureProcessorFailsInALaterOne() throws Exception {
+        List<String> values = new ArrayList<>(List.of("foo", "bar", "baz"));
+        IngestDocument ingestDocument = new IngestDocument("_index", "_id", null, null, null, Collections.singletonMap("values", values));
+        TestProcessor terminateOnBarAndFailOnBaz = new TestProcessor(doc -> {
+            String value = doc.getFieldValue("_ingest._value", String.class);
+            if (value.equals("bar")) {
+                doc.terminatePipeline();
+            }
+            if (value.equals("baz")) {
+                throw new RuntimeException("boom");
+            }
+        });
+        TestProcessor failingOnFailure = new TestProcessor(new RuntimeException("on_failure boom"));
+        ForEachProcessor forEach = new ForEachProcessor(
+            "_tag",
+            null,
+            "values",
+            new CompoundProcessor(false, List.of(terminateOnBarAndFailOnBaz), List.of(failingOnFailure)),
+            false
+        );
+        TestProcessor after = new TestProcessor(doc -> {});
+        // the foreach processor is configured with ignore_failure, and another processor follows it in the pipeline
+        CompoundProcessor pipeline = new CompoundProcessor(
+            false,
+            List.of(new CompoundProcessor(true, List.of(forEach), List.of()), after),
+            List.of()
+        );
+
+        IngestDocument[] result = new IngestDocument[1];
+        Exception[] failure = new Exception[1];
+        pipeline.execute(ingestDocument, (r, e) -> {
+            result[0] = r;
+            failure[0] = e;
+        });
+
+        assertThat(failure[0], nullValue());
+        assertThat(result[0], sameInstance(ingestDocument));
+        assertThat(terminateOnBarAndFailOnBaz.getInvokedCounter(), equalTo(3));
+        assertThat(failingOnFailure.getInvokedCounter(), equalTo(1));
+        // ignore_failure treats the failed foreach processor as completed, so the request that its second iteration made ends the
+        // pipeline, even though the on_failure processor of its third iteration failed
+        assertThat(after.getInvokedCounter(), equalTo(0));
+        assertThat(ingestDocument.isPipelineTerminated(), is(true));
+    }
+
     public void testIgnoreMissing() throws Exception {
         IngestDocument originalIngestDocument = new IngestDocument("_index", "_id", null, null, null, Collections.emptyMap());
         IngestDocument ingestDocument = new IngestDocument(originalIngestDocument);

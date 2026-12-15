@@ -628,3 +628,42 @@ teardown:
   - match: { docs.0.doc._source.inner_second_processor: "ran" }
   - is_false: docs.0.doc._source.outer_after
   - is_false: docs.0.doc._ingest.on_failure_message
+
+---
+"Terminate in a foreach with ignore_failure is kept when a later iteration fails in its on_failure":
+  # the first iteration fails and the processor terminates in its on_failure. In the second iteration the first on_failure
+  # processor fails too, so the foreach processor fails; ignore_failure treats it as completed, and the request made in the first
+  # iteration still ends the pipeline
+  - do:
+      ingest.simulate:
+        body: >
+          {
+            "pipeline": {
+              "processors": [
+                {
+                  "foreach": {
+                    "field": "items",
+                    "ignore_failure": true,
+                    "processor": {
+                      "fail": {
+                        "message": "item failed",
+                        "on_failure": [
+                          { "fail": { "message": "second item", "if": "ctx.calls != null" } },
+                          { "set": { "field": "calls", "value": 1 } },
+                          { "terminate": {} }
+                        ]
+                      }
+                    }
+                  }
+                },
+                { "set": { "field": "outer_after", "value": "ran" } }
+              ]
+            },
+            "docs": [
+              { "_source": { "items": ["a", "b"] } }
+            ]
+          }
+  - is_false: docs.0.error
+  - match: { docs.0.doc._source.calls: 1 }
+  - is_false: docs.0.doc._source.outer_after
+  - is_false: docs.0.doc._ingest.on_failure_message
