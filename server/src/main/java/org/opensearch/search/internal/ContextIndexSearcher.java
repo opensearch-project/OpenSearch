@@ -95,8 +95,11 @@ import org.opensearch.search.streaming.FlushMode;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.Executor;
 
 /**
@@ -121,6 +124,9 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     private SearchContext searchContext;
     private VisibleSubsetStatistics subset;
     private volatile boolean statisticsServed;
+    // Term statistics handed out for terms that no visible document holds, by identity, so the similarity can drop them.
+    private final Set<TermStatistics> placeholders = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+    private volatile VisibleSubsetSimilarity visibleSubsetSimilarity;
 
     public ContextIndexSearcher(
         IndexReader reader,
@@ -555,38 +561,68 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     @Override
     public TermStatistics termStatistics(Term term, int docFreq, long totalTermFreq) throws IOException {
         statisticsServed = true;
-        // Use the coordinator's aggregate when available. A term or field missing from DFS
-        // still needs the same restriction when we compute its statistics locally.
+        if (hasVisibleSubset() == false) {
+            if (aggregatedDfs != null) {
+                TermStatistics aggregate = aggregatedDfs.termStatistics().get(term);
+                if (aggregate != null) {
+                    return aggregate;
+                }
+            }
+            return super.termStatistics(term, docFreq, totalTermFreq);
+        }
+        // Lucene asks for statistics only for a term this shard holds. A physically filtered shard would not hold a
+        // term that occurs here only outside the subset, so such a term gets a placeholder even when the dfs
+        // aggregate has statistics for it from other shards.
+        TermStatistics visible = subset.termStatistics(term);
+        if (visible == null) {
+            return placeholder(term);
+        }
         if (aggregatedDfs != null) {
             TermStatistics aggregate = aggregatedDfs.termStatistics().get(term);
             if (aggregate != null) {
                 return aggregate;
             }
         }
-        return hasVisibleSubset() ? scopedTermStatistics(term) : super.termStatistics(term, docFreq, totalTermFreq);
+        return visible;
     }
 
-    /** Visible-subset term statistics for local scoring, with a floor when no visible document holds the term. */
-    private TermStatistics scopedTermStatistics(Term term) throws IOException {
-        TermStatistics visible = subset.termStatistics(term);
-        if (visible == null) {
-            // No visible document contains the term. We cannot return null: to Lucene null means the term is
-            // absent from the index, and TermQuery.TermWeight then leaves its SimScorer null while still building
-            // a scorer supplier from the term's real postings, which throws as soon as the supplier is asked for a
-            // scorer. Hand back the smallest statistics TermStatistics permits instead. Nothing visible can match
-            // the term, so the value never reaches a score, and being a constant it says nothing about how many
-            // hidden documents hold the term. The dfs phase must not take this substitution, which is why it calls
-            // visibleSubsetTermStatistics rather than this method.
-            return new TermStatistics(term.bytes(), 1, 1);
+    /**
+     * Statistics for a term that no visible document holds. Lucene cannot take null here: TermQuery.TermWeight would
+     * leave its SimScorer null and still build a scorer supplier from the term's real postings. The value is the
+     * smallest TermStatistics permits, and {@link #getSimilarity()} drops it by identity, so it never reaches a
+     * score. A query that combines terms into one statistic before scoring, as SynonymQuery adds totalTermFreq, still
+     * sees one extra occurrence; BM25 does not read totalTermFreq for terms. The dfs phase calls
+     * {@link #visibleSubsetTermStatistics} instead and never takes a placeholder.
+     */
+    private TermStatistics placeholder(Term term) {
+        TermStatistics stats = new TermStatistics(term.bytes(), 1, 1);
+        placeholders.add(stats);
+        return stats;
+    }
+
+    /**
+     * The searcher's similarity. With a visible subset, the similarity drops placeholder statistics before it scores,
+     * so a term that no visible document holds adds nothing to a score, as in a physically filtered index.
+     */
+    @Override
+    public Similarity getSimilarity() {
+        Similarity similarity = super.getSimilarity();
+        if (hasVisibleSubset() == false) {
+            return similarity;
         }
-        return visible;
+        VisibleSubsetSimilarity wrapper = visibleSubsetSimilarity;
+        if (wrapper == null || wrapper.delegate() != similarity) {
+            wrapper = new VisibleSubsetSimilarity(similarity, placeholders::contains);
+            visibleSubsetSimilarity = wrapper;
+        }
+        return wrapper;
     }
 
     /**
      * Visible-subset term statistics for the dfs phase, which aggregates per-shard numbers on the coordinator. This
      * returns null when the term occurs in no visible document, so a shard that holds the term only in filtered-out
-     * documents contributes nothing to the aggregate. {@link #termStatistics(Term, int, long)} substitutes a floor for
-     * that null because it feeds local scoring, and the two must not be confused: using the floor here would make the
+     * documents contributes nothing to the aggregate. {@link #termStatistics(Term, int, long)} substitutes a placeholder for
+     * that null because it feeds local scoring, and the two must not be confused: using the placeholder here would make the
      * aggregated docFreq depend on how many shards hold the term invisibly.
      */
     public TermStatistics visibleSubsetTermStatistics(Term term, int docFreq, long totalTermFreq) throws IOException {
