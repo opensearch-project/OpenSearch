@@ -641,4 +641,95 @@ public class RemoteStoreFenceTests extends OpenSearchTestCase {
         RemoteStoreFence fence = new RemoteStoreFence(unsupported, allocationIdOf("node-1"), "node-1", shardId);
         expectThrows(UnsupportedOperationException.class, () -> fence.validateAndAdvance(1));
     }
+
+    /**
+     * A claim that created its path and then failed before the sweep was verified must not leave the
+     * instance holding a token: the next advance would otherwise be a plain CAS that succeeds and skips the sweep,
+     * leaving the lower-term incumbent standing with a valid token - two terms acknowledging at once.
+     */
+    public void testClaimThatFailsAfterCreateIsRedoneOnTheNextAdvance() throws IOException {
+        final AtomicBoolean failNextSweep = new AtomicBoolean();
+        final FsBlobContainer failingSweep = new FsBlobContainer(blobStore, BlobPath.cleanPath(), repoPath) {
+            @Override
+            public void deleteBlobsIgnoringIfNotExists(List<String> blobNames) throws IOException {
+                if (failNextSweep.compareAndSet(true, false)) {
+                    throw new IOException("simulated repository failure during the sweep");
+                }
+                super.deleteBlobsIgnoringIfNotExists(blobNames);
+            }
+        };
+
+        final RemoteStoreFence incumbent = new RemoteStoreFence(failingSweep, allocationIdOf("node-old"), "node-old", shardId);
+        incumbent.validateAndAdvance(1);
+
+        // The translog instance of a new primary (guarded, as every translog instance is): create lands, sweep fails.
+        final RemoteStoreFence claimant = new RemoteStoreFence(failingSweep, allocationIdOf("node-new"), "node-new", shardId, true);
+        failNextSweep.set(true);
+        IOException e = expectThrows(IOException.class, () -> claimant.validateAndAdvance(2));
+        assertFalse("a failed sweep is retryable, not a fencing verdict", e instanceof TranslogFencedException);
+        assertTrue("term 1 must still be standing - the sweep did not run", blobContainer.blobExists(RemoteStoreFence.fenceBlobName(1)));
+        assertTrue("our own path was created", blobContainer.blobExists(RemoteStoreFence.fenceBlobName(2)));
+
+        // The retry must re-enter the claim: re-adopt our own path, and this time sweep the incumbent.
+        claimant.validateAndAdvance(2);
+        assertFalse("the retried claim must sweep the lower term", blobContainer.blobExists(RemoteStoreFence.fenceBlobName(1)));
+        assertEquals(2, claimant.getTerm());
+
+        // And the incumbent is now actually fenced.
+        expectThrows(TranslogFencedException.class, () -> incumbent.validateAndAdvance(1));
+        // The claimant keeps serving.
+        claimant.validateAndAdvance(2);
+    }
+
+    /**
+     * The repository client retries transport failures itself. If our If-Match PUT landed and the response
+     * was lost, the client re-sends it and the store refuses the retry with a precondition failure, which reaches the
+     * fence as {@code BlobVersionConflictException} - the same exception a genuinely fenced writer sees. It must be
+     * resolved by identity, exactly like a lost response, instead of failing a healthy primary on a network blip.
+     */
+    public void testConflictCausedByTheClientsOwnRetryDoesNotFenceAHealthyPrimary() throws IOException {
+        final long term = 4;
+        final AtomicBoolean replayNext = new AtomicBoolean();
+        final FsBlobContainer replayingClient = new FsBlobContainer(blobStore, BlobPath.cleanPath(), repoPath) {
+            @Override
+            public String writeBlobConditionally(String blobName, java.io.InputStream in, long size, String expectedToken)
+                throws IOException {
+                in.mark(Integer.MAX_VALUE);
+                final String token = super.writeBlobConditionally(blobName, in, size, expectedToken);
+                if (replayNext.compareAndSet(true, false)) {
+                    // The response was lost and the client transparently re-sent the identical request: the store now
+                    // holds the token the first attempt produced, so the retry's precondition fails.
+                    in.reset();
+                    return super.writeBlobConditionally(blobName, in, size, expectedToken);
+                }
+                return token;
+            }
+        };
+
+        final RemoteStoreFence fence = new RemoteStoreFence(replayingClient, allocationIdOf("node-1"), "node-1", shardId);
+        fence.validateAndAdvance(term);
+        final long seqBefore = fence.getSeq();
+
+        replayNext.set(true);
+        fence.validateAndAdvance(term);
+        assertEquals("the landed write must be adopted, not treated as fencing", seqBefore + 1, fence.getSeq());
+        fence.validateAndAdvance(term);
+        assertEquals(seqBefore + 2, fence.getSeq());
+
+        // Same on the relocation transfer and its revert.
+        replayNext.set(true);
+        fence.transferOwnershipTo(term, allocationIdOf("node-target"));
+        replayNext.set(true);
+        assertTrue("a replayed revert that landed is reclaimed, not stood down", fence.revertOwnership(term));
+        fence.validateAndAdvance(term);
+    }
+
+    /** The negative: a conflict that is NOT our own write still fences. */
+    public void testConflictFromAnotherWriterStillFences() throws IOException {
+        final RemoteStoreFence a = newFence("node-a");
+        a.validateAndAdvance(3);
+        // An equal-term twin takes the chain (unguarded instance, as a seal would).
+        newFence("node-b").validateAndAdvance(3);
+        expectThrows(TranslogFencedException.class, () -> a.validateAndAdvance(3));
+    }
 }
