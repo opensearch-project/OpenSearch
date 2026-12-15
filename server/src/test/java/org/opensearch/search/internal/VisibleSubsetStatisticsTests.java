@@ -34,6 +34,7 @@ import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.CharsRef;
 import org.apache.lucene.util.FixedBitSet;
+import org.apache.lucene.util.SmallFloat;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.io.IOException;
@@ -117,7 +118,11 @@ public class VisibleSubsetStatisticsTests extends OpenSearchTestCase {
         }
     }
 
-    public void testLongDocumentsAndStackedTokensMatchPhysicalIndex() throws IOException {
+    /**
+     * Field length comes from norms, each counted at the middle of its bucket: close to Lucene for long documents,
+     * and shorter for stacked tokens, which norms do not count. A field without frequencies stays exact.
+     */
+    public void testFieldLengthFromNormsIsCloseForLongDocumentsAndShortForStackedTokens() throws IOException {
         List<Document> docs = corpus();
         List<Document> visibleOnly = new ArrayList<>();
         for (Document doc : docs) {
@@ -131,10 +136,27 @@ public class VisibleSubsetStatisticsTests extends OpenSearchTestCase {
             Directory refDir = newDirectory();
             DirectoryReader reference = index(refDir, visibleOnly)
         ) {
-            for (String field : FIELDS) {
-                assertArrayEquals(lucene(reference, field), scoped(reader, new TermQuery(new Term("dept", "visible")), field));
-            }
+            Query view = new TermQuery(new Term("dept", "visible"));
+            long[] body = scoped(reader, view, "body");
+            long[] bodyExpected = lucene(reference, "body");
+            assertEquals("body docCount", bodyExpected[0], body[0]);
+            assertEquals("body length within 1%", bodyExpected[1], body[1], bodyExpected[1] * 0.01);
+            long[] stacked = scoped(reader, view, "stacked");
+            long[] stackedExpected = lucene(reference, "stacked");
+            assertEquals("stacked docCount", stackedExpected[0], stacked[0]);
+            assertTrue("stacked tokens read shorter", stacked[1] < stackedExpected[1] && stacked[1] >= stacked[0]);
+            assertArrayEquals("no frequencies: exact", lucene(reference, "docs_only"), scoped(reader, view, "docs_only"));
         }
+    }
+
+    public void testANormCountsAsTheMiddleOfItsBucket() {
+        for (int length = 1; length < 24; length++) {
+            assertEquals(2L * length, VisibleSubsetStatistics.normLengthTimesTwo(SmallFloat.intToByte4(length)));
+        }
+        byte norm = SmallFloat.intToByte4(1000);
+        long low = SmallFloat.byte4ToInt(norm);
+        long high = SmallFloat.byte4ToInt((byte) (Byte.toUnsignedInt(norm) + 1)) - 1;
+        assertEquals(low + high, VisibleSubsetStatistics.normLengthTimesTwo(norm));
     }
 
     /** The statistics of a view read only its documents, so documents outside it can change without moving them. */
