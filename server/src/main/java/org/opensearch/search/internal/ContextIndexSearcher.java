@@ -39,6 +39,8 @@ import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.QueryTimeout;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BulkScorer;
 import org.apache.lucene.search.CollectionStatistics;
 import org.apache.lucene.search.CollectionTerminatedException;
@@ -61,6 +63,7 @@ import org.apache.lucene.search.TermStatistics;
 import org.apache.lucene.search.TopFieldDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.search.Weight;
+import org.apache.lucene.search.join.BitSetProducer;
 import org.apache.lucene.search.similarities.Similarity;
 import org.apache.lucene.util.BitSet;
 import org.apache.lucene.util.BitSetIterator;
@@ -69,7 +72,12 @@ import org.apache.lucene.util.SparseFixedBitSet;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.lucene.Lucene;
+import org.opensearch.common.lucene.search.Queries;
 import org.opensearch.common.lucene.search.TopDocsAndMaxScore;
+import org.opensearch.common.util.BigArrays;
+import org.opensearch.core.common.breaker.CircuitBreaker;
+import org.opensearch.core.common.breaker.CircuitBreakingException;
+import org.opensearch.core.indices.breaker.CircuitBreakerService;
 import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.lucene.util.CombinedBitSet;
 import org.opensearch.search.DocValueFormat;
@@ -96,7 +104,10 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 
 /**
@@ -119,6 +130,20 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     private QueryProfiler profiler;
     private MutableQueryTimeout cancellable;
     private SearchContext searchContext;
+    private Query visibleSubset;
+    private volatile boolean statisticsServed;
+
+    /**
+     * Per-segment bitsets of the documents that match {@link #visibleSubset}, used to compute
+     * BM25 statistics over only the "visible" subset.
+     * Built lazily on first use and kept for the life of the searcher. Indexed by {@link LeafReaderContext#ord}.
+     * A {@code null} entry means "no visible docs in that segment".
+     */
+    private BitSet[] visibleDocsPerSegment;
+    private boolean visibleDocsInitialized = false;
+    /** Bytes charged to the request breaker for the visible bitsets this searcher built; returned when its context closes. */
+    private long visibleDocsChargedBytes;
+    private final Map<String, Optional<CollectionStatistics>> fieldStatisticsMemo = new ConcurrentHashMap<>();
 
     public ContextIndexSearcher(
         IndexReader reader,
@@ -552,30 +577,261 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
 
     @Override
     public TermStatistics termStatistics(Term term, int docFreq, long totalTermFreq) throws IOException {
-        if (aggregatedDfs == null) {
-            // we are either executing the dfs phase or the search_type doesn't include the dfs phase.
-            return super.termStatistics(term, docFreq, totalTermFreq);
+        statisticsServed = true;
+        // Use the coordinator's aggregate when available. A term or field missing from DFS
+        // still needs the same restriction when we compute its statistics locally.
+        if (aggregatedDfs != null) {
+            TermStatistics aggregate = aggregatedDfs.termStatistics().get(term);
+            if (aggregate != null) {
+                return aggregate;
+            }
         }
-        TermStatistics termStatistics = aggregatedDfs.termStatistics().get(term);
-        if (termStatistics == null) {
-            // we don't have stats for this - this might be a must_not clauses etc. that doesn't allow extract terms on the query
-            return super.termStatistics(term, docFreq, totalTermFreq);
+        return hasVisibleSubset() ? scopedTermStatistics(term) : super.termStatistics(term, docFreq, totalTermFreq);
+    }
+
+    /** Visible-subset term statistics for local scoring, with a floor when no visible document holds the term. */
+    private TermStatistics scopedTermStatistics(Term term) throws IOException {
+        TermStatistics visible = filteredTermStatistics(term);
+        if (visible == null) {
+            // No visible document contains the term. We cannot return null: to Lucene null means the term is
+            // absent from the index, and TermQuery.TermWeight then leaves its SimScorer null while still building
+            // a scorer supplier from the term's real postings, which throws as soon as the supplier is asked for a
+            // scorer. Hand back the smallest statistics TermStatistics permits instead. Nothing visible can match
+            // the term, so the value never reaches a score, and being a constant it says nothing about how many
+            // hidden documents hold the term. The dfs phase must not take this substitution, which is why it calls
+            // visibleSubsetTermStatistics rather than this method.
+            return new TermStatistics(term.bytes(), 1, 1);
         }
-        return termStatistics;
+        return visible;
+    }
+
+    /**
+     * Visible-subset term statistics for the dfs phase, which aggregates per-shard numbers on the coordinator. This
+     * returns null when the term occurs in no visible document, so a shard that holds the term only in filtered-out
+     * documents contributes nothing to the aggregate. {@link #termStatistics(Term, int, long)} substitutes a floor for
+     * that null because it feeds local scoring, and the two must not be confused: using the floor here would make the
+     * aggregated docFreq depend on how many shards hold the term invisibly.
+     */
+    public TermStatistics visibleSubsetTermStatistics(Term term, int docFreq, long totalTermFreq) throws IOException {
+        statisticsServed = true;
+        if (hasVisibleSubset()) {
+            return filteredTermStatistics(term);
+        }
+        return super.termStatistics(term, docFreq, totalTermFreq);
     }
 
     @Override
     public CollectionStatistics collectionStatistics(String field) throws IOException {
-        if (aggregatedDfs == null) {
-            // we are either executing the dfs phase or the search_type doesn't include the dfs phase.
-            return super.collectionStatistics(field);
+        statisticsServed = true;
+        // Use the coordinator's aggregate when available. A term or field missing from DFS
+        // still needs the same restriction when we compute its statistics locally.
+        if (aggregatedDfs != null) {
+            CollectionStatistics aggregate = aggregatedDfs.fieldStatistics().get(field);
+            if (aggregate != null) {
+                return aggregate;
+            }
         }
-        CollectionStatistics collectionStatistics = aggregatedDfs.fieldStatistics().get(field);
-        if (collectionStatistics == null) {
-            // we don't have stats for this - this might be a must_not clauses etc. that doesn't allow extract terms on the query
-            return super.collectionStatistics(field);
+        return hasVisibleSubset() ? scopedCollectionStatistics(field) : super.collectionStatistics(field);
+    }
+
+    /** Visible-subset collection statistics for local scoring, with a floor when no visible document has the field. */
+    private CollectionStatistics scopedCollectionStatistics(String field) throws IOException {
+        CollectionStatistics visible = filteredCollectionStatistics(field);
+        final long maxDoc = getIndexReader().maxDoc();
+        if (visible == null && maxDoc > 0) {
+            // No visible document has the field. Lucene builds a scorer whenever term statistics are not null,
+            // and termStatistics substitutes a floor for a term with no visible document, so null here would
+            // reach the similarity and fail. Return the smallest statistics CollectionStatistics permits, as
+            // Lucene does for weights that need no scores. No visible document can match on this field, so
+            // the value never reaches a score. The dfs phase calls visibleSubsetCollectionStatistics instead.
+            return new CollectionStatistics(field, maxDoc, 1, 1, 1);
         }
-        return collectionStatistics;
+        return visible;
+    }
+
+    /**
+     * Visible-subset collection statistics for the dfs phase. Returns null when no visible document has the field,
+     * so the shard adds nothing for the field to the coordinator's aggregate; {@link #collectionStatistics(String)}
+     * substitutes a floor for that case because it feeds local scoring.
+     *
+     * @param field the field
+     * @return the statistics over the visible subset, or null when no visible document has the field
+     * @throws IOException if the index cannot be read
+     */
+    public CollectionStatistics visibleSubsetCollectionStatistics(String field) throws IOException {
+        statisticsServed = true;
+        if (hasVisibleSubset()) {
+            return filteredCollectionStatistics(field);
+        }
+        return super.collectionStatistics(field);
+    }
+
+    /**
+     * Declare the Lucene filter while converting the request to a query, before DFS or query weights
+     * read statistics. The caller must also enforce the filter in the query it returns.
+     */
+    void visibleSubsetFilter(Query filter) {
+        if (searchContext == null) {
+            throw new IllegalStateException("Scoped statistics require a search context");
+        }
+        if (statisticsServed) {
+            throw new IllegalStateException("Cannot change the visible subset after statistics have been read");
+        }
+        Objects.requireNonNull(filter);
+        if (visibleSubset == null) {
+            visibleSubset = filter;
+        } else if (visibleSubset.equals(filter) == false) {
+            visibleSubset = new BooleanQuery.Builder().add(visibleSubset, BooleanClause.Occur.FILTER)
+                .add(filter, BooleanClause.Occur.FILTER)
+                .build();
+        }
+    }
+
+    /** Whether DFS must collect statistics over a restricted population on this shard. */
+    public boolean hasVisibleSubset() {
+        return visibleSubset != null;
+    }
+
+    /**
+     * Lazily builds the per-segment bitsets of documents matching {@link #visibleSubset}.
+     * These represent the "visible" subset over which filtered BM25 statistics are computed. Only live documents are
+     * included so the counts match what a physically-filtered index would report. The bitsets are kept on this
+     * searcher for reuse across the terms of a single request.
+     */
+    private synchronized BitSet[] getVisibleDocsPerSegment() throws IOException {
+        if (visibleDocsInitialized) {
+            return visibleDocsPerSegment;
+        }
+        final List<LeafReaderContext> leaves = getIndexReader().leaves();
+        final BitSet[] bitSets = new BitSet[leaves.size()];
+        // A plain searcher, so the filter is neither profiled nor reported as part of the user's query.
+        final IndexSearcher plain = new IndexSearcher(getIndexReader());
+        plain.setQueryCache(getQueryCache());
+        plain.setQueryCachingPolicy(getQueryCachingPolicy());
+        final Query filter = plain.rewrite(visibleSubset);
+        // COMPLETE_NO_SCORES: we only need the matching doc ids, not scores.
+        final Weight weight = plain.createWeight(filter, ScoreMode.COMPLETE_NO_SCORES, 1f);
+        final BitSetProducer parents = searchContext.mapperService() != null && searchContext.mapperService().hasNested()
+            ? searchContext.bitsetFilterCache().getBitSetProducer(Queries.newNonNestedFilter())
+            : null;
+        for (LeafReaderContext ctx : leaves) {
+            bitSets[ctx.ord] = buildVisibleDocs(weight, ctx, parents);
+        }
+        this.visibleDocsPerSegment = bitSets;
+        this.visibleDocsInitialized = true;
+        return bitSets;
+    }
+
+    /**
+     * Builds one segment's visible bitset after charging its size to the request breaker, so a burst of builds is
+     * rejected with a {@link CircuitBreakingException} rather than filling the heap. The charge lasts as long as this
+     * searcher's context.
+     */
+    private BitSet buildVisibleDocs(Weight weight, LeafReaderContext ctx, BitSetProducer parents) throws IOException {
+        final CircuitBreaker breaker = requestBreaker();
+        if (breaker != null) {
+            final long bytes = VisibleSubsetStatistics.visibleBitSetBytes(ctx.reader().maxDoc());
+            breaker.addEstimateBytesAndMaybeBreak(bytes, "filtered_stats_visible_docs");
+            if (visibleDocsChargedBytes == 0) {
+                searchContext.addReleasable(() -> {
+                    breaker.addWithoutBreaking(-visibleDocsChargedBytes);
+                    visibleDocsChargedBytes = 0;
+                });
+            }
+            visibleDocsChargedBytes += bytes;
+        }
+        final BitSet visible = VisibleSubsetStatistics.computeVisibleBitSet(weight, ctx);
+        return parents == null || visible == null ? visible : VisibleSubsetStatistics.withNestedChildren(visible, parents.getBitSet(ctx));
+    }
+
+    private CircuitBreaker requestBreaker() {
+        final BigArrays bigArrays = searchContext.bigArrays();
+        final CircuitBreakerService breakers = bigArrays == null ? null : bigArrays.breakerService();
+        return breakers == null ? null : breakers.getBreaker(CircuitBreaker.REQUEST);
+    }
+
+    /**
+     * Computes {@link CollectionStatistics} for a field over only the visible documents. Mirrors what
+     * Lucene's {@link IndexSearcher#collectionStatistics(String)} does per segment, but intersects the field's postings
+     * with the visible bitset so docCount / sumDocFreq / sumTotalTermFreq reflect the filtered subset. Returns
+     * {@code null} when the field has no visible documents (matching Lucene's "field absent" contract).
+     */
+    private CollectionStatistics filteredCollectionStatistics(String field) throws IOException {
+        // Every term of a field asks for the same statistics, and counting them reads the field's postings.
+        final Optional<CollectionStatistics> memo = fieldStatisticsMemo.get(field);
+        if (memo != null) {
+            return memo.orElse(null);
+        }
+        final CollectionStatistics computed = computeFilteredCollectionStatistics(field);
+        fieldStatisticsMemo.put(field, Optional.ofNullable(computed));
+        return computed;
+    }
+
+    private CollectionStatistics computeFilteredCollectionStatistics(String field) throws IOException {
+        final BitSet[] visibleDocs = getVisibleDocsPerSegment();
+        final List<LeafReaderContext> leaves = getIndexReader().leaves();
+        long docCount = 0;         // number of visible docs that have at least one term in this field
+        long sumTotalTermFreq = 0; // total number of (visible) tokens in this field
+        long sumDocFreq = 0;       // sum over terms of the number of visible docs containing the term
+
+        for (LeafReaderContext ctx : leaves) {
+            final BitSet visible = visibleDocs[ctx.ord];
+            if (visible == null) {
+                continue;
+            }
+            final long[] contribution = VisibleSubsetStatistics.computeFieldContribution(ctx, visible, field);
+            docCount += contribution[0];
+            sumTotalTermFreq += contribution[1];
+            sumDocFreq += contribution[2];
+        }
+
+        if (docCount == 0) {
+            // No visible document has this field: report the field as absent, exactly like Lucene does when
+            // docCount would be zero. This avoids violating CollectionStatistics' docCount > 0 invariant.
+            return null;
+        }
+        final long maxDoc = getIndexReader().maxDoc();
+        // Guard Lucene's CollectionStatistics invariants: docCount <= maxDoc, sumDocFreq >= docCount,
+        // sumTotalTermFreq >= sumDocFreq. These naturally hold for exact counts, but clamp defensively.
+        sumDocFreq = Math.max(sumDocFreq, docCount);
+        sumTotalTermFreq = Math.max(sumTotalTermFreq, sumDocFreq);
+        return new CollectionStatistics(field, maxDoc, docCount, sumTotalTermFreq, sumDocFreq);
+    }
+
+    /**
+     * Computes {@link TermStatistics} for a term over only the visible documents by walking the term's
+     * postings intersected with the visible bitset per segment. Returns {@code null} when no visible document contains
+     * the term (Lucene's "term absent" contract) -- so a term confined to filtered-out docs contributes no BM25 score.
+     */
+    private TermStatistics filteredTermStatistics(Term term) throws IOException {
+        final BitSet[] visibleDocs = getVisibleDocsPerSegment();
+        final List<LeafReaderContext> leaves = getIndexReader().leaves();
+        long docFreq = 0;       // number of visible docs containing the term
+        long totalTermFreq = 0; // sum of term frequencies over visible docs
+
+        for (LeafReaderContext ctx : leaves) {
+            final BitSet visible = visibleDocs[ctx.ord];
+            if (visible == null) {
+                continue;
+            }
+            final long[] contribution = VisibleSubsetStatistics.computeTermContribution(ctx, visible, term);
+            if (contribution != null) {
+                docFreq += contribution[0];
+                totalTermFreq += contribution[1];
+            }
+        }
+
+        if (docFreq == 0) {
+            // The term occurs in no visible document, so it contributes nothing to the visible subset. Null says
+            // exactly that, and the dfs phase needs it: a shard holding the term only in filtered-out documents must
+            // add nothing to the coordinator's aggregate, or the aggregated docFreq would move with the placement of
+            // hidden documents. Callers that go on to score locally must not pass this null to Lucene; see
+            // termStatistics(Term, int, long).
+            return null;
+        }
+        // TermStatistics requires totalTermFreq >= docFreq (each doc contributes at least one occurrence).
+        totalTermFreq = Math.max(totalTermFreq, docFreq);
+        return new TermStatistics(term.bytes(), docFreq, totalTermFreq);
     }
 
     /**
