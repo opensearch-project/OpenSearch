@@ -35,11 +35,15 @@ package org.opensearch.index.search;
 import org.opensearch.OpenSearchParseException;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.regex.Regex;
+import org.opensearch.core.common.ParsingException;
+import org.opensearch.core.xcontent.XContentParser;
 import org.opensearch.index.mapper.MappedFieldType;
 import org.opensearch.index.query.QueryShardContext;
 import org.opensearch.index.query.QueryShardException;
 import org.opensearch.search.SearchService;
 
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
@@ -79,6 +83,34 @@ public final class QueryParserHelper {
             fieldsAndWeights.put(fieldName, boost);
         }
         return fieldsAndWeights;
+    }
+
+    /**
+     * Parse an array of strings, rejecting a {@code null} element with a {@link ParsingException} so that the
+     * request fails with a 400 instead of failing later with a 500.
+     * @param parser The parser, positioned on the {@code START_ARRAY} token.
+     * @param errorMessage The message for the exception thrown on a {@code null} element.
+     * @return The parsed values.
+     */
+    public static List<String> parseNonNullStringArray(XContentParser parser, String errorMessage) throws IOException {
+        List<String> values = new ArrayList<>();
+        while (parser.nextToken() != XContentParser.Token.END_ARRAY) {
+            rejectNullValue(parser, errorMessage);
+            values.add(parser.text());
+        }
+        return values;
+    }
+
+    /**
+     * Throw a {@link ParsingException} if the parser is positioned on a {@code null} value, so that the request
+     * fails with a 400 instead of failing later with a 500.
+     * @param parser The parser, positioned on the value to check.
+     * @param errorMessage The message for the exception thrown on a {@code null} value.
+     */
+    public static void rejectNullValue(XContentParser parser, String errorMessage) {
+        if (parser.currentToken() == XContentParser.Token.VALUE_NULL) {
+            throw new ParsingException(parser.getTokenLocation(), errorMessage);
+        }
     }
 
     public static Map<String, Float> resolveMappingFields(QueryShardContext context, Map<String, Float> fieldsAndWeights) {

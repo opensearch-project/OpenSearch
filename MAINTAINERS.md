@@ -38,6 +38,7 @@ This document contains a list of maintainers in this repo. See [opensearch-proje
 | Sandesh Kumar     | [sandeshkr419](https://github.com/sandeshkr419)         | Amazon      |
 | Sagar Upadhyaya   | [sgup432](https://github.com/sgup432)                   | Amazon      |
 | Sarat Vemulapalli | [saratvemulapalli](https://github.com/saratvemulapalli) | Amazon      |
+| Shourya Dutta Biswas | [shourya035](https://github.com/shourya035)             | Amazon      |
 | Shreyansh Ray     | [rayshrey](https://github.com/rayshrey)                 | Amazon      |
 | Shweta Thareja    | [shwetathareja](https://github.com/shwetathareja)       | Amazon      |
 | Sorabh Hamirwasia | [sohami](https://github.com/sohami)                     | Amazon      |

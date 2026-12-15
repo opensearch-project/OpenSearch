@@ -32,6 +32,7 @@
 
 package org.opensearch.transport;
 
+import org.opensearch.Version;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.common.io.stream.StreamOutput;
@@ -56,6 +57,7 @@ public class TransportStats implements Writeable, ToXContentFragment {
     private final long rxSize;
     private final long txCount;
     private final long txSize;
+    private final int[] eventLoopPendingTasks;
 
     /**
      * Private constructor that takes a builder.
@@ -69,6 +71,7 @@ public class TransportStats implements Writeable, ToXContentFragment {
         this.rxSize = builder.rxSize;
         this.txCount = builder.txCount;
         this.txSize = builder.txSize;
+        this.eventLoopPendingTasks = builder.eventLoopPendingTasks == null ? null : builder.eventLoopPendingTasks.clone();
     }
 
     /**
@@ -83,6 +86,7 @@ public class TransportStats implements Writeable, ToXContentFragment {
         this.rxSize = rxSize;
         this.txCount = txCount;
         this.txSize = txSize;
+        this.eventLoopPendingTasks = null;
     }
 
     public TransportStats(StreamInput in) throws IOException {
@@ -92,6 +96,11 @@ public class TransportStats implements Writeable, ToXContentFragment {
         rxSize = in.readVLong();
         txCount = in.readVLong();
         txSize = in.readVLong();
+        if (in.getVersion().onOrAfter(Version.V_3_11_0)) {
+            eventLoopPendingTasks = in.readBoolean() ? in.readVIntArray() : null;
+        } else {
+            eventLoopPendingTasks = null;
+        }
     }
 
     @Override
@@ -102,6 +111,12 @@ public class TransportStats implements Writeable, ToXContentFragment {
         out.writeVLong(rxSize);
         out.writeVLong(txCount);
         out.writeVLong(txSize);
+        if (out.getVersion().onOrAfter(Version.V_3_11_0)) {
+            out.writeBoolean(eventLoopPendingTasks != null);
+            if (eventLoopPendingTasks != null) {
+                out.writeVIntArray(eventLoopPendingTasks);
+            }
+        }
     }
 
     public long serverOpen() {
@@ -145,6 +160,14 @@ public class TransportStats implements Writeable, ToXContentFragment {
     }
 
     /**
+     * @return the pending task counts of the (up to 3) busiest Netty workers, largest first, empty when no worker is backed up,
+     *         or {@code null} when this transport has no event-loop group
+     */
+    public int[] getEventLoopPendingTasks() {
+        return eventLoopPendingTasks == null ? null : eventLoopPendingTasks.clone();
+    }
+
+    /**
      * Builder for the {@link TransportStats} class.
      * Provides a fluent API for constructing a TransportStats object.
      */
@@ -155,6 +178,7 @@ public class TransportStats implements Writeable, ToXContentFragment {
         private long rxSize = 0;
         private long txCount = 0;
         private long txSize = 0;
+        private int[] eventLoopPendingTasks;
 
         public Builder() {}
 
@@ -188,6 +212,11 @@ public class TransportStats implements Writeable, ToXContentFragment {
             return this;
         }
 
+        public Builder eventLoopPendingTasks(int[] eventLoopPendingTasks) {
+            this.eventLoopPendingTasks = eventLoopPendingTasks;
+            return this;
+        }
+
         /**
          * Creates a {@link TransportStats} object from the builder's current state.
          * @return A new TransportStats instance.
@@ -206,6 +235,9 @@ public class TransportStats implements Writeable, ToXContentFragment {
         builder.humanReadableField(Fields.RX_SIZE_IN_BYTES, Fields.RX_SIZE, new ByteSizeValue(rxSize));
         builder.field(Fields.TX_COUNT, txCount);
         builder.humanReadableField(Fields.TX_SIZE_IN_BYTES, Fields.TX_SIZE, new ByteSizeValue(txSize));
+        if (eventLoopPendingTasks != null) {
+            builder.array(Fields.EVENT_LOOP_PENDING_TASKS, eventLoopPendingTasks);
+        }
         builder.endObject();
         return builder;
     }
@@ -220,5 +252,6 @@ public class TransportStats implements Writeable, ToXContentFragment {
         static final String TX_COUNT = "tx_count";
         static final String TX_SIZE = "tx_size";
         static final String TX_SIZE_IN_BYTES = "tx_size_in_bytes";
+        static final String EVENT_LOOP_PENDING_TASKS = "event_loop_pending_tasks";
     }
 }
