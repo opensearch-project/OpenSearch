@@ -10,6 +10,7 @@ package org.opensearch.index.translog.transfer;
 
 import org.opensearch.common.blobstore.BlobContainer;
 import org.opensearch.common.blobstore.BlobPath;
+import org.opensearch.common.blobstore.VersionedBlob;
 import org.opensearch.common.blobstore.fs.FsBlobContainer;
 import org.opensearch.common.blobstore.fs.FsBlobStore;
 import org.opensearch.core.index.shard.ShardId;
@@ -640,5 +641,144 @@ public class RemoteStoreFenceTests extends OpenSearchTestCase {
         assertFalse(unsupported.isConditionalWriteSupported());
         RemoteStoreFence fence = new RemoteStoreFence(unsupported, allocationIdOf("node-1"), "node-1", shardId);
         expectThrows(UnsupportedOperationException.class, () -> fence.validateAndAdvance(1));
+    }
+
+    /**
+     * A relocation target never seals and never uploads if nothing is written, so it holds no token. When
+     * such an idle primary is relocated again, the handoff must bootstrap its ownership of the chain the previous
+     * source recorded for it, rather than refuse - which would make the abort path fail the shard for a takeover that
+     * never happened.
+     */
+    public void testIdleRelocatedPrimaryCanHandOffWithoutEverHavingUploaded() throws IOException {
+        final long term = 2;
+        final RemoteStoreFence source = newTranslogInstance("node-source");
+        source.validateAndAdvance(term);
+        source.transferOwnershipTo(term, allocationIdOf("node-middle"));
+
+        // node-middle becomes primary, writes nothing, is relocated again. Its translog instance has no token.
+        final RemoteStoreFence idle = newTranslogInstance("node-middle");
+        assertEquals(-1, idle.getTerm());
+        idle.transferOwnershipTo(term, allocationIdOf("node-target"));
+
+        // The target adopts the chain on its first upload, the source is fenced.
+        final RemoteStoreFence target = newTranslogInstance("node-target");
+        target.validateAndAdvance(term);
+        expectThrows(TranslogFencedException.class, () -> source.validateAndAdvance(term));
+    }
+
+    /** The first-ever primary of an index: no fence object exists yet, the bootstrap creates it. */
+    public void testNeverUploadedFirstPrimaryCanHandOff() throws IOException {
+        final RemoteStoreFence first = newTranslogInstance("node-first");
+        first.transferOwnershipTo(1, allocationIdOf("node-target"));
+        assertTrue(blobContainer.blobExists(RemoteStoreFence.fenceBlobName(1)));
+        newTranslogInstance("node-target").validateAndAdvance(1);
+    }
+
+    /** The guard: a copy the chain does NOT record cannot bootstrap its way into a handoff. */
+    public void testTokenlessCopyThatIsNotTheRecordedOwnerCannotHandOff() throws IOException {
+        newTranslogInstance("node-owner").validateAndAdvance(1);
+        final RemoteStoreFence stranger = newTranslogInstance("node-stranger");
+        expectThrows(TranslogFencedException.class, () -> stranger.transferOwnershipTo(1, allocationIdOf("node-target")));
+        // The refusal is a genuine fencing verdict, so the abort path stands the stranger down.
+        assertFalse(stranger.revertOwnership(1));
+        // And the recorded owner is untouched.
+        newTranslogInstance("node-owner").validateAndAdvance(1);
+    }
+
+    /** Abort path: a transfer that never handed anything over leaves the source free to resume. */
+    public void testAbortBeforeAnyHandoverIsNotATakeover() throws IOException {
+        final RemoteStoreFence idle = newTranslogInstance("node-idle");
+        assertTrue("nothing was handed over, so there is nothing to revert and the source resumes", idle.revertOwnership(1));
+        // A genuinely fenced instance still stands down.
+        newFence("node-owner").validateAndAdvance(5);
+        final RemoteStoreFence fencedOne = newFence("node-late");
+        expectThrows(TranslogFencedException.class, () -> fencedOne.validateAndAdvance(4));
+        assertFalse(fencedOne.revertOwnership(4));
+    }
+
+    /**
+     * The transfer PUT lands but its response is lost AND the identity read-back fails, so the source keeps
+     * its pre-transfer token. The handoff then aborts. Before the fix the revert's CAS lost against the landed transfer,
+     * the object recorded the target, and the source was stood down (and failed) although the target never wrote.
+     */
+    public void testAbortedHandoffAfterAnUnobservedTransferDoesNotStandTheSourceDown() throws IOException {
+        final AtomicInteger swallowWrites = new AtomicInteger();
+        final AtomicInteger failReads = new AtomicInteger();
+        final FsBlobContainer flaky = new FsBlobContainer(blobStore, BlobPath.cleanPath(), repoPath) {
+            @Override
+            public String writeBlobConditionally(String blobName, java.io.InputStream in, long size, String expectedToken)
+                throws IOException {
+                final String token = super.writeBlobConditionally(blobName, in, size, expectedToken);
+                if (swallowWrites.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+                    throw new IOException("connection reset before the response was read");
+                }
+                return token;
+            }
+
+            @Override
+            public VersionedBlob readBlobWithVersion(String blobName) throws IOException {
+                if (failReads.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+                    throw new IOException("read-back failed too");
+                }
+                return super.readBlobWithVersion(blobName);
+            }
+        };
+        final RemoteStoreFence source = new RemoteStoreFence(flaky, allocationIdOf("node-source"), "node-source", shardId, true);
+        source.validateAndAdvance(1);
+
+        // Transfer lands, response lost, read-back fails: transferOwnershipTo rethrows and the source keeps a stale token.
+        swallowWrites.set(1);
+        failReads.set(1);
+        expectThrows(IOException.class, () -> source.transferOwnershipTo(1, allocationIdOf("node-target")));
+        assertEquals(
+            "target must be recorded in the store",
+            allocationIdOf("node-target"),
+            RemoteStoreFence.FenceState.parse(blobContainer.readBlobWithVersion(RemoteStoreFence.fenceBlobName(1)).content()).allocationId
+        );
+
+        // Handoff aborts, the target never wrote: the source must reclaim, not stand down.
+        assertTrue("the target never wrote, so the revert must succeed", source.revertOwnership(1));
+        assertEquals(
+            allocationIdOf("node-source"),
+            RemoteStoreFence.FenceState.parse(blobContainer.readBlobWithVersion(RemoteStoreFence.fenceBlobName(1)).content()).allocationId
+        );
+        source.validateAndAdvance(1);
+    }
+
+    /** The negative: same unobserved transfer, but the target DID adopt before the abort - the source stands down. */
+    public void testAbortedHandoffAfterAnUnobservedTransferStandsDownIfTheTargetWrote() throws IOException {
+        final AtomicInteger swallowWrites = new AtomicInteger();
+        final AtomicInteger failReads = new AtomicInteger();
+        final FsBlobContainer flaky = new FsBlobContainer(blobStore, BlobPath.cleanPath(), repoPath) {
+            @Override
+            public String writeBlobConditionally(String blobName, java.io.InputStream in, long size, String expectedToken)
+                throws IOException {
+                final String token = super.writeBlobConditionally(blobName, in, size, expectedToken);
+                if (swallowWrites.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+                    throw new IOException("connection reset");
+                }
+                return token;
+            }
+
+            @Override
+            public VersionedBlob readBlobWithVersion(String blobName) throws IOException {
+                if (failReads.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+                    throw new IOException("read-back failed too");
+                }
+                return super.readBlobWithVersion(blobName);
+            }
+        };
+        final RemoteStoreFence source = new RemoteStoreFence(flaky, allocationIdOf("node-source"), "node-source", shardId, true);
+        source.validateAndAdvance(1);
+        swallowWrites.set(1);
+        failReads.set(1);
+        expectThrows(IOException.class, () -> source.transferOwnershipTo(1, allocationIdOf("node-target")));
+
+        // The target adopted and acknowledged a write before the source's abort path ran.
+        final RemoteStoreFence target = newTranslogInstance("node-target");
+        target.validateAndAdvance(1);
+
+        assertFalse("the target wrote, so the source must stand down", source.revertOwnership(1));
+        target.validateAndAdvance(1);
     }
 }
