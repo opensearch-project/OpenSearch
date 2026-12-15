@@ -8,10 +8,7 @@
 
 package org.opensearch.search.internal;
 
-import org.apache.lucene.index.FieldInfo;
-import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.LeafReaderContext;
-import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.index.PostingsEnum;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.index.Terms;
@@ -31,7 +28,6 @@ import org.apache.lucene.util.BitSetIterator;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.RamUsageEstimator;
-import org.apache.lucene.util.SmallFloat;
 import org.opensearch.common.lucene.search.Queries;
 import org.opensearch.common.util.BigArrays;
 import org.opensearch.core.common.breaker.CircuitBreaker;
@@ -149,117 +145,48 @@ final class VisibleSubsetStatistics {
         }
     }
 
-    /**
-     * Field statistics over the visible documents. With norms and term frequencies, the field length comes from the
-     * norms in one pass over the visible documents: a norm stores a length of 24 tokens or more as a bucket, so each
-     * norm counts as the middle of its bucket, and tokens that share a position are not in it. Otherwise the values
-     * are counted exactly from the postings. A field that no visible document holds contributes nothing to DFS.
-     */
+    /** Count actual postings, including stacked tokens. A missing field contributes nothing to DFS. */
     synchronized CollectionStatistics collectionStatistics(String field) throws IOException {
         if (fields.containsKey(field)) {
             return fields.get(field);
         }
         BitSet[] docs = visibleDocs();
+        Counts counts = new Counts();
         long docCount = 0;
-        long sumTotalTermFreq = 0;
-        long sumDocFreq = 0;
         for (LeafReaderContext leaf : leaves) {
             if (docs[leaf.ord] == null) {
                 continue;
             }
-            checkCancellation();
             Terms terms = leaf.reader().terms(field);
             if (terms == null) {
                 continue;
             }
-            long[] segment = fromNorms(leaf, docs[leaf.ord], field);
-            if (segment == null) {
-                segment = fromPostings(leaf, docs[leaf.ord], terms);
+            int size = leaf.reader().maxDoc();
+            long bytes = visibleBitSetBytes(size);
+            if (breaker != null) {
+                breaker.addEstimateBytesAndMaybeBreak(bytes, "visible_docs_with_field");
             }
-            docCount += segment[0];
-            sumTotalTermFreq += segment[1];
-            sumDocFreq += segment[2];
+            try {
+                FixedBitSet withField = new FixedBitSet(size);
+                TermsEnum iterator = terms.iterator();
+                PostingsEnum postings = null;
+                while (iterator.next() != null) {
+                    checkCancellation();
+                    postings = iterator.postings(postings, PostingsEnum.FREQS);
+                    counts.add(postings, docs[leaf.ord], withField);
+                }
+                docCount += withField.cardinality();
+            } finally {
+                if (breaker != null) {
+                    breaker.addWithoutBreaking(-bytes);
+                }
+            }
         }
         CollectionStatistics result = docCount == 0
             ? null
-            : new CollectionStatistics(field, maxDoc, docCount, sumTotalTermFreq, sumDocFreq);
+            : new CollectionStatistics(field, maxDoc, docCount, counts.totalTermFreq, counts.docFreq);
         fields.put(field, result);
         return result;
-    }
-
-    /**
-     * Returns a segment's {@code [docCount, sumTotalTermFreq, sumDocFreq]} from norms, or null when the field has no
-     * norms or no term frequencies. BM25 does not read sumDocFreq, and counting it needs the postings, so it is the
-     * smallest value that CollectionStatistics allows.
-     */
-    private long[] fromNorms(LeafReaderContext leaf, BitSet visible, String field) throws IOException {
-        NumericDocValues norms = leaf.reader().getNormValues(field);
-        FieldInfo info = leaf.reader().getFieldInfos().fieldInfo(field);
-        if (norms == null || info == null || info.getIndexOptions().compareTo(IndexOptions.DOCS_AND_FREQS) < 0) {
-            return null;
-        }
-        long docCount = 0;
-        long doubledLength = 0;
-        BitSetIterator iterator = new BitSetIterator(visible, visible.approximateCardinality());
-        int visited = 0;
-        for (int doc = iterator.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = iterator.nextDoc()) {
-            if ((visited++ % CANCELLATION_INTERVAL) == 0) {
-                checkCancellation();
-            }
-            // A norm of 0 is a field value with no tokens, which Lucene does not count in docCount either.
-            if (norms.advanceExact(doc) && norms.longValue() != 0) {
-                docCount++;
-                doubledLength += normLengthTimesTwo((byte) norms.longValue());
-            }
-        }
-        if (docCount == 0) {
-            return new long[] { 0, 0, 0 };
-        }
-        return new long[] { docCount, Math.max((doubledLength + 1) / 2, docCount), docCount };
-    }
-
-    /**
-     * Returns twice the middle of the field lengths a BM25 norm stands for, so that a sum stays an integer.
-     *
-     * @param norm the norm as Lucene stores it
-     * @return twice the middle length of the norm's bucket; twice the length itself below 24 tokens
-     */
-    static long normLengthTimesTwo(byte norm) {
-        int low = SmallFloat.byte4ToInt(norm);
-        int unsigned = Byte.toUnsignedInt(norm);
-        if (unsigned < EXACT_NORM_LENGTHS || unsigned == 255) {
-            return 2L * low;
-        }
-        int nextBucket = SmallFloat.byte4ToInt((byte) (unsigned + 1));
-        return (long) low + nextBucket - 1;
-    }
-
-    /** Lengths below this value are stored exactly in a norm; longer ones are rounded down to a bucket. */
-    private static final int EXACT_NORM_LENGTHS = 24;
-
-    /** Counts a segment's {@code [docCount, sumTotalTermFreq, sumDocFreq]} exactly from the postings. */
-    private long[] fromPostings(LeafReaderContext leaf, BitSet visible, Terms terms) throws IOException {
-        int size = leaf.reader().maxDoc();
-        long bytes = visibleBitSetBytes(size);
-        if (breaker != null) {
-            breaker.addEstimateBytesAndMaybeBreak(bytes, "visible_docs_with_field");
-        }
-        try {
-            FixedBitSet withField = new FixedBitSet(size);
-            Counts counts = new Counts();
-            TermsEnum iterator = terms.iterator();
-            PostingsEnum postings = null;
-            while (iterator.next() != null) {
-                checkCancellation();
-                postings = iterator.postings(postings, PostingsEnum.FREQS);
-                counts.add(postings, visible, withField);
-            }
-            return new long[] { withField.cardinality(), counts.totalTermFreq, counts.docFreq };
-        } finally {
-            if (breaker != null) {
-                breaker.addWithoutBreaking(-bytes);
-            }
-        }
     }
 
     TermStatistics termStatistics(Term term) throws IOException {
@@ -286,7 +213,7 @@ final class VisibleSubsetStatistics {
         long totalTermFreq;
 
         // Leapfrog the postings against the visible bitset: the conjunction advances whichever side is behind, so the
-        // cost is O(min(visible, docFreq)) rather than O(docFreq).
+        // cost is O(min(visible, docFreq)) rather than O(docFreq). The counts are the same as a full walk.
         void add(PostingsEnum postings, BitSet docs, FixedBitSet withField) throws IOException {
             DocIdSetIterator both = ConjunctionUtils.intersectIterators(
                 Arrays.asList(new BitSetIterator(docs, docs.approximateCardinality()), postings)
