@@ -69,7 +69,7 @@ public final class WorkloadGroupSearchAdmission implements SearchAdmission {
             listener.onResponse(NOOP_PERMIT);
             return;
         }
-        // Scroll and PIT searches queue too. A wait longer than keep_alive fails with search context missing.
+        // PIT searches queue too. A wait longer than keep_alive fails with search context missing. Scroll pages are not queued.
         admitFrom(0, (WorkloadGroupTask) task, request, new ArrayList<>(), listener);
     }
 

@@ -25,7 +25,8 @@ import java.util.Map;
  * <p>
  * There is no queue timeout, since legitimate wait grows with backlog and any fixed timeout would cancel healthy requests
  * under a large slow burst. A waiting request leaves when admitted or when its task is cancelled. A search is cancelled on
- * client disconnect or by its {@code cancel_after_time_interval}, and a scroll page only through the tasks API.
+ * client disconnect or by its {@code cancel_after_time_interval}. A scroll page is not queued and gets the same immediate
+ * rejection, since a page that waited past its client's timeout would still consume the page the client retries for.
  * <p>
  * Workload group XContent writes {@code size_per_bucket} as a JSON number when its stored value is an integer. Any other
  * value, and every other stored key, is written verbatim as a string.

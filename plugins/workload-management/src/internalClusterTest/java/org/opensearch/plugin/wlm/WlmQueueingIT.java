@@ -280,7 +280,7 @@ public class WlmQueueingIT extends OpenSearchIntegTestCase {
         assertNotNull(secondQueued.actionGet(TIMEOUT));
     }
 
-    public void testScrollPageQueuedThenAdmitted() throws Exception {
+    public void testScrollPageAtTheLimitIsRejectedNotQueued() throws Exception {
         String workloadGroupId = "wlm_queue_scroll_group";
         String indexName = "queue_scroll_index";
         setUpQueueingGroup("queue_scroll_group", workloadGroupId, indexName, 5);
@@ -295,32 +295,29 @@ public class WlmQueueingIT extends OpenSearchIntegTestCase {
         try {
             List<ScriptedBlockPlugin> plugins = initBlockFactory();
             ActionFuture<SearchResponse> firstBlocked;
-            ActionFuture<SearchResponse> page;
-            long completedBefore;
             try {
                 // The first search blocks, holding the only permit.
                 firstBlocked = blockingSearch(indexName).execute();
                 awaitForBlock(plugins);
-                completedBefore = getQueueCompletions(workloadGroupId);
                 long throttledBefore = getThrottled(workloadGroupId);
 
-                // A scroll page at the limit waits in the queue like any other search instead of being rejected.
-                page = client().prepareSearchScroll(scrollId).setScroll(TIMEOUT).execute();
-                assertBusy(
-                    () -> assertEquals("the scroll page should be parked", 1, getQueueCurrent(workloadGroupId)),
-                    30,
-                    TimeUnit.SECONDS
+                // A scroll page at the limit gets the 429 instead of waiting in the queue.
+                Throwable rejection = expectThrows(
+                    Throwable.class,
+                    () -> client().prepareSearchScroll(scrollId).setScroll(TIMEOUT).execute().actionGet(TIMEOUT)
                 );
-                assertFalse("a parked scroll page must not complete", page.isDone());
-                assertEquals("a parked scroll page is not throttled", throttledBefore, getThrottled(workloadGroupId));
+                Throwable cause = ExceptionsHelper.unwrap(rejection, OpenSearchRejectedExecutionException.class);
+                assertNotNull("Expected an OpenSearchRejectedExecutionException in the cause chain but was: " + rejection, cause);
+                assertEquals(
+                    "Request throttled: workload group [queue_scroll_group] reached its per-node limit of 1 concurrent requests.",
+                    cause.getMessage()
+                );
+                assertEquals("a scroll page is never queued", 0, getQueueCurrent(workloadGroupId));
+                assertEquals("the rejected page counts as throttled", throttledBefore + 1, getThrottled(workloadGroupId));
             } finally {
                 disableBlocks(plugins);
             }
             assertNotNull(firstBlocked.actionGet(TIMEOUT));
-            // The first search hands its permit to the parked page, which then reads its still-open scroll context.
-            assertNotNull("the parked scroll page must be admitted once the permit frees", page.actionGet(TIMEOUT));
-            assertEquals("queue must drain to empty", 0, getQueueCurrent(workloadGroupId));
-            assertEquals("the scroll page waited once", completedBefore + 1, getQueueCompletions(workloadGroupId));
         } finally {
             client().prepareClearScroll().addScrollId(scrollId).get();
         }

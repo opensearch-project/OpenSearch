@@ -1091,25 +1091,24 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         next.permit.get().close();
     }
 
-    // The re-check after waiting applies only where the arrival check does, so a scroll page, which the resource-limit
-    // check skips, still runs.
-    public void testParkedScrollPageIsNotRecheckedAgainstResourceLimits() {
+    // A scroll page is not queued, because it is not cancelled when its client disconnects. At the limit it gets the 429.
+    public void testScrollPageAtTheLimitIsRejectedNotQueued() {
         when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
         mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
         WorkloadGroupQueueService queueService = newDirectQueueService();
         stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
         Admission holder = admitOrPark("wg-1");
         GatedRequest page = executeThroughSearchGate(searchTaskFor("wg-1", SearchScrollAction.NAME), new SearchScrollRequest("scroll-id"));
-        assertEquals("the page parked", 1, queueService.waitingDepth("wg-1"));
-        mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1")
-            .getResourceState()
-            .get(ResourceType.MEMORY)
-            .setLastRecordedUsage(0.99);
+        assertNull(page.running.get());
+        assertTrue(page.failure.get() instanceof OpenSearchRejectedExecutionException);
+        assertEquals(
+            "Request throttled: workload group [wg-1-name] reached its per-node limit of 1 concurrent requests.",
+            page.failure.get().getMessage()
+        );
+        assertEquals(0, queueService.waitingDepth("wg-1"));
+        assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getQueueRejections());
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
         holder.permit.get().close();
-        assertNotNull("the page runs on the freed slot", page.running.get());
-        assertNull(page.failure.get());
-        page.running.get().onResponse("done");
-        assertEquals("done", page.response.get());
     }
 
     /** One request run through the search gate, with the listener its body got once admitted and the request's outcome. */

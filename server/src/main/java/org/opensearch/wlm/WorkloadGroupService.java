@@ -12,6 +12,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.ResourceNotFoundException;
 import org.opensearch.action.search.SearchExecutionGate;
+import org.opensearch.action.search.SearchScrollAction;
 import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterStateListener;
 import org.opensearch.cluster.metadata.Metadata;
@@ -655,8 +656,11 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
     // group queues but had no room). MONITOR never parks.
     private void parkOrRejectNodeTierBreach(ThrottlePlan plan, WorkloadGroupTask task, ActionListener<Releasable> listener) {
         final String groupId = plan.workloadGroup().get_id();
+        // A scroll page is not queued. It is not cancelled when its client disconnects, so a page that waited past the client's
+        // timeout would still run later and consume the page the client retries for.
         if (plan.queueSizePerBucket() <= 0
-            || plan.workloadGroup().getResiliencyMode() == MutableWorkloadGroupFragment.ResiliencyMode.MONITOR) {
+            || plan.workloadGroup().getResiliencyMode() == MutableWorkloadGroupFragment.ResiliencyMode.MONITOR
+            || SearchScrollAction.NAME.equals(task.getAction())) {
             deliverThrottleBreach(plan, false, false, task, listener);
             return;
         }
