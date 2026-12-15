@@ -7,6 +7,9 @@
          <trust group="opensearch-distribution"/>
          <trust group="opensearch-distribution-snapshot"/>
          <trust group="org.opensearch.query"/>
+          <!-- IntelliJ downloads sources and Javadoc by default, but we don't use them in the build, so we don't need to verify them -->
+          <trust file="^.*-sources\.jar$" regex="true"/>
+          <trust file="^.*-javadoc\.jar$" regex="true"/>
       </trusted-artifacts>
    </configuration>
    <components>
