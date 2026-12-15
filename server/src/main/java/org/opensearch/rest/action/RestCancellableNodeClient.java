@@ -123,7 +123,10 @@ public class RestCancellableNodeClient extends FilterClient {
             }
         });
         final TaskId taskId = new TaskId(client.getLocalNodeId(), task.getId());
-        closeListener.registerTask(taskHolder, taskId);
+        boolean cancelImmediately = closeListener.registerTask(taskHolder, taskId);
+        if (cancelImmediately) {
+            cancelTask(taskId);
+        }
         closeListener.maybeRegisterChannel(httpChannel);
     }
 
@@ -136,6 +139,7 @@ public class RestCancellableNodeClient extends FilterClient {
     private class CloseListener implements ActionListener<Void> {
         private final AtomicReference<HttpChannel> channel = new AtomicReference<>();
         private final Set<TaskId> tasks = new HashSet<>();
+        private boolean closed;
 
         CloseListener() {}
 
@@ -153,11 +157,19 @@ public class RestCancellableNodeClient extends FilterClient {
             }
         }
 
-        synchronized void registerTask(TaskHolder taskHolder, TaskId taskId) {
+        /**
+         * Returns {@code true} if the listener has already completed and the task must be cancelled immediately.
+         */
+        synchronized boolean registerTask(TaskHolder taskHolder, TaskId taskId) {
             taskHolder.taskId = taskId;
-            if (taskHolder.completed == false) {
-                this.tasks.add(taskId);
+            if (taskHolder.completed) {
+                return false;
             }
+            if (closed) {
+                return true;
+            }
+            this.tasks.add(taskId);
+            return false;
         }
 
         synchronized void unregisterTask(TaskHolder taskHolder) {
@@ -176,6 +188,7 @@ public class RestCancellableNodeClient extends FilterClient {
             assert closeListener != null : "channel not found in the map of tracked channels";
             final List<TaskId> toCancel;
             synchronized (this) {
+                closed = true;
                 toCancel = new ArrayList<>(tasks);
                 tasks.clear();
             }

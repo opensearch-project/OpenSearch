@@ -173,6 +173,43 @@ public class RestCancellableNodeClientTests extends OpenSearchTestCase {
         }
     }
 
+    public void testTaskRegisteredAfterCloseListenerCompletedIsCancelled() throws Exception {
+        TestHttpChannel channel = new TestHttpChannel();
+        AtomicBoolean closeDuringSearch = new AtomicBoolean();
+        try (TestClient testClient = new TestClient(Settings.EMPTY, threadPool, true) {
+            @Override
+            public <Request extends ActionRequest, Response extends ActionResponse> Task executeLocally(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                Task task = super.executeLocally(action, request, listener);
+                if (SearchAction.NAME.equals(action.name()) && closeDuringSearch.compareAndSet(true, false)) {
+                    try {
+                        channel.awaitClose();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                }
+                return task;
+            }
+        }) {
+            int initialHttpChannels = RestCancellableNodeClient.getNumChannels();
+            RestCancellableNodeClient client = new RestCancellableNodeClient(testClient, channel);
+            client.execute(SearchAction.INSTANCE, new SearchRequest(), null);
+            assertEquals(1, RestCancellableNodeClient.getNumTasks(channel));
+
+            closeDuringSearch.set(true);
+            client.execute(SearchAction.INSTANCE, new SearchRequest(), null);
+
+            assertEquals(initialHttpChannels, RestCancellableNodeClient.getNumChannels());
+            assertEquals(0, RestCancellableNodeClient.getNumTasks());
+            assertEquals(2, testClient.searchRequests.get());
+            assertEquals(2, testClient.cancelledTasks.size());
+        }
+    }
+
     /**
      * This test verified what happens when a request comes through yet its corresponding http channel is already closed.
      * The close listener is straight-away executed, the task is cancelled. This can even happen multiple times, it's the only case
