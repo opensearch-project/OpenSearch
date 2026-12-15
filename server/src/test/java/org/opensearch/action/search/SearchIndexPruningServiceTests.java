@@ -35,6 +35,7 @@ import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.builder.PointInTimeBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.suggest.SuggestBuilder;
+import org.opensearch.search.suggest.term.TermSuggestionBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.util.List;
@@ -206,7 +207,7 @@ public class SearchIndexPruningServiceTests extends OpenSearchTestCase {
         );
 
         SearchRequest request = searchRequest();
-        request.source().suggest(new SuggestBuilder());
+        request.source().suggest(new SuggestBuilder().addSuggestion("term_suggestion", new TermSuggestionBuilder(FIELD).text("example")));
 
         SearchIndexPruningResult result = service.prune(request, shardIterators, ClusterState.EMPTY_STATE, evaluationContext());
 
