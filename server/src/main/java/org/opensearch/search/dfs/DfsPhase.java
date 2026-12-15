@@ -100,7 +100,7 @@ public class DfsPhase {
                         fieldStatistics.put(field, cs);
                     } else if (filteredStatistics && getIndexReader().maxDoc() > 0) {
                         // As for terms: nothing for the coordinator, and non-null statistics for this weight.
-                        return new CollectionStatistics(field, getIndexReader().maxDoc(), 1, 1, 1);
+                        return new CollectionStatistics(field, 1, 1, 1, 1);
                     }
                     return cs;
                 }
@@ -122,7 +122,7 @@ public class DfsPhase {
             context.dfsResult()
                 .termsStatistics(terms, termStatistics)
                 .fieldStatistics(fieldStatistics)
-                .maxDoc(context.searcher().getIndexReader().maxDoc());
+                .maxDoc(contextSearcher.statisticsMaxDoc());
         } catch (Exception e) {
             throw new DfsPhaseExecutionException(context.shardTarget(), "Exception during dfs phase", e);
         }

@@ -36,6 +36,7 @@ import org.opensearch.common.util.BigArrays;
 import org.opensearch.core.common.breaker.CircuitBreaker;
 import org.opensearch.core.common.breaker.CircuitBreakingException;
 import org.opensearch.core.indices.breaker.CircuitBreakerService;
+import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.index.shard.IndexShard;
 import org.opensearch.index.shard.SearchOperationListener;
 import org.opensearch.indices.breaker.HierarchyCircuitBreakerService;
@@ -164,10 +165,31 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
         expectThrows(IllegalStateException.class, () -> searcher.visibleSubsetFilter(VISIBLE));
     }
 
-    public void testDeclarationsIntersect() throws IOException {
+    public void testOnlyEquivalentDeclarationsCanRepeat() throws IOException {
         ContextIndexSearcher searcher = scopedSearcher(VISIBLE);
-        searcher.visibleSubsetFilter(new TermQuery(new Term("dept", "hidden")));
-        assertNull(searcher.visibleSubsetCollectionStatistics("body"));
+        searcher.visibleSubsetFilter(new TermQuery(new Term("dept", "visible")));
+        expectThrows(IllegalStateException.class, () -> searcher.visibleSubsetFilter(new TermQuery(new Term("dept", "hidden"))));
+        assertEquals(referenceReader.maxDoc(), searcher.statisticsMaxDoc());
+        searcher.visibleSubsetFilter(VISIBLE);
+        assertMatchesReference(searcher);
+    }
+
+    public void testCancellationReleasesTemporaryFieldBitSet() throws IOException {
+        CircuitBreakerService breakers = breakerService(Settings.EMPTY);
+        List<Releasable> releasables = new ArrayList<>();
+        ContextIndexSearcher searcher = scopedSearcher(chargedContext(breakers, releasables));
+        CircuitBreaker request = breakers.getBreaker(CircuitBreaker.REQUEST);
+        searcher.statisticsMaxDoc();
+        long retained = request.getUsed();
+        searcher.addQueryCancellation(() -> {
+            if (request.getUsed() > retained) {
+                throw new TaskCancelledException("cancel during field scan");
+            }
+        });
+        expectThrows(TaskCancelledException.class, () -> searcher.collectionStatistics("body"));
+        assertEquals(retained, request.getUsed());
+        Releasables.close(releasables);
+        assertEquals(0L, request.getUsed());
     }
 
     public void testQueryPhaseOfDfsReadsTheAggregatedStatistics() throws IOException {
@@ -202,7 +224,7 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
         // The bitsets are kept for the request, so later statistics do not charge again.
         searcher.termStatistics(new Term("body", "alpha"), 1, 1);
         assertEquals(expected, request.getUsed());
-        assertEquals("one releasable returns the whole charge", 1, releasables.size());
+        assertEquals(scopedReader.leaves().size(), releasables.size());
 
         Releasables.close(releasables);
         assertEquals(0L, request.getUsed());
@@ -240,6 +262,8 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
 
         CollectionStatistics expectedField = reference.collectionStatistics("body");
         CollectionStatistics actualField = searcher.collectionStatistics("body");
+        assertEquals(expectedField.maxDoc(), actualField.maxDoc());
+        assertEquals(expectedField.sumDocFreq(), actualField.sumDocFreq());
         assertEquals("docCount", expectedField.docCount(), actualField.docCount());
         assertEquals("sumTotalTermFreq", expectedField.sumTotalTermFreq(), actualField.sumTotalTermFreq());
 

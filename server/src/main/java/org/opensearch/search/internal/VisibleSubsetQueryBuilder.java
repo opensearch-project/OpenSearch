@@ -28,6 +28,8 @@ import java.util.Objects;
 /**
  * Marks a mandatory plugin filter as the population for relevance statistics.
  * Use only in a required filter clause. The enclosing query still enforces access.
+ * The filter must apply to the entire search, never an optional branch. Repeated declarations
+ * must resolve to equal Lucene queries. Distinct restrictions must be combined by the caller.
  * The marker survives transport and rewriting until the shard builds the Lucene query.
  */
 @ExperimentalApi
