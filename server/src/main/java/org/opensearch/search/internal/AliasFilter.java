@@ -38,6 +38,7 @@ import org.opensearch.cluster.metadata.Template;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.annotation.PublicApi;
+import org.opensearch.common.settings.Setting;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.common.io.stream.StreamOutput;
@@ -59,6 +60,21 @@ import java.util.function.Supplier;
  */
 @PublicApi(since = "1.0.0")
 public final class AliasFilter implements Writeable, Rewriteable<AliasFilter> {
+
+    /**
+     * Optional ceiling on how many documents a {@code filtered_stats} alias computes statistics over. Above it, the
+     * request scores as {@code no_stats}: the same documents, a constant score, and no corpus statistics read.
+     * <p>
+     * Unlimited by default, and a negative value is also unlimited. A finite default would make a large view score
+     * without relevance ordering with no error, which is harder to notice than the cost it avoids.
+     */
+    public static final Setting<Long> FILTERED_STATS_MAX_VISIBLE_DOCS_SETTING = Setting.longSetting(
+        "index.filter_aware_alias.filtered_stats.max_visible_docs",
+        -1L,
+        -1L,
+        Setting.Property.IndexScope,
+        Setting.Property.Dynamic
+    );
 
     /**
      * Which corpus statistics a search through the alias scores with. The alias filter applies in every mode.

@@ -49,6 +49,35 @@ public class FilteredStatisticsDfsMixedShardsIT extends OpenSearchIntegTestCase 
         }
     }
 
+    public void testShardOverTheCeilingDoesNotChangeFilteredStatsScores() throws Exception {
+        buildIndex("scoped", 10, "visible", "beta");
+        buildIndex("unscored", 300, "other", "beta");
+        addAlias("scoped", "scoped_view", "visible", "filtered_stats");
+        addAlias("unscored", "capped_view", "other", "filtered_stats");
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareUpdateSettings("unscored")
+                .setSettings(Settings.builder().put("index.filter_aware_alias.filtered_stats.max_visible_docs", 1))
+        );
+
+        Map<String, Float> alone = scores(search("scoped_view"), "scoped");
+        Map<String, Float> together = scores(search("scoped_view", "capped_view"), "scoped");
+
+        assertFalse(alone.isEmpty());
+        assertEquals(alone.keySet(), together.keySet());
+        for (Map.Entry<String, Float> e : alone.entrySet()) {
+            assertEquals(
+                "score of " + e.getKey() + " must not depend on the shard over its ceiling",
+                e.getValue(),
+                together.get(e.getKey()),
+                1e-5f
+            );
+        }
+        // Over its ceiling the view scores with a constant score: every hit scores the same (query plus rescore).
+        assertEquals("one score for every hit", 1, new java.util.HashSet<>(scores(search("capped_view"), "unscored").values()).size());
+    }
+
     /** One shard, {@code docs} documents of tenant {@code tenant} that contain {@code term}, plus 50 of another tenant. */
     private void buildIndex(String index, int docs, String tenant, String term) throws Exception {
         assertAcked(
