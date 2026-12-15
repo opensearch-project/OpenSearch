@@ -32,8 +32,10 @@
 
 package org.opensearch.index;
 
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.opensearch.action.search.SearchShardTask;
 import org.opensearch.common.logging.Loggers;
 import org.opensearch.common.logging.OpenSearchLogMessage;
 import org.opensearch.common.logging.SlowLogLevel;
@@ -51,6 +53,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.ToLongFunction;
 import java.util.stream.Stream;
 
 import tools.jackson.core.io.JsonStringEncoder;
@@ -186,28 +189,59 @@ public final class SearchSlowLog implements SearchOperationListener {
 
     @Override
     public void onQueryPhase(SearchContext context, long tookInNanos) {
-        if (queryWarnThreshold >= 0 && tookInNanos > queryWarnThreshold && level.isLevelEnabledFor(SlowLogLevel.WARN)) {
-            queryLogger.warn(new SearchSlowLogMessage(context, tookInNanos));
-        } else if (queryInfoThreshold >= 0 && tookInNanos > queryInfoThreshold && level.isLevelEnabledFor(SlowLogLevel.INFO)) {
-            queryLogger.info(new SearchSlowLogMessage(context, tookInNanos));
-        } else if (queryDebugThreshold >= 0 && tookInNanos > queryDebugThreshold && level.isLevelEnabledFor(SlowLogLevel.DEBUG)) {
-            queryLogger.debug(new SearchSlowLogMessage(context, tookInNanos));
-        } else if (queryTraceThreshold >= 0 && tookInNanos > queryTraceThreshold && level.isLevelEnabledFor(SlowLogLevel.TRACE)) {
-            queryLogger.trace(new SearchSlowLogMessage(context, tookInNanos));
-        }
+        logPhase(
+            queryLogger,
+            context,
+            tookInNanos,
+            queryWarnThreshold,
+            queryInfoThreshold,
+            queryDebugThreshold,
+            queryTraceThreshold,
+            SearchShardTask::getQueryQueueWaitNanos
+        );
     }
 
     @Override
     public void onFetchPhase(SearchContext context, long tookInNanos) {
-        if (fetchWarnThreshold >= 0 && tookInNanos > fetchWarnThreshold && level.isLevelEnabledFor(SlowLogLevel.WARN)) {
-            fetchLogger.warn(new SearchSlowLogMessage(context, tookInNanos));
-        } else if (fetchInfoThreshold >= 0 && tookInNanos > fetchInfoThreshold && level.isLevelEnabledFor(SlowLogLevel.INFO)) {
-            fetchLogger.info(new SearchSlowLogMessage(context, tookInNanos));
-        } else if (fetchDebugThreshold >= 0 && tookInNanos > fetchDebugThreshold && level.isLevelEnabledFor(SlowLogLevel.DEBUG)) {
-            fetchLogger.debug(new SearchSlowLogMessage(context, tookInNanos));
-        } else if (fetchTraceThreshold >= 0 && tookInNanos > fetchTraceThreshold && level.isLevelEnabledFor(SlowLogLevel.TRACE)) {
-            fetchLogger.trace(new SearchSlowLogMessage(context, tookInNanos));
+        logPhase(
+            fetchLogger,
+            context,
+            tookInNanos,
+            fetchWarnThreshold,
+            fetchInfoThreshold,
+            fetchDebugThreshold,
+            fetchTraceThreshold,
+            SearchShardTask::getFetchQueueWaitNanos
+        );
+    }
+
+    private void logPhase(
+        Logger logger,
+        SearchContext context,
+        long tookInNanos,
+        long warnThreshold,
+        long infoThreshold,
+        long debugThreshold,
+        long traceThreshold,
+        ToLongFunction<SearchShardTask> queueWait
+    ) {
+        final Level logLevel;
+        if (exceedsThreshold(tookInNanos, warnThreshold, SlowLogLevel.WARN)) {
+            logLevel = Level.WARN;
+        } else if (exceedsThreshold(tookInNanos, infoThreshold, SlowLogLevel.INFO)) {
+            logLevel = Level.INFO;
+        } else if (exceedsThreshold(tookInNanos, debugThreshold, SlowLogLevel.DEBUG)) {
+            logLevel = Level.DEBUG;
+        } else if (exceedsThreshold(tookInNanos, traceThreshold, SlowLogLevel.TRACE)) {
+            logLevel = Level.TRACE;
+        } else {
+            return;
         }
+        logger.log(logLevel, new SearchSlowLogMessage(context, tookInNanos, queueWait.applyAsLong(context.getTask())));
+    }
+
+    private boolean exceedsThreshold(long tookInNanos, long threshold, SlowLogLevel candidate) {
+        return threshold >= 0 && tookInNanos > threshold && level.isLevelEnabledFor(candidate);
     }
 
     /**
@@ -217,16 +251,15 @@ public final class SearchSlowLog implements SearchOperationListener {
      */
     static final class SearchSlowLogMessage extends OpenSearchLogMessage {
 
-        SearchSlowLogMessage(SearchContext context, long tookInNanos) {
-            super(prepareMap(context, tookInNanos), "{}", message(context, tookInNanos));
+        SearchSlowLogMessage(SearchContext context, long tookInNanos, long queueWaitNanos) {
+            super(prepareMap(context, tookInNanos, queueWaitNanos), "{}", message(context, tookInNanos, queueWaitNanos));
         }
 
-        private static Map<String, Object> prepareMap(SearchContext context, long tookInNanos) {
+        private static Map<String, Object> prepareMap(SearchContext context, long tookInNanos, long queueWaitNanos) {
             Map<String, Object> messageFields = new HashMap<>();
             messageFields.put("message", context.indexShard().shardId());
             messageFields.put("took", TimeValue.timeValueNanos(tookInNanos));
             messageFields.put("took_millis", TimeUnit.NANOSECONDS.toMillis(tookInNanos));
-            final long queueWaitNanos = context.getTask().getQueueWaitNanos();
             messageFields.put("queue_wait", queueWaitNanos < 0 ? "-1" : TimeValue.timeValueNanos(queueWaitNanos));
             messageFields.put("queue_wait_millis", queueWaitNanos < 0 ? -1 : TimeUnit.NANOSECONDS.toMillis(queueWaitNanos));
             if (context.queryResult().getTotalHits() != null) {
@@ -255,7 +288,7 @@ public final class SearchSlowLog implements SearchOperationListener {
         }
 
         // Message will be used in plaintext logs
-        private static String message(SearchContext context, long tookInNanos) {
+        private static String message(SearchContext context, long tookInNanos, long queueWaitNanos) {
             StringBuilder sb = new StringBuilder();
             sb.append(context.indexShard().shardId())
                 .append(" ")
@@ -265,7 +298,6 @@ public final class SearchSlowLog implements SearchOperationListener {
                 .append("took_millis[")
                 .append(TimeUnit.NANOSECONDS.toMillis(tookInNanos))
                 .append("], ");
-            final long queueWaitNanos = context.getTask().getQueueWaitNanos();
             sb.append("queue_wait[")
                 .append(queueWaitNanos < 0 ? "-1" : TimeValue.timeValueNanos(queueWaitNanos).toString())
                 .append("], ")

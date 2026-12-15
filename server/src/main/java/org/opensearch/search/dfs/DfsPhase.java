@@ -59,10 +59,8 @@ public class DfsPhase {
         try {
             Map<String, CollectionStatistics> fieldStatistics = new HashMap<>();
             Map<Term, TermStatistics> stats = new HashMap<>();
-            // Ship visible-subset statistics when a restriction scopes them, so the coordinator aggregates those rather
-            // than whole-shard numbers. The searcher applies its filtered overrides while aggregatedDfs is still null.
-            final boolean filteredStatistics = context.useFilteredStatistics() && context.filteredStatisticsFilter() != null;
             final ContextIndexSearcher contextSearcher = context.searcher();
+            final boolean filteredStatistics = contextSearcher.hasVisibleSubset();
             IndexSearcher searcher = new IndexSearcher(context.searcher().getIndexReader()) {
                 @Override
                 public TermStatistics termStatistics(Term term, int docFreq, long totalTermFreq) throws IOException {
@@ -102,7 +100,7 @@ public class DfsPhase {
                         fieldStatistics.put(field, cs);
                     } else if (filteredStatistics && getIndexReader().maxDoc() > 0) {
                         // As for terms: nothing for the coordinator, and non-null statistics for this weight.
-                        return new CollectionStatistics(field, getIndexReader().maxDoc(), 1, 1, 1);
+                        return new CollectionStatistics(field, 1, 1, 1, 1);
                     }
                     return cs;
                 }
@@ -115,13 +113,6 @@ public class DfsPhase {
                 }
             }
 
-            if (context.restrictsStatistics() && filteredStatistics == false) {
-                // This shard scores without corpus statistics (no_stats, or filtered_stats over its ceiling). Its
-                // whole-shard numbers must not reach the coordinator, where they would change the scores of other
-                // shards that do scope their statistics.
-                stats.clear();
-                fieldStatistics.clear();
-            }
             Term[] terms = stats.keySet().toArray(new Term[0]);
             TermStatistics[] termStatistics = new TermStatistics[terms.length];
             for (int i = 0; i < terms.length; i++) {
@@ -131,7 +122,7 @@ public class DfsPhase {
             context.dfsResult()
                 .termsStatistics(terms, termStatistics)
                 .fieldStatistics(fieldStatistics)
-                .maxDoc(context.searcher().getIndexReader().maxDoc());
+                .maxDoc(contextSearcher.statisticsMaxDoc());
         } catch (Exception e) {
             throw new DfsPhaseExecutionException(context.shardTarget(), "Exception during dfs phase", e);
         }

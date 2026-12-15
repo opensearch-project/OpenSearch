@@ -329,6 +329,18 @@ public abstract class Translog extends AbstractIndexShardComponent implements In
     }
 
     protected void copyCheckpointTo(Path targetPath) throws IOException {
+        copyCheckpointTo(targetPath, true);
+    }
+
+    /**
+     * As {@link #copyCheckpointTo(Path)}, but when {@code fsync} is false the checkpoint copy and its parent
+     * directory are NOT fsynced. Remote-backed translog passes false: durability is the remote upload, and the
+     * referenced generation data is itself written without fsync (TranslogWriter syncUpTo / writeCheckpoint /
+     * header write are all gated on remoteTranslogEnabled = isTranslogDurableInRemoteStore()), so the local
+     * commit-checkpoint fsync adds no crash guarantee, while its directory fsync forces a filesystem journal
+     * commit that serializes every writer blocked on the translog read lock.
+     */
+    protected void copyCheckpointTo(Path targetPath, boolean fsync) throws IOException {
         // a temp file to copy checkpoint to - note it must be in on the same FS otherwise atomic move won't work
         final Path tempFile = Files.createTempFile(location, TRANSLOG_FILE_PREFIX, CHECKPOINT_SUFFIX);
         boolean tempFileRenamed = false;
@@ -337,11 +349,15 @@ public abstract class Translog extends AbstractIndexShardComponent implements In
             // we first copy this into the temp-file and then fsync it followed by an atomic move into the target file
             // that way if we hit a disk-full here we are still in an consistent state.
             Files.copy(location.resolve(CHECKPOINT_FILE_NAME), tempFile, StandardCopyOption.REPLACE_EXISTING);
-            IOUtils.fsync(tempFile, false);
+            if (fsync) {
+                IOUtils.fsync(tempFile, false);
+            }
             Files.move(tempFile, targetPath, StandardCopyOption.ATOMIC_MOVE);
             tempFileRenamed = true;
             // we only fsync the directory the tempFile was already fsynced
-            IOUtils.fsync(targetPath.getParent(), true);
+            if (fsync) {
+                IOUtils.fsync(targetPath.getParent(), true);
+            }
         } finally {
             if (tempFileRenamed == false) {
                 try {
