@@ -40,7 +40,6 @@ import org.opensearch.core.action.ActionResponse;
 import org.opensearch.core.tasks.TaskId;
 import org.opensearch.http.HttpChannel;
 import org.opensearch.tasks.Task;
-import org.opensearch.telemetry.tracing.channels.TraceableHttpChannel;
 import org.opensearch.transport.client.Client;
 import org.opensearch.transport.client.FilterClient;
 import org.opensearch.transport.client.OriginSettingClient;
@@ -71,7 +70,7 @@ public class RestCancellableNodeClient extends FilterClient {
     public RestCancellableNodeClient(NodeClient client, HttpChannel httpChannel) {
         super(client);
         this.client = client;
-        this.httpChannel = unwrap(httpChannel);
+        this.httpChannel = httpChannel.unwrap();
     }
 
     /**
@@ -92,15 +91,8 @@ public class RestCancellableNodeClient extends FilterClient {
      * Returns the number of tasks tracked by the provided {@link HttpChannel}.
      */
     static int getNumTasks(HttpChannel channel) {
-        CloseListener listener = httpChannels.get(unwrap(channel));
+        CloseListener listener = httpChannels.get(channel.unwrap());
         return listener == null ? 0 : listener.getNumTasks();
-    }
-
-    private static HttpChannel unwrap(HttpChannel channel) {
-        while (channel instanceof TraceableHttpChannel traceableHttpChannel) {
-            channel = traceableHttpChannel.getDelegate();
-        }
-        return channel;
     }
 
     @Override

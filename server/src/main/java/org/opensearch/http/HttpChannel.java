@@ -54,6 +54,15 @@ public interface HttpChannel extends CloseableChannel {
     default void handleException(Exception ex) {}
 
     /**
+     * Returns the underlying channel if this channel wraps another channel.
+     *
+     * @return the underlying channel, or this channel if it does not wrap another channel
+     */
+    default HttpChannel unwrap() {
+        return this;
+    }
+
+    /**
      * Sends an http response to the channel. The listener will be executed once the send process has been
      * completed.
      *

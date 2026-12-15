@@ -159,6 +159,7 @@ public class RestCancellableNodeClientTests extends OpenSearchTestCase {
             int numRequests = randomIntBetween(2, 10);
             for (int i = 0; i < numRequests; i++) {
                 HttpChannel traceableChannel = TraceableHttpChannel.create(channel, mock(Span.class), tracer);
+                assertSame(channel, traceableChannel.unwrap());
                 RestCancellableNodeClient client = new RestCancellableNodeClient(testClient, traceableChannel);
                 client.execute(SearchAction.INSTANCE, new SearchRequest(), null);
             }

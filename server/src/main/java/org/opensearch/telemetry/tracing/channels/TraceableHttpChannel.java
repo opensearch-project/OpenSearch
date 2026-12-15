@@ -56,13 +56,9 @@ public class TraceableHttpChannel implements HttpChannel {
         }
     }
 
-    /**
-     * Returns the underlying HTTP channel.
-     *
-     * @return delegate
-     */
-    public HttpChannel getDelegate() {
-        return delegate;
+    @Override
+    public HttpChannel unwrap() {
+        return delegate.unwrap();
     }
 
     @Override
