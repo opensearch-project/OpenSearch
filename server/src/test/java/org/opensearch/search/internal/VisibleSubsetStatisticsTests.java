@@ -32,9 +32,18 @@ import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TermStatistics;
+import org.apache.lucene.search.similarities.AfterEffectB;
+import org.apache.lucene.search.similarities.BM25Similarity;
+import org.apache.lucene.search.similarities.BasicModelG;
+import org.apache.lucene.search.similarities.ClassicSimilarity;
+import org.apache.lucene.search.similarities.DFRSimilarity;
+import org.apache.lucene.search.similarities.NormalizationH2;
+import org.apache.lucene.search.similarities.PerFieldSimilarityWrapper;
+import org.apache.lucene.search.similarities.Similarity;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.CharsRef;
 import org.apache.lucene.util.FixedBitSet;
+import org.apache.lucene.util.SmallFloat;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.io.IOException;
@@ -101,7 +110,13 @@ public class VisibleSubsetStatisticsTests extends OpenSearchTestCase {
     }
 
     private static long[] scoped(DirectoryReader reader, Query filter, String field) throws IOException {
-        VisibleSubsetStatistics stats = new VisibleSubsetStatistics(new IndexSearcher(reader), mock(SearchContext.class), filter, () -> {});
+        return scoped(reader, filter, field, new BM25Similarity());
+    }
+
+    private static long[] scoped(DirectoryReader reader, Query filter, String field, Similarity similarity) throws IOException {
+        IndexSearcher searcher = new IndexSearcher(reader);
+        searcher.setSimilarity(similarity);
+        VisibleSubsetStatistics stats = new VisibleSubsetStatistics(searcher, mock(SearchContext.class), filter, () -> {});
         CollectionStatistics result = stats.collectionStatistics(field);
         return new long[] { result.docCount(), result.sumTotalTermFreq(), result.sumDocFreq() };
     }
@@ -118,7 +133,8 @@ public class VisibleSubsetStatisticsTests extends OpenSearchTestCase {
         }
     }
 
-    public void testLongDocumentsAndStackedTokensMatchPhysicalIndex() throws IOException {
+    /** A field that does not score with BM25 is counted exactly from the postings, stacked tokens included. */
+    public void testAFieldThatDoesNotScoreWithBm25IsExact() throws IOException {
         List<Document> docs = corpus();
         List<Document> visibleOnly = new ArrayList<>();
         for (Document doc : docs) {
@@ -132,10 +148,84 @@ public class VisibleSubsetStatisticsTests extends OpenSearchTestCase {
             Directory refDir = newDirectory();
             DirectoryReader reference = index(refDir, visibleOnly)
         ) {
+            Similarity dfr = new DFRSimilarity(new BasicModelG(), new AfterEffectB(), new NormalizationH2());
             for (String field : FIELDS) {
-                assertArrayEquals(lucene(reference, field), scoped(reader, new TermQuery(new Term("dept", "visible")), field));
+                Query view = new TermQuery(new Term("dept", "visible"));
+                assertArrayEquals(field, lucene(reference, field), scoped(reader, view, field, dfr));
+                assertArrayEquals(field, lucene(reference, field), scoped(reader, view, field, new ClassicSimilarity()));
             }
         }
+    }
+
+    /**
+     * A field that scores with BM25 takes its length from norms, each counted at the middle of its bucket: close to
+     * Lucene for long documents, and shorter for stacked tokens, which norms do not count. sumDocFreq, which BM25 does
+     * not read, is reported as docCount. A field without frequencies stays exact.
+     */
+    public void testABm25FieldTakesItsLengthFromNorms() throws IOException {
+        List<Document> docs = corpus();
+        List<Document> visibleOnly = new ArrayList<>();
+        for (Document doc : docs) {
+            if ("visible".equals(doc.getField("dept").stringValue())) {
+                visibleOnly.add(doc);
+            }
+        }
+        try (
+            Directory dir = newDirectory();
+            DirectoryReader reader = index(dir, docs);
+            Directory refDir = newDirectory();
+            DirectoryReader reference = index(refDir, visibleOnly)
+        ) {
+            Query view = new TermQuery(new Term("dept", "visible"));
+            long[] body = scoped(reader, view, "body");
+            long[] bodyExpected = lucene(reference, "body");
+            assertEquals("body docCount", bodyExpected[0], body[0]);
+            assertEquals("body length within 1%", bodyExpected[1], body[1], bodyExpected[1] * 0.01);
+            assertEquals("body sumDocFreq is docCount", body[0], body[2]);
+            long[] stacked = scoped(reader, view, "stacked");
+            long[] stackedExpected = lucene(reference, "stacked");
+            assertEquals("stacked docCount", stackedExpected[0], stacked[0]);
+            assertTrue("stacked tokens read shorter", stacked[1] < stackedExpected[1] && stacked[1] >= stacked[0]);
+            assertArrayEquals("no frequencies: exact", lucene(reference, "docs_only"), scoped(reader, view, "docs_only"));
+        }
+    }
+
+    /** With a similarity per field, as an index mapping configures it, each field gets the method its similarity allows. */
+    public void testTheMethodFollowsEachFieldsSimilarity() throws IOException {
+        List<Document> docs = corpus();
+        List<Document> visibleOnly = new ArrayList<>();
+        for (Document doc : docs) {
+            if ("visible".equals(doc.getField("dept").stringValue())) {
+                visibleOnly.add(doc);
+            }
+        }
+        Similarity perField = new PerFieldSimilarityWrapper() {
+            @Override
+            public Similarity get(String name) {
+                return "stacked".equals(name) ? new ClassicSimilarity() : new BM25Similarity();
+            }
+        };
+        try (
+            Directory dir = newDirectory();
+            DirectoryReader reader = index(dir, docs);
+            Directory refDir = newDirectory();
+            DirectoryReader reference = index(refDir, visibleOnly)
+        ) {
+            Query view = new TermQuery(new Term("dept", "visible"));
+            assertArrayEquals("classic field: exact", lucene(reference, "stacked"), scoped(reader, view, "stacked", perField));
+            long[] body = scoped(reader, view, "body", perField);
+            assertEquals("BM25 field: sumDocFreq is docCount", body[0], body[2]);
+        }
+    }
+
+    public void testANormCountsAsTheMiddleOfItsBucket() {
+        for (int length = 1; length < 24; length++) {
+            assertEquals(2L * length, VisibleSubsetStatistics.normLengthTimesTwo(SmallFloat.intToByte4(length)));
+        }
+        byte norm = SmallFloat.intToByte4(1000);
+        long low = SmallFloat.byte4ToInt(norm);
+        long high = SmallFloat.byte4ToInt((byte) (Byte.toUnsignedInt(norm) + 1)) - 1;
+        assertEquals(low + high, VisibleSubsetStatistics.normLengthTimesTwo(norm));
     }
 
     /**
@@ -182,7 +272,7 @@ public class VisibleSubsetStatisticsTests extends OpenSearchTestCase {
                     () -> {}
                 );
                 for (String field : FIELDS) {
-                    assertArrayEquals(field, lucene(reference, field), scoped(reader, view, field));
+                    assertArrayEquals(field, lucene(reference, field), scoped(reader, view, field, new ClassicSimilarity()));
                     for (String word : new String[] { "car", "automobile", "w0", "w7", "w29" }) {
                         Term term = new Term(field, word);
                         TermStatistics actual = stats.termStatistics(term);

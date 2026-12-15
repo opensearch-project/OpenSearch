@@ -195,7 +195,8 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
                 throw new TaskCancelledException("cancel during field scan");
             }
         });
-        expectThrows(TaskCancelledException.class, () -> searcher.collectionStatistics("body"));
+        // A field without norms is counted from its postings, which needs a temporary bitset.
+        expectThrows(TaskCancelledException.class, () -> searcher.collectionStatistics("dept"));
         assertEquals(retained, request.getUsed());
         Releasables.close(releasables);
         assertEquals(0L, request.getUsed());
@@ -272,7 +273,8 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
         CollectionStatistics expectedField = reference.collectionStatistics("body");
         CollectionStatistics actualField = searcher.collectionStatistics("body");
         assertEquals(expectedField.maxDoc(), actualField.maxDoc());
-        assertEquals(expectedField.sumDocFreq(), actualField.sumDocFreq());
+        // BM25 does not read sumDocFreq, so it is reported as its lower bound, docCount.
+        assertEquals("sumDocFreq", expectedField.docCount(), actualField.sumDocFreq());
         assertEquals("docCount", expectedField.docCount(), actualField.docCount());
         assertEquals("sumTotalTermFreq", expectedField.sumTotalTermFreq(), actualField.sumTotalTermFreq());
 
