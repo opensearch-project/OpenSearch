@@ -78,7 +78,8 @@ final class VisibleSubsetStatistics {
     }
 
     private void checkCancellation() {
-        if (context.isCancelled()) {
+        // Requests that run without a search task, such as _explain, cannot be cancelled this way.
+        if (context.getTask() != null && context.isCancelled()) {
             throw new TaskCancelledException("Cancelled while computing visible document statistics");
         }
         checkCancelled.run();
