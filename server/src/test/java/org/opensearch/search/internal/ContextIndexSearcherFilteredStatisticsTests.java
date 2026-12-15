@@ -119,6 +119,15 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
         super.tearDown();
     }
 
+    public void testARequestWithoutATaskComputesScopedStatistics() throws IOException {
+        SearchContext context = baseContext();
+        when(context.getTask()).thenReturn(null);
+        // DefaultSearchContext reads its task here, so a request without one, such as _explain, must not get there.
+        when(context.isCancelled()).thenThrow(new NullPointerException("no task"));
+        ContextIndexSearcher searcher = scopedSearcher(context);
+        assertMatchesReference(searcher);
+    }
+
     public void testScopedStatisticsMatchAPhysicallyFilteredIndex() throws IOException {
         assertMatchesReference(scopedSearcher(VISIBLE));
     }
