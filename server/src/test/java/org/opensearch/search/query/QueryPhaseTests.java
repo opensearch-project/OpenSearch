@@ -56,6 +56,7 @@ import org.apache.lucene.queries.spans.SpanNearQuery;
 import org.apache.lucene.queries.spans.SpanTermQuery;
 import org.apache.lucene.search.BooleanClause.Occur;
 import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.Collector;
 import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.FieldComparator;
@@ -182,7 +183,7 @@ public class QueryPhaseTests extends IndexShardTestCase {
             ? newContextSearcher(reader, executor)
             : newEarlyTerminationContextSearcher(reader, 0, executor);
         TestSearchContext context = new TestSearchContext(null, indexShard, searcher);
-        context.parsedQuery(new ParsedQuery(query));
+        context.parsedQuery(new ParsedQuery(searcher.rewrite(query)));
         context.setSize(0);
         context.setTask(new SearchShardTask(123L, "", "", "", null, Collections.emptyMap()));
         final boolean rescore = QueryPhase.executeInternal(context.withCleanQueryResult(), queryPhaseSearcher);
@@ -240,7 +241,13 @@ public class QueryPhaseTests extends IndexShardTestCase {
         countTestCase(dvfeq_points, reader, withDeletions, true);
         countTestCase(dvfeqCsq, reader, withDeletions, true);
         countTestCase(dvOnlyfeq, reader, true, true);
-        countTestCase(bq, reader, true, true);
+        countTestCase(bq, reader, withDeletions, withDeletions);
+        countTestCase(new ConstantScoreQuery(bq), reader, withDeletions, withDeletions);
+        countTestCase(new BoostQuery(bq, 2f), reader, withDeletions, withDeletions);
+        BooleanQuery shouldBq = new BooleanQuery.Builder().add(tq, Occur.SHOULD)
+            .add(new TermQuery(new Term("foo", "baz")), Occur.SHOULD)
+            .build();
+        countTestCase(shouldBq, reader, true, true);
         reader.close();
         w.close();
         dir.close();
@@ -252,6 +259,48 @@ public class QueryPhaseTests extends IndexShardTestCase {
 
     public void testCountWithDeletions() throws Exception {
         countTestCase(true);
+    }
+
+    public void testShortcutTotalHitCountWithWeightCount() throws Exception {
+        Directory dir = newDirectory();
+        IndexWriterConfig iwc = newIndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE);
+        RandomIndexWriter w = new RandomIndexWriter(random(), dir, iwc);
+        final int numDocs = scaledRandomIntBetween(600, 900);
+        int fooBarDocs = 0;
+        for (int i = 0; i < numDocs; ++i) {
+            Document doc = new Document();
+            if (randomBoolean()) {
+                doc.add(new StringField("foo", "bar", Store.NO));
+                fooBarDocs++;
+            } else {
+                doc.add(new StringField("foo", "baz", Store.NO));
+            }
+            w.addDocument(doc);
+        }
+        w.close();
+        IndexReader reader = DirectoryReader.open(dir);
+
+        Query boolQuery = new BooleanQuery.Builder().add(new TermQuery(new Term("foo", "bar")), Occur.MUST)
+            .add(new MatchAllDocsQuery(), Occur.SHOULD)
+            .build();
+
+        for (Query query : Arrays.asList(boolQuery, new ConstantScoreQuery(boolQuery), new BoostQuery(boolQuery, 2f))) {
+            int size = randomIntBetween(1, 10);
+            ContextIndexSearcher searcher = newEarlyTerminationContextSearcher(reader, size, executor);
+            TestSearchContext context = new TestSearchContext(null, indexShard, searcher);
+            context.setTask(new SearchShardTask(123L, "", "", "", null, Collections.emptyMap()));
+            context.parsedQuery(new ParsedQuery(searcher.rewrite(query)));
+            context.setSize(size);
+            context.trackTotalHitsUpTo(SearchContext.TRACK_TOTAL_HITS_ACCURATE);
+
+            QueryPhase.executeInternal(context.withCleanQueryResult(), queryPhaseSearcher);
+            assertEquals(fooBarDocs, context.queryResult().topDocs().topDocs.totalHits.value());
+            assertEquals(TotalHits.Relation.EQUAL_TO, context.queryResult().topDocs().topDocs.totalHits.relation());
+            assertThat(context.queryResult().topDocs().topDocs.scoreDocs.length, equalTo(Math.min(size, fooBarDocs)));
+        }
+
+        reader.close();
+        dir.close();
     }
 
     public void testPostFilterDisablesCountOptimization() throws Exception {
