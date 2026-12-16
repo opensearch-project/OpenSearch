@@ -154,7 +154,8 @@ public class Version implements Comparable<Version>, ToXContentFragment {
     public static final Version V_2_19_7 = new Version(2190799, org.apache.lucene.util.Version.LUCENE_9_12_3);
     public static final Version V_2_19_8 = new Version(2190899, org.apache.lucene.util.Version.LUCENE_9_12_3);
     public static final Version V_2_19_9 = new Version(2190999, org.apache.lucene.util.Version.LUCENE_9_12_3);
-    public static final Version CURRENT = V_2_19_9;
+    public static final Version V_2_19_10 = new Version(20191099, org.apache.lucene.util.Version.LUCENE_9_12_3);
+    public static final Version CURRENT = V_2_19_10;
 
     public static Version fromId(int id) {
         final Version known = LegacyESVersion.idToVersion.get(id);
