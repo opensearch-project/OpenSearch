@@ -36,7 +36,8 @@ public class OpenSearchVegasLimit extends AbstractLimit {
 
     private static final Logger LOG = LogManager.getLogger(OpenSearchVegasLimit.class);
 
-    private static final IntUnaryOperator LOG10 = limit -> (int) Math.ceil(Math.log10(limit));
+    // At least 1, as in Netflix's Log10RootIntFunction: with 0 the limit could never grow back from 1.
+    private static final IntUnaryOperator LOG10 = limit -> Math.max(1, (int) Math.ceil(Math.log10(limit)));
 
     // -------------------------------------------------------------------------
     // Builder

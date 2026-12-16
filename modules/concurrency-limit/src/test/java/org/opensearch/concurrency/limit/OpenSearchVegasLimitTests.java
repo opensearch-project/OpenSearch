@@ -75,6 +75,21 @@ public class OpenSearchVegasLimitTests extends OpenSearchTestCase {
         assertTrue("drop should not increase limit: before=" + before + " after=" + after, after <= before);
     }
 
+    public void testLimitRecoversAfterFallingToOne() {
+        OpenSearchVegasLimit limit = OpenSearchVegasLimit.newBuilder().initialLimit(20).maxConcurrency(200).build();
+        long rtt = TimeUnit.MILLISECONDS.toNanos(10);
+        limit.onSample(0, rtt, 1, false);
+        for (int i = 0; i < 1000 && limit.getLimit() > 1; i++) {
+            limit.onSample(0, rtt, limit.getLimit(), true);
+        }
+        assertEquals(1, limit.getLimit());
+
+        for (int i = 0; i < 100; i++) {
+            limit.onSample(0, rtt, limit.getLimit(), false);
+        }
+        assertTrue("limit should recover, was " + limit.getLimit(), limit.getLimit() > 1);
+    }
+
     // -------------------------------------------------------------------------
     // upDriftFactor > 1 widens the no-drift window
     // -------------------------------------------------------------------------
