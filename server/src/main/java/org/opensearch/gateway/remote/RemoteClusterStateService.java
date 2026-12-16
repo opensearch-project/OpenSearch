@@ -63,6 +63,7 @@ import org.opensearch.gateway.remote.model.RemoteTransientSettingsMetadata;
 import org.opensearch.gateway.remote.routingtable.RemoteRoutingTableDiff;
 import org.opensearch.index.translog.transfer.BlobStoreTransferService;
 import org.opensearch.node.remotestore.RemoteStoreNodeAttribute;
+import org.opensearch.repositories.RemoteStateBlobStores;
 import org.opensearch.repositories.RepositoriesService;
 import org.opensearch.repositories.Repository;
 import org.opensearch.repositories.blobstore.BlobStoreRepository;
@@ -228,6 +229,7 @@ public class RemoteClusterStateService implements Closeable {
     private final ThreadPool threadpool;
     private final List<IndexMetadataUploadListener> indexMetadataUploadListeners;
     private BlobStoreRepository blobStoreRepository;
+    private BlobStore remoteStateBlobStore;
     private BlobStoreTransferService blobStoreTransferService;
     private RemoteRoutingTableService remoteRoutingTableService;
     private volatile TimeValue slowWriteLoggingThreshold;
@@ -1088,6 +1090,7 @@ public class RemoteClusterStateService implements Closeable {
         final Repository repository = repositoriesService.get().repository(remoteStoreRepo);
         assert repository instanceof BlobStoreRepository : "Repository should be instance of BlobStoreRepository";
         blobStoreRepository = (BlobStoreRepository) repository;
+        remoteStateBlobStore = RemoteStateBlobStores.forMetadata(repositoriesService.get(), blobStoreRepository.blobStore());
         String clusterName = ClusterName.CLUSTER_NAME_SETTING.get(settings).value();
         blobStoreTransferService = new BlobStoreTransferService(getBlobStore(), threadpool);
 
@@ -1164,7 +1167,7 @@ public class RemoteClusterStateService implements Closeable {
     }
 
     BlobStore getBlobStore() {
-        return blobStoreRepository.blobStore();
+        return remoteStateBlobStore;
     }
 
     /**
@@ -1967,7 +1970,7 @@ public class RemoteClusterStateService implements Closeable {
     }
 
     Set<String> getAllClusterUUIDs(String clusterName) throws IOException {
-        Map<String, BlobContainer> clusterUUIDMetadata = clusterUUIDContainer(blobStoreRepository, clusterName).children();
+        Map<String, BlobContainer> clusterUUIDMetadata = clusterUUIDContainer(blobStoreRepository, getBlobStore(), clusterName).children();
         if (clusterUUIDMetadata == null) {
             return Collections.emptySet();
         }

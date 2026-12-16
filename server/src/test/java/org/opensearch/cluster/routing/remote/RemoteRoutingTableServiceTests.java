@@ -36,13 +36,16 @@ import org.opensearch.core.compress.Compressor;
 import org.opensearch.core.compress.NoneCompressor;
 import org.opensearch.core.index.Index;
 import org.opensearch.gateway.remote.ClusterMetadataManifest;
+import org.opensearch.gateway.remote.RateLimitedRemoteStateBlobStore;
 import org.opensearch.gateway.remote.RemoteClusterStateUtils;
+import org.opensearch.gateway.remote.RemoteStateRequestRateLimiter;
 import org.opensearch.gateway.remote.routingtable.RemoteIndexRoutingTable;
 import org.opensearch.gateway.remote.routingtable.RemoteRoutingTableDiff;
 import org.opensearch.index.remote.RemoteStorePathStrategy;
 import org.opensearch.index.remote.RemoteStoreUtils;
 import org.opensearch.index.translog.transfer.BlobStoreTransferService;
 import org.opensearch.repositories.FilterRepository;
+import org.opensearch.repositories.RemoteStateBlobStores;
 import org.opensearch.repositories.RepositoriesService;
 import org.opensearch.repositories.RepositoryMissingException;
 import org.opensearch.repositories.blobstore.BlobStoreRepository;
@@ -110,6 +113,12 @@ public class RemoteRoutingTableServiceTests extends OpenSearchTestCase {
     public void setup() {
         repositoriesServiceSupplier = mock(Supplier.class);
         repositoriesService = mock(RepositoriesService.class);
+        RemoteStateRequestRateLimiter rateLimiter = new RemoteStateRequestRateLimiter(
+            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+        );
+        when(RemoteStateBlobStores.forMetadata(repositoriesService, any())).thenAnswer(
+            invocation -> new RateLimitedRemoteStateBlobStore(invocation.getArgument(0), rateLimiter, Runnable::run)
+        );
         when(repositoriesServiceSupplier.get()).thenReturn(repositoriesService);
 
         Settings settings = Settings.builder()

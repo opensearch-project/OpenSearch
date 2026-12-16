@@ -25,6 +25,7 @@ import org.opensearch.index.engine.dataformat.DataFormatRegistry;
 import org.opensearch.index.remote.RemoteStorePathStrategy;
 import org.opensearch.index.shard.ShardPath;
 import org.opensearch.index.store.remote.DataFormatAwareRemoteDirectory;
+import org.opensearch.repositories.RemoteStateBlobStores;
 import org.opensearch.repositories.RepositoriesService;
 import org.opensearch.repositories.RepositoryMissingException;
 import org.opensearch.repositories.blobstore.BlobStoreRepository;
@@ -45,6 +46,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -110,6 +112,7 @@ public class RemoteSegmentStoreDirectoryFactoryTests extends OpenSearchTestCase 
                 any()
             );
             verify(repositoriesService, times(2)).repository("remote_store_repository");
+            RemoteStateBlobStores.forMetadata(verify(repositoriesService, never()), any());
         }
     }
 

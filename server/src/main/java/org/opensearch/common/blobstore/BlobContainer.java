@@ -34,6 +34,7 @@ package org.opensearch.common.blobstore;
 
 import org.apache.logging.log4j.LogManager;
 import org.opensearch.cluster.metadata.CryptoMetadata;
+import org.opensearch.common.CheckedRunnable;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.core.action.ActionListener;
@@ -348,6 +349,26 @@ public interface BlobContainer {
      * @throws IOException on failure
      */
     DeleteResult delete() throws IOException;
+
+    /**
+     * Deletes a prefix one blob at a time, calling the admission hooks before each listing and object deletion.
+     * Containers backed by real directories must also remove the empty directory itself.
+     */
+    default DeleteResult deleteWithAdmission(CheckedRunnable<IOException> beforeList, CheckedRunnable<IOException> beforeDelete)
+        throws IOException {
+        DeleteResult result = DeleteResult.ZERO;
+        beforeList.run();
+        for (BlobMetadata blob : listBlobs().values()) {
+            beforeDelete.run();
+            deleteBlobsIgnoringIfNotExists(List.of(blob.name()));
+            result = result.add(1, blob.length());
+        }
+        beforeList.run();
+        for (BlobContainer child : children().values()) {
+            result = result.add(child.deleteWithAdmission(beforeList, beforeDelete));
+        }
+        return result;
+    }
 
     /**
      * Deletes the blobs with given names. This method will not throw an exception

@@ -67,6 +67,7 @@ import org.opensearch.index.remote.RemoteStoreUtils;
 import org.opensearch.indices.DefaultRemoteStoreSettings;
 import org.opensearch.indices.IndicesModule;
 import org.opensearch.repositories.FilterRepository;
+import org.opensearch.repositories.RemoteStateBlobStores;
 import org.opensearch.repositories.RepositoriesService;
 import org.opensearch.repositories.RepositoryMissingException;
 import org.opensearch.repositories.blobstore.BlobStoreRepository;
@@ -202,6 +203,12 @@ public class RemoteClusterStateServiceTests extends OpenSearchTestCase {
     public void setup() {
         repositoriesServiceSupplier = mock(Supplier.class);
         repositoriesService = mock(RepositoriesService.class);
+        RemoteStateRequestRateLimiter rateLimiter = new RemoteStateRequestRateLimiter(
+            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+        );
+        when(RemoteStateBlobStores.forMetadata(repositoriesService, any())).thenAnswer(
+            invocation -> new RateLimitedRemoteStateBlobStore(invocation.getArgument(0), rateLimiter, Runnable::run)
+        );
         when(repositoriesServiceSupplier.get()).thenReturn(repositoriesService);
 
         String stateRepoTypeAttributeKey = String.format(

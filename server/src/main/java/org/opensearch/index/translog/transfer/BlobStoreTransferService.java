@@ -61,6 +61,11 @@ public class BlobStoreTransferService implements TransferService {
         this.threadPool = threadPool;
     }
 
+    /** Returns the store used by this transfer service, including any RCS-specific admission control. */
+    public BlobStore getBlobStore() {
+        return blobStore;
+    }
+
     @Override
     public void uploadBlob(
         String threadPoolName,

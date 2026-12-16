@@ -22,6 +22,7 @@ import org.opensearch.cluster.routing.StringKeyDiffProvider;
 import org.opensearch.common.blobstore.AsyncMultiStreamBlobContainer;
 import org.opensearch.common.blobstore.BlobContainer;
 import org.opensearch.common.blobstore.BlobPath;
+import org.opensearch.common.blobstore.BlobStore;
 import org.opensearch.common.lifecycle.AbstractLifecycleComponent;
 import org.opensearch.common.remote.RemoteWritableEntityStore;
 import org.opensearch.common.remote.RemoteWriteableEntityBlobStore;
@@ -33,6 +34,7 @@ import org.opensearch.common.util.io.IOUtils;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.compress.Compressor;
 import org.opensearch.gateway.remote.ClusterMetadataManifest;
+import org.opensearch.gateway.remote.RateLimitedRemoteStateBlobStore;
 import org.opensearch.gateway.remote.RemoteClusterStateUtils;
 import org.opensearch.gateway.remote.RemoteStateTransferException;
 import org.opensearch.gateway.remote.model.RemoteRoutingTableBlobStore;
@@ -40,6 +42,7 @@ import org.opensearch.gateway.remote.routingtable.RemoteIndexRoutingTable;
 import org.opensearch.gateway.remote.routingtable.RemoteRoutingTableDiff;
 import org.opensearch.index.translog.transfer.BlobStoreTransferService;
 import org.opensearch.node.remotestore.RemoteStoreNodeAttribute;
+import org.opensearch.repositories.RemoteStateBlobStores;
 import org.opensearch.repositories.RepositoriesService;
 import org.opensearch.repositories.Repository;
 import org.opensearch.repositories.blobstore.BlobStoreRepository;
@@ -75,6 +78,7 @@ public class InternalRemoteRoutingTableService extends AbstractLifecycleComponen
     private RemoteWritableEntityStore<Diff<RoutingTable>, RemoteRoutingTableDiff> remoteRoutingTableDiffStore;
     private final ClusterSettings clusterSettings;
     private BlobStoreRepository blobStoreRepository;
+    private BlobStore remoteStateBlobStore;
     private final ThreadPool threadPool;
     private final String clusterName;
     private static final TimeValue DEFAULT_DELETION_TIMEOUT = TimeValue.timeValueSeconds(300);
@@ -252,10 +256,11 @@ public class InternalRemoteRoutingTableService extends AbstractLifecycleComponen
         final Repository repository = repositoriesService.get().repository(remoteStoreRepo);
         assert repository instanceof BlobStoreRepository : "Repository should be instance of BlobStoreRepository";
         blobStoreRepository = (BlobStoreRepository) repository;
+        remoteStateBlobStore = RemoteStateBlobStores.forMetadata(repositoriesService.get(), blobStoreRepository.blobStore());
         compressor = blobStoreRepository.getCompressor();
 
         this.remoteIndexRoutingTableStore = new RemoteRoutingTableBlobStore<>(
-            new BlobStoreTransferService(blobStoreRepository.blobStore(), threadPool),
+            new BlobStoreTransferService(remoteStateBlobStore, threadPool),
             blobStoreRepository,
             clusterName,
             threadPool,
@@ -264,7 +269,7 @@ public class InternalRemoteRoutingTableService extends AbstractLifecycleComponen
         );
 
         this.remoteRoutingTableDiffStore = new RemoteWriteableEntityBlobStore<>(
-            new BlobStoreTransferService(blobStoreRepository.blobStore(), threadPool),
+            new BlobStoreTransferService(remoteStateBlobStore, threadPool),
             blobStoreRepository,
             clusterName,
             threadPool,
@@ -280,7 +285,7 @@ public class InternalRemoteRoutingTableService extends AbstractLifecycleComponen
     public void deleteStaleIndexRoutingPaths(List<String> stalePaths) throws IOException {
         try {
             logger.debug(() -> "Deleting stale index routing files from remote - " + stalePaths);
-            BlobContainer blobContainerForDeletion = blobStoreRepository.blobStore().blobContainer(BlobPath.cleanPath());
+            BlobContainer blobContainerForDeletion = remoteStateBlobStore.blobContainer(BlobPath.cleanPath());
             assert blobContainerForDeletion != null;
             if (blobContainerForDeletion instanceof AsyncMultiStreamBlobContainer) {
                 deleteAsyncInternal((AsyncMultiStreamBlobContainer) blobContainerForDeletion, stalePaths, DEFAULT_DELETION_TIMEOUT);
@@ -296,8 +301,8 @@ public class InternalRemoteRoutingTableService extends AbstractLifecycleComponen
     public void deleteStaleIndexRoutingDiffPaths(List<String> stalePaths) throws IOException {
         try {
             logger.debug(() -> "Deleting stale index routing diff files from remote - " + stalePaths);
-            BlobContainer blobContainerForDeletion = blobStoreRepository.blobStore().blobContainer(BlobPath.cleanPath());
-            if (blobStoreRepository.blobStore().blobContainer(BlobPath.cleanPath()) instanceof AsyncMultiStreamBlobContainer) {
+            BlobContainer blobContainerForDeletion = remoteStateBlobStore.blobContainer(BlobPath.cleanPath());
+            if (blobContainerForDeletion instanceof AsyncMultiStreamBlobContainer) {
                 deleteAsyncInternal((AsyncMultiStreamBlobContainer) blobContainerForDeletion, stalePaths, DEFAULT_DELETION_TIMEOUT);
             } else {
                 blobContainerForDeletion.deleteBlobsIgnoringIfNotExists(stalePaths);
@@ -312,9 +317,10 @@ public class InternalRemoteRoutingTableService extends AbstractLifecycleComponen
         throws IOException {
         PlainActionFuture<Void> future = new PlainActionFuture<>();
         try {
-            blobContainerForDeletion.deleteBlobsAsyncIgnoringIfNotExists(fileNames, future);
-            future.get(timeout.seconds(), TimeUnit.SECONDS);
+            RateLimitedRemoteStateBlobStore.deleteBlobsAsync(blobContainerForDeletion, fileNames, future::isCancelled, future);
+            future.get(timeout.nanos(), TimeUnit.NANOSECONDS);
         } catch (InterruptedException e) {
+            FutureUtils.cancel(future);
             Thread.currentThread().interrupt();
             throw new IOException("Future got interrupted", e);
         } catch (ExecutionException e) {

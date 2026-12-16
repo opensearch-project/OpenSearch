@@ -64,6 +64,7 @@ public class RemoteManifestManagerTests extends OpenSearchTestCase {
         blobStoreTransferService = mock(BlobStoreTransferService.class);
         blobStore = mock(BlobStore.class);
         when(blobStoreRepository.blobStore()).thenReturn(blobStore);
+        when(blobStoreTransferService.getBlobStore()).thenReturn(blobStore);
         threadPool = new TestThreadPool("test");
         Compressor compressor = new NoneCompressor();
         when(blobStoreRepository.getCompressor()).thenReturn(compressor);

@@ -17,6 +17,7 @@ import org.opensearch.cluster.ClusterState;
 import org.opensearch.common.blobstore.BlobContainer;
 import org.opensearch.common.blobstore.BlobMetadata;
 import org.opensearch.common.blobstore.BlobPath;
+import org.opensearch.common.blobstore.BlobStore;
 import org.opensearch.common.remote.RemoteWriteableEntityBlobStore;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Setting;
@@ -68,6 +69,7 @@ public class RemoteManifestManager {
     private final NamedXContentRegistry namedXContentRegistry;
     // todo remove blobStorerepo from here
     private final BlobStoreRepository blobStoreRepository;
+    private final BlobStore blobStore;
 
     RemoteManifestManager(
         ClusterSettings clusterSettings,
@@ -92,6 +94,7 @@ public class RemoteManifestManager {
         this.compressor = blobStoreRepository.getCompressor();
         this.namedXContentRegistry = blobStoreRepository.getNamedXContentRegistry();
         this.blobStoreRepository = blobStoreRepository;
+        this.blobStore = blobStoreTransferService.getBlobStore();
     }
 
     RemoteClusterStateManifestInfo uploadManifest(
@@ -260,7 +263,7 @@ public class RemoteManifestManager {
 
     private BlobContainer manifestContainer(String clusterName, String clusterUUID) {
         // 123456789012_test-cluster/cluster-state/dsgYj10Nkso7/manifest
-        return blobStoreRepository.blobStore().blobContainer(getManifestFolderPath(clusterName, clusterUUID));
+        return blobStore.blobContainer(getManifestFolderPath(clusterName, clusterUUID));
     }
 
     BlobPath getManifestFolderPath(String clusterName, String clusterUUID) {

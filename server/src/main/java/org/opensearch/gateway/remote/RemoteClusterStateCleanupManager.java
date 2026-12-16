@@ -567,9 +567,10 @@ public class RemoteClusterStateCleanupManager implements Closeable {
         throws IOException {
         PlainActionFuture<Void> future = new PlainActionFuture<>();
         try {
-            blobContainerForDeletion.deleteBlobsAsyncIgnoringIfNotExists(fileNames, future);
-            future.get(timeout.seconds(), TimeUnit.SECONDS);
+            RateLimitedRemoteStateBlobStore.deleteBlobsAsync(blobContainerForDeletion, fileNames, future::isCancelled, future);
+            future.get(timeout.nanos(), TimeUnit.NANOSECONDS);
         } catch (InterruptedException e) {
+            FutureUtils.cancel(future);
             Thread.currentThread().interrupt();
             throw new IOException("Future got interrupted", e);
         } catch (ExecutionException e) {
