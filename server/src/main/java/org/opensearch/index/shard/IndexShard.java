@@ -5711,7 +5711,8 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
 
     private final AsyncIOProcessor<Translog.Location> translogSyncProcessor;
 
-    private static AsyncIOProcessor<Translog.Location> createTranslogSyncProcessor(
+    // Visible for testing
+    static AsyncIOProcessor<Translog.Location> createTranslogSyncProcessor(
         Logger logger,
         ThreadPool threadPool,
         Supplier<Indexer> engineSupplier,

@@ -85,6 +85,7 @@ import org.opensearch.common.settings.IndexScopedSettings;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.concurrent.AbstractRunnable;
+import org.opensearch.common.util.concurrent.AsyncIOProcessor;
 import org.opensearch.common.util.concurrent.AtomicArray;
 import org.opensearch.common.util.concurrent.BufferedAsyncIOProcessor;
 import org.opensearch.common.util.concurrent.ConcurrentCollections;
@@ -3134,6 +3135,27 @@ public class IndexShardTests extends IndexShardTestCase {
                 closeShards(shard);
             } catch (Exception e) {
                 // the translog was closed underneath the engine
+            }
+        }
+    }
+
+    /**
+     * Once a shard has closed, the translog sync processor cannot reach the translog at all: asking for the engine
+     * throws AlreadyClosedException. With remote store fencing that must fail the write, because a shard that closed
+     * after losing the fence synced nothing. Without fencing it is still reported as a success.
+     */
+    public void testTranslogSyncProcessorFailsAWriteItCannotConfirmOnlyUnderFencing() {
+        for (boolean fencingEnabled : new boolean[] { true, false }) {
+            AsyncIOProcessor<Translog.Location> processor = IndexShard.createTranslogSyncProcessor(logger, threadPool, () -> {
+                throw new AlreadyClosedException("engine is closed");
+            }, false, null, () -> fencingEnabled);
+            AtomicReference<Exception> reported = new AtomicReference<>(new IllegalStateException("listener not called"));
+            processor.put(new Translog.Location(1, 0, 1), reported::set);
+            if (fencingEnabled) {
+                assertTrue("reported: " + reported.get(), reported.get() instanceof IOException);
+                assertTrue(reported.get().getCause() instanceof AlreadyClosedException);
+            } else {
+                assertNull("reported: " + reported.get(), reported.get());
             }
         }
     }

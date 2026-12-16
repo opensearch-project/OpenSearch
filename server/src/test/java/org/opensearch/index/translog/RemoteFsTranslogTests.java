@@ -2298,6 +2298,49 @@ public class RemoteFsTranslogTests extends OpenSearchTestCase {
     }
 
     /**
+     * A clean close is not a fencing: closing uploads what is pending, and that upload passes the fence. A write whose
+     * sync runs after the close is covered by it, so the sync returns normally rather than failing the write.
+     */
+    public void testSyncAfterACleanCloseOfAFencedTranslogSucceeds() throws Exception {
+        RemoteFsTranslog fenced = createFencedTranslog("node-old", createIsolatedRepository());
+        final Translog.Location location = fenced.add(new Translog.Index("1", 0, primaryTerm.get(), new byte[] { 1 }));
+        fenced.close();
+        assertNull(fenced.getTragicException());
+        assertFalse(fenced.ensureSynced(location));
+    }
+
+    /**
+     * A copy that does not upload - not a started primary, or drained for a relocation handoff - keeps returning
+     * without uploading, as it does without fencing. It must not wait for an upload that will never happen.
+     */
+    public void testFencedSyncOnACopyThatDoesNotUploadReturnsWithoutUploading() throws Exception {
+        RemoteFsTranslog fenced = createFencedTranslog("node-old", createIsolatedRepository());
+        try {
+            fenced.add(new Translog.Index("1", 0, primaryTerm.get(), new byte[] { 1 }));
+            fenced.sync();
+            final int uploaded = fenced.allUploaded().size();
+            final Translog.Location location = fenced.add(new Translog.Index("2", 1, primaryTerm.get(), new byte[] { 1 }));
+
+            primaryMode.set(false);
+            try {
+                assertFalse(fenced.ensureSynced(location));
+            } finally {
+                primaryMode.set(true);
+            }
+            try (Releasable ignored = fenced.drainSync()) {
+                assertFalse(fenced.ensureSynced(location));
+            }
+            assertEquals(uploaded, fenced.allUploaded().size());
+
+            // Once it uploads again, the same sync does the upload and confirms it.
+            assertTrue(fenced.ensureSynced(location));
+            assertTrue(fenced.allUploaded().size() > uploaded);
+        } finally {
+            fenced.close();
+        }
+    }
+
+    /**
      * Two operations are added before the upload that loses the fence CAS. The first one's sync fails with TranslogFencedException and closes
      * the translog. The second one sits in the same refused generation, so the store never accepted it: its sync must
      * fail too. If it returns normally, the write path acknowledges an operation that is not in the remote store.
