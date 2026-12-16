@@ -197,22 +197,23 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
 
     // While WLM is not ENABLED, queued requests would still wait for node permits under limits WLM no longer enforces, and
     // while DISABLED the backstop sweep never runs. So each run releases them untracked, including one that parks after the
-    // switch. With an empty queue this only reads each group's depth. A park racing a re-enable is released too, the same
-    // best-effort cutover as requiresQueueRelease.
+    // switch. With an empty queue this only reads each group's depth. A park racing a re-enable is released too. Unlike the
+    // config-change release, this one takes no cutoff, which is accepted since mode switches are rare.
     private void releaseQueuedRequestsWhileNotEnabled() {
         if (queueService.hasWaitingRequests() == false) {
             return;
         }
         for (String groupId : queueService.queuedGroupIds()) {
             if (queueService.waitingDepth(groupId) > 0) {
-                releaseQueuedGroup(groupId, "WLM is not enabled");
+                releaseQueuedGroup(groupId, "WLM is not enabled", Long.MAX_VALUE);
             }
         }
     }
 
-    private void releaseQueuedGroup(String groupId, String reason) {
+    // Releases the group's requests that started waiting at or before waitStartedBy, a preciseRelativeTimeInNanos instant.
+    private void releaseQueuedGroup(String groupId, String reason, long waitStartedBy) {
         try {
-            final int released = queueService.releaseAllUntracked(groupId);
+            final int released = queueService.releaseAllUntracked(groupId, waitStartedBy);
             if (released > 0) {
                 logger.info("Released {} queued request(s) for workload group [{}]: {}.", released, groupId, reason);
             }
@@ -337,8 +338,8 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
 
     /**
      * Queue-release policy for live configuration changes. Queued requests are admitted untracked when a group is deleted,
-     * its throttle dimension ({@code by}) changes, its {@code node_limit} tier turns on or off, or it enters
-     * {@code MONITOR}. {@link #doRun} does the same while global WLM is not {@code ENABLED}. Numeric limit changes,
+     * its throttle dimension ({@code by}) changes, its {@code node_limit} tier turns off, or it enters {@code MONITOR}.
+     * Turning the tier on releases nothing, since only a {@code node_limit} denial queues a request. {@link #doRun} does the same while global WLM is not {@code ENABLED}. Numeric limit changes,
      * {@code shared_limit} changes, queue-depth changes, and unrelated group updates do not release the queue. A {@code node_limit}
      * below 1 turns the node tier off, the same as unset, so moving between 0 and unset is not a tier change. A numeric
      * increase is filled oldest first by the next request that arrives in the bucket, or by the next backstop sweep if none
@@ -366,7 +367,7 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         if (Objects.equals(effectiveBy(previousThrottling), effectiveBy(currentThrottling)) == false) {
             return true;
         }
-        return isNodeTierActive(previousThrottling) != isNodeTierActive(currentThrottling);
+        return isNodeTierActive(previousThrottling) && isNodeTierActive(currentThrottling) == false;
     }
 
     // The effective throttle dimension, or null if this node cannot interpret the throttling config.
@@ -387,18 +388,20 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
     }
 
     /**
-     * Submits one asynchronous best-effort task to release the queued requests observed for the supplied groups. Concurrent
-     * arrivals may land after the queue snapshot and remain governed by the new policy. Config updates run on
-     * cluster-state application threads, which must not poll deep queues and complete one listener per request.
+     * Submits one asynchronous best-effort task that releases the requests already waiting in the supplied groups when
+     * this node applies the config change. A request that parks later waits under the new policy, so it keeps its place
+     * even though the task runs later. Config updates run on cluster-state application threads, which must not poll deep
+     * queues and complete one listener per request.
      */
     private void releaseQueuedGroupsAsync(Set<String> groupIds, String reason) {
         if (groupIds.isEmpty()) {
             return;
         }
         final Set<String> groupIdsSnapshot = new HashSet<>(groupIds);
+        final long waitStartedBy = threadPool.preciseRelativeTimeInNanos();
         threadPool.executor(ThreadPool.Names.GENERIC).execute(() -> {
             for (String groupId : groupIdsSnapshot) {
-                releaseQueuedGroup(groupId, reason);
+                releaseQueuedGroup(groupId, reason, waitStartedBy);
             }
         });
     }

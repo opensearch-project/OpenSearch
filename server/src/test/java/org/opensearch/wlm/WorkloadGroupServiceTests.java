@@ -62,6 +62,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -1268,6 +1269,14 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
                 queueingGroup("wg-1", Settings.builder().put("shared_limit", 1).build(), queueOf(10))
             )
         );
+        // Only a node_limit denial queues, so nothing waits before the node tier exists.
+        assertFalse(
+            "node tier added",
+            WorkloadGroupService.requiresQueueRelease(
+                queueingGroup("wg-1", Settings.builder().put("shared_limit", 1).build(), queueOf(10)),
+                nodeOnly
+            )
+        );
         // Waiters only wait on node permits, so a shared_limit change leaves the queue alone.
         assertFalse(
             "shared tier added",
@@ -1334,6 +1343,34 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         assertEquals(1, admissions.get());
     }
 
+    public void testConfigChangeReleasesOnlyRequestsAlreadyWaitingWhenItIsApplied() {
+        AtomicLong nowNanos = new AtomicLong(1);
+        when(mockThreadPool.preciseRelativeTimeInNanos()).thenAnswer(invocation -> nowNanos.get());
+        ExecutorService delayedExecutor = Mockito.mock(ExecutorService.class);
+        when(mockThreadPool.executor(ThreadPool.Names.GENERIC)).thenReturn(delayedExecutor);
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        AtomicInteger oldAdmissions = new AtomicInteger();
+        enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), oldAdmissions);
+
+        nowNanos.set(2);
+        WorkloadGroup byGroup = queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(10));
+        WorkloadGroup byUser = queueingGroup("wg-1", Settings.builder().put("by", "username").put("node_limit", 1).build(), queueOf(10));
+        applyWorkloadGroups(Map.of("wg-1", byGroup), Map.of("wg-1", byUser));
+        ArgumentCaptor<Runnable> releaseTask = ArgumentCaptor.forClass(Runnable.class);
+        verify(delayedExecutor).execute(releaseTask.capture());
+
+        // Parks under the new policy before the release task runs.
+        nowNanos.set(3);
+        AtomicInteger newAdmissions = new AtomicInteger();
+        enqueueWaitingRequest(queueService, "wg-1", "wg-1:username:alice", newAdmissions);
+        when(mockThreadPool.executor(ThreadPool.Names.GENERIC)).thenReturn(OpenSearchExecutors.newDirectExecutorService());
+        releaseTask.getValue().run();
+
+        assertEquals("the request waiting before the change is released", 1, oldAdmissions.get());
+        assertEquals("the request that parked after the change keeps waiting", 0, newAdmissions.get());
+        assertEquals(1, queueService.waitingDepth("wg-1"));
+    }
+
     public void testServiceLoopReleasesQueuedRequestsWhileDisabled() {
         assertServiceLoopReleasesQueuedRequests(WlmMode.DISABLED);
         Mockito.verifyNoInteractions(mockCancellationService); // the enforcement work DISABLED skips still never runs
@@ -1377,7 +1414,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         // A group that held a request keeps its emptied queue object, and that must not cost the loop anything either.
         AtomicInteger admissions = new AtomicInteger();
         enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), admissions);
-        assertEquals(1, queueService.releaseAllUntracked("wg-1"));
+        assertEquals(1, queueService.releaseAllUntracked("wg-1", Long.MAX_VALUE));
         assertEquals(1, admissions.get());
         Mockito.clearInvocations(queueService, mockThreadPool);
 

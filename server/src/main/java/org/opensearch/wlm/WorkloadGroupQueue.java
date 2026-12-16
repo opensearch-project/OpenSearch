@@ -50,7 +50,7 @@ final class WorkloadGroupQueue {
         final String bucketKey;
         final WorkloadGroupTask task;
         // Precise relative-clock instant (nanos) at which the request started waiting. The 200ms cached clock would quantize
-        // short waits to 0 or about 200ms.
+        // short waits to 0 or about 200ms. A config-change release compares it with an instant from the same clock.
         final long waitStartNanos;
         // Set after construction (the callback needs the enqueued reference). Deregisters the cancellation callback.
         volatile Releasable cancellationHandle;
@@ -126,6 +126,14 @@ final class WorkloadGroupQueue {
      * holding the per-bucket lock. Prunes an emptied bucket.
      */
     QueuedRequest pollOldest(String bucketKey) {
+        return pollOldest(bucketKey, Long.MAX_VALUE);
+    }
+
+    /**
+     * Like {@link #pollOldest(String)}, but returns {@code null} and leaves the oldest request in place if it started
+     * waiting after {@code waitStartedBy}, an instant from the same precise relative clock as {@link QueuedRequest#waitStartNanos}.
+     */
+    QueuedRequest pollOldest(String bucketKey, long waitStartedBy) {
         LinkedHashSet<QueuedRequest> bucket = byBucket.get(bucketKey);
         if (bucket == null) {
             return null;
@@ -133,9 +141,12 @@ final class WorkloadGroupQueue {
         Iterator<QueuedRequest> it = bucket.iterator();
         QueuedRequest req = null;
         if (it.hasNext()) {
-            req = it.next(); // head = oldest (insertion order)
-            it.remove();
-            recordRemoved(req);
+            QueuedRequest oldest = it.next(); // head = oldest (insertion order)
+            if (oldest.waitStartNanos <= waitStartedBy) {
+                it.remove();
+                recordRemoved(oldest);
+                req = oldest;
+            }
         }
         pruneIfEmpty(bucketKey, bucket);
         return req;

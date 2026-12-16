@@ -39,15 +39,16 @@ import static org.opensearch.action.search.SearchAdmission.NOOP_PERMIT;
  *   <li><b>backstop sweep</b>: {@link #sweep} periodically re-attempts admission for every bucket with waiting requests,
  *       oldest first while node permits are free, in case a race interrupted the hand-off or a live {@code node_limit}
  *       increase added slots no completion will hand over (see {@link WorkloadGroupService#sweepDrainNode}).</li>
- *   <li><b>policy-change release</b>: a live config change or WLM leaving {@code ENABLED} releases the group's waiting
- *       requests untracked ({@link #releaseAllUntracked(String)}).</li>
+ *   <li><b>policy-change release</b>: a live config change releases, untracked, the group's requests that were already
+ *       waiting when this node applied it, and WLM leaving {@code ENABLED} releases all of them
+ *       ({@link #releaseAllUntracked(String, long)}).</li>
  * </ul>
  * Concurrency: each bucket's request set is guarded by a per-bucket lock ({@link KeyedLock}), and group totals are atomics
  * inside {@link WorkloadGroupQueue}. A waiting request's listener is never completed while a bucket lock is held, and is
  * always completed on an executor.
  * <p>
  * Every admission against a permit marks the task as throttle-counted (see {@link WorkloadGroupTask#setThrottleCounted}),
- * so a nested search inherits the charge. A policy-change release does not (see {@link #releaseAllUntracked(String, String)}).
+ * so a nested search inherits the charge. A policy-change release does not (see {@link #releaseAllUntracked(String, long)}).
  * <p>
  * Queue stats: a waiting request records its wait in {@code queue.wait_time_in_millis} and counts once in
  * {@code queue.completions} when it leaves the queue, for admission or on cancellation (see
@@ -194,29 +195,11 @@ class WorkloadGroupQueueService {
     }
 
     /**
-     * Best-effort admission of a group's waiting requests across all bucket keys observed by this call, untracked (see
-     * {@link #releaseAllUntracked(String, String)}).
-     *
-     * @return the number of requests admitted
-     */
-    int releaseAllUntracked(String groupId) {
-        WorkloadGroupQueue queue = queuesByGroup.get(groupId);
-        if (queue == null) {
-            return 0;
-        }
-        int released = 0;
-        // Snapshot the bucket keys, since an emptied bucket is pruned from the live view.
-        for (String bucketKey : new ArrayList<>(queue.bucketKeys())) {
-            released += releaseAllUntracked(groupId, bucketKey);
-        }
-        return released;
-    }
-
-    /**
-     * Releases the requests waiting on {@code bucketKey}, with an untracked (no-op) permit. Called when a live policy change
-     * invalidates the queue's old admission contract (see {@link WorkloadGroupService#requiresQueueRelease}), so waiting
-     * for a permit could strand them or apply a policy they did not queue under. Also used by
-     * {@link WorkloadGroupService#sweepDrainNode}.
+     * Releases, untracked, the group's requests that started waiting at or before {@code waitStartedBy}, an instant from
+     * {@link ThreadPool#preciseRelativeTimeInNanos()}, across all bucket keys observed by this call. A request that started
+     * waiting later keeps its place. Called when a live policy change invalidates the queue's old admission contract (see
+     * {@link WorkloadGroupService#requiresQueueRelease}), so waiting for a permit could strand them or apply a policy they
+     * did not queue under, and with {@code Long.MAX_VALUE} while WLM is not {@code ENABLED}.
      * <p>
      * The request runs untracked. Its no-op permit's {@code close()} does nothing and the task is not marked
      * throttle-counted, because it holds no throttle slot. Requests are collected under the bucket lock but completed by
@@ -224,7 +207,31 @@ class WorkloadGroupQueueService {
      *
      * @return the number of requests admitted
      */
+    int releaseAllUntracked(String groupId, long waitStartedBy) {
+        WorkloadGroupQueue queue = queuesByGroup.get(groupId);
+        if (queue == null) {
+            return 0;
+        }
+        int released = 0;
+        // Snapshot the bucket keys, since an emptied bucket is pruned from the live view.
+        for (String bucketKey : new ArrayList<>(queue.bucketKeys())) {
+            released += releaseUntracked(groupId, bucketKey, waitStartedBy);
+        }
+        return released;
+    }
+
+    /**
+     * Releases every request waiting on {@code bucketKey}, untracked, the same way as
+     * {@link #releaseAllUntracked(String, long)}. Used by {@link WorkloadGroupService#sweepDrainNode} when no node permit
+     * can admit them.
+     *
+     * @return the number of requests admitted
+     */
     int releaseAllUntracked(String groupId, String bucketKey) {
+        return releaseUntracked(groupId, bucketKey, Long.MAX_VALUE);
+    }
+
+    private int releaseUntracked(String groupId, String bucketKey, long waitStartedBy) {
         WorkloadGroupQueue queue = queuesByGroup.get(groupId);
         if (queue == null) {
             return 0;
@@ -232,7 +239,7 @@ class WorkloadGroupQueueService {
         final List<WorkloadGroupQueue.QueuedRequest> toRelease = new ArrayList<>();
         try (Releasable ignored = bucketLocks.acquire(bucketKey)) {
             WorkloadGroupQueue.QueuedRequest req;
-            while ((req = queue.pollOldest(bucketKey)) != null) {
+            while ((req = queue.pollOldest(bucketKey, waitStartedBy)) != null) {
                 toRelease.add(req);
             }
         }

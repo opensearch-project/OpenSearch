@@ -175,7 +175,7 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
         nowNanos.set(millisToNanos(4));
         assertTrue(svc.drainNode("g1", "g1:drain", () -> () -> {}));
         nowNanos.set(millisToNanos(8));
-        assertEquals("the policy-change release admits the last waiter", 1, svc.releaseAllUntracked("g1"));
+        assertEquals("the policy-change release admits the last waiter", 1, svc.releaseAllUntracked("g1", Long.MAX_VALUE));
 
         assertEquals(3, admitted.get());
         assertEquals(0, svc.waitingDepth("g1"));
@@ -372,7 +372,7 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
         cancelledTask.cancel("client disconnected");
         assertBusy(() -> assertTrue(evicted.get() instanceof TaskCancelledException));
         assertFalse("an evicted request no longer waits", service.isWaiting("g1", cancelledTask.getId()));
-        assertEquals(1, service.releaseAllUntracked("g1"));
+        assertEquals(1, service.releaseAllUntracked("g1", Long.MAX_VALUE));
         assertFalse("a released request no longer waits", service.isWaiting("g1", releasedTask.getId()));
     }
 
@@ -384,7 +384,7 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
         assertTrue(service.tryEnqueue("g2", "g2:username:bob", task(), 5, ActionListener.wrap(p -> {}, e -> {})));
         assertTrue(service.hasWaitingRequests());
 
-        assertEquals(1, service.releaseAllUntracked("g1"));
+        assertEquals(1, service.releaseAllUntracked("g1", Long.MAX_VALUE));
         assertTrue("the other group still has waiting requests", service.hasWaitingRequests());
         cancelled.cancel("client disconnected");
         assertTrue(service.hasWaitingRequests());
