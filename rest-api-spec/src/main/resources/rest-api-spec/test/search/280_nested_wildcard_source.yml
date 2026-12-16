@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: Apache-2.0
+
+setup:
+  - skip:
+      version: " - 3.10.99"
+      reason: "nested wildcard query with doc_values: false was fixed in 3.11"
+
+  - do:
+      indices.create:
+        index: nested_wildcard
+        body:
+          settings:
+            index.refresh_interval: "-1"
+          mappings:
+            properties:
+              rank: {type: keyword}
+              obj1:
+                type: nested
+                properties:
+                  tag: {type: keyword}
+                  object11: {type: wildcard, doc_values: false}
+  - do:
+      bulk:
+        body:
+          - '{"index":{"_index":"nested_wildcard","_id":"1"}}'
+          - '{"rank":"1","obj1":[{"tag":"decoy","object11":"abcXbcd"},{"tag":"target","object11":["other","abcd"]}]}'
+          - '{"index":{"_index":"nested_wildcard","_id":"2"}}'
+          - '{"rank":"2","obj1":{"tag":"single","object11":"abcd"}}'
+          - '{"index":{"_index":"nested_wildcard","_id":"3"}}'
+          - '{"rank":"3","obj1":[{"tag":"duplicate","object11":"o11"},{"tag":"duplicate","object11":"o11"},{"tag":"other","object11":"o12"}]}'
+  - do:
+      indices.refresh:
+        index: nested_wildcard
+
+---
+"wildcard verifies the matching child source and retains its offset":
+  - do:
+      search:
+        index: nested_wildcard
+        body:
+          query: {nested: {path: obj1, query: {wildcard: {obj1.object11: "*abcd*"}}, inner_hits: {name: children}}}
+          sort: [rank]
+  - match: {hits.total.value: 2}
+  - match: {hits.hits.0._id: "1"}
+  - match: {hits.hits.0.inner_hits.children.hits.total.value: 1}
+  - match: {hits.hits.0.inner_hits.children.hits.hits.0._nested.offset: 1}
+  - match: {hits.hits.1._id: "2"}
+  - match: {hits.hits.1.inner_hits.children.hits.hits.0._nested.offset: 0}
+  - do:
+      search:
+        index: nested_wildcard
+        body:
+          query: {nested: {path: obj1, query: {wildcard: {obj1.object11: "*o11*"}}, inner_hits: {name: children}}}
+  - match: {hits.total.value: 1}
+  - match: {hits.hits.0._id: "3"}
+  - match: {hits.hits.0.inner_hits.children.hits.total.value: 2}
+  - match: {hits.hits.0.inner_hits.children.hits.hits.0._nested.offset: 0}
+  - match: {hits.hits.0.inner_hits.children.hits.hits.1._nested.offset: 1}
+
+---
+"trigram candidates cannot use a sibling source to satisfy wildcard verification":
+  - do:
+      msearch:
+        index: nested_wildcard
+        body:
+          - {}
+          - {query: {nested: {path: obj1, query: {bool: {filter: [{term: {obj1.tag: target}}, {wildcard: {obj1.object11: "*abcd*"}}]}}}}}
+          - {}
+          - {query: {nested: {path: obj1, query: {bool: {filter: [{term: {obj1.tag: decoy}}, {wildcard: {obj1.object11: "*abcd*"}}]}}}}}
+          - {}
+          - {query: {nested: {path: obj1, query: {prefix: {obj1.object11: abcd}}}}}
+          - {}
+          - {query: {nested: {path: obj1, query: {regexp: {obj1.object11: ".*abcd.*"}}}}}
+  - match: {responses.0.hits.total.value: 1}
+  - match: {responses.0.hits.hits.0._id: "1"}
+  - match: {responses.1.hits.total.value: 0}
+  - match: {responses.2.hits.total.value: 2}
+  - match: {responses.3.hits.total.value: 2}
