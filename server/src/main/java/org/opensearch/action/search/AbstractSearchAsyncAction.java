@@ -125,8 +125,7 @@ abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult> exten
 
     private SearchPhase currentPhase;
     private boolean currentPhaseHasLifecycle;
-    // Whether the current phase reported its end, so a failure reported after the phase ended, as when building the response
-    // throws, does not end it again.
+    // Whether the current phase reported its end, so a failure reported after the phase ended does not end it again.
     private boolean currentPhaseEnded = true;
 
     private final List<Releasable> releasables = new ArrayList<>();
@@ -506,8 +505,8 @@ abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult> exten
     }
 
     /**
-     * Reports the current phase as failed, unless it already ended. A failure reported after the phase ended, as when building
-     * the response throws, must not end the phase a second time.
+     * Reports the current phase as failed, unless it already ended, so a failure reported after the phase ended does not end it
+     * a second time.
      */
     private void onCurrentPhaseFailure(Throwable cause) {
         if (currentPhaseHasLifecycle && currentPhaseEnded == false) {

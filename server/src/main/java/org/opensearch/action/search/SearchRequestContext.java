@@ -47,7 +47,7 @@ public class SearchRequestContext {
     private boolean streamingRequest;
     // Whether the request reported its end, so a failure reported after the request ended does not end it again.
     private boolean requestEnded;
-    private volatile SearchPhaseContext phaseContext;
+    private SearchPhaseContext phaseContext;
     private final SearchTask task;
 
     SearchRequestContext(

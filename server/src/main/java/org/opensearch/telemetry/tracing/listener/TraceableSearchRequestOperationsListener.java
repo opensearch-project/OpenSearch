@@ -67,7 +67,8 @@ public final class TraceableSearchRequestOperationsListener extends SearchReques
     @Override
     public void onRequestEnd(SearchRequestContext searchRequestContext) {
         // A request without a search on the coordinator node, such as a remote-only cross-cluster search, has no total hits to
-        // record, and recording 0 would be wrong.
+        // record, and recording 0 would be wrong. This checks the phase context, not the total hits, because a search that finds
+        // no shards or doesn't track total hits has none either, and still records 0.
         if (searchRequestContext.getPhaseContext() == null) {
             return;
         }
