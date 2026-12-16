@@ -8,6 +8,8 @@
 
 package org.opensearch.common.remote;
 
+import org.opensearch.common.CheckedSupplier;
+import org.opensearch.common.Nullable;
 import org.opensearch.common.blobstore.BlobPath;
 import org.opensearch.common.blobstore.stream.write.WritePriority;
 import org.opensearch.core.action.ActionListener;
@@ -15,6 +17,7 @@ import org.opensearch.index.translog.transfer.BlobStoreTransferService;
 import org.opensearch.repositories.blobstore.BlobStoreRepository;
 import org.opensearch.threadpool.ThreadPool;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -28,6 +31,8 @@ import java.util.concurrent.ExecutorService;
  * @param <U> The concrete class implementing {@link RemoteWriteableEntity} which is used as a wrapper for T entity.
  */
 public class RemoteWriteableEntityBlobStore<T, U extends RemoteWriteableBlobEntity<T>> implements RemoteWritableEntityStore<T, U> {
+
+    private static final ThreadLocal<RemoteReadContext> CURRENT_READ_CONTEXT = new ThreadLocal<>();
 
     private final BlobStoreTransferService transferService;
     private final BlobStoreRepository blobStoreRepository;
@@ -73,20 +78,91 @@ public class RemoteWriteableEntityBlobStore<T, U extends RemoteWriteableBlobEnti
     public T read(final U entity) throws IOException {
         // TODO Add timing logs and tracing
         assert entity.getFullBlobName() != null;
-        try (InputStream inputStream = transferService.downloadBlob(getBlobPathForDownload(entity), entity.getBlobFileName())) {
-            return entity.deserialize(inputStream);
+        final RemoteReadContext readContext = CURRENT_READ_CONTEXT.get();
+        final Thread readThread = Thread.currentThread();
+        if (readContext != null) {
+            readContext.registerReadThread(readThread);
+        }
+        try {
+            if (readContext != null) {
+                readContext.ensureActive();
+            }
+            try (InputStream inputStream = transferService.downloadBlob(getBlobPathForDownload(entity), entity.getBlobFileName())) {
+                if (readContext != null) {
+                    readContext.registerResource(inputStream);
+                }
+                try {
+                    if (readContext != null) {
+                        readContext.ensureActive();
+                    }
+                    return entity.deserialize(inputStream);
+                } finally {
+                    if (readContext != null) {
+                        readContext.unregisterResource(inputStream);
+                    }
+                }
+            }
+        } finally {
+            if (readContext != null) {
+                readContext.unregisterReadThread(readThread);
+            }
         }
     }
 
     @Override
     public void readAsync(final U entity, final ActionListener<T> listener) {
+        readAsync(entity, CURRENT_READ_CONTEXT.get(), listener);
+    }
+
+    /**
+     * Reads an entity asynchronously with an explicit cancellation context. Passing {@code null} deliberately detaches
+     * a shared read from the submitting request.
+     */
+    public void readAsync(final U entity, @Nullable final RemoteReadContext readContext, final ActionListener<T> listener) {
         executorService.execute(() -> {
             try {
-                listener.onResponse(read(entity));
+                listener.onResponse(withReadContext(readContext, () -> read(entity)));
             } catch (Exception e) {
                 listener.onFailure(e);
             }
         });
+    }
+
+    public static <R, E extends Exception> R withReadContext(@Nullable RemoteReadContext readContext, CheckedSupplier<R, E> operation)
+        throws E {
+        final RemoteReadContext previousContext = CURRENT_READ_CONTEXT.get();
+        if (readContext == null) {
+            CURRENT_READ_CONTEXT.remove();
+        } else {
+            CURRENT_READ_CONTEXT.set(readContext);
+        }
+        try {
+            return operation.get();
+        } finally {
+            if (previousContext == null) {
+                CURRENT_READ_CONTEXT.remove();
+            } else {
+                CURRENT_READ_CONTEXT.set(previousContext);
+            }
+        }
+    }
+
+    @Nullable
+    public static RemoteReadContext getCurrentReadContext() {
+        return CURRENT_READ_CONTEXT.get();
+    }
+
+    /** Request-scoped cancellation hooks for remote reads. */
+    public interface RemoteReadContext {
+        void ensureActive();
+
+        void registerReadThread(Thread thread);
+
+        void unregisterReadThread(Thread thread);
+
+        void registerResource(Closeable resource);
+
+        void unregisterResource(Closeable resource);
     }
 
     public String getClusterName() {
