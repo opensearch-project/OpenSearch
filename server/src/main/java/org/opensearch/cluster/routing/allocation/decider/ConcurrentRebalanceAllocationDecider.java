@@ -34,7 +34,9 @@ package org.opensearch.cluster.routing.allocation.decider;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.routing.RoutingNode;
+import org.opensearch.cluster.routing.RoutingNodes;
 import org.opensearch.cluster.routing.RoutingPool;
 import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.cluster.routing.ShardRoutingState;
@@ -43,6 +45,8 @@ import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Setting.Property;
 import org.opensearch.common.settings.Settings;
+
+import java.util.Map;
 
 /**
  * Similar to the {@link ClusterRebalanceAllocationDecider} this
@@ -178,18 +182,21 @@ public class ConcurrentRebalanceAllocationDecider extends AllocationDecider {
     }
 
     /**
-     * Counts the relocations of remote capable shards whose source is a remote capable node. A remote capable shard
-     * leaving a local only node, as in a hot to warm migration, is not counted here.
+     * Counts the relocations of remote capable shards from one remote capable node to another. Any other relocation,
+     * such as a remote capable shard leaving a local only node during a hot to warm migration, is not counted here.
+     * Each relocation is counted once, on its source node, as in {@link RoutingNodes#getRelocatingShardCount()}.
      */
     private static int relocatingRemoteCapableShards(RoutingAllocation allocation) {
+        final Map<String, DiscoveryNode> warmNodes = allocation.nodes().getWarmNodes();
         int count = 0;
-        for (String nodeId : allocation.nodes().getWarmNodes().keySet()) {
+        for (String nodeId : warmNodes.keySet()) {
             RoutingNode node = allocation.routingNodes().node(nodeId);
             if (node == null || node.numberOfShardsWithState(ShardRoutingState.RELOCATING) == 0) {
                 continue;
             }
             for (ShardRouting shard : node.shardsWithState(ShardRoutingState.RELOCATING)) {
-                if (RoutingPool.REMOTE_CAPABLE.equals(RoutingPool.getShardPool(shard, allocation))) {
+                if (warmNodes.containsKey(shard.relocatingNodeId())
+                    && RoutingPool.REMOTE_CAPABLE.equals(RoutingPool.getShardPool(shard, allocation))) {
                     count++;
                 }
             }

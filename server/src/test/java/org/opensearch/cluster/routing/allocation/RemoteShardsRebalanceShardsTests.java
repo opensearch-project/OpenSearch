@@ -118,6 +118,44 @@ public class RemoteShardsRebalanceShardsTests extends RemoteShardsBalancerBaseTe
 
         final int localBudget = randomIntBetween(1, 4);
         final int remoteBudget = randomIntBetween(0, 4);
+        AllocationService service = createBudgetedAllocationService(localBudget, remoteBudget);
+        // one round with the exclusion lifted: both pools now have half of their nodes empty
+        clusterState = service.reroute(clusterState, "reroute");
+
+        int[] relocations = countRelocations(clusterState);
+        assertEquals(localBudget, relocations[0]);
+        assertEquals(remoteBudget, relocations[1]);
+    }
+
+    /**
+     * Remote capable relocations that are in flight must not use the local rebalance budget, which would leave
+     * local only shards unbalanced.
+     */
+    public void testLocalRebalanceNotStarvedByRemoteCapableRebalance() {
+        final int nodesPerPool = 20;
+        ClusterState clusterState = createInitialCluster(nodesPerPool, nodesPerPool, 40, 40);
+        String excludeNodes = IntStream.range(0, nodesPerPool / 2)
+            .mapToObj(i -> getNodeId(i, false) + "," + getNodeId(i, true))
+            .collect(Collectors.joining(","));
+        clusterState = allocateShardsAndBalance(clusterState, createRemoteCapableAllocationService(excludeNodes));
+
+        final int localBudget = randomIntBetween(1, 3);
+        // at least as many remote capable relocations in flight as the local budget, so a shared count would throttle
+        final int remoteBudget = localBudget + randomIntBetween(0, 2);
+        // first round: only the remote capable pool may rebalance, and its relocations stay in flight
+        clusterState = createBudgetedAllocationService(0, remoteBudget).reroute(clusterState, "reroute");
+        int[] relocations = countRelocations(clusterState);
+        assertEquals(0, relocations[0]);
+        assertEquals(remoteBudget, relocations[1]);
+
+        // second round: the local pool gets its whole budget although remote capable relocations are still running
+        clusterState = createBudgetedAllocationService(localBudget, remoteBudget).reroute(clusterState, "reroute");
+        relocations = countRelocations(clusterState);
+        assertEquals(localBudget, relocations[0]);
+        assertEquals(remoteBudget, relocations[1]);
+    }
+
+    private AllocationService createBudgetedAllocationService(int localBudget, int remoteBudget) {
         Settings settings = Settings.builder()
             .put(ConcurrentRebalanceAllocationDecider.CLUSTER_ROUTING_ALLOCATION_CLUSTER_CONCURRENT_REBALANCE_SETTING.getKey(), localBudget)
             .put(
@@ -126,28 +164,26 @@ public class RemoteShardsRebalanceShardsTests extends RemoteShardsBalancerBaseTe
                 remoteBudget
             )
             .build();
-        AllocationService service = new MockAllocationService(
+        return new MockAllocationService(
             randomAllocationDeciders(settings, EMPTY_CLUSTER_SETTINGS, random()),
             new TestGatewayAllocator(),
             createShardAllocator(settings),
             EmptyClusterInfoService.INSTANCE,
             SNAPSHOT_INFO_SERVICE_WITH_NO_SHARD_SIZES
         );
-        // one round with the exclusion lifted: both pools now have half of their nodes empty
-        clusterState = service.reroute(clusterState, "reroute");
+    }
 
-        int localRelocations = 0;
-        int remoteRelocations = 0;
+    /** Returns the number of relocating local only shards and remote capable shards. */
+    private static int[] countRelocations(ClusterState clusterState) {
+        int[] relocations = new int[2];
         for (RoutingNode node : clusterState.getRoutingNodes()) {
             for (ShardRouting shard : node.shardsWithState(RELOCATING)) {
-                if (RoutingPool.getIndexPool(clusterState.metadata().getIndexSafe(shard.index())) == RoutingPool.REMOTE_CAPABLE) {
-                    remoteRelocations++;
-                } else {
-                    localRelocations++;
-                }
+                boolean remote = RoutingPool.getIndexPool(
+                    clusterState.metadata().getIndexSafe(shard.index())
+                ) == RoutingPool.REMOTE_CAPABLE;
+                relocations[remote ? 1 : 0]++;
             }
         }
-        assertEquals(localBudget, localRelocations);
-        assertEquals(remoteBudget, remoteRelocations);
+        return relocations;
     }
 }
