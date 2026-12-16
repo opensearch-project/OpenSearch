@@ -34,7 +34,8 @@ import static org.opensearch.action.search.SearchAdmission.NOOP_PERMIT;
  *   <li><b>hand-off</b>: a completing request hands its still-held node permit directly to the oldest waiting request of
  *       its bucket ({@link #handoffNodePermit}).</li>
  *   <li><b>recovery drain</b>: {@link #drainNode} acquires a free node permit for the oldest waiting request, after a slot
- *       is released or right after a request starts waiting.</li>
+ *       is released, right after a request starts waiting, or before a new request in the same bucket tries for a
+ *       permit.</li>
  *   <li><b>backstop sweep</b>: {@link #sweep} periodically re-attempts admission for every bucket with waiting requests,
  *       oldest first while node permits are free, in case a race interrupted the hand-off or a live {@code node_limit}
  *       increase added slots no completion will hand over (see {@link WorkloadGroupService#sweepDrainNode}).</li>
@@ -141,7 +142,8 @@ class WorkloadGroupQueueService {
     /**
      * Recovery drain: acquires one currently free node permit for the oldest waiting request. Normal request completion
      * uses {@link #handoffNodePermit} and so has no release-then-reacquire race. This method serves the periodic backstop,
-     * a live limit decrease or increase, and the retry after a request parks while a slot is freed.
+     * a live limit decrease or increase, a new request arriving in a bucket with waiting requests, and the retry after a
+     * request parks while a slot is freed.
      *
      * @return {@code true} if it admitted the oldest waiting request against a newly acquired permit
      */

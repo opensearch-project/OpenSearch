@@ -336,7 +336,8 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
      * {@code MONITOR}. {@link #doRun} does the same while global WLM is not {@code ENABLED}. Numeric limit changes,
      * {@code shared_limit} changes, queue-depth changes, and unrelated group updates do not release the queue. A {@code node_limit}
      * below 1 turns the node tier off, the same as unset, so moving between 0 and unset is not a tier change. A numeric
-     * increase is filled by the next backstop sweep (see {@link #sweepDrainNode}).
+     * increase is filled oldest first by the next request that arrives in the bucket, or by the next backstop sweep if none
+     * arrives (see {@link #sweepDrainNode}).
      * <p>
      * This is a best-effort cutover. The release runs asynchronously, and the released backlog (at most
      * {@link WorkloadGroupQueueSettings#MAX_GROUP_QUEUE_DEPTH} requests per group on each coordinator) starts at once with
@@ -554,8 +555,10 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
      * counted parent exempts nested searches at both tiers.
      * MONITOR records would-be throttling without rejecting; SOFT and ENFORCED reject at the effective limit. A request
      * denied by {@code node_limit} with no {@code shared_limit} to try waits for a node permit instead, if the group's
-     * {@code queue.size_per_bucket} allows it (see {@link #parkOrRejectNodeTierBreach}). Search actions reach this through
-     * {@link ThrottleAdmissionPolicy}; {@link SearchExecutionGate#execute} releases the permit.
+     * {@code queue.size_per_bucket} allows it (see {@link #parkOrRejectNodeTierBreach}). While its bucket has waiting
+     * requests, a request first gives any free node permits to them, oldest first, so after a {@code node_limit} increase a
+     * new request waits behind them. Search actions reach this through {@link ThrottleAdmissionPolicy};
+     * {@link SearchExecutionGate#execute} releases the permit.
      *
      * @param task the search task to mark as counted when admitted against a throttle
      * @param parentAlreadyCounted supplies whether this task inherits an existing throttle charge
@@ -590,9 +593,15 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         }
 
         if (plan.nodeLimit() > 0) {
+            final String groupId = plan.workloadGroup().get_id();
             final Releasable localPermit;
             try {
-                localPermit = acquireNodePermit(plan.workloadGroup().get_id(), plan.bucketKey(), plan.nodeLimit());
+                // Queued requests come first. Give any free slots to the bucket's backlog, oldest first, before this request
+                // tries for one.
+                if (queueService.hasWaiting(groupId, plan.bucketKey())) {
+                    sweepDrainNode(groupId, plan.bucketKey());
+                }
+                localPermit = acquireNodePermit(groupId, plan.bucketKey(), plan.nodeLimit());
             } catch (Exception e) {
                 logger.debug(
                     () -> "Skipping node-level throttle for workload group [" + task.getWorkloadGroupId() + "] due to an error",
@@ -732,7 +741,8 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
     }
 
     /**
-     * Backstop drain, run by the sweep and once right after a request parks. Admits the queued requests of
+     * Backstop drain, run by the sweep, before a new request tries for a node permit in a bucket with waiting requests, and
+     * once right after a request parks. Admits the queued requests of
      * {@code bucketKey}, oldest first, while node permits are free, and is a no-op otherwise. Wired into
      * {@link WorkloadGroupQueueService#sweep}. This recovers a request the completion hand-off missed, and fills slots a live
      * {@code node_limit} increase added, without re-running full admission and without dequeuing and re-parking, so a

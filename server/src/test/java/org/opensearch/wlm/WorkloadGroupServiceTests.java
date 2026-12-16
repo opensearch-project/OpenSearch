@@ -1508,6 +1508,29 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         }
     }
 
+    public void testNewRequestWaitsBehindTheQueueAfterANodeLimitIncrease() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
+        Admission holder = admitOrPark("wg-1");
+        assertNotNull(holder.permit.get());
+        Admission first = admitOrPark("wg-1");
+        Admission second = admitOrPark("wg-1");
+        assertEquals(2, queueService.waitingDepth("wg-1"));
+
+        // No backstop sweep runs here, so only the new request can give the added slots to the queue.
+        stubClusterStateWithGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 3).build(), queueOf(5)));
+        Admission arrival = admitOrPark("wg-1");
+
+        assertNotNull("the queued requests take the added slots", first.permit.get());
+        assertNotNull(second.permit.get());
+        assertFalse("the new request waits behind them", arrival.completed.get());
+        assertEquals(1, queueService.waitingDepth("wg-1"));
+        holder.permit.get().close();
+        assertNotNull(arrival.permit.get());
+    }
+
     public void testNodeTierParkRecoversASlotFreedBeforeItWasQueued() {
         when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
         mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
