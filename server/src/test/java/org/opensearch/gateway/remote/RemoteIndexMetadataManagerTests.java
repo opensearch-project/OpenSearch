@@ -37,7 +37,12 @@ import org.junit.After;
 import org.junit.Before;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.opensearch.gateway.remote.RemoteClusterStateService.FORMAT_PARAMS;
 import static org.opensearch.gateway.remote.RemoteClusterStateUtils.DELIMITER;
@@ -143,6 +148,86 @@ public class RemoteIndexMetadataManagerTests extends OpenSearchTestCase {
         assertNull(listener.getResult());
         assertNotNull(listener.getFailure());
         assertTrue(listener.getFailure() instanceof RemoteStateTransferException);
+    }
+
+    public void testTransientThrottlingReplaysOnlyTheRejectedObject() throws Exception {
+        assertFragmentAttempts(1, 2, true);
+    }
+
+    public void testPersistentThrottlingFailsWithinTheRetryBudget() throws Exception {
+        assertFragmentAttempts(10, 3, false);
+    }
+
+    public void testLateCompletionOfRejectedAttemptCannotCompleteFragmentTwice() throws Exception {
+        IOException throttled = new IOException("throttled");
+        when(blobStoreTransferService.isThrottlingException(throttled)).thenReturn(true);
+        List<ActionListener<Void>> attempts = new CopyOnWriteArrayList<>();
+        CountDownLatch retryStarted = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            ActionListener<Void> attempt = invocation.getArgument(4);
+            attempts.add(attempt);
+            if (attempts.size() == 1) {
+                attempt.onFailure(throttled);
+            } else {
+                retryStarted.countDown();
+            }
+            return null;
+        }).when(blobStoreTransferService).uploadBlob(any(), any(), any(), eq(WritePriority.URGENT), any(ActionListener.class));
+        AtomicInteger successes = new AtomicInteger();
+        AtomicInteger errors = new AtomicInteger();
+        remoteIndexMetadataManager.writeAsync(
+            INDEX,
+            new RemoteIndexMetadata(getIndexMetadata(INDEX, false), "uuid", compressor, null, null, null, null),
+            ActionListener.wrap(response -> successes.incrementAndGet(), failure -> errors.incrementAndGet())
+        );
+        assertTrue(retryStarted.await(30, TimeUnit.SECONDS));
+        attempts.get(0).onResponse(null);
+        assertEquals(0, successes.get());
+        attempts.get(1).onResponse(null);
+        attempts.get(0).onFailure(new IOException("late failure"));
+        attempts.get(1).onFailure(new IOException("late failure"));
+        assertEquals(2, attempts.size());
+        assertEquals(1, successes.get());
+        assertEquals(0, errors.get());
+    }
+
+    private void assertFragmentAttempts(int failures, int expectedAttempts, boolean success) throws Exception {
+        IndexMetadata metadata = getIndexMetadata(randomAlphaOfLength(10), false, randomAlphaOfLength(10));
+        IOException throttled = new IOException("throttled");
+        when(blobStoreTransferService.isThrottlingException(throttled)).thenReturn(true);
+        List<String> keys = new CopyOnWriteArrayList<>();
+        List<byte[]> payloads = new CopyOnWriteArrayList<>();
+        doAnswer(invocation -> {
+            InputStream stream = invocation.getArgument(0);
+            payloads.add(stream.readAllBytes());
+            keys.add(invocation.getArgument(1).toString() + "/" + invocation.getArgument(2));
+            ActionListener<Void> attempt = invocation.getArgument(4);
+            if (keys.size() <= failures) {
+                if (keys.size() == 1) {
+                    throw throttled;
+                }
+                attempt.onFailure(throttled);
+            } else {
+                attempt.onResponse(null);
+            }
+            return null;
+        }).when(blobStoreTransferService).uploadBlob(any(), any(), any(), eq(WritePriority.URGENT), any(ActionListener.class));
+        TestCapturingListener<ClusterMetadataManifest.UploadedMetadata> result = new TestCapturingListener<>();
+        CountDownLatch completed = new CountDownLatch(1);
+        remoteIndexMetadataManager.writeAsync(
+            INDEX,
+            new RemoteIndexMetadata(metadata, "uuid", compressor, null, null, null, null),
+            new LatchedActionListener<>(result, completed)
+        );
+        assertTrue(completed.await(30, TimeUnit.SECONDS));
+        assertEquals(expectedAttempts, keys.size());
+        assertTrue(payloads.get(0).length > 0);
+        for (int i = 1; i < expectedAttempts; i++) {
+            assertEquals(keys.get(0), keys.get(i));
+            assertArrayEquals(payloads.get(0), payloads.get(i));
+        }
+        assertEquals(success, result.getResult() != null);
+        assertEquals(success, result.getFailure() == null);
     }
 
     public void testGetAsyncReadRunnable_Success() throws Exception {
