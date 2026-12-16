@@ -32,7 +32,8 @@ public class RemoteWriteableEntityBlobStore<T, U extends RemoteWriteableBlobEnti
     private final BlobStoreTransferService transferService;
     private final BlobStoreRepository blobStoreRepository;
     private final String clusterName;
-    private final ExecutorService executorService;
+    private final ExecutorService readExecutorService;
+    private final ExecutorService writeExecutorService;
     private final String pathToken;
 
     public RemoteWriteableEntityBlobStore(
@@ -46,26 +47,26 @@ public class RemoteWriteableEntityBlobStore<T, U extends RemoteWriteableBlobEnti
         this.transferService = blobStoreTransferService;
         this.blobStoreRepository = blobStoreRepository;
         this.clusterName = clusterName;
-        this.executorService = threadPool.executor(executor);
+        this.readExecutorService = threadPool.executor(executor);
+        this.writeExecutorService = threadPool.executor(ThreadPool.Names.REMOTE_STATE_WRITE);
         this.pathToken = pathToken;
     }
 
     @Override
     public void writeAsync(final U entity, final ActionListener<Void> listener) {
+        final ActionListener<Void> completionListener = ActionListener.notifyOnce(listener);
         try {
-            try (InputStream inputStream = entity.serialize()) {
-                BlobPath blobPath = getBlobPathForUpload(entity);
-                entity.setFullBlobName(blobPath);
-                transferService.uploadBlob(
-                    inputStream,
-                    getBlobPathForUpload(entity),
-                    entity.getBlobFileName(),
-                    WritePriority.URGENT,
-                    listener
-                );
-            }
+            writeExecutorService.execute(() -> {
+                try (InputStream inputStream = entity.serialize()) {
+                    final BlobPath blobPath = getBlobPathForUpload(entity);
+                    entity.setFullBlobName(blobPath);
+                    transferService.uploadBlob(inputStream, blobPath, entity.getBlobFileName(), WritePriority.URGENT, completionListener);
+                } catch (Exception e) {
+                    completionListener.onFailure(e);
+                }
+            });
         } catch (Exception e) {
-            listener.onFailure(e);
+            completionListener.onFailure(e);
         }
     }
 
@@ -80,7 +81,7 @@ public class RemoteWriteableEntityBlobStore<T, U extends RemoteWriteableBlobEnti
 
     @Override
     public void readAsync(final U entity, final ActionListener<T> listener) {
-        executorService.execute(() -> {
+        readExecutorService.execute(() -> {
             try {
                 listener.onResponse(read(entity));
             } catch (Exception e) {
