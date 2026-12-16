@@ -56,7 +56,7 @@ public abstract class SearchRequestOperationsListener {
     /**
      * Invoked once the request succeeds. The response processors of its search pipeline run after this call, so a failure in
      * them does not turn the request into a failure. By default, calls
-     * {@link #onRequestEnd(SearchPhaseContext, SearchRequestContext)} if a search started on this node, see
+     * {@link #onRequestEnd(SearchPhaseContext, SearchRequestContext)} if a search started on the coordinator node, see
      * {@link SearchRequestContext#getPhaseContext()}.
      */
     protected void onRequestEnd(SearchRequestContext searchRequestContext) {
@@ -68,7 +68,7 @@ public abstract class SearchRequestOperationsListener {
 
     /**
      * Invoked once the request fails. By default, calls {@link #onRequestFailure(SearchPhaseContext, SearchRequestContext)}
-     * if a search started on this node, see {@link SearchRequestContext#getPhaseContext()}.
+     * if a search started on the coordinator node, see {@link SearchRequestContext#getPhaseContext()}.
      */
     protected void onRequestFailure(SearchRequestContext searchRequestContext) {
         final SearchPhaseContext phaseContext = searchRequestContext.getPhaseContext();
@@ -78,19 +78,19 @@ public abstract class SearchRequestOperationsListener {
     }
 
     /**
-     * Invoked once a request whose search started on this node succeeds, with that search as {@code context}.
+     * Invoked once a request whose search started on the coordinator node succeeds, with that search as {@code context}.
      *
      * @deprecated Override {@link #onRequestEnd(SearchRequestContext)} instead, which is also invoked for a request that
-     * succeeds without a search on this node. {@link SearchRequestContext#getTask()} gives its task either way.
+     * succeeds without a search on the coordinator node. {@link SearchRequestContext#getTask()} gives its task either way.
      */
     @Deprecated
     protected void onRequestEnd(SearchPhaseContext context, SearchRequestContext searchRequestContext) {}
 
     /**
-     * Invoked once a request whose search started on this node fails, with that search as {@code context}.
+     * Invoked once a request whose search started on the coordinator node fails, with that search as {@code context}.
      *
      * @deprecated Override {@link #onRequestFailure(SearchRequestContext)} instead, which is also invoked for a request that
-     * fails without a search on this node. {@link SearchRequestContext#getTask()} gives its task either way.
+     * fails without a search on the coordinator node. {@link SearchRequestContext#getTask()} gives its task either way.
      */
     @Deprecated
     protected void onRequestFailure(SearchPhaseContext context, SearchRequestContext searchRequestContext) {}

@@ -66,7 +66,8 @@ public final class TraceableSearchRequestOperationsListener extends SearchReques
 
     @Override
     public void onRequestEnd(SearchRequestContext searchRequestContext) {
-        // Only a search on this node records total hits.
+        // A request without a search on the coordinator node, such as a remote-only cross-cluster search, has no total hits to
+        // record, and recording 0 would be wrong.
         if (searchRequestContext.getPhaseContext() == null) {
             return;
         }

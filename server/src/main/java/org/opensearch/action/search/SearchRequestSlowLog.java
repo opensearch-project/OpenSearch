@@ -148,7 +148,7 @@ public final class SearchRequestSlowLog extends SearchRequestOperationsListener 
 
     @Override
     protected void onRequestEnd(SearchRequestContext searchRequestContext) {
-        // The slow log describes the search that ran on this node.
+        // The slow log describes the search that ran on the coordinator node.
         final SearchPhaseContext context = searchRequestContext.getPhaseContext();
         if (context == null) {
             return;

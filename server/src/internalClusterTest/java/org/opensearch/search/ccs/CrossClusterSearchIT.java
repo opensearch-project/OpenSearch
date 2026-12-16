@@ -174,6 +174,21 @@ public class CrossClusterSearchIT extends AbstractMultiClustersTestCase {
         }
     }
 
+    public void testTookCurrentReturnsWhenSearchWithoutMinimizingRoundtripsFailsBeforeItsSearch() {
+        String coordinator = randomFrom(cluster(LOCAL_CLUSTER).getNodeNames());
+        SearchRequestStats searchRequestStats = cluster(LOCAL_CLUSTER).getInstance(SearchRequestStats.class, coordinator);
+        long tookCurrent = searchRequestStats.getTookCurrent();
+        long tookTotal = searchRequestStats.getTookTotal();
+
+        // Fails while resolving the shards of the remote cluster, before the coordinator node starts its search.
+        SearchRequest failingRequest = new SearchRequest("cluster_a:does_not_exist");
+        failingRequest.setCcsMinimizeRoundtrips(false);
+        expectThrows(Exception.class, () -> cluster(LOCAL_CLUSTER).client(coordinator).search(failingRequest).actionGet());
+        assertEquals(List.of(), TwoArgumentListenerPlugin.EVENTS);
+        assertEquals(tookCurrent, searchRequestStats.getTookCurrent());
+        assertEquals(tookTotal, searchRequestStats.getTookTotal());
+    }
+
     public void testTookCurrentCoversTheWholeMixedSearch() {
         assertAcked(client(LOCAL_CLUSTER).admin().indices().prepareCreate("demo"));
         indexDocs(client(LOCAL_CLUSTER), "demo");
@@ -236,7 +251,7 @@ public class CrossClusterSearchIT extends AbstractMultiClustersTestCase {
         indexDocs(client("cluster_a"), "prod");
         Client client = cluster(LOCAL_CLUSTER).client(randomFrom(cluster(LOCAL_CLUSTER).getNodeNames()));
 
-        // No search runs on this node, so listeners of the deprecated two-argument methods hear nothing.
+        // No search runs on the coordinator node, so listeners of the deprecated two-argument methods hear nothing.
         SearchRequest remoteOnly = new SearchRequest("cluster_a:prod");
         remoteOnly.setCcsMinimizeRoundtrips(true);
         client.search(remoteOnly).actionGet();

@@ -143,7 +143,7 @@ public class SearchRequestSlowLogTests extends OpenSearchTestCase {
         when(searchPhaseContext.getTask()).thenReturn(searchTask);
         when(searchRequest.searchType()).thenReturn(SearchType.QUERY_THEN_FETCH);
 
-        // A request without a search on this node has nothing to describe. Called directly, so a failure is not swallowed.
+        // A request without a search on the coordinator node has nothing to describe. Called directly, so a failure is not swallowed.
         searchRequestSlowLog.onRequestEnd(searchRequestContext);
         verify(logger, never()).info(any(SearchRequestSlowLog.SearchRequestSlowLogMessage.class));
 

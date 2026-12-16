@@ -16,30 +16,17 @@ import java.util.Collections;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 public class SearchTaskRequestOperationsListenerTests extends OpenSearchTestCase {
 
-    public void testRequestWithoutSearchIsIgnored() {
-        TaskResourceTrackingService taskResourceTrackingService = mock(TaskResourceTrackingService.class);
-        SearchTaskRequestOperationsListener listener = new SearchTaskRequestOperationsListener(taskResourceTrackingService);
-        SearchRequestContext searchRequestContext = mock(SearchRequestContext.class);
-
-        listener.onRequestEnd(searchRequestContext);
-        listener.onRequestFailure(searchRequestContext);
-
-        verifyNoInteractions(taskResourceTrackingService);
-    }
-
-    public void testRequestEndRefreshesTheTaskOfItsSearch() {
+    // No phase context is set, as for a request that never started a search on the coordinator node.
+    public void testRequestEndRefreshesItsTaskWithoutASearch() {
         TaskResourceTrackingService taskResourceTrackingService = mock(TaskResourceTrackingService.class);
         SearchTaskRequestOperationsListener listener = new SearchTaskRequestOperationsListener(taskResourceTrackingService);
         SearchTask task = new SearchTask(0, "n/a", "n/a", () -> "test", null, Collections.emptyMap());
-        SearchPhaseContext phaseContext = mock(SearchPhaseContext.class);
-        when(phaseContext.getTask()).thenReturn(task);
         SearchRequestContext searchRequestContext = mock(SearchRequestContext.class);
-        when(searchRequestContext.getPhaseContext()).thenReturn(phaseContext);
+        when(searchRequestContext.getTask()).thenReturn(task);
 
         listener.onRequestEnd(searchRequestContext);
         verify(taskResourceTrackingService).refreshResourceStats(task);

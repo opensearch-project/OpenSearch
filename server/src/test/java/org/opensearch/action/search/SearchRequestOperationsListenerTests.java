@@ -113,7 +113,7 @@ public class SearchRequestOperationsListenerTests extends OpenSearchTestCase {
         );
         SearchRequestContext searchRequestContext = new SearchRequestContext(compositeListener, new SearchRequest(), () -> null);
 
-        // Without a search phase on this node, only listeners of the single-argument methods hear about it.
+        // Without a search phase on the coordinator node, only listeners of the single-argument methods hear about it.
         compositeListener.onRequestEnd(searchRequestContext);
         compositeListener.onRequestFailure(searchRequestContext);
         assertEquals(1, ends.get());

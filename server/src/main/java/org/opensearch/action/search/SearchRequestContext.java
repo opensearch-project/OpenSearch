@@ -46,6 +46,7 @@ public class SearchRequestContext {
     private final LinkedBlockingQueue<TaskResourceInfo> phaseResourceUsage;
     private final Supplier<TaskResourceInfo> taskResourceUsageSupplier;
     private boolean streamingRequest;
+    // Whether the request reported its end. Atomic because a streaming search can complete the request on two threads at once.
     private final AtomicBoolean requestEnded = new AtomicBoolean();
     private volatile SearchPhaseContext phaseContext;
     private final SearchTask task;
@@ -79,7 +80,7 @@ public class SearchRequestContext {
     }
 
     /**
-     * Records the search that runs the request on this node, once it starts. A later search replaces an earlier one, as when
+     * Records the search that runs the request on the coordinator node, once it starts. A later search replaces an earlier one, as when
      * the search that pre-filters shards hands off to the search that queries them.
      */
     void setPhaseContext(SearchPhaseContext phaseContext) {
@@ -87,7 +88,7 @@ public class SearchRequestContext {
     }
 
     /**
-     * Returns the search that ran the request on this node, or {@code null} if none started. None starts when the request fails
+     * Returns the search that ran the request on the coordinator node, or {@code null} if none started. None starts when the request fails
      * before its search does, for instance on a missing index or search pipeline, or for a cross-cluster search that minimizes
      * roundtrips and targets only remote clusters. A search that finds no shards to query still counts as started. When a
      * cross-cluster search that minimizes roundtrips also targets local indices, this is the search of the local indices. It
@@ -99,8 +100,8 @@ public class SearchRequestContext {
     }
 
     /**
-     * Returns the task of the request on this node, or {@code null} if it has none. Unlike the task of
-     * {@link #getPhaseContext()}, it is available whether or not a search started on this node.
+     * Returns the task of the request on the coordinator node, or {@code null} if it has none. Unlike the task of
+     * {@link #getPhaseContext()}, it is available whether or not a search started on the coordinator node.
      */
     @Nullable
     public SearchTask getTask() {
