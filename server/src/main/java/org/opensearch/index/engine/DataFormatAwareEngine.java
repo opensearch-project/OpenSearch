@@ -2065,25 +2065,10 @@ public class DataFormatAwareEngine implements Indexer, SearcherSupplierProvider 
                 logger.warn("Failed to compute segments stats with file sizes, falling back to cached stats", e);
                 return statsCache.getSegmentsStats();
             }
-        } else {
-            // Fast path - return precomputed stats from cache (without file sizes)
-            SegmentsStats cachedStats = statsCache.getSegmentsStats();
-            final long deleteRamBytes = deleteExecutionEngine.ramBytesUsed();
-            if (cachedStats.getFileSizes() != null && cachedStats.getFileSizes().isEmpty() == false) {
-                // Create a copy without file sizes when includeSegmentFileSizes=false
-                SegmentsStats statsWithoutFileSizes = new SegmentsStats();
-                statsWithoutFileSizes.add(cachedStats.getCount());
-                statsWithoutFileSizes.addIndexWriterMemoryInBytes(cachedStats.getIndexWriterMemoryInBytes());
-                statsWithoutFileSizes.addVersionMapMemoryInBytes(cachedStats.getVersionMapMemoryInBytes() + deleteRamBytes);
-                statsWithoutFileSizes.updateMaxUnsafeAutoIdTimestamp(cachedStats.getMaxUnsafeAutoIdTimestamp());
-                return statsWithoutFileSizes;
-            }
-            // Copy the shared cached stats before adding delete-tracking memory.
-            SegmentsStats statsWithDeleteBytes = new SegmentsStats();
-            statsWithDeleteBytes.add(cachedStats);
-            statsWithDeleteBytes.addVersionMapMemoryInBytes(deleteRamBytes);
-            return statsWithDeleteBytes;
         }
+        SegmentsStats stats = statsCache.getSegmentsStats(false);
+        stats.addVersionMapMemoryInBytes(deleteExecutionEngine.ramBytesUsed());
+        return stats;
     }
 
     @Override
