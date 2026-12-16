@@ -20,6 +20,7 @@ import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.metadata.WorkloadGroup;
+import org.opensearch.cluster.metadata.WorkloadGroupMetadata;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodeRole;
 import org.opensearch.cluster.node.DiscoveryNodes;
@@ -180,6 +181,15 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
     }
 
     private void applyWorkloadGroups(Map<String, WorkloadGroup> previous, Map<String, WorkloadGroup> current) {
+        applyWorkloadGroups(previous, current, Set.of(WorkloadGroupMetadata.TYPE));
+    }
+
+    // changedCustomMetadataTypes is what the event reports as changed, normally the workload group metadata type.
+    private void applyWorkloadGroups(
+        Map<String, WorkloadGroup> previous,
+        Map<String, WorkloadGroup> current,
+        Set<String> changedCustomMetadataTypes
+    ) {
         ClusterChangedEvent event = Mockito.mock(ClusterChangedEvent.class);
         ClusterState previousState = Mockito.mock(ClusterState.class);
         ClusterState currentState = Mockito.mock(ClusterState.class);
@@ -191,6 +201,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         when(currentState.metadata()).thenReturn(currentMetadata);
         when(previousMetadata.workloadGroups()).thenReturn(previous);
         when(currentMetadata.workloadGroups()).thenReturn(current);
+        when(event.changedCustomMetadataSet()).thenReturn(changedCustomMetadataTypes);
         workloadGroupService.clusterChanged(event);
     }
 
@@ -223,6 +234,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         when(mockClusterState.metadata()).thenReturn(mockMetadata);
         when(mockPreviousMetadata.workloadGroups()).thenReturn(previousWorkloadGroups);
         when(mockMetadata.workloadGroups()).thenReturn(currentWorkloadGroups);
+        when(mockClusterChangedEvent.changedCustomMetadataSet()).thenReturn(Set.of(WorkloadGroupMetadata.TYPE));
         workloadGroupService.clusterChanged(mockClusterChangedEvent);
 
         Set<WorkloadGroup> currentWorkloadGroupsExpected = Set.of(currentWorkloadGroups.get("4241"));
@@ -230,6 +242,15 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
 
         assertEquals(currentWorkloadGroupsExpected, workloadGroupService.getActiveWorkloadGroups());
         assertEquals(previousWorkloadGroupsExpected, workloadGroupService.getDeletedWorkloadGroups());
+    }
+
+    public void testClusterChangeThatLeavesWorkloadGroupMetadataAloneIsIgnored() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        WorkloadGroup throttled = throttledGroup("wg-1", Settings.builder().put("node_limit", 1).build());
+
+        applyWorkloadGroups(Map.of(), Map.of("wg-1", throttled), Set.of());
+
+        assertFalse(workloadGroupService.isThrottlingActive());
     }
 
     public void testDoStart_SchedulesTask() {

@@ -17,6 +17,7 @@ import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterStateListener;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.metadata.WorkloadGroup;
+import org.opensearch.cluster.metadata.WorkloadGroupMetadata;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.annotation.InternalApi;
 import org.opensearch.common.lease.Releasable;
@@ -263,6 +264,10 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
 
     @Override
     public void clusterChanged(ClusterChangedEvent event) {
+        // Everything below derives from workload group metadata, so skip the cluster state changes that leave it alone.
+        if (event.changedCustomMetadataSet().contains(WorkloadGroupMetadata.TYPE) == false) {
+            return;
+        }
         // Retrieve the current and previous cluster states
         Metadata previousMetadata = event.previousState().metadata();
         Metadata currentMetadata = event.state().metadata();
