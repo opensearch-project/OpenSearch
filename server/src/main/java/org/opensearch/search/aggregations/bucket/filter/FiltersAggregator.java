@@ -144,6 +144,7 @@ public class FiltersAggregator extends BucketsAggregator {
     private final boolean showOtherBucket;
     private final String otherBucketKey;
     private final int totalNumKeys;
+    private Weight[] queryFilterWeights;
 
     public FiltersAggregator(
         String name,
@@ -168,6 +169,40 @@ public class FiltersAggregator extends BucketsAggregator {
         } else {
             this.totalNumKeys = keys.length;
         }
+    }
+
+    @Override
+    protected boolean tryPrecomputeAggregationForLeaf(LeafReaderContext ctx) throws IOException {
+        if (showOtherBucket || FilterAggregationWeightCount.canUseWeightCount(parent, subAggregators, ctx) == false) {
+            return false;
+        }
+        Weight[] countWeights = getQueryFilterWeights();
+        int[] counts = new int[countWeights.length];
+        for (int i = 0; i < countWeights.length; i++) {
+            int count = countWeights[i].count(ctx);
+            if (count == -1) {
+                return false;
+            }
+            counts[i] = count;
+        }
+        for (int i = 0; i < counts.length; i++) {
+            if (counts[i] > 0) {
+                incrementBucketDocCount(bucketOrd(0, i), counts[i]);
+            }
+        }
+        return true;
+    }
+
+    private Weight[] getQueryFilterWeights() throws IOException {
+        if (queryFilterWeights == null) {
+            Weight[] filterWeights = filters.get();
+            Weight[] weights = new Weight[filterWeights.length];
+            for (int i = 0; i < filterWeights.length; i++) {
+                weights[i] = FilterAggregationWeightCount.queryAndFilterWeight(context, filterWeights[i].getQuery());
+            }
+            queryFilterWeights = weights;
+        }
+        return queryFilterWeights;
     }
 
     @Override
