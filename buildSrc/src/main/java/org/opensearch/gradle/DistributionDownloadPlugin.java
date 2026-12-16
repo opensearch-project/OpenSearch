@@ -104,7 +104,6 @@ public class DistributionDownloadPlugin implements Plugin<Project> {
         setupResolutionsContainer(project);
         setupDistributionContainer(project, dockerSupport);
         setupDownloadServiceRepo(project);
-        project.afterEvaluate(this::setupDistributions);
     }
 
     private void setupDistributionContainer(Project project, Provider<DockerSupportService> dockerSupport) {
