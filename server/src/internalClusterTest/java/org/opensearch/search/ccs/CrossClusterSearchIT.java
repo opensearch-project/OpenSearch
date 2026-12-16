@@ -32,6 +32,7 @@
 
 package org.opensearch.search.ccs;
 
+import org.opensearch.ExceptionsHelper;
 import org.opensearch.action.search.SearchPhaseContext;
 import org.opensearch.action.search.SearchPhaseName;
 import org.opensearch.action.search.SearchRequest;
@@ -49,6 +50,7 @@ import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.env.Environment;
 import org.opensearch.env.NodeEnvironment;
 import org.opensearch.index.IndexModule;
+import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.index.query.MatchAllQueryBuilder;
 import org.opensearch.index.shard.SearchOperationListener;
 import org.opensearch.plugins.Plugin;
@@ -73,6 +75,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertAcked;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class CrossClusterSearchIT extends AbstractMultiClustersTestCase {
 
@@ -146,7 +149,8 @@ public class CrossClusterSearchIT extends AbstractMultiClustersTestCase {
 
         SearchRequest failingRequest = new SearchRequest("cluster_a:does_not_exist");
         failingRequest.setCcsMinimizeRoundtrips(true);
-        expectThrows(Exception.class, () -> client.search(failingRequest).actionGet());
+        Exception e = expectThrows(Exception.class, () -> client.search(failingRequest).actionGet());
+        assertThat(ExceptionsHelper.unwrapCause(e), instanceOf(IndexNotFoundException.class));
         assertEquals(tookCurrent, searchRequestStats.getTookCurrent());
         assertEquals(tookTotal + 1, searchRequestStats.getTookTotal());
 
@@ -158,20 +162,11 @@ public class CrossClusterSearchIT extends AbstractMultiClustersTestCase {
                 .prepareUpdateSettings()
                 .setPersistentSettings(Settings.builder().put(skipUnavailable, true))
         );
-        try {
-            SearchRequest skippedRequest = new SearchRequest("cluster_a:does_not_exist");
-            skippedRequest.setCcsMinimizeRoundtrips(true);
-            client.search(skippedRequest).actionGet();
-            assertEquals(tookCurrent, searchRequestStats.getTookCurrent());
-            assertEquals(tookTotal + 2, searchRequestStats.getTookTotal());
-        } finally {
-            assertAcked(
-                client(LOCAL_CLUSTER).admin()
-                    .cluster()
-                    .prepareUpdateSettings()
-                    .setPersistentSettings(Settings.builder().putNull(skipUnavailable))
-            );
-        }
+        SearchRequest skippedRequest = new SearchRequest("cluster_a:does_not_exist");
+        skippedRequest.setCcsMinimizeRoundtrips(true);
+        client.search(skippedRequest).actionGet();
+        assertEquals(tookCurrent, searchRequestStats.getTookCurrent());
+        assertEquals(tookTotal + 2, searchRequestStats.getTookTotal());
     }
 
     public void testTookCurrentReturnsWhenSearchWithoutMinimizingRoundtripsFailsBeforeItsSearch() {
@@ -183,7 +178,8 @@ public class CrossClusterSearchIT extends AbstractMultiClustersTestCase {
         // Fails while resolving the shards of the remote cluster, before the coordinator node starts its search.
         SearchRequest failingRequest = new SearchRequest("cluster_a:does_not_exist");
         failingRequest.setCcsMinimizeRoundtrips(false);
-        expectThrows(Exception.class, () -> cluster(LOCAL_CLUSTER).client(coordinator).search(failingRequest).actionGet());
+        Exception e = expectThrows(Exception.class, () -> cluster(LOCAL_CLUSTER).client(coordinator).search(failingRequest).actionGet());
+        assertThat(ExceptionsHelper.unwrapCause(e), instanceOf(IndexNotFoundException.class));
         assertEquals(tookCurrent, searchRequestStats.getTookCurrent());
         assertEquals(tookTotal, searchRequestStats.getTookTotal());
     }

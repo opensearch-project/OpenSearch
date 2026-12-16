@@ -35,6 +35,7 @@ package org.opensearch.search.stats;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
 import org.apache.lucene.tests.util.LuceneTestCase;
+import org.opensearch.ExceptionsHelper;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.admin.cluster.node.stats.NodeStats;
 import org.opensearch.action.admin.cluster.node.stats.NodesStatsResponse;
@@ -335,12 +336,13 @@ public class SearchStatsIT extends ParameterizedStaticSettingsOpenSearchIntegTes
         FailingPlugin.failMultiSearch = true;
         try {
             // The expand phase fetches the inner hits of each group with a multi search, which fails as a whole.
-            expectThrows(
+            Exception e = expectThrows(
                 Exception.class,
                 () -> client(coordinator).prepareSearch("test")
                     .setCollapse(new CollapseBuilder("group").setInnerHits(new InnerHitBuilder("by_group")))
                     .get()
             );
+            assertEquals("multi search failed", ExceptionsHelper.unwrapCause(e).getMessage());
         } finally {
             FailingPlugin.failMultiSearch = false;
         }

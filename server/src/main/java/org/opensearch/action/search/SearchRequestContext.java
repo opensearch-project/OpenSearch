@@ -46,8 +46,7 @@ public class SearchRequestContext {
     private final LinkedBlockingQueue<TaskResourceInfo> phaseResourceUsage;
     private final Supplier<TaskResourceInfo> taskResourceUsageSupplier;
     private boolean streamingRequest;
-    // Whether the request reported its end, so it does not end again when a response listener throws after the end and the
-    // failure path runs too.
+    // Whether the request reported its end, so a failure reported after the request ended does not end it again.
     private final AtomicBoolean requestEnded = new AtomicBoolean();
     private volatile SearchPhaseContext phaseContext;
     private final SearchTask task;
@@ -101,7 +100,8 @@ public class SearchRequestContext {
     }
 
     /**
-     * Returns the task of the request on the coordinator node, or {@code null} if it has none. Unlike the task of
+     * Returns the task of the request on the coordinator node, or {@code null} if that task is not a {@link SearchTask}, as when
+     * a caller runs {@link TransportSearchAction} directly with another task type. Unlike the task of
      * {@link #getPhaseContext()}, it is available whether or not a search started on the coordinator node.
      */
     @Nullable

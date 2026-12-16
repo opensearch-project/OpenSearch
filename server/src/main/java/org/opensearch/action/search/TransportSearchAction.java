@@ -647,8 +647,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
 
     /**
      * Ends the request once it completes, before notifying {@code listener}, so that every request that started ends exactly
-     * once. That includes a request that fails before its search starts and a cross-cluster search that runs no search on this
-     * node.
+     * once. That includes a request that fails before its search starts and a cross-cluster search that runs no search on the
+     * coordinator node.
      */
     static ActionListener<SearchResponse> endRequestOnCompletion(
         final ActionListener<SearchResponse> listener,
