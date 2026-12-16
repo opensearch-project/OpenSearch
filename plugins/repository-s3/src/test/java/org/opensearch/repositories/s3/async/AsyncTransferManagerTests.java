@@ -609,6 +609,7 @@ public class AsyncTransferManagerTests extends OpenSearchTestCase {
             }
         };
         InputStream uploadStream = AsyncPartsHandler.maybeRetryInputStream(source, randomFrom(WritePriority.values()), true, 1, 1);
+        uploadStream.mark(1);
 
         AtomicReference<Exception> failure = new AtomicReference<>();
         Thread reader = new Thread(() -> {
