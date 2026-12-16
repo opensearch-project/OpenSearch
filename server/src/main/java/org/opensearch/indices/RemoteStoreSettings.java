@@ -310,7 +310,8 @@ public class RemoteStoreSettings {
     private static volatile boolean isPinnedTimestampsEnabled;
     private static volatile TimeValue pinnedTimestampsSchedulerInterval;
     private static volatile TimeValue pinnedTimestampsLookbackInterval;
-    private static volatile boolean snapshotCleanupPagedListingEnabled;
+    /** Seeded once from the node settings, then updated by cluster settings; later RemoteStoreSettings objects must not reset it. */
+    private static volatile Boolean snapshotCleanupPagedListingEnabled;
     private final String translogPathFixedPrefix;
     private final String segmentsPathFixedPrefix;
     private volatile int uploadedSegmentsCleanupThreshold;
@@ -377,7 +378,9 @@ public class RemoteStoreSettings {
             this::setSnapshotCleanupCoalesceEnabled
         );
 
-        snapshotCleanupPagedListingEnabled = clusterSettings.get(CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_PAGED_LISTING_ENABLED);
+        if (snapshotCleanupPagedListingEnabled == null) {
+            snapshotCleanupPagedListingEnabled = CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_PAGED_LISTING_ENABLED.get(settings);
+        }
         clusterSettings.addSettingsUpdateConsumer(
             CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_PAGED_LISTING_ENABLED,
             RemoteStoreSettings::setSnapshotCleanupPagedListingEnabled
@@ -512,7 +515,7 @@ public class RemoteStoreSettings {
     }
 
     public static boolean isSnapshotCleanupPagedListingEnabled() {
-        return snapshotCleanupPagedListingEnabled;
+        return Boolean.TRUE.equals(snapshotCleanupPagedListingEnabled);
     }
 
     private static void setSnapshotCleanupPagedListingEnabled(boolean snapshotCleanupPagedListingEnabled) {
