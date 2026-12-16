@@ -186,6 +186,17 @@ public class PeerRecoveryTargetService implements IndexEventListener {
         }
     }
 
+    /**
+     * Cancel any recovery that registered for this shard after {@link #beforeIndexShardClosed} and before the shard closed.
+     * Without a shard nothing was closed: a shard creation failed before it built one, and its id can belong to an open shard.
+     */
+    @Override
+    public void afterIndexShardClosed(ShardId shardId, @Nullable IndexShard indexShard, Settings indexSettings) {
+        if (indexShard != null) {
+            onGoingRecoveries.cancelForShard(shardId, "shard closed");
+        }
+    }
+
     public void startRecovery(final IndexShard indexShard, final DiscoveryNode sourceNode, final RecoveryListener listener) {
         // create a new recovery status, and process...
         final long recoveryId = onGoingRecoveries.start(
