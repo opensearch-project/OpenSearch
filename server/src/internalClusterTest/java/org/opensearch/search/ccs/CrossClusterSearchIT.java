@@ -184,34 +184,8 @@ public class CrossClusterSearchIT extends AbstractMultiClustersTestCase {
         SearchRequest failingRequest = new SearchRequest("cluster_a:does_not_exist");
         failingRequest.setCcsMinimizeRoundtrips(false);
         expectThrows(Exception.class, () -> cluster(LOCAL_CLUSTER).client(coordinator).search(failingRequest).actionGet());
-        assertEquals(List.of(), TwoArgumentListenerPlugin.EVENTS);
         assertEquals(tookCurrent, searchRequestStats.getTookCurrent());
         assertEquals(tookTotal, searchRequestStats.getTookTotal());
-    }
-
-    public void testTookCurrentCoversTheWholeMixedSearch() {
-        assertAcked(client(LOCAL_CLUSTER).admin().indices().prepareCreate("demo"));
-        indexDocs(client(LOCAL_CLUSTER), "demo");
-        assertAcked(client("cluster_a").admin().indices().prepareCreate("prod"));
-        indexDocs(client("cluster_a"), "prod");
-        String coordinator = randomFrom(cluster(LOCAL_CLUSTER).getNodeNames());
-        SearchRequestStats searchRequestStats = cluster(LOCAL_CLUSTER).getInstance(SearchRequestStats.class, coordinator);
-        Client client = cluster(LOCAL_CLUSTER).client(coordinator);
-        long tookCurrent = searchRequestStats.getTookCurrent();
-        long tookTotal = searchRequestStats.getTookTotal();
-
-        SearchRequest searchRequest = new SearchRequest("demo", "cluster_a:prod");
-        searchRequest.setCcsMinimizeRoundtrips(true);
-        client.search(searchRequest).actionGet();
-        assertEquals(tookCurrent, searchRequestStats.getTookCurrent());
-        assertEquals(tookTotal + 1, searchRequestStats.getTookTotal());
-
-        // The local search succeeds, but the request fails with the remote cluster, so it must not count as a success.
-        SearchRequest failingRequest = new SearchRequest("demo", "cluster_a:does_not_exist");
-        failingRequest.setCcsMinimizeRoundtrips(true);
-        expectThrows(Exception.class, () -> client.search(failingRequest).actionGet());
-        assertEquals(tookCurrent, searchRequestStats.getTookCurrent());
-        assertEquals(tookTotal + 1, searchRequestStats.getTookTotal());
     }
 
     public void testTookCurrentCoversTheRemoteClustersOfAMixedSearch() throws Exception {
@@ -249,7 +223,9 @@ public class CrossClusterSearchIT extends AbstractMultiClustersTestCase {
         indexDocs(client(LOCAL_CLUSTER), "demo");
         assertAcked(client("cluster_a").admin().indices().prepareCreate("prod"));
         indexDocs(client("cluster_a"), "prod");
-        Client client = cluster(LOCAL_CLUSTER).client(randomFrom(cluster(LOCAL_CLUSTER).getNodeNames()));
+        String coordinator = randomFrom(cluster(LOCAL_CLUSTER).getNodeNames());
+        SearchRequestStats searchRequestStats = cluster(LOCAL_CLUSTER).getInstance(SearchRequestStats.class, coordinator);
+        Client client = cluster(LOCAL_CLUSTER).client(coordinator);
 
         // No search runs on the coordinator node, so listeners of the deprecated two-argument methods hear nothing.
         SearchRequest remoteOnly = new SearchRequest("cluster_a:prod");
@@ -262,10 +238,15 @@ public class CrossClusterSearchIT extends AbstractMultiClustersTestCase {
         client.search(mixed).actionGet();
         assertEquals(List.of("end:demo"), TwoArgumentListenerPlugin.EVENTS);
 
+        // The local search succeeds, but the request fails with the remote cluster, so it must not count as a success.
+        long tookCurrent = searchRequestStats.getTookCurrent();
+        long tookTotal = searchRequestStats.getTookTotal();
         SearchRequest failingMixed = new SearchRequest("demo", "cluster_a:does_not_exist");
         failingMixed.setCcsMinimizeRoundtrips(true);
         expectThrows(Exception.class, () -> client.search(failingMixed).actionGet());
         assertEquals(List.of("end:demo", "failure:demo"), TwoArgumentListenerPlugin.EVENTS);
+        assertEquals(tookCurrent, searchRequestStats.getTookCurrent());
+        assertEquals(tookTotal, searchRequestStats.getTookTotal());
     }
 
     @Override

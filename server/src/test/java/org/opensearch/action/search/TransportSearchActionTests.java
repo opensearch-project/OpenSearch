@@ -3362,58 +3362,6 @@ public class TransportSearchActionTests extends OpenSearchTestCase {
                 }
             }
         };
-        NamedWriteableRegistry namedWriteableRegistry = new NamedWriteableRegistry(Collections.emptyList());
-        TransportService transportService = mock(TransportService.class);
-        when(transportService.getTaskManager()).thenReturn(mock(TaskManager.class));
-        TransportSearchAction action = new TransportSearchAction(
-            mock(NodeClient.class),
-            threadPool,
-            mock(CircuitBreakerService.class),
-            transportService,
-            mock(SearchService.class),
-            mock(SearchTransportService.class),
-            new SearchPhaseController(namedWriteableRegistry, (searchSourceBuilder) -> null),
-            clusterService,
-            mock(ActionFilters.class),
-            new IndexNameExpressionResolver(new ThreadContext(Settings.EMPTY)),
-            namedWriteableRegistry,
-            searchPipelineService,
-            mock(MetricsRegistry.class),
-            new SearchRequestOperationsCompositeListenerFactory(searchRequestStats, failureTracker),
-            NoopTracer.INSTANCE,
-            mock(TaskResourceTrackingService.class),
-            mock(IndicesService.class),
-            SearchExecutionGate.NOOP,
-            SearchCancelAfterTimeIntervalResolver.NOOP
-        );
-
-        AtomicReference<Exception> failure = new AtomicReference<>();
-        AtomicLong tookCurrentWhenNotified = new AtomicLong(-1);
-        SearchTask task = newSearchTask();
-        action.executeRequest(task, new SearchRequest(), null, ActionListener.wrap(r -> fail("expected failure"), e -> {
-            tookCurrentWhenNotified.set(searchRequestStats.getTookCurrent());
-            failure.set(e);
-        }));
-
-        assertThat(failure.get(), instanceOf(IllegalArgumentException.class));
-        // The request ends before the caller is notified.
-        assertEquals(0, tookCurrentWhenNotified.get());
-        assertEquals(1, failuresWithoutPhase.get());
-        // Listeners still get the task, as query insights needs to describe the request.
-        assertSame(task, failedTask.get());
-        assertEquals(0, searchRequestStats.getTookCurrent());
-        assertEquals(0, searchRequestStats.getTookTotal());
-    }
-
-    public void testWorkloadGroupCountsARequestFailingBeforeItsFirstPhase() throws Exception {
-        ClusterService clusterService = mock(ClusterService.class);
-        when(clusterService.getClusterSettings()).thenReturn(
-            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
-        );
-        SearchPipelineService searchPipelineService = mock(SearchPipelineService.class);
-        when(searchPipelineService.resolvePipeline(any(), any(), any())).thenThrow(
-            new IllegalArgumentException("Pipeline does_not_exist is not defined")
-        );
         WorkloadGroupService workloadGroupService = mock(WorkloadGroupService.class);
         NamedWriteableRegistry namedWriteableRegistry = new NamedWriteableRegistry(Collections.emptyList());
         TransportService transportService = mock(TransportService.class);
@@ -3433,6 +3381,8 @@ public class TransportSearchActionTests extends OpenSearchTestCase {
             searchPipelineService,
             mock(MetricsRegistry.class),
             new SearchRequestOperationsCompositeListenerFactory(
+                searchRequestStats,
+                failureTracker,
                 new WorkloadGroupRequestOperationListener(workloadGroupService, threadPool)
             ),
             NoopTracer.INSTANCE,
@@ -3443,17 +3393,24 @@ public class TransportSearchActionTests extends OpenSearchTestCase {
         );
 
         AtomicReference<Exception> failure = new AtomicReference<>();
+        AtomicLong tookCurrentWhenNotified = new AtomicLong(-1);
+        SearchTask task = newSearchTask();
         try (ThreadContext.StoredContext ignored = threadPool.getThreadContext().stashContext()) {
             threadPool.getThreadContext().putHeader(WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER, "test-workload-group");
-            action.executeRequest(
-                newSearchTask(),
-                new SearchRequest(),
-                null,
-                ActionListener.wrap(r -> fail("expected failure"), failure::set)
-            );
+            action.executeRequest(task, new SearchRequest(), null, ActionListener.wrap(r -> fail("expected failure"), e -> {
+                tookCurrentWhenNotified.set(searchRequestStats.getTookCurrent());
+                failure.set(e);
+            }));
         }
 
         assertThat(failure.get(), instanceOf(IllegalArgumentException.class));
+        // The request ends before the caller is notified.
+        assertEquals(0, tookCurrentWhenNotified.get());
+        assertEquals(1, failuresWithoutPhase.get());
+        // Listeners still get the task, so a listener of the single-argument methods can describe the request.
+        assertSame(task, failedTask.get());
+        assertEquals(0, searchRequestStats.getTookCurrent());
+        assertEquals(0, searchRequestStats.getTookTotal());
         verify(workloadGroupService).incrementFailuresFor("test-workload-group");
     }
 }

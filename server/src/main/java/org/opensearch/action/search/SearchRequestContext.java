@@ -46,7 +46,8 @@ public class SearchRequestContext {
     private final LinkedBlockingQueue<TaskResourceInfo> phaseResourceUsage;
     private final Supplier<TaskResourceInfo> taskResourceUsageSupplier;
     private boolean streamingRequest;
-    // Whether the request reported its end. Atomic because a streaming search can complete the request on two threads at once.
+    // Whether the request reported its end, so it does not end again when a response listener throws after the end and the
+    // failure path runs too.
     private final AtomicBoolean requestEnded = new AtomicBoolean();
     private volatile SearchPhaseContext phaseContext;
     private final SearchTask task;

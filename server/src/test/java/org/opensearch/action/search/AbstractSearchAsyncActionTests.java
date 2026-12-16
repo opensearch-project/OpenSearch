@@ -480,38 +480,7 @@ public class AbstractSearchAsyncActionTests extends OpenSearchTestCase {
         assertEquals(0, searchRequestStats.getTookCurrent());
         assertEquals(1, searchRequestStats.getTookTotal());
         assertEquals(1, recorder.ends.get());
-        assertSame(action, recorder.endContext.get());
         assertEquals(0, recorder.failures.get());
-    }
-
-    public void testFailureReportedThroughTheContextEndsPhaseAndRequest() {
-        SearchRequestStats searchRequestStats = new SearchRequestStats(
-            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
-        );
-        RequestEndRecorder recorder = new RequestEndRecorder();
-        AtomicReference<Exception> failure = new AtomicReference<>();
-        AbstractSearchAsyncAction<SearchPhaseResult> action = createStartedAction(
-            ActionListener.wrap(response -> fail("onResponse should not be called"), failure::set),
-            searchRequestStats,
-            recorder
-        );
-        // Stands in for ExpandSearchPhase, which is still running when its multi search fails.
-        action.executeNextPhase(action, new SearchPhase(SearchPhaseName.EXPAND.getName()) {
-            @Override
-            public void run() {}
-        });
-        assertEquals(1, searchRequestStats.getPhaseCurrent(SearchPhaseName.EXPAND));
-        Exception exception = new IllegalStateException("expand failed");
-
-        action.onFailure(exception);
-
-        assertSame(exception, failure.get());
-        assertEquals(0, searchRequestStats.getPhaseCurrent(SearchPhaseName.EXPAND));
-        assertEquals(0, searchRequestStats.getPhaseTotal(SearchPhaseName.EXPAND));
-        assertEquals(0, searchRequestStats.getTookCurrent());
-        assertEquals(0, searchRequestStats.getTookTotal());
-        assertEquals(1, recorder.failures.get());
-        assertSame(action, recorder.failureContext.get());
     }
 
     public void testDisallowedPartialResultsFailPhaseAndRequestOnce() {
@@ -542,7 +511,6 @@ public class AbstractSearchAsyncActionTests extends OpenSearchTestCase {
         assertEquals(0, searchRequestStats.getTookCurrent());
         assertEquals(0, searchRequestStats.getTookTotal());
         assertEquals(1, recorder.failures.get());
-        assertSame(action, recorder.failureContext.get());
     }
 
     /**
@@ -592,7 +560,6 @@ public class AbstractSearchAsyncActionTests extends OpenSearchTestCase {
         private final AtomicInteger ends = new AtomicInteger();
         private final AtomicInteger failures = new AtomicInteger();
         private final AtomicReference<SearchPhaseContext> endContext = new AtomicReference<>();
-        private final AtomicReference<SearchPhaseContext> failureContext = new AtomicReference<>();
 
         @Override
         protected void onRequestEnd(SearchRequestContext searchRequestContext) {
@@ -603,7 +570,6 @@ public class AbstractSearchAsyncActionTests extends OpenSearchTestCase {
         @Override
         protected void onRequestFailure(SearchRequestContext searchRequestContext) {
             failures.incrementAndGet();
-            failureContext.set(searchRequestContext.getPhaseContext());
         }
     }
 

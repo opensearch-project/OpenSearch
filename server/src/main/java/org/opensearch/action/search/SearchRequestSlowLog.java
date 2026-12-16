@@ -148,7 +148,8 @@ public final class SearchRequestSlowLog extends SearchRequestOperationsListener 
 
     @Override
     protected void onRequestEnd(SearchRequestContext searchRequestContext) {
-        // The slow log describes the search that ran on the coordinator node.
+        // The slow log describes the search that ran on the coordinator node. For a cross-cluster search that minimizes
+        // roundtrips and also targets local indices, that is the search of the local indices, while took covers the whole request.
         final SearchPhaseContext context = searchRequestContext.getPhaseContext();
         if (context == null) {
             return;

@@ -125,8 +125,8 @@ abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult> exten
 
     private SearchPhase currentPhase;
     private boolean currentPhaseHasLifecycle;
-    // Whether the current phase reported its end, so each phase start is followed by exactly one onPhaseEnd or onPhaseFailure.
-    // Atomic because a streaming search can finish its query phase on two threads at once.
+    // Whether the current phase reported its end, so a phase that ended does not end again when a response listener throws
+    // after the end and the failure path runs too.
     private final AtomicBoolean currentPhaseEnded = new AtomicBoolean(true);
 
     private final List<Releasable> releasables = new ArrayList<>();
