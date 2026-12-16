@@ -244,14 +244,14 @@ public class RemoteStoreSettingsDynamicUpdateTests extends OpenSearchTestCase {
     }
 
     public void testSnapshotCleanupPagedListingEnabled() {
-        assertTrue(RemoteStoreSettings.isSnapshotCleanupPagedListingEnabled());
-        clusterSettings.applySettings(
-            Settings.builder().put(RemoteStoreSettings.CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_PAGED_LISTING_ENABLED.getKey(), false).build()
-        );
         assertFalse(RemoteStoreSettings.isSnapshotCleanupPagedListingEnabled());
-        new RemoteStoreSettings(Settings.EMPTY, clusterSettings);
-        assertFalse("a settings object created after the update keeps it", RemoteStoreSettings.isSnapshotCleanupPagedListingEnabled());
-        clusterSettings.applySettings(Settings.EMPTY);
+        clusterSettings.applySettings(
+            Settings.builder().put(RemoteStoreSettings.CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_PAGED_LISTING_ENABLED.getKey(), true).build()
+        );
         assertTrue(RemoteStoreSettings.isSnapshotCleanupPagedListingEnabled());
+        new RemoteStoreSettings(Settings.EMPTY, clusterSettings);
+        assertTrue("a settings object created after the update keeps it", RemoteStoreSettings.isSnapshotCleanupPagedListingEnabled());
+        clusterSettings.applySettings(Settings.EMPTY);
+        assertFalse(RemoteStoreSettings.isSnapshotCleanupPagedListingEnabled());
     }
 }

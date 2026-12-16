@@ -283,7 +283,7 @@ public class RemoteStoreSettings {
      */
     public static final Setting<Boolean> CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_PAGED_LISTING_ENABLED = Setting.boolSetting(
         "cluster.remote_store.snapshot_cleanup.paged_listing.enabled",
-        true,
+        false,
         Property.NodeScope,
         Property.Dynamic
     );

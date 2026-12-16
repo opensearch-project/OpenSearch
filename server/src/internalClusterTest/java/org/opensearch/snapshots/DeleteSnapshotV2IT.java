@@ -768,7 +768,7 @@ public class DeleteSnapshotV2IT extends AbstractSnapshotIntegTestCase {
         assertBusy(() -> assertFalse(Files.exists(translogPath)), 30, TimeUnit.SECONDS);
     }
 
-    /** Cleanup of a deleted index lists page by page where the repository can, and all at once after the setting turns that off. */
+    /** With the setting on, deleted-index cleanup lists page by page where the repository can, and all at once after it is turned off. */
     public void testRemoteStoreCleanupForDeletedIndexListedPageByPageKeepsDataOfRemainingSnapshot() throws Exception {
         disableRepoConsistencyCheck("Remote store repository is being used in the test");
         PagedListingFsRepositoryPlugin.PAGES.set(0);
@@ -811,6 +811,8 @@ public class DeleteSnapshotV2IT extends AbstractSnapshotIntegTestCase {
         assertThat("live segment GC is off, so every flush leaves a metadata file", metadataFilesBefore, greaterThan(2));
 
         assertAcked(client().admin().indices().prepareDelete(indexName));
+        final String pagedListing = RemoteStoreSettings.CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_PAGED_LISTING_ENABLED.getKey();
+        assertAcked(client().admin().cluster().prepareUpdateSettings().setPersistentSettings(Settings.builder().put(pagedListing, true)));
         RemoteStoreSettings.setPinnedTimestampsLookbackInterval(TimeValue.ZERO);
         keepPinnedTimestampSchedulerUpdated();
         deleteSnapshot(internalCluster().clusterManagerClient(), snapshotRepoName, "snap1");
@@ -820,7 +822,6 @@ public class DeleteSnapshotV2IT extends AbstractSnapshotIntegTestCase {
         assertBusy(() -> assertEquals(0, purge.getActiveCount() + purge.getQueue().size()), 60, TimeUnit.SECONDS);
         final int pages = PagedListingFsRepositoryPlugin.PAGES.get();
         assertThat(pages, greaterThan(1));
-        final String pagedListing = RemoteStoreSettings.CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_PAGED_LISTING_ENABLED.getKey();
         assertAcked(client().admin().cluster().prepareUpdateSettings().setPersistentSettings(Settings.builder().put(pagedListing, false)));
         final int metadataFilesLeft = fileCountOrZero(metadataPath);
         deleteSnapshot(internalCluster().clusterManagerClient(), snapshotRepoName, "snap2");
