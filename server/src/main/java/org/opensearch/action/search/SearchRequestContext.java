@@ -24,7 +24,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /**
@@ -47,7 +46,7 @@ public class SearchRequestContext {
     private final Supplier<TaskResourceInfo> taskResourceUsageSupplier;
     private boolean streamingRequest;
     // Whether the request reported its end, so a failure reported after the request ended does not end it again.
-    private final AtomicBoolean requestEnded = new AtomicBoolean();
+    private boolean requestEnded;
     private volatile SearchPhaseContext phaseContext;
     private final SearchTask task;
 
@@ -113,7 +112,8 @@ public class SearchRequestContext {
      * Reports that the request succeeded, unless its end was already reported, so listeners see exactly one end per request.
      */
     void endRequest() {
-        if (requestEnded.compareAndSet(false, true)) {
+        if (requestEnded == false) {
+            requestEnded = true;
             searchRequestOperationsListener.onRequestEnd(this);
         }
     }
@@ -122,7 +122,8 @@ public class SearchRequestContext {
      * Reports that the request failed, unless its end was already reported, so listeners see exactly one end per request.
      */
     void failRequest() {
-        if (requestEnded.compareAndSet(false, true)) {
+        if (requestEnded == false) {
+            requestEnded = true;
             searchRequestOperationsListener.onRequestFailure(this);
         }
     }

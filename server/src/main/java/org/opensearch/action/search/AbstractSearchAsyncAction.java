@@ -127,7 +127,7 @@ abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult> exten
     private boolean currentPhaseHasLifecycle;
     // Whether the current phase reported its end, so a failure reported after the phase ended, as when building the response
     // throws, does not end it again.
-    private final AtomicBoolean currentPhaseEnded = new AtomicBoolean(true);
+    private boolean currentPhaseEnded = true;
 
     private final List<Releasable> releasables = new ArrayList<>();
 
@@ -491,7 +491,8 @@ abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult> exten
             long tookInNanos = System.nanoTime() - getCurrentPhase().getStartTimeInNanos();
             searchRequestContext.updatePhaseTookMap(getCurrentPhase().getName(), TimeUnit.NANOSECONDS.toMillis(tookInNanos));
         }
-        if (currentPhaseHasLifecycle && currentPhaseEnded.compareAndSet(false, true)) {
+        if (currentPhaseHasLifecycle && currentPhaseEnded == false) {
+            currentPhaseEnded = true;
             this.searchRequestContext.getSearchRequestOperationsListener().onPhaseEnd(this, searchRequestContext);
         }
     }
@@ -499,7 +500,7 @@ abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult> exten
     private void onPhaseStart(SearchPhase phase) {
         setCurrentPhase(phase);
         if (currentPhaseHasLifecycle) {
-            currentPhaseEnded.set(false);
+            currentPhaseEnded = false;
             this.searchRequestContext.getSearchRequestOperationsListener().onPhaseStart(this);
         }
     }
@@ -509,7 +510,8 @@ abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult> exten
      * the response throws, must not end the phase a second time.
      */
     private void onCurrentPhaseFailure(Throwable cause) {
-        if (currentPhaseHasLifecycle && currentPhaseEnded.compareAndSet(false, true)) {
+        if (currentPhaseHasLifecycle && currentPhaseEnded == false) {
+            currentPhaseEnded = true;
             this.searchRequestContext.getSearchRequestOperationsListener().onPhaseFailure(this, cause);
         }
     }
