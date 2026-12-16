@@ -46,9 +46,6 @@ public class WorkloadGroupTask extends CancellableTask {
     private volatile boolean admissionRejected;
     private volatile boolean waitedInQueue;
 
-    // Guarded by this. The parked request's eviction callback, see addOnCancelledCallback.
-    private Runnable onCancelledCallback;
-
     public WorkloadGroupTask(long id, String type, String action, String description, TaskId parentTaskId, Map<String, String> headers) {
         this(id, type, action, description, parentTaskId, headers, NO_TIMEOUT, System::nanoTime);
     }
@@ -176,67 +173,5 @@ public class WorkloadGroupTask extends CancellableTask {
     @Override
     public boolean shouldCancelChildrenOnCancellation() {
         return false;
-    }
-
-    /**
-     * Registers the callback invoked once if this task is cancelled, and returns a {@link Releasable} that deregisters it.
-     * A task parks at most once, so it holds at most one callback.
-     * If the task is already cancelled the callback runs immediately (so there is no window where a cancellation between
-     * the cancel check and registration is lost). Used by the WLM request queue to evict and fail a parked request whose
-     * task is cancelled (see {@link WorkloadGroupQueueSettings}). Package-private, since only the queue needs it.
-     *
-     * @param callback run at most once on cancellation
-     * @return a {@link Releasable} that removes the callback if the request is admitted or released before any cancellation
-     */
-    final Releasable addOnCancelledCallback(Runnable callback) {
-        synchronized (this) {
-            if (isCancelled() == false) {
-                assert onCancelledCallback == null : "a task parks at most once";
-                onCancelledCallback = callback;
-                return () -> {
-                    synchronized (this) {
-                        if (onCancelledCallback == callback) {
-                            onCancelledCallback = null;
-                        }
-                    }
-                };
-            }
-        }
-        // Already cancelled, so run now outside the monitor. Nothing to deregister.
-        callback.run();
-        return () -> {};
-    }
-
-    /**
-     * Cancels this task, then runs the callback registered through {@link #addOnCancelledCallback}. It runs here rather
-     * than from {@link #onCancelled()}, so a subclass that overrides that hook without calling {@code super} (the
-     * asynchronous search plugin's task does), or whose hook throws, cannot leave a cancelled request parked in the queue.
-     * The callback runs at most once, however many times the task is cancelled.
-     */
-    @Override
-    public void cancel(String reason) {
-        try {
-            super.cancel(reason);
-        } finally {
-            if (isCancelled()) {
-                runOnCancelledCallback();
-            }
-        }
-    }
-
-    private void runOnCancelledCallback() {
-        final Runnable callback;
-        synchronized (this) {
-            callback = onCancelledCallback;
-            onCancelledCallback = null;
-        }
-        if (callback == null) {
-            return; // never registered, the common case
-        }
-        try {
-            callback.run();
-        } catch (Exception e) {
-            logger.warn("WorkloadGroupTask cancellation callback failed", e);
-        }
     }
 }
