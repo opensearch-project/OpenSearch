@@ -42,6 +42,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalInt;
+import java.util.function.Supplier;
 
 import static org.opensearch.cluster.metadata.MetadataIndexStateService.isIndexVerifiedBeforeClosed;
 
@@ -143,8 +144,9 @@ public final class AutoExpandReplicas {
         return enabled && maxReplicas == Integer.MAX_VALUE;
     }
 
-    private OptionalInt getDesiredNumberOfReplicas(IndexMetadata indexMetadata, RoutingAllocation allocation) {
+    private OptionalInt getDesiredNumberOfReplicas(IndexMetadata indexMetadata, Supplier<RoutingAllocation> allocationSupplier) {
         if (enabled) {
+            RoutingAllocation allocation = allocationSupplier.get();
             int numMatchingDataNodes = (int) allocation.nodes()
                 .getDataNodes()
                 .values()
@@ -182,6 +184,11 @@ public final class AutoExpandReplicas {
      * of this method to be directly applied to RoutingTable.Builder#updateNumberOfReplicas.
      */
     public static Map<Integer, List<String>> getAutoExpandReplicaChanges(Metadata metadata, RoutingAllocation allocation) {
+        return getAutoExpandReplicaChanges(metadata, () -> allocation);
+    }
+
+    /** Computes replica changes, requesting the allocation only for eligible indices with auto-expansion enabled. */
+    public static Map<Integer, List<String>> getAutoExpandReplicaChanges(Metadata metadata, Supplier<RoutingAllocation> allocation) {
         Map<Integer, List<String>> nrReplicasChanged = new HashMap<>();
 
         for (final IndexMetadata indexMetadata : metadata) {
