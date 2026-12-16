@@ -173,6 +173,27 @@ public class ReplicationCollectionTests extends OpenSearchIndexLevelReplicationT
         }
     }
 
+    public void testCancelForShardSkipsReleasedTarget() throws Exception {
+        try (ReplicationGroup shards = createGroup(0)) {
+            final ReplicationCollection<RecoveryTarget> collection = new ReplicationCollection<>(logger, threadPool);
+            final long releasedId = startRecovery(collection, shards.getPrimaryNode(), shards.addReplica());
+            final long liveId = startRecovery(collection, shards.getPrimaryNode(), shards.addReplica());
+            final RecoveryTarget released = collection.getTarget(releasedId);
+            final RecoveryTarget live = collection.getTarget(liveId);
+            final ShardId shardId = live.shardId();
+            // Simulate a target that a concurrent markAsDone/cancel released after cancelForShard read it from the map
+            released.cancel("concurrently released");
+            assertEquals(0, released.refCount());
+            try {
+                assertTrue(collection.cancelForShard(shardId, "test"));
+                assertEquals(0, collection.size());
+                assertEquals("live target should be cancelled and released", 0, live.refCount());
+            } finally {
+                collection.cancel(liveId, "meh");
+            }
+        }
+    }
+
     public void testResetRecovery() throws Exception {
         try (ReplicationGroup shards = createGroup(0)) {
             shards.startAll();
