@@ -316,13 +316,16 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
     public void testNodeHandoffAdmitsInTheParkedRequestsOwnContext() throws Exception {
         final ThreadContext threadContext = threadPool.getThreadContext();
         final AtomicReference<String> seenHeader = new AtomicReference<>();
+        final AtomicReference<String> seenUser = new AtomicReference<>();
         final AtomicReference<Map<String, List<String>>> seenResponseHeaders = new AtomicReference<>();
         final CountDownLatch done = new CountDownLatch(1);
         try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
             threadContext.putHeader("X", "1");
+            threadContext.putTransient("user", "parked");
             threadContext.addResponseHeader("Warning", "parked");
             ActionListener<Releasable> listener = ActionListener.wrap(permit -> {
                 seenHeader.set(threadContext.getHeader("X"));
+                seenUser.set(threadContext.getTransient("user"));
                 seenResponseHeaders.set(threadContext.getResponseHeaders());
                 done.countDown();
             }, e -> fail("handoff must admit, not fail: " + e));
@@ -330,11 +333,13 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
         }
         try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
             threadContext.putHeader("X", "2");
+            threadContext.putTransient("user", "admitter");
             threadContext.addResponseHeader("Warning", "admitter");
             assertTrue(service.handoffNodePermit("g1", "g1:group", () -> {}));
         }
         assertTrue(done.await(10, TimeUnit.SECONDS));
         assertEquals("1", seenHeader.get());
+        assertEquals("parked", seenUser.get());
         assertEquals(List.of("parked"), seenResponseHeaders.get().get("Warning"));
     }
 
