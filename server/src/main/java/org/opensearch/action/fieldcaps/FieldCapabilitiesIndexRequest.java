@@ -32,6 +32,7 @@
 
 package org.opensearch.action.fieldcaps;
 
+import org.opensearch.Version;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.ActionRequestValidationException;
 import org.opensearch.action.IndicesRequest;
@@ -59,6 +60,7 @@ public class FieldCapabilitiesIndexRequest extends ActionRequest implements Indi
     private final OriginalIndices originalIndices;
     private final QueryBuilder indexFilter;
     private final long nowInMillis;
+    private final boolean includeDynamicProperties;
 
     private ShardId shardId;
 
@@ -71,6 +73,7 @@ public class FieldCapabilitiesIndexRequest extends ActionRequest implements Indi
         originalIndices = OriginalIndices.readOriginalIndices(in);
         indexFilter = in.readOptionalNamedWriteable(QueryBuilder.class);
         nowInMillis = in.readLong();
+        includeDynamicProperties = in.getVersion().onOrAfter(Version.V_3_11_0) && in.readBoolean();
     }
 
     FieldCapabilitiesIndexRequest(
@@ -80,6 +83,17 @@ public class FieldCapabilitiesIndexRequest extends ActionRequest implements Indi
         QueryBuilder indexFilter,
         long nowInMillis
     ) {
+        this(fields, index, originalIndices, indexFilter, nowInMillis, false);
+    }
+
+    FieldCapabilitiesIndexRequest(
+        String[] fields,
+        String index,
+        OriginalIndices originalIndices,
+        QueryBuilder indexFilter,
+        long nowInMillis,
+        boolean includeDynamicProperties
+    ) {
         if (fields == null || fields.length == 0) {
             throw new IllegalArgumentException("specified fields can't be null or empty");
         }
@@ -88,6 +102,7 @@ public class FieldCapabilitiesIndexRequest extends ActionRequest implements Indi
         this.originalIndices = originalIndices;
         this.indexFilter = indexFilter;
         this.nowInMillis = nowInMillis;
+        this.includeDynamicProperties = includeDynamicProperties;
     }
 
     public String[] fields() {
@@ -120,6 +135,10 @@ public class FieldCapabilitiesIndexRequest extends ActionRequest implements Indi
         return nowInMillis;
     }
 
+    public boolean includeDynamicProperties() {
+        return includeDynamicProperties;
+    }
+
     FieldCapabilitiesIndexRequest shardId(ShardId shardId) {
         this.shardId = shardId;
         return this;
@@ -127,6 +146,9 @@ public class FieldCapabilitiesIndexRequest extends ActionRequest implements Indi
 
     @Override
     public void writeTo(StreamOutput out) throws IOException {
+        if (includeDynamicProperties && out.getVersion().before(Version.V_3_11_0)) {
+            throw new IllegalArgumentException("include_dynamic_properties requires version [3.11.0] or later");
+        }
         super.writeTo(out);
         out.writeOptionalWriteable(shardId);
         out.writeOptionalString(index);
@@ -134,6 +156,9 @@ public class FieldCapabilitiesIndexRequest extends ActionRequest implements Indi
         OriginalIndices.writeOriginalIndices(originalIndices, out);
         out.writeOptionalNamedWriteable(indexFilter);
         out.writeLong(nowInMillis);
+        if (out.getVersion().onOrAfter(Version.V_3_11_0)) {
+            out.writeBoolean(includeDynamicProperties);
+        }
     }
 
     @Override

@@ -1630,6 +1630,21 @@ public class RequestConvertersTests extends OpenSearchTestCase {
         assertNull(request.getEntity());
     }
 
+    public void testFieldCapsIncludesDynamicProperties() throws IOException {
+        for (boolean useIndexFilter : new boolean[] { false, true }) {
+            FieldCapabilitiesRequest fieldCapabilitiesRequest = new FieldCapabilitiesRequest().indices("index")
+                .fields("*")
+                .includeDynamicProperties(true);
+            if (useIndexFilter) {
+                fieldCapabilitiesRequest.indexFilter(QueryBuilders.matchAllQuery());
+            }
+
+            Request request = RequestConverters.fieldCaps(fieldCapabilitiesRequest);
+
+            assertEquals("true", request.getParameters().get("include_dynamic_properties"));
+        }
+    }
+
     public void testFieldCapsWithIndexFilter() throws IOException {
         // Create a random request.
         String[] indices = randomIndicesNames(0, 5);

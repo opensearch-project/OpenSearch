@@ -609,6 +609,9 @@ final class RequestConverters {
         Params params = new Params();
         params.withFields(fieldCapabilitiesRequest.fields());
         params.withIndicesOptions(fieldCapabilitiesRequest.indicesOptions());
+        if (fieldCapabilitiesRequest.includeDynamicProperties()) {
+            params.putParam("include_dynamic_properties", "true");
+        }
         request.addParameters(params.asMap());
         if (fieldCapabilitiesRequest.indexFilter() != null) {
             request.setEntity(createEntity(fieldCapabilitiesRequest, REQUEST_BODY_CONTENT_TYPE));

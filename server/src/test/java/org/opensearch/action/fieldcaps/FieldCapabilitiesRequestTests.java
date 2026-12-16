@@ -32,6 +32,7 @@
 
 package org.opensearch.action.fieldcaps;
 
+import org.opensearch.Version;
 import org.opensearch.action.ActionRequestValidationException;
 import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.common.util.ArrayUtils;
@@ -42,6 +43,8 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
+
+import static org.hamcrest.Matchers.containsString;
 
 public class FieldCapabilitiesRequestTests extends AbstractWireSerializingTestCase<FieldCapabilitiesRequest> {
 
@@ -65,6 +68,7 @@ public class FieldCapabilitiesRequestTests extends AbstractWireSerializingTestCa
             request.indicesOptions(randomBoolean() ? IndicesOptions.strictExpand() : IndicesOptions.lenientExpandOpen());
         }
         request.includeUnmapped(randomBoolean());
+        request.includeDynamicProperties(randomBoolean());
         return request;
     }
 
@@ -93,6 +97,7 @@ public class FieldCapabilitiesRequestTests extends AbstractWireSerializingTestCa
         });
         mutators.add(request -> request.setMergeResults(!request.isMergeResults()));
         mutators.add(request -> request.includeUnmapped(!request.includeUnmapped()));
+        mutators.add(request -> request.includeDynamicProperties(request.includeDynamicProperties() == false));
 
         FieldCapabilitiesRequest mutatedInstance = copyInstance(instance);
         Consumer<FieldCapabilitiesRequest> mutator = randomFrom(mutators);
@@ -104,5 +109,29 @@ public class FieldCapabilitiesRequestTests extends AbstractWireSerializingTestCa
         FieldCapabilitiesRequest request = new FieldCapabilitiesRequest().indices("index2");
         ActionRequestValidationException exception = request.validate();
         assertNotNull(exception);
+    }
+
+    public void testDynamicPropertiesDisabledByDefault() {
+        assertFalse(new FieldCapabilitiesRequest().includeDynamicProperties());
+    }
+
+    public void testSerializationToOlderVersionWithoutDynamicProperties() throws IOException {
+        FieldCapabilitiesRequest request = createTestInstance().includeDynamicProperties(false);
+        FieldCapabilitiesRequest copy = copyWriteable(
+            request,
+            getNamedWriteableRegistry(),
+            FieldCapabilitiesRequest::new,
+            Version.V_3_10_1
+        );
+        assertEquals(request, copy);
+    }
+
+    public void testSerializationToOlderVersionRejectsDynamicProperties() {
+        FieldCapabilitiesRequest request = createTestInstance().includeDynamicProperties(true);
+        IllegalArgumentException exception = expectThrows(
+            IllegalArgumentException.class,
+            () -> copyWriteable(request, getNamedWriteableRegistry(), FieldCapabilitiesRequest::new, Version.V_3_10_1)
+        );
+        assertThat(exception.getMessage(), containsString("include_dynamic_properties requires version [3.11.0] or later"));
     }
 }
