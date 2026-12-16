@@ -37,6 +37,7 @@ import org.apache.lucene.codecs.StoredFieldsReader;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.IntPoint;
+import org.apache.lucene.document.KnnFloatVectorField;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.FilterDirectoryReader;
@@ -53,6 +54,7 @@ import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.Explanation;
+import org.apache.lucene.search.FieldExistsQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.LeafCollector;
 import org.apache.lucene.search.MatchAllDocsQuery;
@@ -63,6 +65,8 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TopDocs;
+import org.apache.lucene.search.TopScoreDocCollectorManager;
+import org.apache.lucene.search.TotalHitCountCollector;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.Accountable;
@@ -73,6 +77,7 @@ import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.SparseFixedBitSet;
 import org.opensearch.ExceptionsHelper;
 import org.opensearch.action.support.StreamSearchChannelListener;
+import org.opensearch.common.CheckedBiConsumer;
 import org.opensearch.common.CheckedConsumer;
 import org.opensearch.common.lucene.index.OpenSearchDirectoryReader;
 import org.opensearch.common.lucene.index.SequentialStoredFieldsLeafReader;
@@ -115,7 +120,9 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -577,6 +584,143 @@ public class ContextIndexSearcherTests extends OpenSearchTestCase {
         @Override
         public boolean equals(Object obj) {
             return sameClassAs(obj) && query.equals(((CreateScorerOnceQuery) obj).query);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * classHash() + query.hashCode();
+        }
+
+        @Override
+        public void visit(QueryVisitor visitor) {
+            visitor.visitLeaf(this);
+        }
+    }
+
+    public void testTimeoutDuringRewriteIsReportedNotThrown() throws Exception {
+        withSearcherAndContext((searcher, searchContext) -> {
+            searcher.addQueryCancellation(() -> { throw new QueryPhase.TimeExceededException(); });
+            TotalHitCountCollector collector = new TotalHitCountCollector();
+            // FieldExistsQuery opens the vector values while it is rewritten
+            searcher.search(new FieldExistsQuery("vector"), collector);
+            verify(searchContext, atLeastOnce()).setSearchTimedOut(true);
+            assertEquals(0, collector.getTotalHits());
+        });
+    }
+
+    public void testTimeoutDuringCreateWeightIsReportedNotThrown() throws Exception {
+        withSearcherAndContext((searcher, searchContext) -> {
+            searcher.addQueryCancellation(() -> { throw new QueryPhase.TimeExceededException(); });
+            TotalHitCountCollector collector = new TotalHitCountCollector();
+            // TermQuery reads the term dictionary while its weight is built
+            searcher.search(new TermQuery(new Term("field", "value")), collector);
+            verify(searchContext, atLeastOnce()).setSearchTimedOut(true);
+            assertEquals(0, collector.getTotalHits());
+        });
+    }
+
+    public void testTimeoutDuringCreateWeightIsReportedWithCollectorManager() throws Exception {
+        withSearcherAndContext((searcher, searchContext) -> {
+            searcher.addQueryCancellation(() -> { throw new QueryPhase.TimeExceededException(); });
+            TopDocs topDocs = searcher.search(
+                new TermQuery(new Term("field", "value")),
+                new TopScoreDocCollectorManager(1, Integer.MAX_VALUE)
+            );
+            verify(searchContext, atLeastOnce()).setSearchTimedOut(true);
+            assertEquals(0, topDocs.totalHits.value());
+        });
+    }
+
+    public void testTimeoutDuringScorerCreationIsReportedNotThrown() throws Exception {
+        withSearcherAndContext((searcher, searchContext) -> {
+            TotalHitCountCollector collector = new TotalHitCountCollector();
+            searcher.search(new TimeoutOnScorerQuery(new MatchAllDocsQuery()), collector);
+            verify(searchContext, atLeastOnce()).setSearchTimedOut(true);
+            assertEquals(0, collector.getTotalHits());
+        });
+    }
+
+    public void testTaskCancellationDuringCreateWeightStillPropagates() throws Exception {
+        withSearcherAndContext((searcher, searchContext) -> {
+            searcher.addQueryCancellation(() -> { throw new TaskCancelledException("cancelled"); });
+            expectThrows(
+                TaskCancelledException.class,
+                () -> searcher.search(new TermQuery(new Term("field", "value")), new TotalHitCountCollector())
+            );
+            verify(searchContext, never()).setSearchTimedOut(true);
+        });
+    }
+
+    private void withSearcherAndContext(CheckedBiConsumer<ContextIndexSearcher, SearchContext, Exception> test) throws Exception {
+        try (
+            Directory directory = newDirectory();
+            IndexWriter writer = new IndexWriter(directory, new IndexWriterConfig(new StandardAnalyzer()))
+        ) {
+            Document doc = new Document();
+            doc.add(new StringField("field", "value", Field.Store.NO));
+            doc.add(new KnnFloatVectorField("vector", new float[] { 1f }));
+            writer.addDocument(doc);
+            writer.commit();
+
+            try (DirectoryReader reader = DirectoryReader.open(directory)) {
+                SearchContext searchContext = mock(SearchContext.class);
+                IndexShard indexShard = mock(IndexShard.class);
+                when(searchContext.indexShard()).thenReturn(indexShard);
+                when(indexShard.getSearchOperationListener()).thenReturn(new SearchOperationListener() {
+                });
+                when(searchContext.bucketCollectorProcessor()).thenReturn(SearchContext.NO_OP_BUCKET_COLLECTOR_PROCESSOR);
+
+                ContextIndexSearcher searcher = new ContextIndexSearcher(
+                    reader,
+                    IndexSearcher.getDefaultSimilarity(),
+                    IndexSearcher.getDefaultQueryCache(),
+                    IndexSearcher.getDefaultQueryCachingPolicy(),
+                    true,
+                    null,
+                    searchContext
+                );
+                test.accept(searcher, searchContext);
+            }
+        }
+    }
+
+    private static class TimeoutOnScorerQuery extends Query {
+
+        private final Query query;
+
+        TimeoutOnScorerQuery(Query query) {
+            this.query = query;
+        }
+
+        @Override
+        public String toString(String field) {
+            return query.toString(field);
+        }
+
+        @Override
+        public Weight createWeight(IndexSearcher searcher, org.apache.lucene.search.ScoreMode scoreMode, float boost) throws IOException {
+            Weight weight = query.createWeight(searcher, scoreMode, boost);
+            return new Weight(this) {
+                @Override
+                public Explanation explain(LeafReaderContext context, int doc) throws IOException {
+                    return weight.explain(context, doc);
+                }
+
+                @Override
+                public ScorerSupplier scorerSupplier(LeafReaderContext context) {
+                    throw new QueryPhase.TimeExceededException();
+                }
+
+                @Override
+                public boolean isCacheable(LeafReaderContext ctx) {
+                    return false;
+                }
+            };
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            return sameClassAs(obj) && query.equals(((TimeoutOnScorerQuery) obj).query);
         }
 
         @Override
