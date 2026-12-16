@@ -893,6 +893,26 @@ public class RemoteFsTranslogTests extends OpenSearchTestCase {
         }
     }
 
+    /**
+     * {@code ensureSynced} compares the location's generation with the current one without a lock and then calls
+     * {@code prepareAndUpload}. If another thread rolls and uploads that generation in between, the call is a no-op -
+     * and it must give back the sync permit it took, or no later upload of this translog can run.
+     */
+    public void testSkippedUploadOfAnOlderGenerationReleasesTheSyncPermit() throws Exception {
+        final Translog.Location first = translog.add(new Translog.Index("1", 0, primaryTerm.get(), new byte[] { 1 }));
+        translog.sync();
+        assertTrue(translog.currentFileGeneration() > first.generation);
+        assertEquals(1, translog.availablePermits());
+
+        // The state ensureSynced is in when its generation check passed just before the roll above.
+        assertFalse(translog.prepareAndUpload(primaryTerm.get(), first.generation));
+        assertEquals("the skipped upload kept the sync permit", 1, translog.availablePermits());
+
+        // Later writes are still uploaded.
+        final Translog.Location second = translog.add(new Translog.Index("2", 1, primaryTerm.get(), new byte[] { 1 }));
+        assertTrue(translog.ensureSynced(second));
+    }
+
     public void testDrainSync() throws Exception {
         // This test checks following scenarios -
         // 1. During ongoing uploads, the available permits are 0.

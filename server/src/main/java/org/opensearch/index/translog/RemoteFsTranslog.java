@@ -633,6 +633,10 @@ public class RemoteFsTranslog extends Translog implements RemoteStoreFenceOwners
                     throw e;
                 }
             } else if (generation < current.getGeneration()) {
+                // Another thread rolled this generation after the caller's unlocked check and before the permit was
+                // acquired above. There is nothing to upload, and upload() - which normally releases the permit - is
+                // not reached, so release it here. Otherwise every later upload of this translog would be skipped.
+                syncPermit.release(SYNC_PERMIT);
                 return false;
             }
         }
