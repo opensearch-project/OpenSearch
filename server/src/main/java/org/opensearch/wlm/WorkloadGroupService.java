@@ -82,6 +82,9 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
     private volatile WorkloadGroupSharedThrottleService sharedThrottleService;
     // Whether any workload group in the applied cluster state configures throttling; see isThrottlingActive.
     private volatile boolean throttlingConfigured;
+    // queue.size_per_bucket by group id, for the workload groups in the applied cluster state that queue. Read when the
+    // cluster state changes rather than on every admission.
+    private volatile Map<String, Integer> queueSizePerBucketByGroup;
     // Whether the applied cluster state has any workload group; see isResourceLimitCheckActive.
     private volatile boolean hasWorkloadGroups;
     // Coordinator-local request queues for searches a node limit denied.
@@ -164,6 +167,7 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         this.nodeDuressTrackers = nodeDuressTrackers;
         this.activeWorkloadGroups = activeWorkloadGroups;
         this.throttlingConfigured = anyGroupConfiguresThrottling(activeWorkloadGroups);
+        this.queueSizePerBucketByGroup = queueSizesByGroup(activeWorkloadGroups);
         this.hasWorkloadGroups = activeWorkloadGroups.isEmpty() == false;
         this.deletedWorkloadGroups = deletedWorkloadGroups;
         this.workloadGroupsStateAccessor = workloadGroupsStateAccessor;
@@ -294,6 +298,7 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         }
         this.activeWorkloadGroups = new HashSet<>(currentMetadata.workloadGroups().values());
         this.throttlingConfigured = anyGroupConfiguresThrottling(currentWorkloadGroups.values());
+        this.queueSizePerBucketByGroup = queueSizesByGroup(currentWorkloadGroups.values());
         this.hasWorkloadGroups = activeWorkloadGroups.isEmpty() == false;
         releaseQueuedGroupsAsync(groupIdsToRelease, "workload group deleted or its admission policy changed");
     }
@@ -832,8 +837,20 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
             return null;
         }
         String bucketKey = workloadGroupId + BUCKET_KEY_DELIMITER + by + BUCKET_KEY_DELIMITER + byValue;
-        int queueSizePerBucket = queueSizePerBucket(workloadGroup.getMutableWorkloadGroupFragment().getQueue());
+        int queueSizePerBucket = queueSizePerBucketByGroup.getOrDefault(workloadGroupId, 0);
         return new ThrottlePlan(workloadGroup, bucketKey, by, byValue, nodeLimit, sharedLimit, queueSizePerBucket);
+    }
+
+    // The queue.size_per_bucket of each group that queues, by group id. A group whose size is 0 is left out.
+    private static Map<String, Integer> queueSizesByGroup(Iterable<WorkloadGroup> workloadGroups) {
+        Map<String, Integer> sizes = new HashMap<>();
+        for (WorkloadGroup workloadGroup : workloadGroups) {
+            int size = queueSizePerBucket(workloadGroup.getMutableWorkloadGroupFragment().getQueue());
+            if (size > 0) {
+                sizes.put(workloadGroup.get_id(), size);
+            }
+        }
+        return sizes;
     }
 
     // queue.size_per_bucket, or 0 (queueing disabled, reject immediately) when unset or unreadable. A config this node

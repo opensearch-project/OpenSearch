@@ -663,7 +663,8 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         when(metadata.workloadGroups()).thenReturn(Map.of(workloadGroupId, wg));
     }
 
-    // Stubs the group and applies it as the current cluster state, so the search gate sees throttling configured.
+    // Stubs the group and applies it as the current cluster state, so the search gate sees throttling configured and
+    // admission sees the group's queue size.
     private void stubAndApplyGroup(WorkloadGroup wg) {
         stubClusterStateWithGroup(wg);
         applyWorkloadGroups(Map.of(wg.get_id(), wg), Map.of(wg.get_id(), wg));
@@ -684,7 +685,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
             Version.CURRENT
         );
         DiscoveryNodes nodes = DiscoveryNodes.builder().add(localNode).localNodeId(localNode.getId()).build();
-        stubClusterStateWithGroup(workloadGroup);
+        stubAndApplyGroup(workloadGroup);
         ClusterState clusterState = mockClusterService.state();
         when(clusterState.nodes()).thenReturn(nodes);
         when(mockClusterService.localNode()).thenReturn(localNode);
@@ -969,7 +970,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
         mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
         WorkloadGroupQueueService queueService = newDirectQueueService();
-        stubClusterStateWithGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
 
         Admission holder = admitOrPark("wg-1");
         assertNotNull(holder.permit.get());
@@ -995,7 +996,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
         mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
         WorkloadGroupQueueService queueService = newDirectQueueService();
-        stubClusterStateWithGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(1)));
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(1)));
 
         assertNotNull(admitOrPark("wg-1").permit.get());
         assertFalse(admitOrPark("wg-1").completed.get());
@@ -1011,11 +1012,30 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
     }
 
+    public void testQueueSizeChangeTakesEffectWhenTheClusterStateIsApplied() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        Settings throttling = Settings.builder().put("node_limit", 1).build();
+        WorkloadGroup previous = queueingGroup("wg-1", throttling, queueOf(1));
+        stubAndApplyGroup(previous);
+        assertNotNull(admitOrPark("wg-1").permit.get());
+        assertFalse(admitOrPark("wg-1").completed.get());
+
+        WorkloadGroup current = queueingGroup("wg-1", throttling, queueOf(2));
+        stubClusterStateWithGroup(current);
+        applyWorkloadGroups(Map.of("wg-1", previous), Map.of("wg-1", current));
+
+        assertFalse("the larger queue takes a second waiter", admitOrPark("wg-1").completed.get());
+        assertEquals(2, queueService.waitingDepth("wg-1"));
+        assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getQueueRejections());
+    }
+
     public void testIsQueuedIsTrueOnlyWhileANodeTierDeniedSearchIsParked() {
         when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
         mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
         newDirectQueueService();
-        stubClusterStateWithGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
 
         Admission holder = admitOrPark(throttleTask("wg-1", 1L));
         assertNotNull(holder.permit.get());
@@ -1144,7 +1164,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
         mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
         WorkloadGroupQueueService queueService = newDirectQueueService();
-        stubClusterStateWithGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
 
         WorkloadGroupTask root = throttleTask("wg-1");
         Releasable rootPermit = acquireThrottlePermitSync(root, () -> false);
@@ -1162,7 +1182,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
         WorkloadGroupQueueService queueService = newDirectQueueService();
         WorkloadGroup throttled = queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5));
-        stubClusterStateWithGroup(throttled);
+        stubAndApplyGroup(throttled);
 
         assertNotNull(admitOrPark("wg-1").permit.get());
         Admission parkedA = admitOrPark("wg-1");
@@ -1311,7 +1331,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
         mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
         WorkloadGroupQueueService queueService = newDirectQueueService();
-        stubClusterStateWithGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
         Admission holder = admitOrPark("wg-1");
         assertNotNull(holder.permit.get());
         Admission parked = admitOrPark("wg-1");
@@ -1350,7 +1370,6 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
     public void testNodePermitCompletionHandsSlotToQueueBeforeRacingArrival() {
         when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
         mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
-        stubClusterStateWithGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
 
         AtomicBoolean injectedRacingArrival = new AtomicBoolean(false);
         AtomicReference<Admission> racingArrival = new AtomicReference<>();
@@ -1369,6 +1388,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
             }
         };
         useQueueService(queueService);
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
 
         Admission holder = admitOrPark("wg-1");
         assertNotNull(holder.permit.get());
@@ -1407,7 +1427,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
         mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
         WorkloadGroupQueueService queueService = newDirectQueueService();
-        stubClusterStateWithGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 2).build(), queueOf(5)));
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 2).build(), queueOf(5)));
 
         Admission first = admitOrPark("wg-1");
         Admission second = admitOrPark("wg-1");
@@ -1437,7 +1457,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
         mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
         WorkloadGroupQueueService queueService = newDirectQueueService();
-        stubClusterStateWithGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
         Admission holder = admitOrPark("wg-1");
         assertNotNull(holder.permit.get());
         Admission parked = admitOrPark("wg-1");
@@ -1460,7 +1480,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
         mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
         WorkloadGroupQueueService queueService = newDirectQueueService();
-        stubClusterStateWithGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
         Admission holder = admitOrPark("wg-1");
         assertNotNull(holder.permit.get());
         Admission[] parked = new Admission[3];
@@ -1491,7 +1511,6 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
     public void testNodeTierParkRecoversASlotFreedBeforeItWasQueued() {
         when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
         mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
-        stubClusterStateWithGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
         AtomicReference<Releasable> completesBeforeEnqueue = new AtomicReference<>();
         WorkloadGroupQueueService queueService = new WorkloadGroupQueueService(mockThreadPool, mockWorkloadGroupsStateAccessor) {
             @Override
@@ -1512,6 +1531,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
             }
         };
         useQueueService(queueService);
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
 
         Admission holder = admitOrPark("wg-1");
         assertNotNull(holder.permit.get());
@@ -1535,7 +1555,6 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
     public void testNodePermitReleaseSkipsQueueWorkWhenOnlyAnotherBucketIsBacklogged() {
         when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
         mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
-        stubClusterStateWithGroup(queueingGroup("wg-1", Settings.builder().put("by", "username").put("node_limit", 1).build(), queueOf(5)));
         List<String> queueWork = new ArrayList<>();
         WorkloadGroupQueueService queueService = new WorkloadGroupQueueService(mockThreadPool, mockWorkloadGroupsStateAccessor) {
             @Override
@@ -1551,6 +1570,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
             }
         };
         useQueueService(queueService);
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("by", "username").put("node_limit", 1).build(), queueOf(5)));
 
         Admission alice = admitOrPark("wg-1", "username|alice");
         assertNotNull(alice.permit.get());
@@ -1577,7 +1597,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
         mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
         WorkloadGroupQueueService queueService = newDirectQueueService();
-        stubClusterStateWithGroup(
+        stubAndApplyGroup(
             queueingGroup(
                 "wg-1",
                 Settings.builder().put("node_limit", 1).build(),
@@ -1628,7 +1648,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
         WorkloadGroupQueueService queueService = newDirectQueueService();
         Settings invalidQueue = Settings.builder().put("size_per_bucket", 5).put("timeout", "30s").build();
-        stubClusterStateWithGroup(deserializedThrottledGroup("wg-1", Settings.builder().put("node_limit", 1).build(), invalidQueue));
+        stubAndApplyGroup(deserializedThrottledGroup("wg-1", Settings.builder().put("node_limit", 1).build(), invalidQueue));
 
         assertNotNull(admitOrPark("wg-1").permit.get());
         Admission rejected = admitOrPark("wg-1");
