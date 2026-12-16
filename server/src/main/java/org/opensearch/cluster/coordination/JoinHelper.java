@@ -54,9 +54,10 @@ import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.action.ActionListener;
-import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.common.io.stream.StreamInput;
+import org.opensearch.core.common.unit.ByteSizeUnit;
+import org.opensearch.core.common.unit.ByteSizeValue;
 import org.opensearch.core.transport.TransportResponse;
 import org.opensearch.core.transport.TransportResponse.Empty;
 import org.opensearch.monitor.NodeHealthService;
@@ -106,6 +107,34 @@ public class JoinHelper {
     public static final String VALIDATE_COMPRESSED_JOIN_ACTION_NAME = JOIN_ACTION_NAME + "/validate_compressed";
     public static final String START_JOIN_ACTION_NAME = "internal:cluster/coordination/start_join";
 
+    /** Bounds all requests waiting for serialization, including listeners sharing the same state. */
+    public static final Setting<Integer> JOIN_VALIDATION_MAX_PENDING_REQUESTS_SETTING = Setting.intSetting(
+        "cluster.join_validation.max_pending_requests",
+        1024,
+        1,
+        Setting.Property.NodeScope
+    );
+    /** Bounds distinct queued/running serializations; the executor's capacity is an additional limit. */
+    public static final Setting<Integer> JOIN_VALIDATION_MAX_PENDING_SERIALIZATIONS_SETTING = Setting.intSetting(
+        "cluster.join_validation.max_pending_serializations",
+        1024,
+        1,
+        Setting.Property.NodeScope
+    );
+    public static final Setting<Integer> JOIN_VALIDATION_CACHE_ENTRIES_SETTING = Setting.intSetting(
+        "cluster.join_validation.cache_entries",
+        2,
+        0,
+        Setting.Property.NodeScope
+    );
+    public static final Setting<ByteSizeValue> JOIN_VALIDATION_CACHE_SIZE_SETTING = Setting.byteSizeSetting(
+        "cluster.join_validation.cache_size",
+        new ByteSizeValue(64, ByteSizeUnit.MB),
+        new ByteSizeValue(0),
+        new ByteSizeValue(Long.MAX_VALUE),
+        Setting.Property.NodeScope
+    );
+
     // the timeout for Zen1 join attempts
     public static final Setting<TimeValue> JOIN_TIMEOUT_SETTING = Setting.timeSetting(
         "cluster.join.timeout",
@@ -129,7 +158,7 @@ public class JoinHelper {
     private final Supplier<JoinTaskExecutor> joinTaskExecutorGenerator;
     private final Consumer<Boolean> nodeCommissioned;
     private final NamedWriteableRegistry namedWriteableRegistry;
-    private final AtomicReference<SerializedClusterStateCache> serializedClusterStateCache = new AtomicReference<>();
+    private final JoinValidationCache serializedClusterStateCache;
 
     JoinHelper(
         Settings settings,
@@ -153,6 +182,7 @@ public class JoinHelper {
         this.joinTimeout = JOIN_TIMEOUT_SETTING.get(settings);
         this.nodeCommissioned = nodeCommissioned;
         this.namedWriteableRegistry = namedWriteableRegistry;
+        this.serializedClusterStateCache = new JoinValidationCache(settings, transportService.getThreadPool(), currentTermSupplier);
 
         this.joinTaskExecutorGenerator = () -> new JoinTaskExecutor(
             settings,
@@ -234,7 +264,7 @@ public class JoinHelper {
 
         transportService.registerRequestHandler(
             VALIDATE_COMPRESSED_JOIN_ACTION_NAME,
-            ThreadPool.Names.GENERIC,
+            ThreadPool.Names.JOIN_VALIDATION,
             BytesTransportRequest::new,
             (request, channel, task) -> {
                 handleCompressedValidateJoinRequest(currentStateSupplier, joinValidators, request);
@@ -465,32 +495,15 @@ public class JoinHelper {
             );
         } else {
             try {
-                final BytesReference bytes = serializedClusterStateCache.updateAndGet(currentCache -> {
-                    if (currentCache == null || state.version() != currentCache.getClusterStateVersion()) {
-                        currentCache = new SerializedClusterStateCache(state.version());
-                    }
-                    if (currentCache.containsStateForNodeVersion(state.version(), node.getVersion()) == false) {
-                        BytesReference compressedStream;
-                        try {
-                            compressedStream = CompressedStreamUtils.createCompressedStream(node.getVersion(), state::writeTo);
-                        } catch (IOException e) {
-                            // mandatory as AtomicReference doesn't rethrow IOException.
-                            throw new RuntimeException(e);
-                        }
-                        return SerializedClusterStateCache.createNewCache(currentCache, node.getVersion(), compressedStream);
-                    }
-                    return currentCache;
-                    // This will not be null as we reference to the new cache created which contains the serialized cluster state for the
-                    // node version.
-                }).getStateForNodeVersion(state.version(), node.getVersion());
-                // Joining node version is read when deserializing the cluster state
-                final BytesTransportRequest request = new BytesTransportRequest(bytes, node.getVersion());
-                transportService.sendRequest(
-                    node,
-                    VALIDATE_COMPRESSED_JOIN_ACTION_NAME,
-                    request,
-                    new ActionListenerResponseHandler<>(listener, i -> Empty.INSTANCE, ThreadPool.Names.GENERIC)
-                );
+                serializedClusterStateCache.get(state, node.getVersion(), ActionListener.wrap(bytes -> {
+                    // Keep the existing full-state wire protocol; only preparation and sharing of the bytes change.
+                    transportService.sendRequest(
+                        node,
+                        VALIDATE_COMPRESSED_JOIN_ACTION_NAME,
+                        new BytesTransportRequest(bytes, node.getVersion()),
+                        new ActionListenerResponseHandler<>(listener, i -> Empty.INSTANCE, ThreadPool.Names.GENERIC)
+                    );
+                }, listener::onFailure));
             } catch (Exception e) {
                 logger.warn("error sending cluster state to {}", node);
                 listener.onFailure(e);
@@ -498,62 +511,8 @@ public class JoinHelper {
         }
     }
 
-    /**
-     * Cache for serialized cluster state with keys cluster state version and opensearch version
-     *
-     * @opensearch.internal
-     */
-    public static final class SerializedClusterStateCache {
-
-        private final Long clusterStateVersion;
-        private final Map<Version, BytesReference> serialisedClusterStateBySoftwareVersion;
-        private static final int MAX_VERSIONS_SIZE = 2;
-
-        public SerializedClusterStateCache(Long clusterStateVersion) {
-            this.clusterStateVersion = clusterStateVersion;
-            this.serialisedClusterStateBySoftwareVersion = Collections.emptyMap();
-        }
-
-        private SerializedClusterStateCache(
-            Long clusterStateVersion,
-            Map<Version, BytesReference> serialisedClusterStateBySoftwareVersion
-        ) {
-            this.clusterStateVersion = clusterStateVersion;
-            this.serialisedClusterStateBySoftwareVersion = Collections.unmodifiableMap(
-                new HashMap<>(serialisedClusterStateBySoftwareVersion)
-            );
-        }
-
-        public Long getClusterStateVersion() {
-            return clusterStateVersion;
-        }
-
-        private boolean containsStateForNodeVersion(Long clusterStateVersion, Version softwareVersion) {
-            if (this.clusterStateVersion == null || !this.clusterStateVersion.equals(clusterStateVersion)) {
-                return false;
-            }
-            return serialisedClusterStateBySoftwareVersion.containsKey(softwareVersion);
-        }
-
-        private BytesReference getStateForNodeVersion(Long clusterStateVersion, Version softwareVersion) {
-            if (this.clusterStateVersion == null || !this.clusterStateVersion.equals(clusterStateVersion)) {
-                return null;
-            }
-            return serialisedClusterStateBySoftwareVersion.get(softwareVersion);
-        }
-
-        private static SerializedClusterStateCache createNewCache(
-            SerializedClusterStateCache serializedClusterStateCache,
-            Version versionToSerialize,
-            BytesReference bytes
-        ) {
-            Map<Version, BytesReference> newMap = new HashMap<>(serializedClusterStateCache.serialisedClusterStateBySoftwareVersion);
-            if (newMap.size() == MAX_VERSIONS_SIZE) {
-                newMap.remove(newMap.keySet().iterator().next());
-            }
-            newMap.put(versionToSerialize, bytes);
-            return new SerializedClusterStateCache(serializedClusterStateCache.clusterStateVersion, newMap);
-        }
+    void close() {
+        serializedClusterStateCache.close();
     }
 
     /**
