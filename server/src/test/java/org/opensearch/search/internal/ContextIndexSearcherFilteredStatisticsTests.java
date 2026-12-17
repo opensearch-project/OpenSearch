@@ -317,7 +317,8 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
         return searcher;
     }
 
-    private static SearchContext baseContext() {
+    /** A mock search context with what a ContextIndexSearcher needs to search. */
+    static SearchContext baseContext() {
         SearchContext context = mock(SearchContext.class);
         IndexShard indexShard = mock(IndexShard.class);
         when(context.indexShard()).thenReturn(indexShard);

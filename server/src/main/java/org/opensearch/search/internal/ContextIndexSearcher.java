@@ -244,26 +244,8 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
      * visible-subset statistics of every Lucene {@link BlendedTermQuery} in the tree, which the next step replaces.
      */
     private Query rewriteWithVisibleSubset(Query original) throws IOException {
-        Query query = original;
-        while (true) {
-            useVisibleBlendedStatistics(query);
-            Query rewritten = query.rewrite(this);
-            if (rewritten == query) {
-                // Lucene's own rewrite of a rewritten query only checks the number of clauses.
-                return super.rewrite(query);
-            }
-            query = rewritten;
-        }
-    }
-
-    /**
-     * Lucene's {@link BlendedTermQuery}, the default rewrite of fuzzy queries, gives every term the largest docFreq
-     * and the sum of the totalTermFreq of its terms, and its rewrite is final. It scores each term with a TermQuery
-     * on the same Term instance, so register that blend over the visible subset for each instance.
-     */
-    private void useVisibleBlendedStatistics(Query query) throws IOException {
         List<Term[]> blends = new ArrayList<>();
-        query.visit(new QueryVisitor() {
+        QueryVisitor blendCollector = new QueryVisitor() {
             @Override
             public void consumeTerms(Query source, Term... terms) {
                 if (source instanceof BlendedTermQuery) {
@@ -275,7 +257,27 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
             public QueryVisitor getSubVisitor(BooleanClause.Occur occur, Query parent) {
                 return this;
             }
-        });
+        };
+        Query query = original;
+        while (true) {
+            blends.clear();
+            query.visit(blendCollector);
+            useVisibleBlendedStatistics(blends);
+            Query rewritten = query.rewrite(this);
+            if (rewritten == query) {
+                // The query is final; super.rewrite keeps Lucene's check of the number of clauses.
+                return super.rewrite(query);
+            }
+            query = rewritten;
+        }
+    }
+
+    /**
+     * Lucene's {@link BlendedTermQuery}, the default rewrite of fuzzy queries, gives every term the largest docFreq
+     * and the sum of the totalTermFreq of its terms, and its rewrite is final. It scores each term with a TermQuery
+     * on the same Term instance, so register that blend over the visible subset for each instance.
+     */
+    private void useVisibleBlendedStatistics(List<Term[]> blends) throws IOException {
         for (Term[] terms : blends) {
             TermStatistics[] visible = new TermStatistics[terms.length];
             long docFreq = 0;
@@ -283,6 +285,7 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
             for (int i = 0; i < terms.length; i++) {
                 visible[i] = subset.termStatistics(terms[i]);
                 if (visible[i] != null) {
+                    // The same rule as Lucene's BlendedTermQuery: the largest docFreq and the summed totalTermFreq.
                     docFreq = Math.max(docFreq, visible[i].docFreq());
                     totalTermFreq += visible[i].totalTermFreq();
                 }
