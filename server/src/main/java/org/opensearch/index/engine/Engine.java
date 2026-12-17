@@ -40,6 +40,7 @@ import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.SegmentCommitInfo;
@@ -882,10 +883,17 @@ public abstract class Engine implements LifecycleAware, Closeable {
     }
 
     public Searcher acquireSearcher(String source, SearcherScope scope, Function<Searcher, Searcher> wrapper) throws EngineException {
-        SearcherSupplier releasable = null;
+        return acquireSearcher(source, acquireSearcherSupplier(wrapper, scope));
+    }
+
+    /**
+     * Acquires one searcher from {@code supplier} and ties the supplier's lifetime to it. Takes ownership of
+     * {@code supplier}: it is closed with the returned searcher, or immediately if acquisition fails.
+     */
+    public static Searcher acquireSearcher(String source, SearcherSupplier supplier) {
+        SearcherSupplier releasable = supplier;
         try {
-            SearcherSupplier reader = releasable = acquireSearcherSupplier(wrapper, scope);
-            Searcher searcher = reader.acquireSearcher(source);
+            Searcher searcher = supplier.acquireSearcher(source);
             releasable = null;
             return new Searcher(
                 source,
@@ -893,7 +901,7 @@ public abstract class Engine implements LifecycleAware, Closeable {
                 searcher.getSimilarity(),
                 searcher.getQueryCache(),
                 searcher.getQueryCachingPolicy(),
-                () -> Releasables.close(searcher, reader)
+                () -> Releasables.close(searcher, supplier)
             );
         } finally {
             Releasables.close(releasable);
@@ -1153,16 +1161,13 @@ public abstract class Engine implements LifecycleAware, Closeable {
         // first, go over and compute the search ones...
         try (Searcher searcher = acquireSearcher("segments", SearcherScope.EXTERNAL)) {
             for (LeafReaderContext ctx : searcher.getIndexReader().getContext().leaves()) {
-                fillSegmentInfo(Lucene.segmentReader(ctx.reader()), verbose, true, segments);
+                fillSegmentInfo(ctx.reader(), verbose, true, segments);
             }
         }
 
         try (Searcher searcher = acquireSearcher("segments", SearcherScope.INTERNAL)) {
             for (LeafReaderContext ctx : searcher.getIndexReader().getContext().leaves()) {
-                SegmentReader segmentReader = Lucene.segmentReader(ctx.reader());
-                if (segments.containsKey(segmentReader.getSegmentName()) == false) {
-                    fillSegmentInfo(segmentReader, verbose, false, segments);
-                }
+                fillSegmentInfo(ctx.reader(), verbose, false, segments);
             }
         }
 
@@ -1197,13 +1202,17 @@ public abstract class Engine implements LifecycleAware, Closeable {
         return segmentsArr;
     }
 
-    private void fillSegmentInfo(SegmentReader segmentReader, boolean verbose, boolean search, Map<String, Segment> segments) {
-        SegmentCommitInfo info = segmentReader.getSegmentInfo();
+    private void fillSegmentInfo(LeafReader reader, boolean verbose, boolean search, Map<String, Segment> segments) {
+        SegmentCommitInfo info = Lucene.segmentReader(reader).getSegmentInfo();
+        if (search == false && segments.containsKey(info.info.name)) {
+            return;
+        }
         assert segments.containsKey(info.info.name) == false;
         Segment segment = new Segment(info.info.name);
         segment.search = search;
-        segment.docCount = segmentReader.numDocs();
-        segment.delDocCount = segmentReader.numDeletedDocs();
+        // Unwrapping the reader for segment metadata can remove the soft-delete filter.
+        segment.docCount = reader.numDocs();
+        segment.delDocCount = reader.numDeletedDocs();
         segment.version = info.info.getVersion();
         segment.compound = info.info.getUseCompoundFile();
         try {
@@ -1397,13 +1406,18 @@ public abstract class Engine implements LifecycleAware, Closeable {
      * regardless of retention policy. Default wraps {@link #acquireLastIndexCommit(boolean)}.
      * Propagates {@link IOException} as-is so callers (e.g. shard-store fetch on corrupted
      * indices) can treat read failures uniformly with the legacy commit path.
+     * <p>
+     * The commit is read through {@link Store#toCatalogSnapshot(IndexCommit)} rather than
+     * {@link Lucene#readSegmentInfos(IndexCommit)} so that a commit which cannot be parsed is classified as
+     * corruption and marks the store. Reading via Lucene directly would bypass that bookkeeping, leaving a
+     * shard with damaged segment metadata to fail every snapshot attempt without ever being failed and
+     * reallocated.
      */
     @ExperimentalApi
     public GatedCloseable<CatalogSnapshot> acquireLastCommittedSnapshot(boolean flushFirst) throws EngineException, IOException {
         final GatedCloseable<IndexCommit> commitRef = acquireLastIndexCommit(flushFirst);
         try {
-            final SegmentInfos infos = Lucene.readSegmentInfos(commitRef.get());
-            final CatalogSnapshot snapshot = new SegmentInfosCatalogSnapshot(infos);
+            final CatalogSnapshot snapshot = store.toCatalogSnapshot(commitRef.get());
             return new GatedCloseable<>(snapshot, commitRef::close);
         } catch (IOException | RuntimeException e) {
             try {

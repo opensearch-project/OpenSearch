@@ -117,6 +117,17 @@ public class FetchPhase {
     }
 
     public void execute(SearchContext context, String profileDescription) {
+        // Reads the hits of each segment in one batch where the segment's reader supports it, and closes the last
+        // batch however the fetch ends.
+        BatchedFetch batchedFetch = new BatchedFetch(context);
+        try {
+            doExecute(context, profileDescription, batchedFetch);
+        } finally {
+            batchedFetch.close();
+        }
+    }
+
+    private void doExecute(SearchContext context, String profileDescription, BatchedFetch batchedFetch) {
         FetchProfileBreakdown breakdown = null;
         FetchProfiler fetchProfiler = null;
         if (context.getProfilers() != null) {
@@ -154,6 +165,7 @@ public class FetchPhase {
             FetchTimingType.CREATE_STORED_FIELDS_VISITOR,
             () -> createStoredFieldsVisitor(context, storedToRequestedFields)
         );
+        batchedFetch.start(fieldsVisitor != null && sourceRequired(context), breakdown);
 
         FetchContext fetchContext = new FetchContext(context);
 
@@ -195,6 +207,8 @@ public class FetchPhase {
                         () -> context.searcher().getIndexReader().leaves().get(readerIndex)
                     );
                     currentReaderIndex = readerIndex;
+                    // Closes the previous segment's batch and, where the segment's reader can batch, reads its hits.
+                    batchedFetch.onSegment(currentReaderContext, docs, index);
                     if (currentReaderContext.reader() instanceof SequentialStoredFieldsLeafReader lf
                         && hasSequentialDocs
                         && docs.length >= 10) {
@@ -363,18 +377,22 @@ public class FetchPhase {
             return null;
         }
 
+        final Set<String> requestIncludes = new HashSet<>();
+        // The fields API reads values from the loaded _source, so top-level fetch fields must stay
+        // available at the codec level even when the returned _source excludes them.
+        collectFetchFields(context.fetchFieldsContext(), requestIncludes);
+
         // context.innerHits won't throw NPE as it creates an empty innerhitscontext if its null
         final Map<String, InnerHitsContext.InnerHitSubContext> innerHits = context.innerHits().getInnerHits();
-        if (innerHits.isEmpty()) {
-            return requestExcludes;
-        }
-
-        final Set<String> requestIncludes = new HashSet<>();
         // Inner hits (including nested ones) read from the root document's _source, so any field they
         // request must stay available at the codec level. If any inner hit fetches the whole source,
         // every field must remain, so no codec excludes apply.
-        if (collectInnerHitIncludes(innerHits, requestIncludes)) {
+        if (innerHits.isEmpty() == false && collectInnerHitIncludes(innerHits, requestIncludes)) {
             return null;
+        }
+
+        if (requestIncludes.isEmpty()) {
+            return requestExcludes;
         }
 
         final Set<String> codecExcludes = new HashSet<>(Arrays.asList(requestExcludes));
@@ -386,15 +404,15 @@ public class FetchPhase {
     }
 
     /**
-     * Determine whether a source exclude pattern and an inner-hit include pattern can affect a common
-     * field. Source include/exclude semantics are hierarchical: excluding {@code obj} also removes
-     * {@code obj.field}, and including {@code obj} pulls in the whole {@code obj} subtree. Both patterns
-     * are therefore compared segment by segment (splitting on {@code .}); they overlap when every segment
-     * up to the shorter path overlaps, i.e. when one path is an ancestor of (or equal to) the other. When
-     * they overlap the exclude must not be applied at the codec level, otherwise the inner hit would read
-     * empty values for the field it requested. Comparing per segment also keeps {@code *} from spanning a
-     * {@code .} boundary, matching how {@link org.opensearch.common.xcontent.support.XContentMapValues}
-     * applies these patterns.
+     * Determine whether a source exclude pattern and a requested include pattern (an inner-hit source
+     * include or a fetch field) can affect a common field. Source include/exclude semantics are
+     * hierarchical: excluding {@code obj} also removes {@code obj.field}, and including {@code obj} pulls
+     * in the whole {@code obj} subtree. Both patterns are therefore compared segment by segment (splitting
+     * on {@code .}); they overlap when every segment up to the shorter path overlaps, i.e. when one path is
+     * an ancestor of (or equal to) the other. When they overlap the exclude must not be applied at the
+     * codec level, otherwise the inner hit or fields API would read empty values for the field it
+     * requested. Comparing per segment also keeps {@code *} from spanning a {@code .} boundary, matching
+     * how {@link org.opensearch.common.xcontent.support.XContentMapValues} applies these patterns.
      */
     private static boolean sourcePathOverlap(String exclude, String include) {
         final String[] excludeSegments = exclude.split("\\.");
@@ -425,22 +443,29 @@ public class FetchPhase {
                 }
                 requestIncludes.addAll(Arrays.asList(innerSource.includes()));
             }
-            FetchFieldsContext innerFetchContext = innerHit.fetchFieldsContext();
-            if (innerFetchContext != null && innerFetchContext.fields() != null) {
-                requestIncludes.addAll(
-                    innerFetchContext.fields()
-                        .stream()
-                        .map(fieldAndFormat -> fieldAndFormat.field)
-                        .filter(Objects::nonNull)
-                        .collect(Collectors.toSet())
-                );
-            }
+            collectFetchFields(innerHit.fetchFieldsContext(), requestIncludes);
             // Nested inner hits read from the same root _source, so descend into their children too.
             if (innerHit.innerHits() != null && collectInnerHitIncludes(innerHit.innerHits().getInnerHits(), requestIncludes)) {
                 return true;
             }
         }
         return false;
+    }
+
+    /**
+     * Adds the field names (or patterns) requested through the fields API in {@code fetchFieldsContext}
+     * to {@code requestIncludes}. A null context or null field list adds nothing.
+     */
+    private static void collectFetchFields(FetchFieldsContext fetchFieldsContext, Set<String> requestIncludes) {
+        if (fetchFieldsContext != null && fetchFieldsContext.fields() != null) {
+            requestIncludes.addAll(
+                fetchFieldsContext.fields()
+                    .stream()
+                    .map(fieldAndFormat -> fieldAndFormat.field)
+                    .filter(Objects::nonNull)
+                    .collect(Collectors.toSet())
+            );
+        }
     }
 
     private boolean sourceRequired(SearchContext context) {

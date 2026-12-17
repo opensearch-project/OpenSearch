@@ -44,16 +44,15 @@ import org.opensearch.index.shard.IndexShardClosedException;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.ConcurrentMap;
 import java.util.stream.Collectors;
 
 /**
- * This class holds a collection of all on going replication events on the current node (i.e., the node is the target node
- * of those events). The class is used to guarantee concurrent semantics such that once an event was done/cancelled/failed
+ * This class holds a collection of all ongoing replication events on the current node (i.e., the node is the target node
+ * of those events). The class is used to guarantee concurrent semantics such that once an event was done/canceled/failed
  * no other thread will be able to find it. Last, the {@link ReplicationRef} inner class verifies that temporary files
- * and store will only be cleared once on going usage is finished.
+ * and store will only be cleared once ongoing usage is finished.
  *
  * @opensearch.internal
  */
@@ -171,7 +170,7 @@ public class ReplicationCollection<T extends ReplicationTarget> {
     public ReplicationRef<T> get(long id) {
         T status = onGoingTargetEvents.get(id);
         if (status != null && status.tryIncRef()) {
-            return new ReplicationRef<T>(status);
+            return new ReplicationRef<>(status);
         }
         return null;
     }
@@ -232,17 +231,17 @@ public class ReplicationCollection<T extends ReplicationTarget> {
      *
      * @param reason       reason for cancellation
      * @param shardId      shardId for which to cancel targets
-     * @return true if a target was cancelled
+     * @return true if a target was canceled
      */
     public boolean cancelForShard(ShardId shardId, String reason) {
         boolean cancelled = false;
         List<T> matchedTargets = new ArrayList<>();
         synchronized (onGoingTargetEvents) {
-            for (Iterator<T> it = onGoingTargetEvents.values().iterator(); it.hasNext();) {
-                T status = it.next();
-                if (status.indexShard().shardId().equals(shardId)) {
+            for (T status : onGoingTargetEvents.values()) {
+                // Targets can be concurrently removed and released by markAsDone/fail/cancel, so avoid indexShard(), which
+                // throws once the ref count drops to 0, and only cancel targets this call removed.
+                if (status.shardId().equals(shardId) && onGoingTargetEvents.remove(status.getId(), status)) {
                     matchedTargets.add(status);
-                    it.remove();
                 }
             }
         }
@@ -280,9 +279,9 @@ public class ReplicationCollection<T extends ReplicationTarget> {
         final List<T> replicationTargetList = onGoingTargetEvents.values()
             .stream()
             .filter(t -> t.indexShard.shardId().equals(shardId))
-            .collect(Collectors.toList());
+            .toList();
         assert replicationTargetList.size() <= 1 : "More than one on-going replication targets";
-        return replicationTargetList.size() > 0 ? replicationTargetList.get(0) : null;
+        return replicationTargetList.isEmpty() == false ? replicationTargetList.getFirst() : null;
     }
 
     /**
@@ -332,7 +331,7 @@ public class ReplicationCollection<T extends ReplicationTarget> {
         }
 
         @Override
-        protected void doRun() throws Exception {
+        protected void doRun() {
             T status = onGoingTargetEvents.get(id);
             if (status == null) {
                 logger.trace("[monitor] no status found for [{}], shutting down", id);

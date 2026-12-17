@@ -40,10 +40,10 @@ public class WorkloadGroupTask extends CancellableTask {
     public static final String WORKLOAD_GROUP_PRINCIPAL_SUBFIELD_DELIMITER = "|";
     public static final Supplier<String> DEFAULT_WORKLOAD_GROUP_ID_SUPPLIER = () -> "DEFAULT_WORKLOAD_GROUP";
     private final LongSupplier nanoTimeSupplier;
-    private String workloadGroupId;
-    private boolean isWorkloadGroupSet = false;
+    private volatile String workloadGroupId;
     private volatile String throttlePrincipal;
     private volatile boolean throttleCounted;
+    private volatile boolean admissionRejected;
 
     public WorkloadGroupTask(long id, String type, String action, String description, TaskId parentTaskId, Map<String, String> headers) {
         this(id, type, action, description, parentTaskId, headers, NO_TIMEOUT, System::nanoTime);
@@ -80,10 +80,11 @@ public class WorkloadGroupTask extends CancellableTask {
      * @return task workloadGroupId
      */
     public final String getWorkloadGroupId() {
-        if (workloadGroupId == null) {
+        final String id = workloadGroupId;
+        if (id == null) {
             logger.warn("WorkloadGroup _id can't be null, It should be set before accessing it. This is abnormal behaviour ");
         }
-        return workloadGroupId;
+        return id;
     }
 
     /**
@@ -92,12 +93,8 @@ public class WorkloadGroupTask extends CancellableTask {
      * @param threadContext current threadContext
      */
     public final void setWorkloadGroupId(final ThreadContext threadContext) {
-        isWorkloadGroupSet = true;
-        if (threadContext != null && threadContext.getHeader(WORKLOAD_GROUP_ID_HEADER) != null) {
-            this.workloadGroupId = threadContext.getHeader(WORKLOAD_GROUP_ID_HEADER);
-        } else {
-            this.workloadGroupId = DEFAULT_WORKLOAD_GROUP_ID_SUPPLIER.get();
-        }
+        final String headerValue = threadContext == null ? null : threadContext.getHeader(WORKLOAD_GROUP_ID_HEADER);
+        this.workloadGroupId = headerValue == null ? DEFAULT_WORKLOAD_GROUP_ID_SUPPLIER.get() : headerValue;
     }
 
     /**
@@ -141,12 +138,25 @@ public class WorkloadGroupTask extends CancellableTask {
         return throttleCounted;
     }
 
+    /**
+     * Marks this task as refused by search admission, so {@link WorkloadGroupService#onTaskCompleted} does not count it as a
+     * completion.
+     */
+    void markAdmissionRejected() {
+        this.admissionRejected = true;
+    }
+
+    /** Whether search admission refused this task. */
+    boolean isAdmissionRejected() {
+        return admissionRejected;
+    }
+
     public long getElapsedTime() {
         return nanoTimeSupplier.getAsLong() - getStartTimeNanos();
     }
 
     public boolean isWorkloadGroupSet() {
-        return isWorkloadGroupSet;
+        return workloadGroupId != null;
     }
 
     @Override

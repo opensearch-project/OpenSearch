@@ -219,6 +219,12 @@ public class IndexStoredRulePersistenceService implements RulePersistenceService
      * @param listener - ActionListener for GetRuleResponse
      */
     private void getRuleFromIndex(String id, QueryBuilder queryBuilder, String searchAfter, ActionListener<GetRuleResponse> listener) {
+        // The rules index does not exist (no rule was created yet, or it was deleted), so skip the search and return no rules.
+        // The IndexNotFoundException handling below covers an index deleted after this check.
+        if (clusterService.state().metadata().hasIndex(indexName) == false) {
+            handleGetRuleResponse(new ArrayList<>(), listener);
+            return;
+        }
         try {
             SearchRequestBuilder searchRequest = client.prepareSearch(indexName).setQuery(queryBuilder).setSize(maxRulesPerPage);
             if (searchAfter != null) {
@@ -263,7 +269,8 @@ public class IndexStoredRulePersistenceService implements RulePersistenceService
     @Override
     public void deleteRule(DeleteRuleRequest request, ActionListener<AcknowledgedResponse> listener) {
         try (ThreadContext.StoredContext context = stashContext()) {
-            DeleteRequest deleteRequest = new DeleteRequest(indexName).id(request.getRuleId());
+            DeleteRequest deleteRequest = new DeleteRequest(indexName).id(request.getRuleId())
+                .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
             client.delete(deleteRequest, ActionListener.wrap(deleteResponse -> {
                 boolean acknowledged = deleteResponse.getResult() == DocWriteResponse.Result.DELETED;
                 if (!acknowledged) {

@@ -207,6 +207,8 @@ import org.opensearch.action.admin.indices.segments.IndicesSegmentsAction;
 import org.opensearch.action.admin.indices.segments.PitSegmentsAction;
 import org.opensearch.action.admin.indices.segments.TransportIndicesSegmentsAction;
 import org.opensearch.action.admin.indices.segments.TransportPitSegmentsAction;
+import org.opensearch.action.admin.indices.settings.describe.IndicesDescribeSettingsAction;
+import org.opensearch.action.admin.indices.settings.describe.TransportIndicesDescribeSettingsAction;
 import org.opensearch.action.admin.indices.settings.get.GetSettingsAction;
 import org.opensearch.action.admin.indices.settings.get.TransportGetSettingsAction;
 import org.opensearch.action.admin.indices.settings.put.TransportUpdateSettingsAction;
@@ -280,6 +282,8 @@ import org.opensearch.action.ingest.PutPipelineAction;
 import org.opensearch.action.ingest.PutPipelineTransportAction;
 import org.opensearch.action.ingest.SimulatePipelineAction;
 import org.opensearch.action.ingest.SimulatePipelineTransportAction;
+import org.opensearch.action.ingestion.IngestionBulkAction;
+import org.opensearch.action.ingestion.TransportIngestionBulkAction;
 import org.opensearch.action.main.MainAction;
 import org.opensearch.action.main.TransportMainAction;
 import org.opensearch.action.search.ClearScrollAction;
@@ -435,6 +439,7 @@ import org.opensearch.rest.action.admin.indices.RestGetSettingsAction;
 import org.opensearch.rest.action.admin.indices.RestIndexDeleteAliasesAction;
 import org.opensearch.rest.action.admin.indices.RestIndexPutAliasAction;
 import org.opensearch.rest.action.admin.indices.RestIndicesAliasesAction;
+import org.opensearch.rest.action.admin.indices.RestIndicesDescribeSettingsAction;
 import org.opensearch.rest.action.admin.indices.RestIndicesSegmentsAction;
 import org.opensearch.rest.action.admin.indices.RestIndicesShardStoresAction;
 import org.opensearch.rest.action.admin.indices.RestIndicesStatsAction;
@@ -488,6 +493,8 @@ import org.opensearch.rest.action.document.RestGetSourceAction;
 import org.opensearch.rest.action.document.RestIndexAction;
 import org.opensearch.rest.action.document.RestIndexAction.AutoIdHandler;
 import org.opensearch.rest.action.document.RestIndexAction.CreateHandler;
+import org.opensearch.rest.action.document.RestIngestionBulkAction;
+import org.opensearch.rest.action.document.RestIngestionDocAction;
 import org.opensearch.rest.action.document.RestMultiGetAction;
 import org.opensearch.rest.action.document.RestMultiTermVectorsAction;
 import org.opensearch.rest.action.document.RestTermVectorsAction;
@@ -531,6 +538,7 @@ import org.opensearch.storage.action.tiering.status.transport.TransportGetTierin
 import org.opensearch.storage.action.tiering.status.transport.TransportListTieringStatusAction;
 import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.node.NodeClient;
 import org.opensearch.usage.UsageService;
 import org.opensearch.wlm.WorkloadGroupTask;
@@ -547,6 +555,7 @@ import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -561,6 +570,7 @@ import static java.util.Objects.requireNonNull;
 public class ActionModule extends AbstractModule {
 
     private static final Logger logger = LogManager.getLogger(ActionModule.class);
+    private static final Pattern ACTION_NAMESPACE = Pattern.compile("[a-zA-Z0-9_-]{1,28}");
 
     private final Settings settings;
     private final IndexNameExpressionResolver indexNameExpressionResolver;
@@ -656,6 +666,41 @@ public class ActionModule extends AbstractModule {
 
     public Map<String, ActionHandler<?, ?>> getActions() {
         return actions;
+    }
+
+    /**
+     * Returns the transport action prefixes for namespaces declared by plugins at bootstrap.
+     * These prefixes describe naming conventions, not authorization or resource ownership.
+     */
+    public Set<String> getPluginActionPrefixes() {
+        return collectPluginActionPrefixes(actionPlugins);
+    }
+
+    static Set<String> collectPluginActionPrefixes(List<ActionPlugin> actionPlugins) {
+        Set<String> prefixes = new HashSet<>();
+        for (ActionPlugin plugin : actionPlugins) {
+            Set<String> namespaces = plugin.getTransportActionNamespaces();
+            if (namespaces == null) {
+                logger.warn("Ignoring null transport action namespaces from plugin [{}]", plugin.getClass().getName());
+                continue;
+            }
+            for (String namespace : namespaces) {
+                String prefix = namespace + ":";
+                if (namespace == null
+                    || ACTION_NAMESPACE.matcher(namespace).matches() == false
+                    || TransportService.VALID_ACTION_PREFIXES.stream().anyMatch(builtIn -> builtIn.startsWith(prefix))) {
+                    logger.warn(
+                        "Ignoring invalid transport action namespace [{}] from plugin [{}]. Expected 1 to 28 letters, digits, underscores,"
+                            + " or hyphens and a name outside the built-in namespaces.",
+                        namespace,
+                        plugin.getClass().getName()
+                    );
+                    continue;
+                }
+                prefixes.add(prefix);
+            }
+        }
+        return Set.copyOf(prefixes);
     }
 
     static Map<String, ActionHandler<?, ?>> setupActions(List<ActionPlugin> actionPlugins) {
@@ -769,6 +814,7 @@ public class ActionModule extends AbstractModule {
         actions.register(ClearIndicesCacheAction.INSTANCE, TransportClearIndicesCacheAction.class);
         actions.register(GetAliasesAction.INSTANCE, TransportGetAliasesAction.class);
         actions.register(GetSettingsAction.INSTANCE, TransportGetSettingsAction.class);
+        actions.register(IndicesDescribeSettingsAction.INSTANCE, TransportIndicesDescribeSettingsAction.class);
 
         actions.register(IndexAction.INSTANCE, TransportIndexAction.class);
         actions.register(GetAction.INSTANCE, TransportGetAction.class);
@@ -872,6 +918,7 @@ public class ActionModule extends AbstractModule {
         actions.register(PauseIngestionAction.INSTANCE, TransportPauseIngestionAction.class);
         actions.register(ResumeIngestionAction.INSTANCE, TransportResumeIngestionAction.class);
         actions.register(GetIngestionStateAction.INSTANCE, TransportGetIngestionStateAction.class);
+        actions.register(IngestionBulkAction.INSTANCE, TransportIngestionBulkAction.class);
         actions.register(UpdateIngestionStateAction.INSTANCE, TransportUpdateIngestionStateAction.class);
 
         // Tiering status actions
@@ -963,6 +1010,7 @@ public class ActionModule extends AbstractModule {
 
         registerHandler.accept(new RestUpdateSettingsAction());
         registerHandler.accept(new RestGetSettingsAction());
+        registerHandler.accept(new RestIndicesDescribeSettingsAction());
 
         registerHandler.accept(new RestAnalyzeAction());
         registerHandler.accept(new RestGetIndexTemplateAction());
@@ -1124,6 +1172,8 @@ public class ActionModule extends AbstractModule {
         registerHandler.accept(new RestPauseIngestionAction());
         registerHandler.accept(new RestResumeIngestionAction());
         registerHandler.accept(new RestGetIngestionStateAction());
+        registerHandler.accept(new RestIngestionBulkAction());
+        registerHandler.accept(new RestIngestionDocAction());
 
         // Tiering status api
         if (FeatureFlags.isEnabled(FeatureFlags.WRITABLE_WARM_INDEX_EXPERIMENTAL_FLAG)) {

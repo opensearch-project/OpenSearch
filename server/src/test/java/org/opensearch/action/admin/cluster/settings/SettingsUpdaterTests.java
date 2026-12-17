@@ -39,6 +39,7 @@ import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Setting.Property;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.settings.SettingsException;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.util.ArrayList;
@@ -534,6 +535,161 @@ public class SettingsUpdaterTests extends OpenSearchTestCase {
         }
     }
 
+    public void testArchivedPersistentSettingDoesNotBlockUpdate() {
+        final Setting<String> dynamicSetting = Setting.simpleString("dynamic.setting", Property.Dynamic, Property.NodeScope);
+        final Set<Setting<?>> knownSettings = Stream.concat(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS.stream(), Stream.of(dynamicSetting))
+            .collect(Collectors.toSet());
+        final ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, knownSettings);
+        clusterSettings.addSettingsUpdateConsumer(dynamicSetting, s -> {});
+        final SettingsUpdater settingsUpdater = new SettingsUpdater(clusterSettings);
+        final Settings existingPersistentSettings = Settings.builder()
+            .put(ARCHIVED_SETTINGS_PREFIX + "plugins.test.removed_setting", "old-value")
+            .build();
+        final ClusterState clusterState = ClusterState.builder(new ClusterName("cluster"))
+            .metadata(Metadata.builder().persistentSettings(existingPersistentSettings))
+            .build();
+
+        final ClusterState clusterStateAfterUpdate = settingsUpdater.updateSettings(
+            clusterState,
+            Settings.EMPTY,
+            Settings.builder().put(dynamicSetting.getKey(), "new-value").build(),
+            logger
+        );
+
+        assertThat(
+            clusterStateAfterUpdate.metadata().persistentSettings().get(ARCHIVED_SETTINGS_PREFIX + "plugins.test.removed_setting"),
+            equalTo("old-value")
+        );
+        assertThat(clusterStateAfterUpdate.metadata().persistentSettings().get(dynamicSetting.getKey()), equalTo("new-value"));
+    }
+
+    public void testArchivedTransientSettingDoesNotBlockUpdate() {
+        final Setting<String> dynamicSetting = Setting.simpleString("dynamic.setting", Property.Dynamic, Property.NodeScope);
+        final Set<Setting<?>> knownSettings = Stream.concat(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS.stream(), Stream.of(dynamicSetting))
+            .collect(Collectors.toSet());
+        final ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, knownSettings);
+        clusterSettings.addSettingsUpdateConsumer(dynamicSetting, s -> {});
+        final SettingsUpdater settingsUpdater = new SettingsUpdater(clusterSettings);
+        final Settings existingTransientSettings = Settings.builder()
+            .put(ARCHIVED_SETTINGS_PREFIX + "plugins.test.removed_setting", "old-value")
+            .build();
+        final ClusterState clusterState = ClusterState.builder(new ClusterName("cluster"))
+            .metadata(Metadata.builder().transientSettings(existingTransientSettings))
+            .build();
+
+        final ClusterState clusterStateAfterUpdate = settingsUpdater.updateSettings(
+            clusterState,
+            Settings.builder().put(dynamicSetting.getKey(), "new-value").build(),
+            Settings.EMPTY,
+            logger
+        );
+
+        assertThat(
+            clusterStateAfterUpdate.metadata().transientSettings().get(ARCHIVED_SETTINGS_PREFIX + "plugins.test.removed_setting"),
+            equalTo("old-value")
+        );
+        assertThat(clusterStateAfterUpdate.metadata().transientSettings().get(dynamicSetting.getKey()), equalTo("new-value"));
+    }
+
+    public void testUnknownSettingInUpdateIsStillRejected() {
+        final Setting<String> dynamicSetting = Setting.simpleString("dynamic.setting", Property.Dynamic, Property.NodeScope);
+        final Set<Setting<?>> knownSettings = Stream.concat(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS.stream(), Stream.of(dynamicSetting))
+            .collect(Collectors.toSet());
+        final ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, knownSettings);
+        clusterSettings.addSettingsUpdateConsumer(dynamicSetting, s -> {});
+        final SettingsUpdater settingsUpdater = new SettingsUpdater(clusterSettings);
+        final Settings existingPersistentSettings = Settings.builder()
+            .put(ARCHIVED_SETTINGS_PREFIX + "plugins.test.removed_setting", "old-value")
+            .build();
+        final ClusterState clusterState = ClusterState.builder(new ClusterName("cluster"))
+            .metadata(Metadata.builder().persistentSettings(existingPersistentSettings))
+            .build();
+
+        final SettingsException exception = expectThrows(
+            SettingsException.class,
+            () -> settingsUpdater.updateSettings(
+                clusterState,
+                Settings.EMPTY,
+                Settings.builder().put(dynamicSetting.getKey(), "new-value").put("plugins.test.wrong_field_name", "new-value").build(),
+                logger
+            )
+        );
+        assertThat(exception.getMessage(), equalTo("persistent setting [plugins.test.wrong_field_name], not recognized"));
+    }
+
+    public void testNewArchivedSettingInUpdateIsStillRejected() {
+        final SettingsUpdater settingsUpdater = new SettingsUpdater(
+            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+        );
+        final Settings existingPersistentSettings = Settings.builder()
+            .put(ARCHIVED_SETTINGS_PREFIX + "plugins.test.removed_setting", "old-value")
+            .build();
+        final ClusterState clusterState = ClusterState.builder(new ClusterName("cluster"))
+            .metadata(Metadata.builder().persistentSettings(existingPersistentSettings))
+            .build();
+        final String newArchivedSetting = ARCHIVED_SETTINGS_PREFIX + "plugins.test.other_setting";
+
+        final SettingsException exception = expectThrows(
+            SettingsException.class,
+            () -> settingsUpdater.updateSettings(
+                clusterState,
+                Settings.EMPTY,
+                Settings.builder().put(newArchivedSetting, "new-value").build(),
+                logger
+            )
+        );
+        assertThat(exception.getMessage(), equalTo("persistent setting [" + newArchivedSetting + "], not recognized"));
+    }
+
+    public void testExistingArchivedSettingInUpdateIsStillRejected() {
+        final SettingsUpdater settingsUpdater = new SettingsUpdater(
+            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+        );
+        final String archivedSetting = ARCHIVED_SETTINGS_PREFIX + "plugins.test.removed_setting";
+        final Settings existingPersistentSettings = Settings.builder().put(archivedSetting, "old-value").build();
+        final ClusterState clusterState = ClusterState.builder(new ClusterName("cluster"))
+            .metadata(Metadata.builder().persistentSettings(existingPersistentSettings))
+            .build();
+
+        final SettingsException exception = expectThrows(
+            SettingsException.class,
+            () -> settingsUpdater.updateSettings(
+                clusterState,
+                Settings.EMPTY,
+                Settings.builder().put(archivedSetting, "new-value").build(),
+                logger
+            )
+        );
+        assertThat(exception.getMessage(), equalTo("persistent setting [" + archivedSetting + "], not recognized"));
+    }
+
+    public void testArchivedSettingCanStillBeRemoved() {
+        final Setting<String> dynamicSetting = Setting.simpleString("dynamic.setting", Property.Dynamic, Property.NodeScope);
+        final Set<Setting<?>> knownSettings = Stream.concat(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS.stream(), Stream.of(dynamicSetting))
+            .collect(Collectors.toSet());
+        final ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, knownSettings);
+        clusterSettings.addSettingsUpdateConsumer(dynamicSetting, s -> {});
+        final SettingsUpdater settingsUpdater = new SettingsUpdater(clusterSettings);
+        final Settings existingPersistentSettings = Settings.builder()
+            .put(ARCHIVED_SETTINGS_PREFIX + "plugins.test.removed_setting", "old-value")
+            .build();
+        final ClusterState clusterState = ClusterState.builder(new ClusterName("cluster"))
+            .metadata(Metadata.builder().persistentSettings(existingPersistentSettings))
+            .build();
+
+        final ClusterState clusterStateAfterUpdate = settingsUpdater.updateSettings(
+            clusterState,
+            Settings.EMPTY,
+            Settings.builder().putNull(ARCHIVED_SETTINGS_PREFIX + "plugins.test.removed_setting").build(),
+            logger
+        );
+
+        assertThat(
+            clusterStateAfterUpdate.metadata().persistentSettings().keySet(),
+            not(hasItem(ARCHIVED_SETTINGS_PREFIX + "plugins.test.removed_setting"))
+        );
+    }
+
     private static List<Setting<String>> unknownSettings(int numberOfUnknownSettings) {
         final List<Setting<String>> unknownSettings = new ArrayList<>(numberOfUnknownSettings);
         for (int i = 0; i < numberOfUnknownSettings; i++) {
@@ -667,6 +823,24 @@ public class SettingsUpdaterTests extends OpenSearchTestCase {
             () -> updater.updateSettings(finalCluster, Settings.builder().put(SETTING_FOO_HIGH.getKey(), 2).build(), Settings.EMPTY, logger)
         );
 
+        assertThat(exception.getMessage(), equalTo("[high]=2 is lower than [low]=5"));
+    }
+
+    public void testArchivedSettingDoesNotBypassDependencyValidation() {
+        final ClusterSettings settings = new ClusterSettings(Settings.EMPTY, Set.of(SETTING_FOO_LOW, SETTING_FOO_HIGH));
+        final SettingsUpdater updater = new SettingsUpdater(settings);
+        final Settings existingPersistentSettings = Settings.builder()
+            .put(ARCHIVED_SETTINGS_PREFIX + "plugins.test.removed_setting", "old-value")
+            .put(SETTING_FOO_LOW.getKey(), 5)
+            .build();
+        final ClusterState clusterState = ClusterState.builder(new ClusterName("cluster"))
+            .metadata(Metadata.builder().persistentSettings(existingPersistentSettings))
+            .build();
+
+        final IllegalArgumentException exception = expectThrows(
+            IllegalArgumentException.class,
+            () -> updater.updateSettings(clusterState, Settings.EMPTY, Settings.builder().put(SETTING_FOO_HIGH.getKey(), 2).build(), logger)
+        );
         assertThat(exception.getMessage(), equalTo("[high]=2 is lower than [low]=5"));
     }
 

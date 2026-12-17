@@ -35,24 +35,42 @@ package org.opensearch.search.stats;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
 import org.apache.lucene.tests.util.LuceneTestCase;
+import org.opensearch.ExceptionsHelper;
+import org.opensearch.action.ActionRequest;
 import org.opensearch.action.admin.cluster.node.stats.NodeStats;
 import org.opensearch.action.admin.cluster.node.stats.NodesStatsResponse;
 import org.opensearch.action.admin.indices.stats.IndicesStatsResponse;
+import org.opensearch.action.search.MultiSearchAction;
+import org.opensearch.action.search.PutSearchPipelineRequest;
 import org.opensearch.action.search.SearchPhaseName;
+import org.opensearch.action.search.SearchRequest;
+import org.opensearch.action.search.SearchRequestStats;
 import org.opensearch.action.search.SearchResponse;
+import org.opensearch.action.support.ActionFilter;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.routing.GroupShardsIterator;
 import org.opensearch.cluster.routing.ShardIterator;
 import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.common.bytes.BytesArray;
+import org.opensearch.core.xcontent.MediaTypeRegistry;
+import org.opensearch.index.IndexNotFoundException;
+import org.opensearch.index.query.InnerHitBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.index.search.stats.SearchStats.Stats;
+import org.opensearch.indices.TermsLookup;
+import org.opensearch.plugins.ActionPlugin;
 import org.opensearch.plugins.Plugin;
+import org.opensearch.plugins.SearchPipelinePlugin;
 import org.opensearch.script.MockScriptPlugin;
 import org.opensearch.script.Script;
 import org.opensearch.script.ScriptType;
+import org.opensearch.search.collapse.CollapseBuilder;
 import org.opensearch.search.fetch.subphase.highlight.HighlightBuilder;
+import org.opensearch.search.pipeline.Processor;
+import org.opensearch.search.pipeline.SearchResponseProcessor;
 import org.opensearch.test.OpenSearchIntegTestCase;
 import org.opensearch.test.ParameterizedStaticSettingsOpenSearchIntegTestCase;
 
@@ -60,6 +78,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
@@ -106,7 +125,7 @@ public class SearchStatsIT extends ParameterizedStaticSettingsOpenSearchIntegTes
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
-        return Collections.singleton(CustomScriptPlugin.class);
+        return List.of(CustomScriptPlugin.class, FailingPlugin.class);
     }
 
     public static class CustomScriptPlugin extends MockScriptPlugin {
@@ -248,6 +267,142 @@ public class SearchStatsIT extends ParameterizedStaticSettingsOpenSearchIntegTes
             }
         }
         return nodes;
+    }
+
+    public void testTookCurrentReturnsWhenSearchFailsBeforeFirstPhase() {
+        createIndex("test");
+        ensureGreen("test");
+        String coordinator = randomFrom(internalCluster().getNodeNames());
+        SearchRequestStats searchRequestStats = internalCluster().getInstance(SearchRequestStats.class, coordinator);
+        long tookCurrent = searchRequestStats.getTookCurrent();
+        long tookTotal = searchRequestStats.getTookTotal();
+
+        // Fails while resolving its indices.
+        expectThrows(IndexNotFoundException.class, () -> client(coordinator).prepareSearch("does_not_exist").get());
+        // Fails while resolving its search pipeline.
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> client(coordinator).search(new SearchRequest("test").pipeline("does_not_exist")).actionGet()
+        );
+        // Fails while rewriting its query.
+        expectThrows(
+            IndexNotFoundException.class,
+            () -> client(coordinator).prepareSearch("test")
+                .setQuery(QueryBuilders.termsLookupQuery("field", new TermsLookup("does_not_exist", "1", "field")))
+                .get()
+        );
+
+        assertEquals(tookCurrent, searchRequestStats.getTookCurrent());
+        assertEquals(tookTotal, searchRequestStats.getTookTotal());
+
+        // Resolves to no shards, so it succeeds without running a phase on any shard.
+        client(coordinator).prepareSearch("does_not_exist_*").get();
+        assertEquals(tookCurrent, searchRequestStats.getTookCurrent());
+        assertEquals(tookTotal + 1, searchRequestStats.getTookTotal());
+    }
+
+    public void testTookCountsSuccessWhenAResponseProcessorFails() {
+        createIndex("test");
+        ensureGreen("test");
+        assertAcked(client().admin().cluster().putSearchPipeline(new PutSearchPipelineRequest("failing_response", new BytesArray("""
+            {
+              "response_processors": [
+                { "fail": {} }
+              ]
+            }
+            """), MediaTypeRegistry.JSON)).actionGet());
+        String coordinator = randomFrom(internalCluster().getNodeNames());
+        SearchRequestStats searchRequestStats = internalCluster().getInstance(SearchRequestStats.class, coordinator);
+        long tookCurrent = searchRequestStats.getTookCurrent();
+        long tookTotal = searchRequestStats.getTookTotal();
+
+        // The search succeeds and its request ends before the response processors run, so their failure doesn't undo that.
+        expectThrows(Exception.class, () -> client(coordinator).search(new SearchRequest("test").pipeline("failing_response")).actionGet());
+        assertEquals(tookCurrent, searchRequestStats.getTookCurrent());
+        assertEquals(tookTotal + 1, searchRequestStats.getTookTotal());
+    }
+
+    public void testExpandCurrentReturnsWhenInnerHitsSearchFails() {
+        assertAcked(prepareCreate("test").setMapping("group", "type=keyword"));
+        client().prepareIndex("test").setId("1").setSource("group", "a").get();
+        client().prepareIndex("test").setId("2").setSource("group", "b").get();
+        refresh("test");
+        String coordinator = randomFrom(internalCluster().getNodeNames());
+        SearchRequestStats searchRequestStats = internalCluster().getInstance(SearchRequestStats.class, coordinator);
+        long expandCurrent = searchRequestStats.getPhaseCurrent(SearchPhaseName.EXPAND);
+        long tookCurrent = searchRequestStats.getTookCurrent();
+        long tookTotal = searchRequestStats.getTookTotal();
+
+        FailingPlugin.failMultiSearch = true;
+        try {
+            // The expand phase fetches the inner hits of each group with a multi search, which fails as a whole.
+            Exception e = expectThrows(
+                Exception.class,
+                () -> client(coordinator).prepareSearch("test")
+                    .setCollapse(new CollapseBuilder("group").setInnerHits(new InnerHitBuilder("by_group")))
+                    .get()
+            );
+            assertEquals("multi search failed", ExceptionsHelper.unwrapCause(e).getMessage());
+        } finally {
+            FailingPlugin.failMultiSearch = false;
+        }
+        assertEquals(expandCurrent, searchRequestStats.getPhaseCurrent(SearchPhaseName.EXPAND));
+        assertEquals(tookCurrent, searchRequestStats.getTookCurrent());
+        assertEquals(tookTotal, searchRequestStats.getTookTotal());
+    }
+
+    /** Adds a response processor that always fails, and fails multi searches while {@link #failMultiSearch} is set. */
+    public static class FailingPlugin extends Plugin implements SearchPipelinePlugin, ActionPlugin {
+        static volatile boolean failMultiSearch;
+
+        @Override
+        public Map<String, Processor.Factory<SearchResponseProcessor>> getResponseProcessors(Parameters parameters) {
+            return Map.of("fail", (factories, tag, description, ignoreFailure, config, ctx) -> new SearchResponseProcessor() {
+                @Override
+                public SearchResponse processResponse(SearchRequest request, SearchResponse response) {
+                    throw new IllegalStateException("response processor failed");
+                }
+
+                @Override
+                public String getType() {
+                    return "fail";
+                }
+
+                @Override
+                public String getTag() {
+                    return tag;
+                }
+
+                @Override
+                public String getDescription() {
+                    return description;
+                }
+
+                @Override
+                public boolean isIgnoreFailure() {
+                    return false;
+                }
+            });
+        }
+
+        @Override
+        public List<ActionFilter> getActionFilters() {
+            return List.of(new ActionFilter.Simple() {
+                @Override
+                public int order() {
+                    return 0;
+                }
+
+                @Override
+                protected boolean apply(String action, ActionRequest request, ActionListener<?> listener) {
+                    if (failMultiSearch && MultiSearchAction.NAME.equals(action)) {
+                        listener.onFailure(new IllegalStateException("multi search failed"));
+                        return false;
+                    }
+                    return true;
+                }
+            });
+        }
     }
 
     public void testOpenContexts() {

@@ -16,6 +16,7 @@ import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.search.SearchRequestBuilder;
 import org.opensearch.action.search.SearchResponse;
+import org.opensearch.action.support.WriteRequest;
 import org.opensearch.action.support.clustermanager.AcknowledgedResponse;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.Metadata;
@@ -28,6 +29,7 @@ import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.core.index.shard.ShardId;
+import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.index.engine.DocumentMissingException;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.rule.RuleEntityParser;
@@ -80,6 +82,7 @@ import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyInt;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -315,6 +318,33 @@ public class IndexStoredRulePersistenceServiceTests extends OpenSearchTestCase {
         assertTrue(exception instanceof ResourceNotFoundException);
     }
 
+    public void testGetRuleSkipsSearchWhenIndexMissing() {
+        when(clusterService.state().metadata().hasIndex(TEST_INDEX_NAME)).thenReturn(false);
+        GetRuleRequest getRuleRequest = mock(GetRuleRequest.class);
+        when(getRuleRequest.getFeatureType()).thenReturn(RuleTestUtils.MockRuleFeatureType.INSTANCE);
+        ActionListener<GetRuleResponse> listener = mock(ActionListener.class);
+
+        rulePersistenceService.getRule(getRuleRequest, listener);
+
+        ArgumentCaptor<GetRuleResponse> responseCaptor = ArgumentCaptor.forClass(GetRuleResponse.class);
+        verify(listener).onResponse(responseCaptor.capture());
+        assertTrue(responseCaptor.getValue().getRules().isEmpty());
+        verify(client, never()).prepareSearch(anyString());
+    }
+
+    public void testGetRuleReturnsEmptyWhenIndexDeletedAfterCheck() {
+        GetRuleRequest getRuleRequest = mock(GetRuleRequest.class);
+        when(getRuleRequest.getFeatureType()).thenReturn(RuleTestUtils.MockRuleFeatureType.INSTANCE);
+        when(searchRequestBuilder.get()).thenThrow(new IndexNotFoundException(TEST_INDEX_NAME));
+        ActionListener<GetRuleResponse> listener = mock(ActionListener.class);
+
+        rulePersistenceService.getRule(getRuleRequest, listener);
+
+        ArgumentCaptor<GetRuleResponse> responseCaptor = ArgumentCaptor.forClass(GetRuleResponse.class);
+        verify(listener).onResponse(responseCaptor.capture());
+        assertTrue(responseCaptor.getValue().getRules().isEmpty());
+    }
+
     private Client setUpMockClient(SearchRequestBuilder searchRequestBuilder) {
         Client client = mock(Client.class);
         ClusterService clusterService = mock(ClusterService.class);
@@ -384,6 +414,16 @@ public class IndexStoredRulePersistenceServiceTests extends OpenSearchTestCase {
         listenerCaptor.getValue().onFailure(new DocumentMissingException(new ShardId(TEST_INDEX_NAME, "_na_", 0), ruleId));
 
         verify(listener).onFailure(any(ResourceNotFoundException.class));
+    }
+
+    public void testDeleteRule_refreshesIndexImmediately() {
+        DeleteRuleRequest request = new DeleteRuleRequest(_ID_ONE, RuleTestUtils.MockRuleFeatureType.INSTANCE);
+        ArgumentCaptor<DeleteRequest> requestCaptor = ArgumentCaptor.forClass(DeleteRequest.class);
+
+        rulePersistenceService.deleteRule(request, mock(ActionListener.class));
+
+        verify(client).delete(requestCaptor.capture(), any());
+        assertEquals(WriteRequest.RefreshPolicy.IMMEDIATE, requestCaptor.getValue().getRefreshPolicy());
     }
 
     public void testConcurrentUpdateDuplicateRules() throws InterruptedException {

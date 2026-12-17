@@ -33,9 +33,9 @@
 package org.opensearch.repositories.azure;
 
 import com.azure.core.http.policy.HttpPipelinePolicy;
+import com.azure.storage.blob.BlobClient;
 import com.azure.storage.blob.BlobServiceClient;
 import com.azure.storage.blob.models.ParallelTransferOptions;
-import com.azure.storage.common.policy.RequestRetryOptions;
 import com.azure.storage.common.policy.RequestRetryPolicy;
 import com.azure.storage.common.policy.StorageBearerTokenChallengeAuthorizationPolicy;
 import com.azure.storage.common.policy.StorageSharedKeyCredentialPolicy;
@@ -392,11 +392,88 @@ public class AzureStorageServiceTests extends OpenSearchTestCase {
         }
     }
 
-    public void testTransferSettingsUseSdkDefaultsWhenUnset() throws IOException {
+    public void testDefaultReadBlockSizePreservesSdkUploadDefaults() throws IOException {
         try (final AzureStorageService service = storageServiceWithSettingsValidation(buildSettings())) {
-            assertThat(service.getReadBlockSize("azure1"), nullValue());
+            assertThat(service.getReadBlockSize("azure1"), is(Math.toIntExact(ByteSizeUnit.MB.toBytes(8))));
             assertThat(service.getBlobRequestOptionsForWriteBlob("azure1"), nullValue());
         }
+    }
+
+    public void testReadBlockSizeCanUseSdkDefault() throws IOException {
+        final Settings settings = Settings.builder()
+            .setSecureSettings(buildSecureSettings())
+            .put("azure.client.azure1.read.block_size", -1)
+            .build();
+        try (final AzureStorageService service = storageServiceWithSettingsValidation(settings)) {
+            assertThat(service.getReadBlockSize("azure1"), nullValue());
+            assertThat(service.getReadBlockSize("azure2"), is(Math.toIntExact(ByteSizeUnit.MB.toBytes(8))));
+        }
+    }
+
+    public void testReloadReadBlockSizeRestoresDefault() throws IOException {
+        final Settings settings = Settings.builder()
+            .setSecureSettings(buildSecureSettings())
+            .put("azure.client.azure1.read.block_size", "16mb")
+            .build();
+        try (AzureRepositoryPlugin plugin = pluginWithSettingsValidation(settings)) {
+            assertThat(plugin.azureStoreService.getReadBlockSize("azure1"), is(Math.toIntExact(ByteSizeUnit.MB.toBytes(16))));
+            plugin.reload(buildSettings());
+            assertThat(plugin.azureStoreService.getReadBlockSize("azure1"), is(Math.toIntExact(ByteSizeUnit.MB.toBytes(8))));
+        }
+    }
+
+    public void testUploadBlockCountBoundary() {
+        final ParallelTransferOptions options = new ParallelTransferOptions().setBlockSizeLong(1L).setMaxSingleUploadSizeLong(1L);
+        AzureStorageService.validateUploadSize(50000L, options, "blob size", "azure.client.default.write.block_size");
+        final IllegalArgumentException exception = expectThrows(
+            IllegalArgumentException.class,
+            () -> AzureStorageService.validateUploadSize(50001L, options, "blob size", "azure.client.default.write.block_size")
+        );
+        assertThat(exception.getMessage(), containsString("would require [50001] blocks"));
+    }
+
+    public void testUploadSizeValidationUsesInputStreamSdkDefault() {
+        final long maximumUploadSize = (long) BlobClient.BLOB_DEFAULT_UPLOAD_BLOCK_SIZE * 50_000L;
+        AzureStorageService.validateUploadSize(maximumUploadSize, null, "blob size", "azure.client.default.write.block_size");
+        final IllegalArgumentException exception = expectThrows(
+            IllegalArgumentException.class,
+            () -> AzureStorageService.validateUploadSize(maximumUploadSize + 1L, null, "blob size", "azure.client.default.write.block_size")
+        );
+        assertThat(exception.getMessage(), containsString("would require [50001] blocks"));
+        assertThat(exception.getMessage(), containsString("is [" + BlobClient.BLOB_DEFAULT_UPLOAD_BLOCK_SIZE + "b]"));
+    }
+
+    public void testUploadSizeValidationUsesSingleUploadSdkDefault() {
+        final ParallelTransferOptions options = new ParallelTransferOptions().setBlockSizeLong(1L);
+        final long maximumSingleUploadSize = ByteSizeUnit.MB.toBytes(256);
+        AzureStorageService.validateUploadSize(maximumSingleUploadSize, options, "blob size", "azure.client.default.write.block_size");
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> AzureStorageService.validateUploadSize(
+                maximumSingleUploadSize + 1L,
+                options,
+                "blob size",
+                "azure.client.default.write.block_size"
+            )
+        );
+    }
+
+    public void testUploadSizeValidationHandlesLongMaximum() {
+        final ParallelTransferOptions options = new ParallelTransferOptions().setBlockSizeLong(1L).setMaxSingleUploadSizeLong(1L);
+        final IllegalArgumentException exception = expectThrows(
+            IllegalArgumentException.class,
+            () -> AzureStorageService.validateUploadSize(Long.MAX_VALUE, options, "blob size", "azure.client.default.write.block_size")
+        );
+        assertThat(exception.getMessage(), containsString("blob size [" + Long.MAX_VALUE + "b]"));
+        assertThat(exception.getMessage(), containsString("Minimum block size for this upload is [184467440737096b]"));
+    }
+
+    public void testUploadSizeValidationRejectsNegativeSize() {
+        final IllegalArgumentException exception = expectThrows(
+            IllegalArgumentException.class,
+            () -> AzureStorageService.validateUploadSize(-1L, null, "blob size", "azure.client.default.write.block_size")
+        );
+        assertThat(exception.getMessage(), containsString("blob size must be non-negative"));
     }
 
     public void testTransferSettings() throws IOException {
@@ -409,7 +486,7 @@ public class AzureStorageServiceTests extends OpenSearchTestCase {
             .build();
 
         try (final AzureStorageService service = storageServiceWithSettingsValidation(settings)) {
-            assertThat(service.getReadBlockSize("azure2"), nullValue());
+            assertThat(service.getReadBlockSize("azure2"), is(Math.toIntExact(ByteSizeUnit.MB.toBytes(8))));
             assertThat(service.getReadBlockSize("azure3"), is(Math.toIntExact(ByteSizeUnit.MB.toBytes(16))));
 
             final ParallelTransferOptions options = service.getBlobRequestOptionsForWriteBlob("azure3");
@@ -512,6 +589,98 @@ public class AzureStorageServiceTests extends OpenSearchTestCase {
         try (final AzureStorageService azureStorageService = storageServiceWithSettingsValidation(timeoutSettings)) {
             final BlobServiceClient client1 = azureStorageService.client("azure1").v1();
             assertThat(requestRetryOptions(client1), is(notNullValue()));
+        }
+    }
+
+    public void testPrimaryClientsAreDistinctAndRebuiltOnRefresh() throws IOException {
+        final Settings settings = buildSettings();
+        try (AzureStorageService service = storageServiceWithSettingsValidation(settings)) {
+            final Map<String, AzureStorageSettings> secondarySettings = AzureStorageSettings.overrideLocationMode(
+                AzureStorageSettings.load(settings),
+                LocationMode.SECONDARY_ONLY
+            );
+            service.refreshAndClearCache(secondarySettings);
+
+            final BlobServiceClient locationAware = service.client("azure1").v1();
+            final BlobServiceClient repositoryClient = service.client("azure1", LocationMode.SECONDARY_ONLY, (request, response) -> {})
+                .v1();
+            final BlobServiceClient versionedRead = service.clientForVersionedRead("azure1", (request, response) -> {}).v1();
+            final BlobServiceClient conditionalWrite = service.clientForConditionalWrite("azure1", (request, response) -> {}).v1();
+
+            assertEquals("https://myaccount1-secondary.blob.core.windows.net", locationAware.getAccountUrl());
+            assertEquals("https://myaccount1-secondary.blob.core.windows.net", repositoryClient.getAccountUrl());
+            assertEquals("https://myaccount1.blob.core.windows.net", versionedRead.getAccountUrl());
+            assertEquals("https://myaccount1.blob.core.windows.net", conditionalWrite.getAccountUrl());
+            assertNotSame(versionedRead, conditionalWrite);
+            assertSame(versionedRead, service.clientForVersionedRead("azure1", (request, response) -> {}).v1());
+            assertSame(conditionalWrite, service.clientForConditionalWrite("azure1", (request, response) -> {}).v1());
+
+            service.refreshAndClearCache(secondarySettings);
+            assertEquals(0, service.ordinaryClientCount());
+            assertEquals(0, service.locationClientCount());
+            assertEquals(0, service.versionedReadClientCount());
+            assertEquals(0, service.conditionalWriteClientCount());
+            assertNotSame(repositoryClient, service.client("azure1", LocationMode.SECONDARY_ONLY, (request, response) -> {}).v1());
+            final BlobServiceClient refreshedVersionedRead = service.clientForVersionedRead("azure1", (request, response) -> {}).v1();
+            final BlobServiceClient refreshedConditionalWrite = service.clientForConditionalWrite("azure1", (request, response) -> {}).v1();
+            assertNotSame(versionedRead, refreshedVersionedRead);
+            assertNotSame(conditionalWrite, refreshedConditionalWrite);
+            assertNotSame(refreshedVersionedRead, refreshedConditionalWrite);
+        }
+    }
+
+    public void testVersionedReadClientAcquisitionCannotPublishOldSettingsAfterReload() throws Exception {
+        final BlockingClientService service = new BlockingClientService(buildSettings());
+        final ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            final Future<?> acquisition = executor.submit(() -> service.clientForVersionedRead("azure1", (request, response) -> {}));
+            assertTrue(service.buildStarted.await(10, TimeUnit.SECONDS));
+
+            final MockSecureSettings reloadedSecureSettings = buildSecureSettings();
+            reloadedSecureSettings.setString("azure.client.azure1.account", "reloadedaccount");
+            final Settings reloadedSettings = Settings.builder().setSecureSettings(reloadedSecureSettings).build();
+            final CountDownLatch reloadQueued = service.expectRefresh();
+            final Future<?> reload = executor.submit(() -> service.refreshAndClearCache(AzureStorageSettings.load(reloadedSettings)));
+            assertTrue(reloadQueued.await(10, TimeUnit.SECONDS));
+
+            service.releaseBuild.countDown();
+            acquisition.get(10, TimeUnit.SECONDS);
+            reload.get(10, TimeUnit.SECONDS);
+            assertEquals(0, service.versionedReadClientCount());
+            assertThat(
+                service.clientForVersionedRead("azure1", (request, response) -> {}).v1().getAccountUrl(),
+                containsString("reloadedaccount")
+            );
+        } finally {
+            service.releaseBuild.countDown();
+            executor.shutdownNow();
+            service.close();
+        }
+    }
+
+    public void testConditionalWriteClientAcquisitionCannotPublishAfterClose() throws Exception {
+        final BlockingClientService service = new BlockingClientService(buildSettings());
+        final ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            final Future<?> acquisition = executor.submit(() -> service.clientForConditionalWrite("azure1", (request, response) -> {}));
+            assertTrue(service.buildStarted.await(10, TimeUnit.SECONDS));
+
+            final CountDownLatch closeQueued = service.expectClose();
+            final Future<?> close = executor.submit(() -> {
+                service.close();
+                return null;
+            });
+            assertTrue(closeQueued.await(10, TimeUnit.SECONDS));
+
+            service.releaseBuild.countDown();
+            acquisition.get(10, TimeUnit.SECONDS);
+            close.get(10, TimeUnit.SECONDS);
+            assertEquals(0, service.conditionalWriteClientCount());
+            expectThrows(IllegalStateException.class, () -> service.clientForConditionalWrite("azure1", (request, response) -> {}));
+        } finally {
+            service.releaseBuild.countDown();
+            executor.shutdownNow();
+            service.close();
         }
     }
 
@@ -995,6 +1164,21 @@ public class AzureStorageServiceTests extends OpenSearchTestCase {
         }
 
         @Override
+        void beforeClientBuild() {
+            if (blockNextBuild.compareAndSet(true, false)) {
+                buildStarted.countDown();
+                try {
+                    if (releaseBuild.await(10, TimeUnit.SECONDS) == false) {
+                        throw new AssertionError("timed out waiting to release client build");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+            }
+        }
+
+        @Override
         void beforeRefresh() {
             final CountDownLatch expected = refreshExpected;
             if (expected != null) {
@@ -1008,22 +1192,6 @@ public class AzureStorageServiceTests extends OpenSearchTestCase {
             if (expected != null) {
                 expected.countDown();
             }
-        }
-
-        @Override
-        RequestRetryOptions createRetryPolicy(AzureStorageSettings azureStorageSettings, String secondaryHost) {
-            if (blockNextBuild.compareAndSet(true, false)) {
-                buildStarted.countDown();
-                try {
-                    if (releaseBuild.await(10, TimeUnit.SECONDS) == false) {
-                        throw new AssertionError("timed out waiting to release client build");
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new AssertionError(e);
-                }
-            }
-            return super.createRetryPolicy(azureStorageSettings, secondaryHost);
         }
     }
 
