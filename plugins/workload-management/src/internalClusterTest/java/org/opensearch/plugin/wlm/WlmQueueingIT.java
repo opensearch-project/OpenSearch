@@ -9,15 +9,7 @@
 package org.opensearch.plugin.wlm;
 
 import org.opensearch.ExceptionsHelper;
-import org.opensearch.action.DocWriteResponse;
-import org.opensearch.action.admin.cluster.settings.ClusterUpdateSettingsRequest;
-import org.opensearch.action.admin.cluster.wlm.WlmStatsAction;
-import org.opensearch.action.admin.cluster.wlm.WlmStatsRequest;
-import org.opensearch.action.admin.cluster.wlm.WlmStatsResponse;
-import org.opensearch.action.index.IndexResponse;
-import org.opensearch.action.search.SearchRequestBuilder;
 import org.opensearch.action.search.SearchResponse;
-import org.opensearch.action.support.WriteRequest;
 import org.opensearch.cluster.metadata.WorkloadGroup;
 import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.Settings;
@@ -25,58 +17,30 @@ import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.index.query.QueryBuilders;
-import org.opensearch.plugin.wlm.WlmNodeThrottlingIT.ScriptedBlockPlugin;
 import org.opensearch.plugin.wlm.rule.WorkloadGroupFeatureType;
-import org.opensearch.plugins.Plugin;
-import org.opensearch.plugins.PluginsService;
-import org.opensearch.rule.RuleAttribute;
-import org.opensearch.rule.RuleFrameworkPlugin;
-import org.opensearch.rule.RulePersistenceServiceRegistry;
-import org.opensearch.rule.RuleRoutingServiceRegistry;
-import org.opensearch.rule.action.CreateRuleAction;
-import org.opensearch.rule.action.CreateRuleRequest;
 import org.opensearch.rule.autotagging.AutoTaggingRegistry;
-import org.opensearch.rule.autotagging.AutoTaggingRegistryTestUtils;
 import org.opensearch.rule.autotagging.FeatureType;
-import org.opensearch.rule.autotagging.Rule;
-import org.opensearch.script.Script;
-import org.opensearch.script.ScriptType;
 import org.opensearch.test.OpenSearchIntegTestCase;
 import org.opensearch.wlm.MutableWorkloadGroupFragment;
 import org.opensearch.wlm.ResourceType;
 import org.opensearch.wlm.WorkloadGroupQueueSettings;
 import org.opensearch.wlm.WorkloadGroupThrottleSettings;
 import org.opensearch.wlm.WorkloadManagementSettings;
-import org.opensearch.wlm.stats.WlmStats;
 import org.opensearch.wlm.stats.WorkloadGroupStats.WorkloadGroupStatsHolder;
 import org.joda.time.Instant;
-import org.junit.After;
-import org.junit.Before;
 
-import java.util.ArrayList;
-import java.util.Collection;
-import java.util.Collections;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
-import java.util.function.ToLongFunction;
 
-import static org.opensearch.index.query.QueryBuilders.scriptQuery;
-import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.greaterThan;
-import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 
 /**
  * End-to-end tests for WLM request queueing on top of node-level throttling. With {@code node_limit=1}, a second concurrent
  * search parks in the queue instead of getting a 429, and is admitted once the first search frees the permit.
  */
 @OpenSearchIntegTestCase.ClusterScope(scope = OpenSearchIntegTestCase.Scope.TEST, numDataNodes = 1, numClientNodes = 0, supportsDedicatedMasters = false)
-public class WlmQueueingIT extends OpenSearchIntegTestCase {
-
-    private static final TimeValue TIMEOUT = new TimeValue(30, TimeUnit.SECONDS);
-    private static final String PUT = "PUT";
+public class WlmQueueingIT extends WlmThrottlingIntegTestCase {
 
     @Override
     protected Settings nodeSettings(int nodeOrdinal) {
@@ -88,38 +52,6 @@ public class WlmQueueingIT extends OpenSearchIntegTestCase {
             // unit coverage.
             .put(WorkloadManagementSettings.QUERYGROUP_SERVICE_RUN_INTERVAL_SETTING.getKey(), TimeValue.timeValueHours(1).millis())
             .build();
-    }
-
-    @Override
-    protected Collection<Class<? extends Plugin>> nodePlugins() {
-        List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
-        plugins.add(WlmAutoTaggingIT.TestWorkloadManagementPlugin.class);
-        plugins.add(RuleFrameworkPlugin.class);
-        plugins.add(ScriptedBlockPlugin.class);
-        return plugins;
-    }
-
-    @Before
-    public void registerFeatureTypeIfMissingOnAllNodes() {
-        FeatureType featureType = WlmAutoTaggingIT.TestWorkloadManagementPlugin.featureType;
-        AutoTaggingRegistryTestUtils.replaceFeatureType(featureType);
-
-        for (String node : internalCluster().getNodeNames()) {
-            RulePersistenceServiceRegistry persistenceRegistry = internalCluster().getInstance(RulePersistenceServiceRegistry.class, node);
-            RuleRoutingServiceRegistry routingRegistry = internalCluster().getInstance(RuleRoutingServiceRegistry.class, node);
-            try {
-                routingRegistry.getRuleRoutingService(featureType);
-            } catch (IllegalArgumentException ex) {
-                persistenceRegistry.register(featureType, WlmAutoTaggingIT.TestWorkloadManagementPlugin.rulePersistenceService);
-                routingRegistry.register(featureType, WlmAutoTaggingIT.TestWorkloadManagementPlugin.ruleRoutingService);
-            }
-        }
-    }
-
-    @After
-    public void clearWlmModeSetting() throws Exception {
-        Settings.Builder builder = Settings.builder().putNull(WorkloadManagementSettings.WLM_MODE_SETTING.getKey());
-        assertAcked(client().admin().cluster().prepareUpdateSettings().setPersistentSettings(builder).get());
     }
 
     public void testSecondConcurrentSearchQueuedThenAdmitted() throws Exception {
@@ -325,79 +257,20 @@ public class WlmQueueingIT extends OpenSearchIntegTestCase {
 
     // Helpers
 
-    // Sums a per-group stat across all nodes using the typed WlmStats response (no brittle string parsing).
-    private long sumAcrossNodes(String groupId, ToLongFunction<WorkloadGroupStatsHolder> extractor) throws Exception {
-        WlmStatsRequest request = new WlmStatsRequest(null, new HashSet<>(Collections.singletonList(groupId)), null);
-        WlmStatsResponse response = client().execute(WlmStatsAction.INSTANCE, request).get();
-        long total = 0;
-        for (WlmStats nodeStats : response.getNodes()) {
-            WorkloadGroupStatsHolder holder = nodeStats.getWorkloadGroupStats().getStats().get(groupId);
-            if (holder != null) {
-                total += extractor.applyAsLong(holder);
-            }
-        }
-        return total;
-    }
-
-    private long getCompletions(String groupId) throws Exception {
-        return sumAcrossNodes(groupId, WorkloadGroupStatsHolder::getCompletions);
-    }
-
-    private long getThrottled(String groupId) throws Exception {
-        return sumAcrossNodes(groupId, WorkloadGroupStatsHolder::getThrottled);
-    }
-
     private long getQueueCompletions(String groupId) throws Exception {
-        return sumAcrossNodes(groupId, WorkloadGroupStatsHolder::getQueueCompletions);
+        return sumGroupStat(groupId, WorkloadGroupStatsHolder::getQueueCompletions);
     }
 
     private long getQueueCurrent(String groupId) throws Exception {
-        return sumAcrossNodes(groupId, WorkloadGroupStatsHolder::getQueueCurrent);
+        return sumGroupStat(groupId, WorkloadGroupStatsHolder::getQueueCurrent);
     }
 
     private long getQueueRejections(String groupId) throws Exception {
-        return sumAcrossNodes(groupId, WorkloadGroupStatsHolder::getQueueRejections);
+        return sumGroupStat(groupId, WorkloadGroupStatsHolder::getQueueRejections);
     }
 
     private long getQueueWaitTimeMillis(String groupId) throws Exception {
-        return sumAcrossNodes(groupId, WorkloadGroupStatsHolder::getQueueWaitTimeMillis);
-    }
-
-    private SearchRequestBuilder blockingSearch(String indexName) {
-        return client().prepareSearch(indexName)
-            .setQuery(scriptQuery(new Script(ScriptType.INLINE, "mockscript", ScriptedBlockPlugin.SCRIPT_NAME, Collections.emptyMap())));
-    }
-
-    private List<ScriptedBlockPlugin> initBlockFactory() {
-        List<ScriptedBlockPlugin> plugins = new ArrayList<>();
-        for (PluginsService pluginsService : internalCluster().getDataNodeInstances(PluginsService.class)) {
-            plugins.addAll(pluginsService.filterPlugins(ScriptedBlockPlugin.class));
-        }
-        for (ScriptedBlockPlugin plugin : plugins) {
-            plugin.reset();
-            plugin.enableBlock();
-        }
-        return plugins;
-    }
-
-    private void awaitForBlock(List<ScriptedBlockPlugin> plugins) throws Exception {
-        awaitBlockedCount(plugins, 1);
-    }
-
-    private void awaitBlockedCount(List<ScriptedBlockPlugin> plugins, int expected) throws Exception {
-        assertBusy(() -> {
-            int blocked = 0;
-            for (ScriptedBlockPlugin plugin : plugins) {
-                blocked += plugin.hits.get();
-            }
-            assertThat("expected searches to reach the blocking script", blocked, greaterThanOrEqualTo(expected));
-        });
-    }
-
-    private void disableBlocks(List<ScriptedBlockPlugin> plugins) {
-        for (ScriptedBlockPlugin plugin : plugins) {
-            plugin.disableBlock();
-        }
+        return sumGroupStat(groupId, WorkloadGroupStatsHolder::getQueueWaitTimeMillis);
     }
 
     /**
@@ -415,25 +288,6 @@ public class WlmQueueingIT extends OpenSearchIntegTestCase {
             client().prepareSearch(indexName).setQuery(QueryBuilders.matchAllQuery()).get();
             assertTrue("Expected search to be tagged to the workload group", getCompletions(groupId) > before);
         }, 30, TimeUnit.SECONDS);
-    }
-
-    private void createRule(String ruleId, String ruleName, String indexPattern, FeatureType featureType, String workloadGroupId)
-        throws Exception {
-        Rule rule = new Rule(
-            ruleId,
-            ruleName,
-            Map.of(RuleAttribute.INDEX_PATTERN, Set.of(indexPattern)),
-            featureType,
-            workloadGroupId,
-            Instant.now().toString()
-        );
-        client().execute(CreateRuleAction.INSTANCE, new CreateRuleRequest(rule)).get();
-    }
-
-    private void setWlmMode(String mode) throws Exception {
-        Settings.Builder settings = Settings.builder().put(WorkloadManagementSettings.WLM_MODE_SETTING.getKey(), mode);
-        ClusterUpdateSettingsRequest request = new ClusterUpdateSettingsRequest().persistentSettings(settings);
-        assertAcked(client().admin().cluster().updateSettings(request).get());
     }
 
     private WorkloadGroup createQueueingWorkloadGroup(String name, String id, int nodeLimit, int queueSizePerBucket) {
@@ -455,34 +309,5 @@ public class WlmQueueingIT extends OpenSearchIntegTestCase {
             ),
             Instant.now().getMillis()
         );
-    }
-
-    private void indexDocument(String indexName) {
-        assertAcked(
-            client().admin()
-                .indices()
-                .prepareCreate(indexName)
-                .setSettings(Settings.builder().put("index.number_of_shards", 1).put("index.number_of_replicas", 0))
-        );
-        IndexResponse response = client().prepareIndex(indexName)
-            .setId("1")
-            .setSource(Map.of("field", "value"))
-            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
-            .get();
-        assertEquals(DocWriteResponse.Result.CREATED, response.getResult());
-    }
-
-    private void updateWorkloadGroupInClusterState(String method, WorkloadGroup workloadGroup) throws InterruptedException {
-        WlmAutoTaggingIT.ExceptionCatchingListener listener = new WlmAutoTaggingIT.ExceptionCatchingListener();
-        client().execute(
-            WlmAutoTaggingIT.TestClusterUpdateTransportAction.ACTION,
-            new WlmAutoTaggingIT.TestClusterUpdateRequest(workloadGroup, method),
-            listener
-        );
-        boolean completed = listener.getLatch().await(TIMEOUT.getSeconds(), TimeUnit.SECONDS);
-        assertTrue("cluster-state update did not complete in time", completed);
-        if (listener.getException() != null) {
-            throw new AssertionError("cluster-state update failed", listener.getException());
-        }
     }
 }

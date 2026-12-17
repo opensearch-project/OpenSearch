@@ -8,14 +8,7 @@
 
 package org.opensearch.plugin.wlm;
 
-import org.apache.logging.log4j.LogManager;
 import org.opensearch.action.ActionRequest;
-import org.opensearch.action.DocWriteResponse;
-import org.opensearch.action.admin.cluster.settings.ClusterUpdateSettingsRequest;
-import org.opensearch.action.admin.cluster.wlm.WlmStatsAction;
-import org.opensearch.action.admin.cluster.wlm.WlmStatsRequest;
-import org.opensearch.action.admin.cluster.wlm.WlmStatsResponse;
-import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.search.CreatePitAction;
 import org.opensearch.action.search.CreatePitRequest;
 import org.opensearch.action.search.DeletePitAction;
@@ -30,7 +23,6 @@ import org.opensearch.action.support.WriteRequest;
 import org.opensearch.cluster.metadata.WorkloadGroup;
 import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.Settings;
-import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.action.ActionResponse;
 import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
@@ -41,24 +33,13 @@ import org.opensearch.indices.TermsLookup;
 import org.opensearch.plugin.wlm.rule.WorkloadGroupFeatureType;
 import org.opensearch.plugins.ActionPlugin;
 import org.opensearch.plugins.Plugin;
-import org.opensearch.plugins.PluginsService;
 import org.opensearch.rest.RestHeaderDefinition;
-import org.opensearch.rule.RuleAttribute;
-import org.opensearch.rule.RuleFrameworkPlugin;
-import org.opensearch.rule.RulePersistenceServiceRegistry;
-import org.opensearch.rule.RuleRoutingServiceRegistry;
-import org.opensearch.rule.action.CreateRuleAction;
-import org.opensearch.rule.action.CreateRuleRequest;
 import org.opensearch.rule.autotagging.AutoTaggingRegistry;
-import org.opensearch.rule.autotagging.AutoTaggingRegistryTestUtils;
 import org.opensearch.rule.autotagging.FeatureType;
-import org.opensearch.rule.autotagging.Rule;
-import org.opensearch.script.MockScriptPlugin;
 import org.opensearch.script.Script;
 import org.opensearch.script.ScriptType;
 import org.opensearch.search.builder.PointInTimeBuilder;
 import org.opensearch.search.collapse.CollapseBuilder;
-import org.opensearch.search.lookup.LeafFieldsLookup;
 import org.opensearch.tasks.Task;
 import org.opensearch.test.OpenSearchIntegTestCase;
 import org.opensearch.transport.client.Client;
@@ -66,25 +47,14 @@ import org.opensearch.wlm.MutableWorkloadGroupFragment;
 import org.opensearch.wlm.ResourceType;
 import org.opensearch.wlm.WorkloadGroupTask;
 import org.opensearch.wlm.WorkloadGroupThrottleSettings;
-import org.opensearch.wlm.WorkloadManagementSettings;
-import org.opensearch.wlm.stats.WlmStats;
-import org.opensearch.wlm.stats.WorkloadGroupStats.WorkloadGroupStatsHolder;
 import org.joda.time.Instant;
-import org.junit.After;
-import org.junit.Before;
 
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Function;
-import java.util.function.ToLongFunction;
 
 import static org.opensearch.index.query.QueryBuilders.scriptQuery;
 import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertAcked;
@@ -99,43 +69,13 @@ import static org.hamcrest.Matchers.greaterThan;
  * {@code TransportSearchAction} through auto-tagging, not a mocked service.
  */
 @OpenSearchIntegTestCase.ClusterScope(scope = OpenSearchIntegTestCase.Scope.TEST, numDataNodes = 1, numClientNodes = 0, supportsDedicatedMasters = false)
-public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
-
-    private static final TimeValue TIMEOUT = new TimeValue(30, TimeUnit.SECONDS);
-    private static final String PUT = "PUT";
+public class WlmNodeThrottlingIT extends WlmThrottlingIntegTestCase {
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
         List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
-        plugins.add(WlmAutoTaggingIT.TestWorkloadManagementPlugin.class);
-        plugins.add(RuleFrameworkPlugin.class);
-        plugins.add(ScriptedBlockPlugin.class);
         plugins.add(TestPrincipalPlugin.class);
         return plugins;
-    }
-
-    @Before
-    public void registerFeatureTypeIfMissingOnAllNodes() {
-        // The registry is JVM-static but each test gets a new cluster, so re-register this cluster's feature type.
-        FeatureType featureType = WlmAutoTaggingIT.TestWorkloadManagementPlugin.featureType;
-        AutoTaggingRegistryTestUtils.replaceFeatureType(featureType);
-
-        for (String node : internalCluster().getNodeNames()) {
-            RulePersistenceServiceRegistry persistenceRegistry = internalCluster().getInstance(RulePersistenceServiceRegistry.class, node);
-            RuleRoutingServiceRegistry routingRegistry = internalCluster().getInstance(RuleRoutingServiceRegistry.class, node);
-            try {
-                routingRegistry.getRuleRoutingService(featureType);
-            } catch (IllegalArgumentException ex) {
-                persistenceRegistry.register(featureType, WlmAutoTaggingIT.TestWorkloadManagementPlugin.rulePersistenceService);
-                routingRegistry.register(featureType, WlmAutoTaggingIT.TestWorkloadManagementPlugin.ruleRoutingService);
-            }
-        }
-    }
-
-    @After
-    public void clearWlmModeSetting() throws Exception {
-        Settings.Builder builder = Settings.builder().putNull(WorkloadManagementSettings.WLM_MODE_SETTING.getKey());
-        assertAcked(client().admin().cluster().prepareUpdateSettings().setPersistentSettings(builder).get());
     }
 
     public void testSecondConcurrentSearchRejectedWhenNodeLimitReached() throws Exception {
@@ -155,9 +95,9 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
 
         // Rule propagation is async; wait until searches are tagged to the group.
         assertBusy(() -> {
-            int before = getCompletions(workloadGroupId);
+            long before = getCompletions(workloadGroupId);
             client().prepareSearch(indexName).setQuery(QueryBuilders.matchAllQuery()).get();
-            int after = getCompletions(workloadGroupId);
+            long after = getCompletions(workloadGroupId);
             assertTrue("Expected search to be tagged to the throttled workload group", after > before);
         }, 30, TimeUnit.SECONDS);
 
@@ -169,7 +109,7 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
             blockedSearch = blockingSearch(indexName).execute();
             awaitForBlock(plugins);
 
-            int throttledBefore = getThrottled(workloadGroupId);
+            long throttledBefore = getThrottled(workloadGroupId);
 
             // Second search while the first is still in-flight: must be rejected (429).
             Throwable rejection = expectThrows(Throwable.class, () -> blockingSearch(indexName).execute().actionGet(TIMEOUT));
@@ -211,9 +151,9 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
         indexDocument(indexName);
 
         assertBusy(() -> {
-            int before = getCompletions(workloadGroupId);
+            long before = getCompletions(workloadGroupId);
             client().prepareSearch(indexName).setQuery(QueryBuilders.matchAllQuery()).get();
-            int after = getCompletions(workloadGroupId);
+            long after = getCompletions(workloadGroupId);
             assertTrue("Expected search to be tagged to the throttled workload group", after > before);
         }, 30, TimeUnit.SECONDS);
 
@@ -232,7 +172,7 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
                 blockedSearch = blockingSearch(indexName).execute();
                 awaitForBlock(plugins);
 
-                int throttledBefore = getThrottled(workloadGroupId);
+                long throttledBefore = getThrottled(workloadGroupId);
 
                 // A scroll continuation must be throttled too, or ?scroll= would bypass node_limit.
                 Throwable rejection = expectThrows(
@@ -268,9 +208,9 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
         indexDocument(indexName);
 
         assertBusy(() -> {
-            int before = getCompletions(workloadGroupId);
+            long before = getCompletions(workloadGroupId);
             client().prepareSearch(indexName).setQuery(QueryBuilders.matchAllQuery()).get();
-            int after = getCompletions(workloadGroupId);
+            long after = getCompletions(workloadGroupId);
             assertTrue("Expected search to be tagged to the throttled workload group", after > before);
         }, 30, TimeUnit.SECONDS);
 
@@ -285,7 +225,7 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
                 blockedSearch = blockingSearch(indexName).execute();
                 awaitForBlock(plugins);
 
-                int throttledBefore = getThrottled(workloadGroupId);
+                long throttledBefore = getThrottled(workloadGroupId);
 
                 // Creating a point in time runs no query, so it is admitted while the group is at its limit.
                 pitId = groupClient.execute(CreatePitAction.INSTANCE, new CreatePitRequest(TIMEOUT, false, indexName))
@@ -345,9 +285,9 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
 
         // Wait for rule propagation: a search tagged as alice must reach the group before the concurrency scenario.
         assertBusy(() -> {
-            int before = getCompletions(workloadGroupId);
+            long before = getCompletions(workloadGroupId);
             searchAs("alice", indexName).setQuery(QueryBuilders.matchAllQuery()).get();
-            int after = getCompletions(workloadGroupId);
+            long after = getCompletions(workloadGroupId);
             assertTrue("Expected search to be tagged to the throttled workload group", after > before);
         }, 30, TimeUnit.SECONDS);
 
@@ -360,7 +300,7 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
             aliceBlocked = blockingSearchAs("alice", indexName).execute();
             awaitForBlock(plugins);
 
-            int throttledBefore = getThrottled(workloadGroupId);
+            long throttledBefore = getThrottled(workloadGroupId);
 
             // alice's second concurrent search hits her per-user node_limit -> 429.
             Throwable rejection = expectThrows(Throwable.class, () -> blockingSearchAs("alice", indexName).execute().actionGet(TIMEOUT));
@@ -415,9 +355,9 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
         indexDocument(indexName);
 
         assertBusy(() -> {
-            int before = getCompletions(workloadGroupId);
+            long before = getCompletions(workloadGroupId);
             clientWithPrincipal(principal("alice", "analyst")).prepareSearch(indexName).setQuery(QueryBuilders.matchAllQuery()).get();
-            int after = getCompletions(workloadGroupId);
+            long after = getCompletions(workloadGroupId);
             assertTrue("Expected search to be tagged to the throttled workload group", after > before);
         }, 30, TimeUnit.SECONDS);
 
@@ -429,7 +369,7 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
             aliceBlocked = blockingSearchWithPrincipal(principal("alice", "analyst"), indexName).execute();
             awaitForBlock(plugins);
 
-            int throttledBefore = getThrottled(workloadGroupId);
+            long throttledBefore = getThrottled(workloadGroupId);
 
             // Same role as alice, so same bucket.
             Throwable rejection = expectThrows(
@@ -471,31 +411,6 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
             }
         }
         return false;
-    }
-
-    private int getCompletions(String groupId) throws Exception {
-        return sumGroupStat(groupId, WorkloadGroupStatsHolder::getCompletions);
-    }
-
-    private int getThrottled(String groupId) throws Exception {
-        return sumGroupStat(groupId, WorkloadGroupStatsHolder::getThrottled);
-    }
-
-    /**
-     * Sums one stat for a workload group across every node's WLM stats, read from the response objects directly. The
-     * group may be absent from a node that has not registered it yet, which contributes nothing.
-     */
-    private int sumGroupStat(String groupId, ToLongFunction<WorkloadGroupStatsHolder> extractor) throws Exception {
-        WlmStatsRequest request = new WlmStatsRequest(null, new HashSet<>(Collections.singletonList(groupId)), null);
-        WlmStatsResponse response = client().execute(WlmStatsAction.INSTANCE, request).get();
-        long total = 0;
-        for (WlmStats nodeStats : response.getNodes()) {
-            WorkloadGroupStatsHolder holder = nodeStats.getWorkloadGroupStats().getStats().get(groupId);
-            if (holder != null) {
-                total += extractor.applyAsLong(holder);
-            }
-        }
-        return Math.toIntExact(total);
     }
 
     /**
@@ -561,12 +476,12 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
             .get();
 
         assertBusy(() -> {
-            int before = getCompletions(workloadGroupId);
+            long before = getCompletions(workloadGroupId);
             client().prepareSearch(indexName).setQuery(QueryBuilders.matchAllQuery()).get();
             assertTrue("Expected search to be tagged to the throttled workload group", getCompletions(workloadGroupId) > before);
         }, 30, TimeUnit.SECONDS);
 
-        int throttledBefore = getThrottled(workloadGroupId);
+        long throttledBefore = getThrottled(workloadGroupId);
 
         // A terms lookup with a subquery runs a nested search during rewrite; the outer request already paid.
         TermsLookup lookup = new TermsLookup(lookupIndex, null, "uid", QueryBuilders.matchAllQuery());
@@ -597,7 +512,7 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
         try {
             blocked = blockingSearch(indexName).execute();
             awaitForBlock(plugins);
-            int completionsBefore = getCompletions(workloadGroupId);
+            long completionsBefore = getCompletions(workloadGroupId);
             Throwable rejection = expectThrows(Throwable.class, () -> blockingSearch(indexName).execute().actionGet(TIMEOUT));
             assertTrue(
                 "an independent concurrent request must still be throttled but was: " + rejection,
@@ -634,12 +549,12 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
         );
         indexDocument(indexName);
         assertBusy(() -> {
-            int before = getCompletions(workloadGroupId);
+            long before = getCompletions(workloadGroupId);
             client().prepareSearch(indexName).setQuery(QueryBuilders.matchAllQuery()).get();
             assertTrue("Expected search to be tagged to the throttled workload group", getCompletions(workloadGroupId) > before);
         }, 30, TimeUnit.SECONDS);
 
-        int throttledBefore = getThrottled(workloadGroupId);
+        long throttledBefore = getThrottled(workloadGroupId);
         SearchResponse response = client().prepareSearch(indexName)
             .setQuery(QueryBuilders.matchAllQuery())
             .setCollapse(new CollapseBuilder("field.keyword").setInnerHits(new InnerHitBuilder("by_field")))
@@ -648,11 +563,6 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
         assertEquals(RestStatus.OK, response.status());
         assertEquals(1L, response.getHits().getAt(0).getInnerHits().get("by_field").getTotalHits().value());
         assertEquals("a collapse expansion search must not be counted as throttled", throttledBefore, getThrottled(workloadGroupId));
-    }
-
-    private SearchRequestBuilder blockingSearch(String indexName) {
-        return client().prepareSearch(indexName)
-            .setQuery(scriptQuery(new Script(ScriptType.INLINE, "mockscript", ScriptedBlockPlugin.SCRIPT_NAME, Collections.emptyMap())));
     }
 
     // Principals come from a test-only header via TestPrincipalPlugin, standing in for the security plugin.
@@ -686,53 +596,6 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
             .setQuery(scriptQuery(new Script(ScriptType.INLINE, "mockscript", ScriptedBlockPlugin.SCRIPT_NAME, Collections.emptyMap())));
     }
 
-    private List<ScriptedBlockPlugin> initBlockFactory() {
-        List<ScriptedBlockPlugin> plugins = new ArrayList<>();
-        for (PluginsService pluginsService : internalCluster().getDataNodeInstances(PluginsService.class)) {
-            plugins.addAll(pluginsService.filterPlugins(ScriptedBlockPlugin.class));
-        }
-        for (ScriptedBlockPlugin plugin : plugins) {
-            plugin.reset();
-            plugin.enableBlock();
-        }
-        return plugins;
-    }
-
-    private void awaitForBlock(List<ScriptedBlockPlugin> plugins) throws Exception {
-        assertBusy(() -> {
-            int blocked = 0;
-            for (ScriptedBlockPlugin plugin : plugins) {
-                blocked += plugin.hits.get();
-            }
-            assertThat(blocked, greaterThan(0));
-        });
-    }
-
-    private void disableBlocks(List<ScriptedBlockPlugin> plugins) {
-        for (ScriptedBlockPlugin plugin : plugins) {
-            plugin.disableBlock();
-        }
-    }
-
-    private void createRule(String ruleId, String ruleName, String indexPattern, FeatureType featureType, String workloadGroupId)
-        throws Exception {
-        Rule rule = new Rule(
-            ruleId,
-            ruleName,
-            Map.of(RuleAttribute.INDEX_PATTERN, Set.of(indexPattern)),
-            featureType,
-            workloadGroupId,
-            Instant.now().toString()
-        );
-        client().execute(CreateRuleAction.INSTANCE, new CreateRuleRequest(rule)).get();
-    }
-
-    private void setWlmMode(String mode) throws Exception {
-        Settings.Builder settings = Settings.builder().put(WorkloadManagementSettings.WLM_MODE_SETTING.getKey(), mode);
-        ClusterUpdateSettingsRequest request = new ClusterUpdateSettingsRequest().persistentSettings(settings);
-        assertAcked(client().admin().cluster().updateSettings(request).get());
-    }
-
     private WorkloadGroup createThrottledWorkloadGroup(String name, String id, int nodeLimit) {
         return createThrottledWorkloadGroup(name, id, nodeLimit, null);
     }
@@ -753,35 +616,6 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
             ),
             Instant.now().getMillis()
         );
-    }
-
-    private void indexDocument(String indexName) {
-        assertAcked(
-            client().admin()
-                .indices()
-                .prepareCreate(indexName)
-                .setSettings(Settings.builder().put("index.number_of_shards", 1).put("index.number_of_replicas", 0))
-        );
-        IndexResponse response = client().prepareIndex(indexName)
-            .setId("1")
-            .setSource(Map.of("field", "value"))
-            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
-            .get();
-        assertEquals(DocWriteResponse.Result.CREATED, response.getResult());
-    }
-
-    private void updateWorkloadGroupInClusterState(String method, WorkloadGroup workloadGroup) throws InterruptedException {
-        WlmAutoTaggingIT.ExceptionCatchingListener listener = new WlmAutoTaggingIT.ExceptionCatchingListener();
-        client().execute(
-            WlmAutoTaggingIT.TestClusterUpdateTransportAction.ACTION,
-            new WlmAutoTaggingIT.TestClusterUpdateRequest(workloadGroup, method),
-            listener
-        );
-        boolean completed = listener.getLatch().await(TIMEOUT.getSeconds(), TimeUnit.SECONDS);
-        assertTrue("cluster-state update did not complete in time", completed);
-        if (listener.getException() != null) {
-            throw new AssertionError("cluster-state update failed", listener.getException());
-        }
     }
 
     /**
@@ -827,50 +661,6 @@ public class WlmNodeThrottlingIT extends OpenSearchIntegTestCase {
                     }
                     chain.proceed(task, action, request, listener);
                 }
-            });
-        }
-    }
-
-    /**
-     * Test script plugin that blocks during the query phase until released, keeping a search in-flight.
-     */
-    public static class ScriptedBlockPlugin extends MockScriptPlugin {
-        static final String SCRIPT_NAME = "search_block";
-
-        final AtomicInteger hits = new AtomicInteger();
-        // Blocks until released, as the plugin starts armed. A latch releases blocked queries the instant disableBlock() is called.
-        private volatile CountDownLatch release = new CountDownLatch(1);
-
-        public void reset() {
-            hits.set(0);
-        }
-
-        public void disableBlock() {
-            release.countDown();
-        }
-
-        public void enableBlock() {
-            release = new CountDownLatch(1);
-        }
-
-        @Override
-        public Map<String, Function<Map<String, Object>, Object>> pluginScripts() {
-            return Collections.singletonMap(SCRIPT_NAME, params -> {
-                LeafFieldsLookup fieldsLookup = (LeafFieldsLookup) params.get("_fields");
-                LogManager.getLogger(WlmNodeThrottlingIT.class).info("Blocking on the document {}", fieldsLookup.get("_id"));
-                CountDownLatch latch = release;
-                hits.incrementAndGet();
-                try {
-                    // Outlast callers' 30s waits. Throw a RuntimeException (a clean shard failure) on expiry, never an
-                    // AssertionError. An Error escapes AbstractRunnable, kills the search thread and never answers the search.
-                    if (latch.await(120, TimeUnit.SECONDS) == false) {
-                        throw new IllegalStateException("blocking script was never released");
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new IllegalStateException(e);
-                }
-                return true;
             });
         }
     }
