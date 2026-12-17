@@ -247,12 +247,17 @@ public class VisibleSubsetBlendedStatisticsTests extends OpenSearchTestCase {
             try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()))) {
                 for (int i = 0; i < VISIBLE_DOCS.length; i++) {
                     String[] doc = VISIBLE_DOCS[i];
-                    writer.addDocument(doc("visible", "v" + i, new String[] { doc[0] + " " + filler, doc[1] + " " + filler + " x" + i }));
+                    writer.addDocument(
+                        document(
+                            "visible",
+                            "v" + i,
+                            new String[] { "title", doc[0] + " " + filler, "body", doc[1] + " " + filler + " x" + i }
+                        )
+                    );
                 }
             }
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                ContextIndexSearcher scoped = searcher(reader);
-                scoped.visibleSubsetFilter(new MatchAllDocsQuery());
+                ContextIndexSearcher scoped = searcher(reader, new MatchAllDocsQuery(), IndexSearcher.getDefaultSimilarity());
                 assertNotEquals(
                     "the field length must come from the norms",
                     new IndexSearcher(reader).collectionStatistics("body").sumTotalTermFreq(),
@@ -260,9 +265,11 @@ public class VisibleSubsetBlendedStatisticsTests extends OpenSearchTestCase {
                 );
                 Query query = crossFields("quick");
                 Map<Term, Long> expected = new HashMap<>();
-                blendedStatistics(searcher(reader).rewrite(query)).forEach((term, stats) -> expected.put(term, stats.docFreq()));
+                blendedStatistics(new IndexSearcher(reader), query).forEach((term, stats) -> expected.put(term, stats.docFreq()));
                 Map<Term, Long> collected = new HashMap<>();
-                for (Term term : terms(scoped.rewrite(query))) {
+                Set<Term> terms = new HashSet<>();
+                scoped.rewrite(query).visit(QueryVisitor.termCollector(terms));
+                for (Term term : terms) {
                     collected.put(
                         term,
                         scoped.visibleSubsetTermStatistics(term, reader.docFreq(term), reader.totalTermFreq(term)).docFreq()
@@ -394,8 +401,12 @@ public class VisibleSubsetBlendedStatisticsTests extends OpenSearchTestCase {
     }
 
     private ContextIndexSearcher searcher(Query filter, Similarity similarity) throws IOException {
+        return searcher(scopedReader, filter, similarity);
+    }
+
+    private static ContextIndexSearcher searcher(IndexReader reader, Query filter, Similarity similarity) throws IOException {
         ContextIndexSearcher searcher = new ContextIndexSearcher(
-            scopedReader,
+            reader,
             similarity,
             IndexSearcher.getDefaultQueryCache(),
             IndexSearcher.getDefaultQueryCachingPolicy(),
