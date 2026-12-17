@@ -57,6 +57,8 @@ final class VisibleSubsetStatistics {
     private final Runnable checkCancelled;
     private final CircuitBreaker breaker;
     private final Map<String, CollectionStatistics> fields = new HashMap<>();
+    // Rewrites can run more than once per search, as for dfs then query or inner hits, and expand the same terms again.
+    private final Map<Term, TermStatistics> termsSeen = new HashMap<>();
     private final List<LeafReaderContext> leaves;
     private BitSet[] visible;
     private int maxDoc;
@@ -284,7 +286,11 @@ final class VisibleSubsetStatistics {
         }
     }
 
-    TermStatistics termStatistics(Term term) throws IOException {
+    /** Counts the postings of the term in visible documents; null when no visible document holds it. */
+    synchronized TermStatistics termStatistics(Term term) throws IOException {
+        if (termsSeen.containsKey(term)) {
+            return termsSeen.get(term);
+        }
         BitSet[] docs = visibleDocs();
         Counts counts = new Counts();
         for (LeafReaderContext leaf : leaves) {
@@ -300,7 +306,9 @@ final class VisibleSubsetStatistics {
                 }
             }
         }
-        return counts.docFreq == 0 ? null : new TermStatistics(term.bytes(), counts.docFreq, counts.totalTermFreq);
+        TermStatistics result = counts.docFreq == 0 ? null : new TermStatistics(term.bytes(), counts.docFreq, counts.totalTermFreq);
+        termsSeen.put(term, result);
+        return result;
     }
 
     private final class Counts {
