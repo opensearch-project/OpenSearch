@@ -8,6 +8,7 @@
 
 package org.opensearch.tasks;
 
+import org.apache.lucene.search.TaskExecutor;
 import org.opensearch.Version;
 import org.opensearch.action.admin.cluster.node.tasks.TransportTasksActionTests;
 import org.opensearch.action.search.SearchShardTask;
@@ -29,23 +30,33 @@ import org.opensearch.core.tasks.resourcetracker.TaskResourceUsage;
 import org.opensearch.core.tasks.resourcetracker.ThreadResourceInfo;
 import org.opensearch.test.ClusterServiceUtils;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.threadpool.RunnableTaskExecutionListener;
 import org.opensearch.threadpool.TestThreadPool;
 import org.opensearch.threadpool.ThreadPool;
 import org.junit.After;
 import org.junit.Before;
 
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadMXBean;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.opensearch.core.tasks.resourcetracker.ResourceStats.CPU;
 import static org.opensearch.core.tasks.resourcetracker.ResourceStats.MEMORY;
 import static org.opensearch.tasks.TaskResourceTrackingService.TASK_ID;
 import static org.opensearch.tasks.TaskResourceTrackingService.TASK_RESOURCE_USAGE;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 
 public class TaskResourceTrackingServiceTests extends OpenSearchTestCase {
 
@@ -202,6 +213,137 @@ public class TaskResourceTrackingServiceTests extends OpenSearchTestCase {
         assertTrue(task.getMaxResourceStats().getMemoryInBytes() < task.getTotalResourceStats().getMemoryInBytes());
         // Each execution of a runnable should record an entry in resourceStats even if it's the same thread
         assertEquals(numTasks, numExecutions);
+    }
+
+    /**
+     * A search body forks a task through Lucene's TaskExecutor to the tracked index_searcher pool. The worker's future
+     * completes, but its TaskAwareRunnable stops tracking it only after the runnable returns, which here happens while the task's
+     * stats are being refreshed (as search backpressure, workload management and the get task API do). The refresh then throws for
+     * the worker and skips the threads after it, the body included, so the task's CPU leaves out the body's own CPU.
+     */
+    public void testRefreshCountsTheBodyWhenAForkedThreadStopsMidRefresh() throws Exception {
+        final ThreadMXBean threads = ManagementFactory.getThreadMXBean();
+        assumeTrue("needs thread CPU time", threads.isCurrentThreadCpuTimeSupported() && threads.isThreadCpuTimeEnabled());
+        final AtomicReference<RunnableTaskExecutionListener> listener = new AtomicReference<>();
+        final ThreadPool trackedPool = new TestThreadPool(getTestName(), listener);
+        try {
+            final TaskResourceTrackingService service = new TaskResourceTrackingService(
+                Settings.EMPTY,
+                new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS),
+                trackedPool
+            );
+            listener.set(service);
+            service.setTaskResourceTrackingEnabled(true);
+            // refresh does nothing unless the JVM tracks per-thread allocation as well as CPU
+            assumeTrue("needs thread allocation tracking", service.isTaskResourceTrackingSupported());
+
+            final AtomicLong worker = new AtomicLong(-1);
+            final CountDownLatch workerRan = new CountDownLatch(1);
+            final CountDownLatch releaseWorker = new CountDownLatch(1);
+            final SearchShardTask task = new SearchShardTask(1, "transport", "query", "", TaskId.EMPTY_TASK_ID, Collections.emptyMap()) {
+                @Override
+                public Map<Long, List<ThreadResourceInfo>> getResourceStats() {
+                    // the stats map iterates in thread-id hash order; take the order in which the worker comes before the body
+                    final Map<Long, List<ThreadResourceInfo>> stats = super.getResourceStats();
+                    final Map<Long, List<ThreadResourceInfo>> workerFirst = new LinkedHashMap<>();
+                    if (stats.containsKey(worker.get())) {
+                        workerFirst.put(worker.get(), stats.get(worker.get()));
+                    }
+                    workerFirst.putAll(stats);
+                    return workerFirst;
+                }
+
+                @Override
+                public void updateThreadResourceStats(long threadId, ResourceStatsType statsType, ResourceUsageMetric... metrics) {
+                    if (threadId == worker.get() && releaseWorker.getCount() > 0) {
+                        // the refresh listed the worker as active; its runnable returns now and it stops being tracked
+                        releaseWorker.countDown();
+                        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                        while (getActiveThreadResourceInfo(threadId, statsType) != null) {
+                            if (System.nanoTime() - deadline > 0) {
+                                throw new AssertionError("the released worker didn't stop being tracked");
+                            }
+                            Thread.onSpinWait();
+                        }
+                    }
+                    super.updateThreadResourceStats(threadId, statsType, metrics);
+                }
+            };
+
+            final long bodyThread = Thread.currentThread().threadId();
+            final long bodyCpuStart;
+            try (ThreadContext.StoredContext ignored = service.startTracking(task)) {
+                // as the search pool's TaskAwareRunnable does for the body
+                bodyCpuStart = threads.getCurrentThreadCpuTime();
+                service.taskExecutionStartedOnThread(task.getId(), bodyThread);
+                final ExecutorService indexSearcher = trackedPool.executor(ThreadPool.Names.INDEX_SEARCHER);
+                final TaskExecutor taskExecutor = new TaskExecutor(dispatcher -> indexSearcher.execute(() -> {
+                    worker.set(Thread.currentThread().threadId());
+                    dispatcher.run();
+                    // the forked task's future is complete; the runnable returns only when the refresh reaches this thread
+                    workerRan.countDown();
+                    try {
+                        assertTrue("the refresh didn't reach the worker", releaseWorker.await(10, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        throw new AssertionError(e);
+                    }
+                }));
+                final List<Callable<Long>> leaves = List.of(() -> burnCpu(threads, 5_000_000), () -> burnCpu(threads, 5_000_000));
+                taskExecutor.invokeAll(leaves);
+                burnCpu(threads, 20_000_000);
+                assertTrue("the worker didn't run its dispatcher", workerRan.await(10, TimeUnit.SECONDS));
+
+                service.refreshResourceStats(task);
+                final long bodyCpu = threads.getCurrentThreadCpuTime() - bodyCpuStart;
+                // the body's own entry, which a worker's CPU can't make up for in the task's total
+                final ThreadResourceInfo bodyEntry = task.getActiveThreadResourceInfo(bodyThread, ResourceStatsType.WORKER_STATS);
+                assertNotNull(bodyEntry);
+                final long bodyEntryCpu = bodyEntry.getResourceUsageInfo().getStatsInfo().get(CPU).getTotalValue();
+                final String stats = "; stats " + task.getResourceStats();
+                assertThat("the refresh advanced the body's entry" + stats, bodyEntryCpu, greaterThan(0L));
+                assertThat("body entry cpu vs the body's own " + bodyCpu + stats, bodyEntryCpu, greaterThanOrEqualTo(bodyCpu * 9 / 10));
+                assertThat(task.getTotalResourceUtilization(CPU), greaterThanOrEqualTo(bodyEntryCpu));
+            } finally {
+                releaseWorker.countDown();
+                service.taskExecutionFinishedOnThread(task.getId(), bodyThread);
+                service.stopTracking(task);
+            }
+        } finally {
+            terminate(trackedPool);
+        }
+    }
+
+    /**
+     * A pooled thread can start another execution for a task while another thread, refreshing or summing the task's stats, is
+     * iterating that thread's entries. The reader must finish iterating without failing, so one thread's new entry doesn't
+     * abort a refresh or a CPU total.
+     */
+    public void testThreadEntriesCanBeReadWhileTheThreadStartsAnotherExecution() {
+        final Task task = new SearchShardTask(1, "transport", "query", "", TaskId.EMPTY_TASK_ID, Collections.emptyMap());
+        final long threadId = Thread.currentThread().threadId();
+        task.startThreadResourceTracking(threadId, ResourceStatsType.WORKER_STATS, usage(1));
+        task.stopThreadResourceTracking(threadId, ResourceStatsType.WORKER_STATS, usage(2));
+        final Iterator<ThreadResourceInfo> reader = task.getResourceStats().get(threadId).iterator();
+        assertFalse(reader.next().isActive());
+        task.startThreadResourceTracking(threadId, ResourceStatsType.WORKER_STATS, usage(3));
+        while (reader.hasNext()) {
+            reader.next();
+        }
+        assertEquals(2, task.getResourceStats().get(threadId).size());
+        assertEquals(1, task.getTotalResourceUtilization(CPU));
+    }
+
+    private static ResourceUsageMetric[] usage(long value) {
+        return new ResourceUsageMetric[] { new ResourceUsageMetric(CPU, value), new ResourceUsageMetric(MEMORY, value) };
+    }
+
+    private static long burnCpu(ThreadMXBean threads, long nanos) {
+        final long start = threads.getCurrentThreadCpuTime();
+        long now = start;
+        while (now - start < nanos) {
+            now = threads.getCurrentThreadCpuTime();
+        }
+        return now - start;
     }
 
     public void testWriteTaskResourceUsage() {
