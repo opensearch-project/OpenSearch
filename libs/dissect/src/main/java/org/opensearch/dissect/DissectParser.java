@@ -210,6 +210,8 @@ public final class DissectParser {
           There are two special cases that requires additional parsing beyond the standard naive algorithm. Consecutive delimiters should
           results in a empty matches unless the {@code ->} is provided. For example given the dissect pattern of
           {@code %{a},%{b},%{c},%{d}} and input string of {@code foo,,,} the match should be successful with empty values for b,c and d.
+          An extra delimiter only gives an empty value to a key that ends at that same delimiter, otherwise it is part of the next value:
+          {@code %{a},%{b}:%{c}} on {@code foo,,bar:baz} gives b={@code ,bar}.
           However, if the key modifier {@code ->}, is present it will simply skip over any delimiters just to the right of the key
           without assigning any values. For example {@code %{a->},{%b}} will match the input string of {@code foo,,,,,,bar} with a=foo and
           b=bar.
@@ -251,8 +253,9 @@ public final class DissectParser {
                         dissectMatch.add(key, new String(value, StandardCharsets.UTF_8));
                         // jump to the end of the match
                         i += lookAheadMatches;
-                        // look for consecutive delimiters (e.g. a,,,,d,e)
-                        while (i < input.length) {
+                        // with right padding, skip any consecutive delimiters (e.g. a->,,,,d). Without it the main loop treats
+                        // each extra delimiter as the start of the next value, which ends at that key's own delimiter.
+                        while (key.skipRightPadding() && i < input.length) {
                             lookAheadMatches = 0;
                             for (int j = 0; j < delimiter.length; j++) {
                                 if (i + j < input.length && input[i + j] == delimiter[j]) {
@@ -263,16 +266,6 @@ public final class DissectParser {
                             if (lookAheadMatches == delimiter.length) {
                                 // jump to the end of the match
                                 i += lookAheadMatches;
-                                if (!key.skipRightPadding()) {
-                                    // progress the keys/delimiter if possible
-                                    if (!it.hasNext()) {
-                                        break; // the while loop
-                                    }
-                                    dissectPair = it.next();
-                                    key = dissectPair.getKey();
-                                    // add the key with an empty value for the empty delimiter
-                                    dissectMatch.add(key, "");
-                                }
                             } else {
                                 break; // the while loop
                             }
@@ -295,8 +288,7 @@ public final class DissectParser {
                 // i should change anyway
                 assert (i != start);
             }
-            // the last key, grab the rest of the input (unless consecutive delimiters already grabbed the last key)
-            // and there is no trailing delimiter
+            // the last key, grab the rest of the input if there is no trailing delimiter
             if (!dissectMatch.fullyMatched() && delimiter.length == 0) {
                 byte[] value = Arrays.copyOfRange(input, valueStart, input.length);
                 String valueString = new String(value, StandardCharsets.UTF_8);
