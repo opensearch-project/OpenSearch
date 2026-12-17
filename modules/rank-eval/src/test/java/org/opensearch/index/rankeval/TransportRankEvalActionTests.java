@@ -151,4 +151,48 @@ public class TransportRankEvalActionTests extends OpenSearchTestCase {
         assertNotNull(capturedMultiSearch.get());
         assertEquals(new TaskId("rank-eval-node", 99L), capturedMultiSearch.get().getParentTask());
     }
+
+    public void testParentTaskNotSetWhenTaskOrLocalNodeMissing() {
+        String indexName = "test_index";
+        List<RatedRequest> specifications = List.of(
+            new RatedRequest("amsterdam_query", List.of(new RatedDocument(indexName, "1", 3)), new SearchSourceBuilder())
+        );
+        RankEvalRequest rankEvalRequest = new RankEvalRequest(
+            new RankEvalSpec(specifications, new DiscountedCumulativeGain()),
+            new String[] { indexName }
+        );
+
+        AtomicReference<MultiSearchRequest> capturedMultiSearch = new AtomicReference<>();
+        NodeClient client = new NodeClient(settings, null) {
+            @Override
+            public void multiSearch(MultiSearchRequest request, ActionListener<MultiSearchResponse> listener) {
+                capturedMultiSearch.set(request);
+            }
+        };
+
+        TransportService transportService = mock(TransportService.class);
+        DiscoveryNode localNode = mock(DiscoveryNode.class);
+        when(localNode.getId()).thenReturn("rank-eval-node");
+        when(transportService.getLocalNode()).thenReturn(localNode);
+
+        TransportRankEvalAction action = new TransportRankEvalAction(
+            mock(ActionFilters.class),
+            client,
+            transportService,
+            mock(ScriptService.class),
+            NamedXContentRegistry.EMPTY
+        );
+
+        action.doExecute(null, rankEvalRequest, null);
+        assertNotNull(capturedMultiSearch.get());
+        assertFalse(capturedMultiSearch.get().getParentTask().isSet());
+
+        capturedMultiSearch.set(null);
+        when(transportService.getLocalNode()).thenReturn(null);
+        Task task = mock(Task.class);
+        when(task.getId()).thenReturn(99L);
+        action.doExecute(task, rankEvalRequest, null);
+        assertNotNull(capturedMultiSearch.get());
+        assertFalse(capturedMultiSearch.get().getParentTask().isSet());
+    }
 }

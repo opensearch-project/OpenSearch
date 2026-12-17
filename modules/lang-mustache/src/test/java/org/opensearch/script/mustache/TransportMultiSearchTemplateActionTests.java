@@ -602,4 +602,34 @@ public class TransportMultiSearchTemplateActionTests extends OpenSearchTestCase 
         assertNotNull("multiSearch should have been called", capturedMultiSearch.get());
         assertEquals(new TaskId("local-node-id", 42L), capturedMultiSearch.get().getParentTask());
     }
+
+    @SuppressWarnings("unchecked")
+    public void testParentTaskNotSetWhenTaskOrLocalNodeIdMissing() {
+        CircuitBreakerService breakerService = circuitBreakerServiceWithLimit(10 * 1024 * 1024L);
+        NodeClient client = mock(NodeClient.class);
+
+        AtomicReference<MultiSearchRequest> capturedMultiSearch = new AtomicReference<>();
+        doAnswer(inv -> {
+            capturedMultiSearch.set(inv.getArgument(0));
+            ActionListener<MultiSearchResponse> listener = inv.getArgument(1);
+            MultiSearchResponse.Item[] items = { new MultiSearchResponse.Item(null, new RuntimeException("stub")) };
+            listener.onResponse(new MultiSearchResponse(items, 1L));
+            return null;
+        }).when(client).multiSearch(any(MultiSearchRequest.class), any(ActionListener.class));
+
+        TransportMultiSearchTemplateAction action = buildAction(breakerService, client);
+
+        when(client.getLocalNodeId()).thenReturn("local-node-id");
+        action.doExecute(null, buildRequest(1, 5), ActionListener.wrap(r -> {}, e -> {}));
+        assertNotNull("multiSearch should have been called", capturedMultiSearch.get());
+        assertFalse(capturedMultiSearch.get().getParentTask().isSet());
+
+        capturedMultiSearch.set(null);
+        when(client.getLocalNodeId()).thenReturn(null);
+        Task task = mock(Task.class);
+        when(task.getId()).thenReturn(42L);
+        action.doExecute(task, buildRequest(1, 5), ActionListener.wrap(r -> {}, e -> {}));
+        assertNotNull("multiSearch should have been called", capturedMultiSearch.get());
+        assertFalse(capturedMultiSearch.get().getParentTask().isSet());
+    }
 }
