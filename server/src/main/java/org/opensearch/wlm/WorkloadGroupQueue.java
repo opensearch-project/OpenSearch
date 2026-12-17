@@ -50,7 +50,7 @@ final class WorkloadGroupQueue {
         final String bucketKey;
         final WorkloadGroupTask task;
         // Precise relative-clock instant (nanos) at which the request started waiting. The 200ms cached clock would quantize
-        // short waits to 0 or about 200ms. A config-change release compares it with an instant from the same clock.
+        // short waits to 0 or about 200ms.
         final long waitStartNanos;
         // Set after construction (the callback needs the enqueued reference). Deregisters the cancellation callback.
         volatile Releasable cancellationHandle;
@@ -82,10 +82,13 @@ final class WorkloadGroupQueue {
     // WorkloadGroupQueueService#isWaiting). Concurrent, since the group's buckets are guarded by separate locks.
     private final Map<Long, QueuedRequest> waitingByTaskId = new ConcurrentHashMap<>();
     private final AtomicInteger depth = new AtomicInteger(0);
+    // Guarded by this. Set once a config change retires this queue (see WorkloadGroupQueueService#retire). A retired queue
+    // takes no new request, so releasing it cannot miss one that was still being offered.
+    private boolean retired;
 
     /**
      * Attempts to add a waiting request. Must be called while holding the per-bucket lock for {@code req.bucketKey}.
-     * Returns {@code false} if either limit is hit.
+     * Returns {@code false} if either limit is hit or the queue is retired.
      * <ol>
      *   <li><b>per-bucket</b>: the request's own bucket already holds {@code sizePerBucket} waiting requests
      *       ({@code sizePerBucket <= 0} means queueing is disabled). This is the user-facing {@code queue.size_per_bucket}
@@ -102,10 +105,10 @@ final class WorkloadGroupQueue {
      *
      * @param req           the request to add
      * @param sizePerBucket the group's <em>current</em> {@code queue.size_per_bucket}
-     * @return {@code true} if the request was added, {@code false} if rejected (disabled, bucket full, or group full)
+     * @return {@code true} if the request was added, {@code false} if rejected (disabled, bucket full, group full, or retired)
      */
-    boolean offer(QueuedRequest req, int sizePerBucket) {
-        if (sizePerBucket <= 0) {
+    synchronized boolean offer(QueuedRequest req, int sizePerBucket) {
+        if (retired || sizePerBucket <= 0) {
             return false;
         }
         LinkedHashSet<QueuedRequest> existing = byBucket.get(req.bucketKey);
@@ -126,14 +129,6 @@ final class WorkloadGroupQueue {
      * holding the per-bucket lock. Prunes an emptied bucket.
      */
     QueuedRequest pollOldest(String bucketKey) {
-        return pollOldest(bucketKey, Long.MAX_VALUE);
-    }
-
-    /**
-     * Like {@link #pollOldest(String)}, but returns {@code null} and leaves the oldest request in place if it started
-     * waiting after {@code waitStartedBy}, an instant from the same precise relative clock as {@link QueuedRequest#waitStartNanos}.
-     */
-    QueuedRequest pollOldest(String bucketKey, long waitStartedBy) {
         LinkedHashSet<QueuedRequest> bucket = byBucket.get(bucketKey);
         if (bucket == null) {
             return null;
@@ -141,15 +136,21 @@ final class WorkloadGroupQueue {
         Iterator<QueuedRequest> it = bucket.iterator();
         QueuedRequest req = null;
         if (it.hasNext()) {
-            QueuedRequest oldest = it.next(); // head = oldest (insertion order)
-            if (oldest.waitStartNanos <= waitStartedBy) {
-                it.remove();
-                recordRemoved(oldest);
-                req = oldest;
-            }
+            req = it.next(); // head = oldest (insertion order)
+            it.remove();
+            recordRemoved(req);
         }
         pruneIfEmpty(bucketKey, bucket);
         return req;
+    }
+
+    /** Stops this queue from taking new requests. Its waiting requests stay until they are released or cancelled. */
+    synchronized void retire() {
+        retired = true;
+    }
+
+    synchronized boolean isRetired() {
+        return retired;
     }
 
     /**

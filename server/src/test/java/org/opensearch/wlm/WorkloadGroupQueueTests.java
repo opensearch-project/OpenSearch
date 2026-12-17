@@ -112,6 +112,15 @@ public class WorkloadGroupQueueTests extends OpenSearchTestCase {
         assertEquals(WorkloadGroupQueueSettings.MAX_GROUP_QUEUE_DEPTH, queue.depth());
     }
 
+    public void testRetiredQueueTakesNoNewRequests() {
+        WorkloadGroupQueue queue = new WorkloadGroupQueue();
+        assertTrue(queue.offer(req("g:group"), 5));
+        queue.retire();
+
+        assertFalse(queue.offer(req("g:group"), 5));
+        assertEquals("the requests already waiting stay until they are released", 1, queue.depth());
+    }
+
     public void testPollOldestIsPerBucketFifo() {
         WorkloadGroupQueue queue = new WorkloadGroupQueue();
         WorkloadGroupQueue.QueuedRequest a1 = req("g:username:alice");

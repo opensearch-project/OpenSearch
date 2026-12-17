@@ -62,7 +62,6 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -1216,7 +1215,6 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         WorkloadGroup unthrottled = queueingGroup("wg-1", Settings.EMPTY, queueOf(5));
         applyWorkloadGroups(Map.of("wg-1", throttled), Map.of("wg-1", unthrottled));
 
-        assertEquals("the scheduled release must empty the whole backlog", 0, queueService.waitingDepth("wg-1"));
         for (Admission parked : List.of(parkedA, parkedB)) {
             assertNull(parked.failure.get());
             assertNotNull("released with an untracked no-op permit", parked.permit.get());
@@ -1234,7 +1232,6 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         WorkloadGroup group = queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(10));
         applyWorkloadGroups(Map.of("wg-1", group), Map.of());
 
-        assertEquals(0, queueService.waitingDepth("wg-1"));
         assertEquals(2, admissions.get());
     }
 
@@ -1325,34 +1322,31 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         WorkloadGroupQueueService queueService = newDirectQueueService();
         AtomicInteger admissions = new AtomicInteger();
         enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), admissions);
+        enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), admissions);
 
         Settings throttling = Settings.builder().put("node_limit", 1).build();
         WorkloadGroup enforced = queueingGroup("wg-1", throttling, queueOf(10));
         WorkloadGroup monitor = queueingGroup("wg-1", throttling, queueOf(10), MutableWorkloadGroupFragment.ResiliencyMode.MONITOR);
         applyWorkloadGroups(Map.of("wg-1", enforced), Map.of("wg-1", monitor));
 
+        // One task for the whole release. Releasing inline would dispatch one admission per request.
         ArgumentCaptor<Runnable> releaseTask = ArgumentCaptor.forClass(Runnable.class);
         verify(delayedExecutor).execute(releaseTask.capture());
-        assertEquals("the cluster-applier callback must only schedule the release", 1, queueService.waitingDepth("wg-1"));
         assertEquals(0, admissions.get());
 
         when(mockThreadPool.executor(ThreadPool.Names.GENERIC)).thenReturn(OpenSearchExecutors.newDirectExecutorService());
         releaseTask.getValue().run();
 
-        assertEquals(0, queueService.waitingDepth("wg-1"));
-        assertEquals(1, admissions.get());
+        assertEquals(2, admissions.get());
     }
 
-    public void testConfigChangeReleasesOnlyRequestsAlreadyWaitingWhenItIsApplied() {
-        AtomicLong nowNanos = new AtomicLong(1);
-        when(mockThreadPool.preciseRelativeTimeInNanos()).thenAnswer(invocation -> nowNanos.get());
+    public void testConfigChangeReleasesOnlyTheQueueItRetires() {
         ExecutorService delayedExecutor = Mockito.mock(ExecutorService.class);
         when(mockThreadPool.executor(ThreadPool.Names.GENERIC)).thenReturn(delayedExecutor);
         WorkloadGroupQueueService queueService = newDirectQueueService();
         AtomicInteger oldAdmissions = new AtomicInteger();
         enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), oldAdmissions);
 
-        nowNanos.set(2);
         WorkloadGroup byGroup = queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(10));
         WorkloadGroup byUser = queueingGroup("wg-1", Settings.builder().put("by", "username").put("node_limit", 1).build(), queueOf(10));
         applyWorkloadGroups(Map.of("wg-1", byGroup), Map.of("wg-1", byUser));
@@ -1360,7 +1354,6 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         verify(delayedExecutor).execute(releaseTask.capture());
 
         // Parks under the new policy before the release task runs.
-        nowNanos.set(3);
         AtomicInteger newAdmissions = new AtomicInteger();
         enqueueWaitingRequest(queueService, "wg-1", "wg-1:username:alice", newAdmissions);
         when(mockThreadPool.executor(ThreadPool.Names.GENERIC)).thenReturn(OpenSearchExecutors.newDirectExecutorService());
@@ -1414,7 +1407,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         // A group that held a request keeps its emptied queue object, and that must not cost the loop anything either.
         AtomicInteger admissions = new AtomicInteger();
         enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), admissions);
-        assertEquals(1, queueService.releaseAllUntracked("wg-1", Long.MAX_VALUE));
+        assertEquals(1, queueService.releaseAllUntracked("wg-1"));
         assertEquals(1, admissions.get());
         Mockito.clearInvocations(queueService, mockThreadPool);
 

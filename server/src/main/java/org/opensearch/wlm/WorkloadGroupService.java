@@ -47,6 +47,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import java.util.function.IntSupplier;
 
 import static org.opensearch.wlm.tracker.WorkloadGroupResourceUsageTrackerService.TRACKED_RESOURCES;
 
@@ -197,23 +198,23 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
 
     // While WLM is not ENABLED, queued requests would still wait for node permits under limits WLM no longer enforces, and
     // while DISABLED the backstop sweep never runs. So each run releases them untracked, including one that parks after the
-    // switch. With an empty queue this only reads each group's depth. A park racing a re-enable is released too. Unlike the
-    // config-change release, this one takes no cutoff, which is accepted since mode switches are rare.
+    // switch. With an empty queue this only reads each group's depth. A park racing a re-enable is released too. Unlike a
+    // config-change release, this one does not retire the queue, which is accepted since mode switches are rare.
     private void releaseQueuedRequestsWhileNotEnabled() {
         if (queueService.hasWaitingRequests() == false) {
             return;
         }
         for (String groupId : queueService.queuedGroupIds()) {
             if (queueService.waitingDepth(groupId) > 0) {
-                releaseQueuedGroup(groupId, "WLM is not enabled", Long.MAX_VALUE);
+                releaseQueuedGroup(groupId, "WLM is not enabled", () -> queueService.releaseAllUntracked(groupId));
             }
         }
     }
 
-    // Releases the group's requests that started waiting at or before waitStartedBy, a preciseRelativeTimeInNanos instant.
-    private void releaseQueuedGroup(String groupId, String reason, long waitStartedBy) {
+    // Runs a release of the group's queued requests and logs how many it admitted.
+    private void releaseQueuedGroup(String groupId, String reason, IntSupplier release) {
         try {
-            final int released = queueService.releaseAllUntracked(groupId, waitStartedBy);
+            final int released = release.getAsInt();
             if (released > 0) {
                 logger.info("Released {} queued request(s) for workload group [{}]: {}.", released, groupId, reason);
             }
@@ -388,22 +389,28 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
     }
 
     /**
-     * Submits one asynchronous best-effort task that releases the requests already waiting in the supplied groups when
-     * this node applies the config change. A request that parks later waits under the new policy, so it keeps its place
-     * even though the task runs later. Config updates run on cluster-state application threads, which must not poll deep
-     * queues and complete one listener per request.
+     * Retires the queues of the supplied groups here, then submits one asynchronous best-effort task that releases them. A
+     * request that parks after the queue is retired waits in a fresh queue, so the release does not take it.
+     * Config updates run on cluster-state application threads, which must not poll deep queues and complete one listener
+     * per request.
      */
     private void releaseQueuedGroupsAsync(Set<String> groupIds, String reason) {
-        if (groupIds.isEmpty()) {
+        final Map<String, WorkloadGroupQueue> retired = new HashMap<>();
+        for (String groupId : groupIds) {
+            final WorkloadGroupQueue queue = queueService.retire(groupId);
+            if (queue != null) {
+                retired.put(groupId, queue);
+            }
+        }
+        if (retired.isEmpty()) {
             return;
         }
-        final Set<String> groupIdsSnapshot = new HashSet<>(groupIds);
-        final long waitStartedBy = threadPool.preciseRelativeTimeInNanos();
-        threadPool.executor(ThreadPool.Names.GENERIC).execute(() -> {
-            for (String groupId : groupIdsSnapshot) {
-                releaseQueuedGroup(groupId, reason, waitStartedBy);
-            }
-        });
+        threadPool.executor(ThreadPool.Names.GENERIC)
+            .execute(
+                () -> retired.forEach(
+                    (groupId, queue) -> releaseQueuedGroup(groupId, reason, () -> queueService.releaseRetired(groupId, queue))
+                )
+            );
     }
 
     /**
