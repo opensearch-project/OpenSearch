@@ -1357,6 +1357,63 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         assertEquals("MONITOR never queues, so the sweep releases it", 1, admissions.get());
     }
 
+    public void testSearchThatReadItsPlanBeforeAChangeIsReleasedByItsOwnPostParkDrain() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroup byGroup = queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(10));
+        WorkloadGroup byUser = queueingGroup("wg-1", Settings.builder().put("by", "username").put("node_limit", 1).build(), queueOf(10));
+        AtomicBoolean changeConfig = new AtomicBoolean();
+        WorkloadGroupQueueService queueService = new WorkloadGroupQueueService(mockThreadPool, mockWorkloadGroupsStateAccessor) {
+            @Override
+            boolean tryEnqueue(
+                String groupId,
+                String bucketKey,
+                WorkloadGroupTask task,
+                int sizePerBucket,
+                ActionListener<Releasable> listener
+            ) {
+                // The new state becomes visible after this search read its plan and before it parks.
+                if (changeConfig.compareAndSet(true, false)) {
+                    stubClusterStateWithGroup(byUser);
+                }
+                return super.tryEnqueue(groupId, bucketKey, task, sizePerBucket, listener);
+            }
+        };
+        useQueueService(queueService);
+        stubAndApplyGroup(byGroup);
+        assertNotNull(admitOrPark("wg-1").permit.get());
+
+        changeConfig.set(true);
+        Admission stale = admitOrPark("wg-1");
+
+        assertNotNull("its own post-park drain releases it at once", stale.permit.get());
+        assertFalse("released untracked", stale.task.isThrottleCounted());
+        assertEquals(0, queueService.waitingDepth("wg-1"));
+    }
+
+    public void testReleaseRechecksTheLiveConfigUnderTheBucketLock() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        Settings nodeLimit = Settings.builder().put("node_limit", 1).build();
+        WorkloadGroup enforced = queueingGroup("wg-1", nodeLimit, queueOf(10));
+        stubAndApplyGroup(enforced);
+        assertNotNull(admitOrPark("wg-1").permit.get());
+        Admission parked = admitOrPark("wg-1");
+
+        // The sweep reads MONITOR, and by the time it holds the bucket lock the config is back to ENFORCED.
+        WorkloadGroup monitor = queueingGroup("wg-1", nodeLimit, queueOf(10), MutableWorkloadGroupFragment.ResiliencyMode.MONITOR);
+        ClusterState state = Mockito.mock(ClusterState.class);
+        Metadata metadata = Mockito.mock(Metadata.class);
+        when(mockClusterService.state()).thenReturn(state);
+        when(state.metadata()).thenReturn(metadata);
+        when(metadata.workloadGroups()).thenReturn(Map.of("wg-1", monitor), Map.of("wg-1", enforced));
+        workloadGroupService.doRun();
+
+        assertFalse("a search that may wait under the live config stays", parked.completed.get());
+        assertEquals(1, queueService.waitingDepth("wg-1"));
+    }
+
     public void testPlanUsesTheQueueSizeOfTheGroupItRead() {
         when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
         mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
@@ -1536,7 +1593,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
 
     // A request that resolved the old plan parks just after the one-shot live-config release (modeled by changing the
     // applied config without delivering clusterChanged, as if that release had already run against an empty queue). With no
-    // tier left nothing can ever admit it, so the backstop releases it untracked, as the release and a new arrival would.
+    // tier left nothing can ever admit it, so the backstop releases it untracked, as the release would.
     public void testQueueBackstopReleasesARequestParkedAfterTheFinalTierWasRemoved() {
         when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
         mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");

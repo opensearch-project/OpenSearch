@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 import static org.opensearch.action.search.SearchAdmission.NOOP_PERMIT;
@@ -48,7 +49,8 @@ import static org.opensearch.action.search.SearchAdmission.NOOP_PERMIT;
  * always completed on an executor.
  * <p>
  * Every admission against a permit marks the task as throttle-counted (see {@link WorkloadGroupTask#setThrottleCounted}),
- * so a nested search inherits the charge. A policy-change release does not (see {@link #releaseAllUntracked(String, String)}).
+ * so a nested search inherits the charge. A policy-change release does not (see
+ * {@link #releaseAllUntracked(String, String, BooleanSupplier)}).
  * <p>
  * Queue stats: a waiting request records its wait in {@code queue.wait_time_in_millis} and counts once in
  * {@code queue.completions} when it leaves the queue, for admission or on cancellation (see
@@ -196,7 +198,7 @@ class WorkloadGroupQueueService {
 
     /**
      * Best-effort admission of a group's waiting requests across all bucket keys observed by this call, untracked (see
-     * {@link #releaseAllUntracked(String, String)}).
+     * {@link #releaseAllUntracked(String, String, BooleanSupplier)}). Used while WLM is not {@code ENABLED}.
      *
      * @return the number of requests admitted
      */
@@ -208,16 +210,17 @@ class WorkloadGroupQueueService {
         int released = 0;
         // Snapshot the bucket keys, since an emptied bucket is pruned from the live view.
         for (String bucketKey : new ArrayList<>(queue.bucketKeys())) {
-            released += releaseAllUntracked(groupId, bucketKey);
+            released += releaseAllUntracked(groupId, bucketKey, () -> true);
         }
         return released;
     }
 
     /**
-     * Releases the requests waiting on {@code bucketKey}, with an untracked (no-op) permit. Called when a live policy change
-     * invalidates the queue's old admission contract (see {@link WorkloadGroupService#canWaitIn}), so waiting
-     * for a permit could strand them or apply a policy they did not queue under. Also used by
-     * {@link WorkloadGroupService#sweepDrainNode}.
+     * Releases the requests waiting on {@code bucketKey}, with an untracked (no-op) permit, if {@code release} still holds
+     * once the bucket lock is held. {@link WorkloadGroupService#sweepDrainNode} calls it when the live config no longer
+     * queues in the bucket (see {@link WorkloadGroupService#canWaitIn}), and {@link #releaseAllUntracked(String)} while WLM
+     * is not {@code ENABLED}. A request parks under the same lock after it read its config, so a check made under the lock
+     * sees that config or a newer one, and a request that queued under a newer config than the caller read is not released.
      * <p>
      * The request runs untracked. Its no-op permit's {@code close()} does nothing and the task is not marked
      * throttle-counted, because it holds no throttle slot. Requests are collected under the bucket lock but completed by
@@ -225,13 +228,16 @@ class WorkloadGroupQueueService {
      *
      * @return the number of requests admitted
      */
-    int releaseAllUntracked(String groupId, String bucketKey) {
+    int releaseAllUntracked(String groupId, String bucketKey, BooleanSupplier release) {
         WorkloadGroupQueue queue = queuesByGroup.get(groupId);
         if (queue == null) {
             return 0;
         }
         final List<WorkloadGroupQueue.QueuedRequest> toRelease = new ArrayList<>();
         try (Releasable ignored = bucketLocks.acquire(bucketKey)) {
+            if (release.getAsBoolean() == false) {
+                return 0;
+            }
             WorkloadGroupQueue.QueuedRequest req;
             while ((req = queue.pollOldest(bucketKey)) != null) {
                 toRelease.add(req);
@@ -256,7 +262,8 @@ class WorkloadGroupQueueService {
      * same queue between an emptiness check and its removal, which would orphan that request. The leak is one small empty
      * object per group ever used, which is negligible since groups are few and long-lived.
      *
-     * @param drain drains one (groupId, bucketKey), typically {@link WorkloadGroupService#sweepDrainNode}
+     * @param drain drains one (groupId, bucketKey), typically {@link WorkloadGroupService#sweepDrainNode}, from the periodic
+     *              backstop or from the sweep after a config change
      */
     void sweep(BiConsumer<String, String> drain) {
         for (Map.Entry<String, WorkloadGroupQueue> entry : queuesByGroup.entrySet()) {

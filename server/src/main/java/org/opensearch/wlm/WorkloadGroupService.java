@@ -83,7 +83,7 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
     private volatile WorkloadGroupSharedThrottleService sharedThrottleService;
     // Whether any workload group in the applied cluster state configures throttling; see isThrottlingActive.
     private volatile boolean throttlingConfigured;
-    // Each workload group's queue.size_per_bucket in the applied cluster state, with the group instance it was read from. Read
+    // Each workload group's queue.size_per_bucket in the applied cluster state, with the queue settings it was read from. Read
     // when the cluster state changes rather than on every admission (see queueSizePerBucket(WorkloadGroup)).
     private volatile Map<String, QueueSize> queueSizePerBucketByGroup;
     // Whether the applied cluster state has any workload group; see isResourceLimitCheckActive.
@@ -197,8 +197,9 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
 
     // While WLM is not ENABLED, queued requests would still wait for node permits under limits WLM no longer enforces, and
     // while DISABLED the backstop sweep never runs. So each run releases them untracked, including one that parks after the
-    // switch. With an empty queue this only reads each group's depth. A park racing a re-enable is released too, the same
-    // best-effort cutover as a config change (see canWaitIn).
+    // switch. With an empty queue this only reads each group's depth. Unlike a config change, this release does not check
+    // the bucket against the live config, so a park racing a re-enable is released too, which is accepted since mode
+    // switches are rare.
     private void releaseQueuedRequestsWhileNotEnabled() {
         if (queueService.hasWaitingRequests() == false) {
             return;
@@ -337,9 +338,9 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
     /**
      * Whether a request can still wait in {@code bucketKey} under the group's live config {@code liveGroup}. A request waits
      * only for a node permit of its own bucket, so the live group must exist, must not be in {@code MONITOR}, must have a
-     * node tier, and must still throttle by the dimension the bucket key names. When this returns false, no request that
-     * read the live config can be waiting there, so the bucket holds only requests that queued under an older config, and
-     * {@link #sweepDrainNode} releases them untracked. That covers a deleted group, a {@code by} change, a removed
+     * node tier, and must still throttle by the dimension the bucket key names. A {@code node_limit} below 1 turns the node
+     * tier off, the same as unset. When this returns false, no request that read the live config can be waiting there, so
+     * the bucket holds only requests that queued under an older config, and {@link #sweepDrainNode} releases them untracked. That covers a deleted group, a {@code by} change, a removed
      * {@code node_limit} and a switch to {@code MONITOR}. Numeric limit, {@code shared_limit} and queue size changes keep the
      * bucket, and a raised {@code node_limit} is filled oldest first. {@link #doRun} releases everything while global WLM is
      * not {@code ENABLED}.
@@ -687,8 +688,8 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         }
         // Closes the deny-then-park race. A completion that freed its slot after this request's acquire failed, but before
         // the request was queued, saw an empty queue and released the slot to nobody. Retry once now that the request is
-        // visible. Like the sweep, this admits the bucket head only against a slot it actually acquires, so it can never
-        // over-admit.
+        // visible. Like the sweep, this admits the bucket head only against a slot it actually acquires. It also releases
+        // the bucket untracked if the config changed after this request read its plan (see canWaitIn).
         sweepDrainNode(groupId, plan.bucketKey());
     }
 
@@ -754,7 +755,12 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         // One live read of the group, the same live read the completion hand-off uses.
         final WorkloadGroup workloadGroup = getWorkloadGroupById(groupId);
         if (canWaitIn(workloadGroup, bucketKey) == false) {
-            final int released = queueService.releaseAllUntracked(groupId, bucketKey);
+            // Re-checked under the bucket lock, so a request that parked under a newer config in the meantime stays.
+            final int released = queueService.releaseAllUntracked(
+                groupId,
+                bucketKey,
+                () -> canWaitIn(getWorkloadGroupById(groupId), bucketKey) == false
+            );
             if (released > 0) {
                 logger.info("Released {} queued request(s) for workload group [{}]: its config no longer queues them.", released, groupId);
             }
@@ -847,29 +853,29 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         return new ThrottlePlan(workloadGroup, bucketKey, by, byValue, nodeLimit, sharedLimit, queueSizePerBucket);
     }
 
-    // The cached size if it was read from this same group instance, else this group's own size. The cache is written by the
-    // listener, so for a moment after a change it can still hold the old group, and a plan must not pair the new config with
-    // the old size.
+    // The cached size if it was read from the same queue settings as this group's, else this group's own size. The cache is
+    // written by the listener, so for a moment after a change it can still hold the old settings, and a plan must not pair
+    // the new config with the old size. Settings equality, not identity, keeps the cache valid when a full cluster state
+    // re-creates an unchanged group.
     private int queueSizePerBucket(WorkloadGroup workloadGroup) {
+        final Settings queue = workloadGroup.getMutableWorkloadGroupFragment().getQueue();
         final QueueSize cached = queueSizePerBucketByGroup.get(workloadGroup.get_id());
-        if (cached != null && cached.workloadGroup() == workloadGroup) {
+        if (cached != null && Objects.equals(cached.queue(), queue)) {
             return cached.sizePerBucket();
         }
-        return queueSizePerBucket(workloadGroup.getMutableWorkloadGroupFragment().getQueue());
+        return queueSizePerBucket(queue);
     }
 
     private static Map<String, QueueSize> queueSizesByGroup(Iterable<WorkloadGroup> workloadGroups) {
         Map<String, QueueSize> sizes = new HashMap<>();
         for (WorkloadGroup workloadGroup : workloadGroups) {
-            sizes.put(
-                workloadGroup.get_id(),
-                new QueueSize(workloadGroup, queueSizePerBucket(workloadGroup.getMutableWorkloadGroupFragment().getQueue()))
-            );
+            final Settings queue = workloadGroup.getMutableWorkloadGroupFragment().getQueue();
+            sizes.put(workloadGroup.get_id(), new QueueSize(queue, queueSizePerBucket(queue)));
         }
         return sizes;
     }
 
-    private record QueueSize(WorkloadGroup workloadGroup, int sizePerBucket) {
+    private record QueueSize(Settings queue, int sizePerBucket) {
     }
 
     // queue.size_per_bucket, or 0 (queueing disabled, reject immediately) when unset or unreadable. A config this node
