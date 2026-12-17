@@ -586,12 +586,13 @@ public class IngestionEngine extends InternalEngine {
     /**
      * Handler for updating ingestion source params on dynamic index settings update.
      * This will reinitialize the streamPoller's consumer with new configurations.
-     * <p>
-     * This also applies when there is no consumer yet: the poller then keeps retrying the consumer creation with the
-     * index metadata it was last given, so an update must reach it, or a corrected configuration (for example a fixed
-     * source name after a failed creation) would only take effect once the index is closed and reopened.
      */
     private void updateIngestionSourceParams(Map<String, Object> updatedParams) {
+        if (streamPoller.getConsumer() == null) {
+            logger.debug("Consumer not yet initialized, skipping consumer reinitialization for ingestion source params update");
+            return;
+        }
+
         logger.info("Ingestion source params updated, reinitializing consumer");
 
         // Get current index metadata with updated ingestion source params
