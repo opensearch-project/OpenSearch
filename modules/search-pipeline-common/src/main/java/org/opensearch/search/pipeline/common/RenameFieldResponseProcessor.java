@@ -315,7 +315,7 @@ public class RenameFieldResponseProcessor extends AbstractProcessor implements S
         }
         try {
             int index = Integer.parseInt(segment);
-            return index >= 0 && index < size ? index : -1;
+            return index < size ? index : -1;
         } catch (NumberFormatException e) {
             return -1;
         }

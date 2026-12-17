@@ -315,4 +315,152 @@ public class RenameFieldResponseProcessorTests extends OpenSearchTestCase {
         assertFalse(resultMap.containsKey("a.b"));
         assertEquals("literal", resultMap.get("renamed"));
     }
+
+    @SuppressWarnings("unchecked")
+    public void testRenameSameFieldIsNoOp() throws Exception {
+        String source = "{\"a\":\"v\",\"user\":{\"name\":\"Alice\"}}";
+        RenameFieldResponseProcessor topLevel = new RenameFieldResponseProcessor(null, null, false, "a", "a", false);
+        Map<String, Object> topResult = sourceMap(topLevel.processResponse(createDummyRequest(), createSingleHitResponse(source)));
+        assertEquals("v", topResult.get("a"));
+
+        RenameFieldResponseProcessor nested = new RenameFieldResponseProcessor(null, null, false, "user.name", "user.name", false);
+        Map<String, Object> nestedResult = sourceMap(nested.processResponse(createDummyRequest(), createSingleHitResponse(source)));
+        assertEquals("Alice", ((Map<String, Object>) nestedResult.get("user")).get("name"));
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testRenameIntoExistingObjectAndNonObjectIntermediateError() throws Exception {
+        String source = "{\"a\":\"val\",\"target\":{\"keep\":1},\"scalar\":\"notAnObject\"}";
+
+        RenameFieldResponseProcessor intoExisting = new RenameFieldResponseProcessor(null, null, false, "a", "target.moved", false);
+        Map<String, Object> result = sourceMap(intoExisting.processResponse(createDummyRequest(), createSingleHitResponse(source)));
+        assertFalse(result.containsKey("a"));
+        Map<String, Object> target = (Map<String, Object>) result.get("target");
+        assertEquals(1, target.get("keep"));
+        assertEquals("val", target.get("moved"));
+
+        RenameFieldResponseProcessor nonObjectIntermediate = new RenameFieldResponseProcessor(
+            null,
+            null,
+            false,
+            "a",
+            "scalar.moved",
+            false
+        );
+        IllegalArgumentException ex = expectThrows(
+            IllegalArgumentException.class,
+            () -> nonObjectIntermediate.processResponse(createDummyRequest(), createSingleHitResponse(source))
+        );
+        assertTrue(ex.getMessage().contains("is not an object"));
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testRenameNestedListsAndIndexedEdgeCases() throws Exception {
+        // Indexed element inside nested list (list of lists)
+        String matrixSource = "{\"matrix\":[[{\"k\":1}]]}";
+        RenameFieldResponseProcessor matrixProc = new RenameFieldResponseProcessor(
+            null,
+            null,
+            false,
+            "matrix.0.0.k",
+            "matrix.0.0.v",
+            false
+        );
+        Map<String, Object> matrixResult = sourceMap(
+            matrixProc.processResponse(createDummyRequest(), createSingleHitResponse(matrixSource))
+        );
+        List<List<Map<String, Object>>> matrix = (List<List<Map<String, Object>>>) matrixResult.get("matrix");
+        assertFalse(matrix.get(0).get(0).containsKey("k"));
+        assertEquals(1, matrix.get(0).get(0).get("v"));
+
+        // Non-indexed in-place rename across mixed list of maps, nested lists (matching & non-matching), and scalars
+        String groupsSource = "{\"groups\":[[{\"other\":1}],[{\"name\":\"Bob\"}],{\"other\":2},\"scalar\"]}";
+        RenameFieldResponseProcessor groupsProc = new RenameFieldResponseProcessor(null, null, false, "groups.name", "groups.pName", false);
+        Map<String, Object> groupsResult = sourceMap(
+            groupsProc.processResponse(createDummyRequest(), createSingleHitResponse(groupsSource))
+        );
+        List<Object> groups = (List<Object>) groupsResult.get("groups");
+        List<Map<String, Object>> secondSubList = (List<Map<String, Object>>) groups.get(1);
+        assertFalse(secondSubList.get(0).containsKey("name"));
+        assertEquals("Bob", secondSubList.get(0).get("pName"));
+
+        // Deep in-place rename on array of objects with non-numeric segments (both sourceDot > 0 and targetDot > 0)
+        String deepListSource = "{\"patients\":[{\"info\":{\"name\":\"Alice\"}}]}";
+        RenameFieldResponseProcessor deepListProc = new RenameFieldResponseProcessor(
+            null,
+            null,
+            false,
+            "patients.info.name",
+            "patients.info.fullName",
+            false
+        );
+        Map<String, Object> deepResult = sourceMap(
+            deepListProc.processResponse(createDummyRequest(), createSingleHitResponse(deepListSource))
+        );
+        List<Map<String, Object>> deepPatients = (List<Map<String, Object>>) deepResult.get("patients");
+        Map<String, Object> info = (Map<String, Object>) deepPatients.get(0).get("info");
+        assertFalse(info.containsKey("name"));
+        assertEquals("Alice", info.get("fullName"));
+
+        // Direct indexed list element removal (dot < 0 in extractAndRemove)
+        String tagsSource = "{\"tags\":[\"first\",\"second\"]}";
+        RenameFieldResponseProcessor tagProc = new RenameFieldResponseProcessor(null, null, false, "tags.0", "primaryTag", false);
+        Map<String, Object> tagResult = sourceMap(tagProc.processResponse(createDummyRequest(), createSingleHitResponse(tagsSource)));
+        assertEquals("first", tagResult.get("primaryTag"));
+        assertEquals(List.of("second"), tagResult.get("tags"));
+
+        // Partial match when extracting from array of objects
+        String partialSource = "{\"patients\":[{\"age\":10},{\"name\":\"Alice\"}]}";
+        RenameFieldResponseProcessor partialProc = new RenameFieldResponseProcessor(null, null, false, "patients.name", "names", false);
+        Map<String, Object> partialResult = sourceMap(
+            partialProc.processResponse(createDummyRequest(), createSingleHitResponse(partialSource))
+        );
+        assertEquals(List.of("Alice"), partialResult.get("names"));
+
+        // Cross-index target element is not an object -> throws IllegalArgumentException
+        String nonObjectTargetSource = "{\"items\":[{\"a\":1},\"scalar\"]}";
+        RenameFieldResponseProcessor crossNonObject = new RenameFieldResponseProcessor(null, null, false, "items.0.a", "items.1.b", false);
+        IllegalArgumentException ex = expectThrows(
+            IllegalArgumentException.class,
+            () -> crossNonObject.processResponse(createDummyRequest(), createSingleHitResponse(nonObjectTargetSource))
+        );
+        assertTrue(ex.getMessage().contains("is not an object"));
+    }
+
+    public void testRenameMissingAndInvalidPathEdgeCases() throws Exception {
+        // Shared prefix where child is scalar (not Map or List)
+        assertUnchanged("{\"user\":\"scalar\"}", "user.name", "user.fullName");
+
+        // sourceDot > 0 and targetDot < 0 inside renameFieldInList
+        assertUnchanged("{\"items\":[{\"a\":1}]}", "items.0.missing", "items.renamed");
+
+        // Out-of-bounds targetIndex with valid sourceIndex, and out-of-bounds sourceIndex with valid targetIndex
+        assertUnchanged("{\"items\":[{\"a\":1}]}", "items.0.a", "items.5.b");
+        assertUnchanged("{\"items\":[{\"a\":1}]}", "items.5.a", "items.0.b");
+
+        // Same index pointing to a scalar element
+        assertUnchanged("{\"items\":[\"scalar\"]}", "items.0.a", "items.0.b");
+
+        // Cross-index where source field is missing
+        assertUnchanged("{\"items\":[{\"other\":1},{\"x\":2}]}", "items.0.missing", "items.1.b");
+
+        // Missing intermediate map key and scalar intermediate in extractAndRemove
+        assertUnchanged("{\"a\":1}", "missing.nested", "out");
+        assertUnchanged("{\"a\":\"scalar\"}", "a.b", "out");
+
+        // No match across list in extractAndRemove
+        assertUnchanged("{\"patients\":[{\"age\":10}]}", "patients.name", "names");
+
+        // parseIndex edge cases: empty segment, char < '0' ('-'), and integer overflow
+        assertUnchanged("{\"items\":[{\"a\":1}]}", "items..a", "out");
+        assertUnchanged("{\"items\":[{\"a\":1}]}", "items.-1.a", "out");
+        assertUnchanged("{\"items\":[{\"a\":1}]}", "items.99999999999999999999.a", "out");
+    }
+
+    private void assertUnchanged(String sourceJson, String oldField, String newField) throws Exception {
+        RenameFieldResponseProcessor processor = new RenameFieldResponseProcessor(null, null, false, oldField, newField, true);
+        Map<String, Object> before = XContentHelper.convertToMap(new BytesArray(sourceJson), false, XContentType.JSON).v2();
+        Map<String, Object> after = sourceMap(processor.processResponse(createDummyRequest(), createSingleHitResponse(sourceJson)));
+        assertEquals(before, after);
+    }
 }
