@@ -34,6 +34,7 @@ package org.opensearch.index.engine;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexFormatTooOldException;
 import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.tests.util.TestUtil;
 import org.opensearch.Version;
@@ -157,6 +158,38 @@ public class ReadOnlyEngineTests extends EngineTestCase {
             }
         } finally {
             IOUtils.close(readOnlyEngine);
+        }
+    }
+
+    public void testSegmentCountsIncludeSoftDeletes() throws IOException {
+        final AtomicLong globalCheckpoint = new AtomicLong(SequenceNumbers.NO_OPS_PERFORMED);
+        try (Store store = createStore()) {
+            EngineConfig config = config(
+                defaultSettings,
+                store,
+                createTempDir(),
+                NoMergePolicy.INSTANCE,
+                null,
+                null,
+                globalCheckpoint::get
+            );
+            final String segmentName;
+            try (InternalEngine writer = createEngine(config)) {
+                writer.index(indexForDoc(createParsedDoc("1", null)));
+                writer.index(indexForDoc(createParsedDoc("2", null)));
+                writer.flush();
+                segmentName = writer.getLastCommittedSegmentInfos().info(0).info.name;
+
+                writer.delete(new Engine.Delete("1", newUid("1"), primaryTerm.get()));
+                globalCheckpoint.set(writer.getProcessedLocalCheckpoint());
+                writer.flush();
+            }
+            try (ReadOnlyEngine reader = new ReadOnlyEngine(config, null, null, true, Function.identity(), true)) {
+                // Check the original segment separately from the delete tombstone.
+                Segment segment = reader.segments(false).stream().filter(s -> s.getName().equals(segmentName)).findFirst().orElseThrow();
+                assertEquals(1, segment.getNumDocs());
+                assertEquals(1, segment.getDeletedDocs());
+            }
         }
     }
 

@@ -172,6 +172,11 @@ public final class FieldCapabilitiesRequest extends ActionRequest implements Ind
         return true;
     }
 
+    @Override
+    public boolean supportsRemoteIndices() {
+        return true;
+    }
+
     public boolean includeUnmapped() {
         return includeUnmapped;
     }

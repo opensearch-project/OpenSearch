@@ -36,7 +36,7 @@ public class OpenSearchVegasLimit extends AbstractLimit {
 
     private static final Logger LOG = LogManager.getLogger(OpenSearchVegasLimit.class);
 
-    private static final IntUnaryOperator LOG10 = limit -> (int) Math.ceil(Math.log10(limit));
+    private static final IntUnaryOperator LOG10 = limit -> Math.max(1, (int) Math.ceil(Math.log10(limit)));
 
     // -------------------------------------------------------------------------
     // Builder

@@ -164,6 +164,7 @@ import org.opensearch.index.IndexModule;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.index.IndexingPressureService;
 import org.opensearch.index.IngestionConsumerFactory;
+import org.opensearch.index.IngestionWriterFactory;
 import org.opensearch.index.SegmentReplicationStatsTracker;
 import org.opensearch.index.analysis.AnalysisRegistry;
 import org.opensearch.index.autoforcemerge.AutoForceMergeManager;
@@ -196,6 +197,7 @@ import org.opensearch.indices.breaker.BreakerSettings;
 import org.opensearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.opensearch.indices.cluster.IndicesClusterStateService;
 import org.opensearch.indices.pollingingest.IngestionPayloadDecoderRegistry;
+import org.opensearch.indices.pollingingest.IngestionWriterService;
 import org.opensearch.indices.pollingingest.XContentIngestionPayloadDecoder;
 import org.opensearch.indices.recovery.PeerRecoverySourceService;
 import org.opensearch.indices.recovery.PeerRecoveryTargetService;
@@ -972,6 +974,18 @@ public class Node implements Closeable {
             pluginsService.filterPlugins(IngestionConsumerPlugin.class)
                 .forEach(plugin -> ingestionConsumerFactories.putAll(plugin.getIngestionConsumerFactories()));
 
+            // collect ingestion writer factories from plugins; the service holds the writers of write-enabled indices
+            final Map<String, IngestionWriterFactory> ingestionWriterFactories = new HashMap<>();
+            pluginsService.filterPlugins(IngestionConsumerPlugin.class)
+                .forEach(plugin -> ingestionWriterFactories.putAll(plugin.getIngestionWriterFactories()));
+            final IngestionWriterService ingestionWriterService = new IngestionWriterService(
+                ingestionWriterFactories,
+                clusterService::state,
+                threadPool.generic()
+            );
+            clusterService.addListener(ingestionWriterService);
+            resourcesToClose.add(ingestionWriterService);
+
             // build ingestion payload decoder registry
             final IngestionPayloadDecoderRegistry.Builder registryBuilder = IngestionPayloadDecoderRegistry.builder()
                 .register(XContentIngestionPayloadDecoder.NAME, XContentIngestionPayloadDecoder.Factory.INSTANCE);
@@ -1492,6 +1506,8 @@ public class Node implements Closeable {
                 taskHeaders,
                 tracer
             );
+            final Set<String> pluginActionPrefixes = actionModule.getPluginActionPrefixes();
+            transportService.setAdditionalActionPrefixes(pluginActionPrefixes);
             final Optional<StreamTransportService> streamTransportService = streamTransport != null
                 ? Optional.of(
                     new StreamTransportService(
@@ -1507,6 +1523,7 @@ public class Node implements Closeable {
                     )
                 )
                 : Optional.empty();
+            streamTransportService.ifPresent(service -> service.setAdditionalActionPrefixes(pluginActionPrefixes));
 
             // Cluster-level (shared_limit) WLM throttle tier. Built here because it needs the transport service for
             // the owner round-trip; late-bound into the WorkloadGroupService (constructed earlier) so the two-tier
@@ -1801,6 +1818,7 @@ public class Node implements Closeable {
                 b.bind(ScriptService.class).toInstance(scriptService);
                 b.bind(AnalysisRegistry.class).toInstance(analysisModule.getAnalysisRegistry());
                 b.bind(IngestService.class).toInstance(ingestService);
+                b.bind(IngestionWriterService.class).toInstance(ingestionWriterService);
                 b.bind(SearchPipelineService.class).toInstance(searchPipelineService);
                 b.bind(DeploymentStateService.class).toInstance(deploymentStateService);
                 b.bind(DeploymentManagerService.class).toInstance(deploymentManagerService);
@@ -2315,6 +2333,7 @@ public class Node implements Closeable {
         toClose.add(injector.getInstance(IndicesClusterStateService.class));
         toClose.add(() -> stopWatch.stop().start("indices"));
         toClose.add(injector.getInstance(IndicesService.class));
+        toClose.add(injector.getInstance(IngestionWriterService.class));
         // close filter/fielddata caches after indices
         toClose.add(injector.getInstance(IndicesStore.class));
         toClose.add(injector.getInstance(PeerRecoverySourceService.class));

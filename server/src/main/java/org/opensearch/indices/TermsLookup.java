@@ -65,10 +65,32 @@ public class TermsLookup implements Writeable, ToXContentFragment {
     private String routing;
     private QueryBuilder query;
 
+    /**
+     * Looks up terms at the given path in a single document identified by ID.
+     */
+    public static TermsLookup byId(String index, String id, String path) {
+        return new TermsLookup(index, id, path, null);
+    }
+
+    /**
+     * Looks up terms at the given path in documents matching the query.
+     */
+    public static TermsLookup byQuery(String index, String path, QueryBuilder query) {
+        return new TermsLookup(index, null, path, query);
+    }
+
+    /**
+     * @deprecated Use {@link #byId(String, String, String)}.
+     */
+    @Deprecated(since = "3.11.0")
     public TermsLookup(String index, String id, String path) {
         this(index, id, path, null);
     }
 
+    /**
+     * @deprecated Use {@link #byId(String, String, String)} or {@link #byQuery(String, String, QueryBuilder)}.
+     */
+    @Deprecated(since = "3.11.0")
     public TermsLookup(String index, String id, String path, QueryBuilder query) {
         if (index == null) {
             throw new IllegalArgumentException("[" + TermsQueryBuilder.NAME + "] index cannot be null or empty for TermsLookup");
