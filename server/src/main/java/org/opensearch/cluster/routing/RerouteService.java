@@ -52,4 +52,10 @@ public interface RerouteService {
      *                 the priority of the pending batch is raised to the given priority.
      */
     void reroute(String reason, Priority priority, ActionListener<ClusterState> listener);
+
+    /** Returns whether a partial routing pass has scheduled its own follow-up. */
+    default boolean markAsyncBalanceDirty(String reason) {
+        return false;
+    }
+
 }

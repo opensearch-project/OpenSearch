@@ -36,8 +36,11 @@ import org.opensearch.cluster.routing.RerouteService;
 import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.cluster.routing.allocation.AllocateUnassignedDecision;
 import org.opensearch.cluster.routing.allocation.MoveDecision;
+import org.opensearch.cluster.routing.allocation.RerouteMode;
 import org.opensearch.cluster.routing.allocation.RoutingAllocation;
 import org.opensearch.cluster.routing.allocation.ShardAllocationDecision;
+
+import java.util.function.Supplier;
 
 /**
  * <p>
@@ -59,6 +62,29 @@ public interface ShardsAllocator {
      * @param allocation current node allocation
      */
     void allocate(RoutingAllocation allocation);
+
+    /**
+     * Returns whether this allocator can execute exactly the requested reroute mode. Implementations that do not explicitly support phased
+     * allocation safely fall back to {@link RerouteMode#FULL} in {@code AllocationService}.
+     */
+    default boolean supportsRerouteMode(RerouteMode mode) {
+        return mode == RerouteMode.FULL;
+    }
+
+    /**
+     * Allocates shards using the requested reroute mode. Callers must check {@link #supportsRerouteMode(RerouteMode)} before requesting a
+     * partial mode.
+     */
+    default void allocate(RoutingAllocation allocation, RerouteMode mode) {
+        allocate(allocation);
+    }
+
+    /**
+     * Allocates shards using a cooperative cancellation signal. Implementations without cancellation support retain their existing behavior.
+     */
+    default void allocate(RoutingAllocation allocation, RerouteMode mode, Supplier<Boolean> isCancelled) {
+        allocate(allocation, mode);
+    }
 
     /**
      * Returns the decision for where a shard should reside in the cluster.  If the shard is unassigned,

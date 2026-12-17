@@ -48,6 +48,7 @@ import org.opensearch.cluster.routing.allocation.ConstraintTypes;
 import org.opensearch.cluster.routing.allocation.MoveDecision;
 import org.opensearch.cluster.routing.allocation.RebalanceConstraints;
 import org.opensearch.cluster.routing.allocation.RebalanceParameter;
+import org.opensearch.cluster.routing.allocation.RerouteMode;
 import org.opensearch.cluster.routing.allocation.RoutingAllocation;
 import org.opensearch.cluster.routing.allocation.ShardAllocationDecision;
 import org.opensearch.common.Priority;
@@ -67,6 +68,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import static org.opensearch.cluster.routing.allocation.ConstraintTypes.CLUSTER_PRIMARY_SHARD_BALANCE_CONSTRAINT_ID;
 import static org.opensearch.cluster.routing.allocation.ConstraintTypes.CLUSTER_PRIMARY_SHARD_REBALANCE_CONSTRAINT_ID;
@@ -255,7 +257,6 @@ public class BalancedShardsAllocator implements ShardsAllocator {
     private volatile boolean ignoreThrottleInRestore;
     private volatile TimeValue allocatorTimeout;
     private volatile Priority followUpRerouteTaskPriority;
-    private long startTime;
     private RerouteService rerouteService;
 
     public BalancedShardsAllocator(Settings settings) {
@@ -390,7 +391,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
 
     private void setPrimaryConstraintThresholdSetting(long threshold) {
         this.primaryConstraintThreshold = threshold;
-        this.weightFunction.updatePrimaryConstraintThreshold(threshold);
+        updateWeightFunction();
     }
 
     private void setAllocatorTimeout(TimeValue allocatorTimeout) {
@@ -401,22 +402,47 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         this.followUpRerouteTaskPriority = followUpRerouteTaskPriority;
     }
 
-    protected boolean allocatorTimedOut() {
-        if (allocatorTimeout.equals(TimeValue.MINUS_ONE)) {
+    protected boolean allocatorTimedOut(long startTimeNanos, TimeValue timeout) {
+        if (timeout.equals(TimeValue.MINUS_ONE)) {
             if (logger.isTraceEnabled()) {
                 logger.trace("Allocator timeout is disabled. Will not short circuit allocator tasks");
             }
             return false;
         }
-        return System.nanoTime() - this.startTime > allocatorTimeout.nanos();
+        return System.nanoTime() - startTimeNanos > timeout.nanos();
     }
 
     @Override
     public void allocate(RoutingAllocation allocation) {
+        allocate(allocation, RerouteMode.FULL);
+    }
+
+    @Override
+    public boolean supportsRerouteMode(RerouteMode mode) {
+        return true;
+    }
+
+    @Override
+    public void allocate(RoutingAllocation allocation, RerouteMode mode) {
+        allocate(allocation, mode, () -> false);
+    }
+
+    @Override
+    public void allocate(RoutingAllocation allocation, RerouteMode mode, Supplier<Boolean> isCancelled) {
+        if (isCancelled.get()) {
+            return;
+        }
         if (allocation.routingNodes().size() == 0) {
+            if (mode.allocatesUnassigned() == false) {
+                return;
+            }
             failAllocationOfNewPrimaries(allocation);
             return;
         }
+        final long startTimeNanos = System.nanoTime();
+        final TimeValue timeout = allocatorTimeout;
+        final Supplier<Boolean> timedOut = () -> allocatorTimedOut(startTimeNanos, timeout);
+        final Supplier<Boolean> shouldStop = () -> isCancelled.get() || timedOut.get();
         final ShardsBalancer localShardsBalancer = new LocalShardsBalancer(
             logger,
             allocation,
@@ -427,19 +453,38 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             preferPrimaryShardRebalance,
             clusterAllocationFilterAwareBalanceEnabled,
             ignoreThrottleInRestore,
-            this::allocatorTimedOut
+            shouldStop
         );
-        this.startTime = System.nanoTime();
-        localShardsBalancer.allocateUnassigned();
-        localShardsBalancer.moveShards();
-        localShardsBalancer.balance();
-        scheduleRerouteIfAllocatorTimedOut();
-
-        final ShardsBalancer remoteShardsBalancer = new RemoteShardsBalancer(logger, allocation);
-        remoteShardsBalancer.allocateUnassigned();
-        remoteShardsBalancer.moveShards();
-        remoteShardsBalancer.balance();
-
+        if (mode.allocatesUnassigned()) {
+            localShardsBalancer.allocateUnassigned();
+        }
+        if (mode.movesShards()) {
+            localShardsBalancer.moveShards();
+        }
+        if (mode.balances()) {
+            localShardsBalancer.balance();
+        }
+        if (mode == RerouteMode.FULL) {
+            scheduleRerouteIfAllocatorTimedOut(timedOut, mode);
+        }
+        // Full reroutes retain the established remote allocator timeout policy but honor explicit cancellation.
+        final ShardsBalancer remoteShardsBalancer = new RemoteShardsBalancer(
+            logger,
+            allocation,
+            mode == RerouteMode.FULL ? isCancelled : shouldStop
+        );
+        if (mode.allocatesUnassigned()) {
+            remoteShardsBalancer.allocateUnassigned();
+        }
+        if (mode.movesShards()) {
+            remoteShardsBalancer.moveShards();
+        }
+        if (mode.balances()) {
+            remoteShardsBalancer.balance();
+        }
+        if (mode != RerouteMode.FULL && isCancelled.get() == false) {
+            scheduleRerouteIfAllocatorTimedOut(timedOut, mode);
+        }
     }
 
     @Override
@@ -497,10 +542,13 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         }
     }
 
-    private void scheduleRerouteIfAllocatorTimedOut() {
-        if (allocatorTimedOut()) {
+    private void scheduleRerouteIfAllocatorTimedOut(Supplier<Boolean> timedOut, RerouteMode mode) {
+        if (timedOut.get()) {
             if (rerouteService == null) {
                 logger.info("RerouteService not set to schedule reroute after allocator time out");
+                return;
+            }
+            if (mode == RerouteMode.MOVE_AND_BALANCE && rerouteService.markAsyncBalanceDirty("balanced shards allocator timed out")) {
                 return;
             }
             rerouteService.reroute(
