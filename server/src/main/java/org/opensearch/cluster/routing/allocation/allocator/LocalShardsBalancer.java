@@ -73,6 +73,7 @@ public class LocalShardsBalancer extends ShardsBalancer {
 
     private final float avgPrimaryShardsPerNode;
     private final int balanceNodeCount;
+    private final int primaryBalanceNodeCount;
     private final BalancedShardsAllocator.NodeSorter sorter;
     private final Set<RoutingNode> inEligibleTargetNode;
     private final Supplier<Boolean> timedOutFunc;
@@ -99,12 +100,16 @@ public class LocalShardsBalancer extends ShardsBalancer {
         this.metadata = allocation.metadata();
         int primaryShardCount = StreamSupport.stream(metadata.spliterator(), false).mapToInt(IndexMetadata::getNumberOfShards).sum();
         int balanceNodeCount = routingNodes.size();
+        int primaryBalanceNodeCount = 0;
         final Set<String> excludedNodeIds = new HashSet<>();
         if (clusterAllocationFilterAwareBalanceEnabled) {
             int eligibleNodeCount = 0;
             for (RoutingNode routingNode : routingNodes) {
                 if (allocation.deciders().canAllocateAnyShardToNode(routingNode, allocation).type() != Decision.Type.NO) {
                     eligibleNodeCount++;
+                    if (routingNode.node().isSearchNode() == false) {
+                        primaryBalanceNodeCount++;
+                    }
                 } else {
                     excludedNodeIds.add(routingNode.nodeId());
                 }
@@ -118,10 +123,20 @@ public class LocalShardsBalancer extends ShardsBalancer {
             // nodes that still hold shards, but no relocation is possible because there is
             // no eligible target; balanceByWeights() additionally rejects each move via canAllocate(). The two
             // views therefore differ on purpose: the fallback only keeps averages computable in a no-op round.
+        } else {
+            for (RoutingNode routingNode : routingNodes) {
+                if (routingNode.node().isSearchNode() == false) {
+                    primaryBalanceNodeCount++;
+                }
+            }
+        }
+        if (primaryBalanceNodeCount == 0) {
+            primaryBalanceNodeCount = balanceNodeCount;
         }
         this.clusterExcludedNodeIds = Collections.unmodifiableSet(excludedNodeIds);
         this.balanceNodeCount = balanceNodeCount;
-        avgPrimaryShardsPerNode = ((float) primaryShardCount) / this.balanceNodeCount;
+        this.primaryBalanceNodeCount = primaryBalanceNodeCount;
+        avgPrimaryShardsPerNode = ((float) primaryShardCount) / this.primaryBalanceNodeCount;
         nodes = Collections.unmodifiableMap(buildModelFromAssigned());
         sorter = newNodeSorter();
         inEligibleTargetNode = new HashSet<>();
@@ -149,7 +164,7 @@ public class LocalShardsBalancer extends ShardsBalancer {
 
     @Override
     public float avgPrimaryShardsPerNode(String index) {
-        return ((float) metadata.index(index).getNumberOfShards()) / balanceNodeCount;
+        return ((float) metadata.index(index).getNumberOfShards()) / primaryBalanceNodeCount;
     }
 
     @Override
