@@ -39,6 +39,8 @@ import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.QueryTimeout;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.search.BlendedTermQuery;
+import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BulkScorer;
 import org.apache.lucene.search.CollectionStatistics;
 import org.apache.lucene.search.CollectionTerminatedException;
@@ -53,6 +55,7 @@ import org.apache.lucene.search.LeafCollector;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryCache;
 import org.apache.lucene.search.QueryCachingPolicy;
+import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Scorer;
@@ -98,6 +101,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.Executor;
@@ -126,6 +130,8 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     private volatile boolean statisticsServed;
     // Term statistics handed out for terms that no visible document holds, by identity, so the similarity can drop them.
     private final Set<TermStatistics> placeholders = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+    // Visible-subset statistics that a query computed for one Term instance, as a blend across terms does.
+    private final Map<Term, TermStatistics> givenStatistics = Collections.synchronizedMap(new IdentityHashMap<>());
     private volatile VisibleSubsetSimilarity visibleSubsetSimilarity;
 
     public ContextIndexSearcher(
@@ -225,12 +231,95 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
         }
 
         try {
-            return super.rewrite(original);
+            return hasVisibleSubset() ? rewriteWithVisibleSubset(original) : super.rewrite(original);
         } finally {
             if (profiler != null) {
                 profiler.stopAndAddRewriteTime();
             }
         }
+    }
+
+    /**
+     * Rewrites one step at a time, as {@link IndexSearcher#rewrite(Query)} does, and before each step blends the
+     * visible-subset statistics of every Lucene {@link BlendedTermQuery} in the tree, which the next step replaces.
+     */
+    private Query rewriteWithVisibleSubset(Query original) throws IOException {
+        Query query = original;
+        while (true) {
+            useVisibleBlendedStatistics(query);
+            Query rewritten = query.rewrite(this);
+            if (rewritten == query) {
+                // Lucene's own rewrite of a rewritten query only checks the number of clauses.
+                return super.rewrite(query);
+            }
+            query = rewritten;
+        }
+    }
+
+    /**
+     * Lucene's {@link BlendedTermQuery}, the default rewrite of fuzzy queries, gives every term the largest docFreq
+     * and the sum of the totalTermFreq of its terms, and its rewrite is final. It scores each term with a TermQuery
+     * on the same Term instance, so register that blend over the visible subset for each instance.
+     */
+    private void useVisibleBlendedStatistics(Query query) throws IOException {
+        List<Term[]> blends = new ArrayList<>();
+        query.visit(new QueryVisitor() {
+            @Override
+            public void consumeTerms(Query source, Term... terms) {
+                if (source instanceof BlendedTermQuery) {
+                    blends.add(terms);
+                }
+            }
+
+            @Override
+            public QueryVisitor getSubVisitor(BooleanClause.Occur occur, Query parent) {
+                return this;
+            }
+        });
+        for (Term[] terms : blends) {
+            TermStatistics[] visible = new TermStatistics[terms.length];
+            long docFreq = 0;
+            long totalTermFreq = 0;
+            for (int i = 0; i < terms.length; i++) {
+                visible[i] = subset.termStatistics(terms[i]);
+                if (visible[i] != null) {
+                    docFreq = Math.max(docFreq, visible[i].docFreq());
+                    totalTermFreq += visible[i].totalTermFreq();
+                }
+            }
+            for (int i = 0; i < terms.length; i++) {
+                // A term that no visible document holds keeps its placeholder, as it has no statistics to blend.
+                if (visible[i] != null) {
+                    givenStatistics.put(terms[i], new TermStatistics(terms[i].bytes(), docFreq, totalTermFreq));
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns a copy of the term for which {@link #termStatistics} and {@link #visibleSubsetTermStatistics} return
+     * the given statistics instead of computing them over the visible subset. A query that computes its own
+     * statistics over the visible subset, as {@link org.opensearch.lucene.queries.BlendedTermQuery} blends them
+     * across fields, scores the copy with those statistics. Other queries on an equal term are not affected.
+     *
+     * @param term the term to score
+     * @param docFreq the document frequency over the visible subset
+     * @param totalTermFreq the total term frequency over the visible subset
+     * @return the copy to put in the scoring query
+     */
+    public Term withVisibleSubsetStatistics(Term term, long docFreq, long totalTermFreq) {
+        if (hasVisibleSubset() == false) {
+            throw new IllegalStateException("No visible subset is declared");
+        }
+        Term copy = new Term(term.field(), term.bytes());
+        givenStatistics.put(copy, new TermStatistics(term.bytes(), docFreq, totalTermFreq));
+        return copy;
+    }
+
+    /** Statistics over the visible subset for the term, or null when no visible document holds it. */
+    private TermStatistics visibleStatistics(Term term) throws IOException {
+        TermStatistics given = givenStatistics.get(term);
+        return given != null ? given : subset.termStatistics(term);
     }
 
     @Override
@@ -573,7 +662,7 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
         // Lucene asks for statistics only for a term this shard holds. A physically filtered shard would not hold a
         // term that occurs here only outside the subset, so such a term gets a placeholder even when the dfs
         // aggregate has statistics for it from other shards.
-        TermStatistics visible = subset.termStatistics(term);
+        TermStatistics visible = visibleStatistics(term);
         if (visible == null) {
             return placeholder(term);
         }
@@ -628,7 +717,7 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     public TermStatistics visibleSubsetTermStatistics(Term term, int docFreq, long totalTermFreq) throws IOException {
         statisticsServed = true;
         if (hasVisibleSubset()) {
-            return subset.termStatistics(term);
+            return visibleStatistics(term);
         }
         return super.termStatistics(term, docFreq, totalTermFreq);
     }
