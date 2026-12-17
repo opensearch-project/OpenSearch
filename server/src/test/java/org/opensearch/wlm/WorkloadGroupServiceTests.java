@@ -184,8 +184,19 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         applyWorkloadGroups(previous, current, Set.of(WorkloadGroupMetadata.TYPE));
     }
 
-    // changedCustomMetadataTypes is what the event reports as changed, normally the workload group metadata type.
+    // changedCustomMetadataTypes is what the event reports as changed, normally the workload group metadata type. Runs the
+    // applier and then the listener, as ClusterApplierService does.
     private void applyWorkloadGroups(
+        Map<String, WorkloadGroup> previous,
+        Map<String, WorkloadGroup> current,
+        Set<String> changedCustomMetadataTypes
+    ) {
+        ClusterChangedEvent event = workloadGroupsChanged(previous, current, changedCustomMetadataTypes);
+        workloadGroupService.applyClusterState(event);
+        workloadGroupService.clusterChanged(event);
+    }
+
+    private static ClusterChangedEvent workloadGroupsChanged(
         Map<String, WorkloadGroup> previous,
         Map<String, WorkloadGroup> current,
         Set<String> changedCustomMetadataTypes
@@ -202,7 +213,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         when(previousMetadata.workloadGroups()).thenReturn(previous);
         when(currentMetadata.workloadGroups()).thenReturn(current);
         when(event.changedCustomMetadataSet()).thenReturn(changedCustomMetadataTypes);
-        workloadGroupService.clusterChanged(event);
+        return event;
     }
 
     public void testClusterChanged() {
@@ -1340,28 +1351,48 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         assertEquals(2, admissions.get());
     }
 
-    public void testConfigChangeReleasesOnlyTheQueueItRetires() {
+    public void testSearchThatReadsTheNewConfigIsNotReleasedWithTheOldQueue() {
         ExecutorService delayedExecutor = Mockito.mock(ExecutorService.class);
         when(mockThreadPool.executor(ThreadPool.Names.GENERIC)).thenReturn(delayedExecutor);
         WorkloadGroupQueueService queueService = newDirectQueueService();
         AtomicInteger oldAdmissions = new AtomicInteger();
         enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), oldAdmissions);
-
         WorkloadGroup byGroup = queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(10));
         WorkloadGroup byUser = queueingGroup("wg-1", Settings.builder().put("by", "username").put("node_limit", 1).build(), queueOf(10));
-        applyWorkloadGroups(Map.of("wg-1", byGroup), Map.of("wg-1", byUser));
-        ArgumentCaptor<Runnable> releaseTask = ArgumentCaptor.forClass(Runnable.class);
-        verify(delayedExecutor).execute(releaseTask.capture());
+        ClusterChangedEvent change = workloadGroupsChanged(
+            Map.of("wg-1", byGroup),
+            Map.of("wg-1", byUser),
+            Set.of(WorkloadGroupMetadata.TYPE)
+        );
 
-        // Parks under the new policy before the release task runs.
+        // ClusterApplierService runs appliers, then makes the new state visible, then runs listeners. A search that reads
+        // the new config in between parks before the listener runs.
+        workloadGroupService.applyClusterState(change);
         AtomicInteger newAdmissions = new AtomicInteger();
         enqueueWaitingRequest(queueService, "wg-1", "wg-1:username:alice", newAdmissions);
+        workloadGroupService.clusterChanged(change);
+        ArgumentCaptor<Runnable> releaseTask = ArgumentCaptor.forClass(Runnable.class);
+        verify(delayedExecutor).execute(releaseTask.capture());
         when(mockThreadPool.executor(ThreadPool.Names.GENERIC)).thenReturn(OpenSearchExecutors.newDirectExecutorService());
         releaseTask.getValue().run();
 
         assertEquals("the request waiting before the change is released", 1, oldAdmissions.get());
-        assertEquals("the request that parked after the change keeps waiting", 0, newAdmissions.get());
+        assertEquals("the request that read the new config keeps waiting", 0, newAdmissions.get());
         assertEquals(1, queueService.waitingDepth("wg-1"));
+    }
+
+    public void testSearchThatParksAfterItsGroupIsRetiredIsReleasedWhenTheDeletionApplies() {
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        WorkloadGroup group = queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(10));
+        ClusterChangedEvent deletion = workloadGroupsChanged(Map.of("wg-1", group), Map.of(), Set.of(WorkloadGroupMetadata.TYPE));
+
+        // It read the old config before the deletion and parks after the applier retired the group's queue.
+        workloadGroupService.applyClusterState(deletion);
+        AtomicInteger admissions = new AtomicInteger();
+        enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), admissions);
+        workloadGroupService.clusterChanged(deletion);
+
+        assertEquals(1, admissions.get());
     }
 
     public void testServiceLoopReleasesQueuedRequestsWhileDisabled() {

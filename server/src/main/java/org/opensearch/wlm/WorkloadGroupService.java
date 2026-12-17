@@ -14,6 +14,7 @@ import org.opensearch.ResourceNotFoundException;
 import org.opensearch.action.search.SearchExecutionGate;
 import org.opensearch.action.search.SearchScrollAction;
 import org.opensearch.cluster.ClusterChangedEvent;
+import org.opensearch.cluster.ClusterStateApplier;
 import org.opensearch.cluster.ClusterStateListener;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.metadata.WorkloadGroup;
@@ -57,6 +58,7 @@ import static org.opensearch.wlm.tracker.WorkloadGroupResourceUsageTrackerServic
  */
 public class WorkloadGroupService extends AbstractLifecycleComponent
     implements
+        ClusterStateApplier,
         ClusterStateListener,
         TaskResourceTrackingService.TaskCompletionListener {
 
@@ -176,6 +178,7 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         this.queueService = queueService;
         activeWorkloadGroups.forEach(workloadGroup -> this.workloadGroupsStateAccessor.addNewWorkloadGroup(workloadGroup.get_id()));
         this.workloadGroupsStateAccessor.addNewWorkloadGroup(WorkloadGroupTask.DEFAULT_WORKLOAD_GROUP_ID_SUPPLIER.get());
+        this.clusterService.addStateApplier(this);
         this.clusterService.addListener(this);
     }
 
@@ -264,6 +267,34 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
     @Override
     protected void doClose() throws IOException {}
 
+    /**
+     * Retires and releases the queue of each group that a config change deletes or whose admission policy it changes (see
+     * {@link #requiresQueueRelease}). This runs as a cluster state applier, before searches can read the new config, so a
+     * search that reads it can only park in the fresh queue and is never released with the old one. A search that read the
+     * old config just before the change and parks after it waits in the fresh queue, where the hand-off or the backstop
+     * sweep admits or releases it under the live config.
+     */
+    @Override
+    public void applyClusterState(ClusterChangedEvent event) {
+        try {
+            if (event.changedCustomMetadataSet().contains(WorkloadGroupMetadata.TYPE) == false) {
+                return;
+            }
+            Map<String, WorkloadGroup> previousWorkloadGroups = event.previousState().metadata().workloadGroups();
+            Map<String, WorkloadGroup> currentWorkloadGroups = event.state().metadata().workloadGroups();
+            Set<String> groupIdsToRelease = new HashSet<>();
+            for (Map.Entry<String, WorkloadGroup> previous : previousWorkloadGroups.entrySet()) {
+                if (requiresQueueRelease(previous.getValue(), currentWorkloadGroups.get(previous.getKey()))) {
+                    groupIdsToRelease.add(previous.getKey());
+                }
+            }
+            releaseQueuedGroupsAsync(groupIdsToRelease, "workload group deleted or its admission policy changed");
+        } catch (Exception e) {
+            // An applier that throws fails the whole cluster state update, so a queue problem must never escape.
+            logger.warn("Failed to release the queues of changed workload groups", e);
+        }
+    }
+
     @Override
     public void clusterChanged(ClusterChangedEvent event) {
         // Everything below derives from workload group metadata, so skip the cluster state changes that leave it alone.
@@ -277,7 +308,7 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         // Extract the workload groups from both the current and previous cluster states
         Map<String, WorkloadGroup> previousWorkloadGroups = previousMetadata.workloadGroups();
         Map<String, WorkloadGroup> currentWorkloadGroups = currentMetadata.workloadGroups();
-        Set<String> groupIdsToRelease = new HashSet<>();
+        Set<String> deletedGroupIds = new HashSet<>();
 
         // Detect new workload groups added in the current cluster state
         for (String workloadGroupName : currentWorkloadGroups.keySet()) {
@@ -297,17 +328,16 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
                 // Perform any necessary actions with the deleted workload group
                 this.deletedWorkloadGroups.add(deletedWorkloadGroup);
                 workloadGroupsStateAccessor.removeWorkloadGroup(deletedWorkloadGroup.get_id());
-            }
-            // Also release the queue of a group that was deleted or whose admission policy changed.
-            if (requiresQueueRelease(previousWorkloadGroups.get(workloadGroupName), currentWorkloadGroups.get(workloadGroupName))) {
-                groupIdsToRelease.add(workloadGroupName);
+                deletedGroupIds.add(workloadGroupName);
             }
         }
         this.activeWorkloadGroups = new HashSet<>(currentMetadata.workloadGroups().values());
         this.throttlingConfigured = anyGroupConfiguresThrottling(currentWorkloadGroups.values());
         this.queueSizePerBucketByGroup = queueSizesByGroup(currentWorkloadGroups.values());
         this.hasWorkloadGroups = activeWorkloadGroups.isEmpty() == false;
-        releaseQueuedGroupsAsync(groupIdsToRelease, "workload group deleted or its admission policy changed");
+        // applyClusterState released a deleted group's queue already. A search that read the old config and parked after
+        // that sits in a fresh queue, which nothing else would remove now that the group is gone.
+        releaseQueuedGroupsAsync(deletedGroupIds, "workload group deleted");
     }
 
     private static boolean anyGroupConfiguresThrottling(Iterable<WorkloadGroup> workloadGroups) {
