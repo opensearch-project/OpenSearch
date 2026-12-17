@@ -184,19 +184,8 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         applyWorkloadGroups(previous, current, Set.of(WorkloadGroupMetadata.TYPE));
     }
 
-    // changedCustomMetadataTypes is what the event reports as changed, normally the workload group metadata type. Runs the
-    // applier and then the listener, as ClusterApplierService does.
+    // changedCustomMetadataTypes is what the event reports as changed, normally the workload group metadata type.
     private void applyWorkloadGroups(
-        Map<String, WorkloadGroup> previous,
-        Map<String, WorkloadGroup> current,
-        Set<String> changedCustomMetadataTypes
-    ) {
-        ClusterChangedEvent event = workloadGroupsChanged(previous, current, changedCustomMetadataTypes);
-        workloadGroupService.applyClusterState(event);
-        workloadGroupService.clusterChanged(event);
-    }
-
-    private static ClusterChangedEvent workloadGroupsChanged(
         Map<String, WorkloadGroup> previous,
         Map<String, WorkloadGroup> current,
         Set<String> changedCustomMetadataTypes
@@ -213,7 +202,19 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         when(previousMetadata.workloadGroups()).thenReturn(previous);
         when(currentMetadata.workloadGroups()).thenReturn(current);
         when(event.changedCustomMetadataSet()).thenReturn(changedCustomMetadataTypes);
-        return event;
+        // ClusterApplierService makes the new state visible before it calls listeners, so the queue sweep reads it.
+        ClusterState liveState = mockClusterService.state();
+        if (liveState == null) {
+            liveState = Mockito.mock(ClusterState.class);
+            when(mockClusterService.state()).thenReturn(liveState);
+        }
+        Metadata liveMetadata = liveState.metadata();
+        if (liveMetadata == null) {
+            liveMetadata = Mockito.mock(Metadata.class);
+            when(liveState.metadata()).thenReturn(liveMetadata);
+        }
+        when(liveMetadata.workloadGroups()).thenReturn(current);
+        workloadGroupService.clusterChanged(event);
     }
 
     public void testClusterChanged() {
@@ -1226,6 +1227,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         WorkloadGroup unthrottled = queueingGroup("wg-1", Settings.EMPTY, queueOf(5));
         applyWorkloadGroups(Map.of("wg-1", throttled), Map.of("wg-1", unthrottled));
 
+        assertEquals("the scheduled release must empty the whole backlog", 0, queueService.waitingDepth("wg-1"));
         for (Admission parked : List.of(parkedA, parkedB)) {
             assertNull(parked.failure.get());
             assertNotNull("released with an untracked no-op permit", parked.permit.get());
@@ -1243,88 +1245,132 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         WorkloadGroup group = queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(10));
         applyWorkloadGroups(Map.of("wg-1", group), Map.of());
 
+        assertEquals(0, queueService.waitingDepth("wg-1"));
         assertEquals(2, admissions.get());
     }
 
-    // End to end, a change that keeps the same tiers leaves queued searches waiting. testRequiresQueueRelease covers the predicate.
+    // End to end, a numeric change keeps queued searches and admits them with permits. testCanWaitIn covers the predicate.
     public void testNumericLimitChangeDoesNotReleaseQueue() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
         WorkloadGroupQueueService queueService = newDirectQueueService();
-        AtomicInteger admissions = new AtomicInteger();
-        enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), admissions);
-
         WorkloadGroup previous = queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(10));
-        WorkloadGroup current = queueingGroup("wg-1", Settings.builder().put("node_limit", 3).build(), queueOf(10));
+        stubAndApplyGroup(previous);
+        Admission holder = admitOrPark("wg-1");
+        assertNotNull(holder.permit.get());
+        Admission parked = admitOrPark("wg-1");
+        assertEquals(1, queueService.waitingDepth("wg-1"));
+
+        WorkloadGroup current = queueingGroup("wg-1", Settings.builder().put("node_limit", 2).build(), queueOf(10));
         applyWorkloadGroups(Map.of("wg-1", previous), Map.of("wg-1", current));
 
-        assertEquals(1, queueService.waitingDepth("wg-1"));
-        assertEquals(0, admissions.get());
+        assertNotNull("the raised limit admits the queued search at once", parked.permit.get());
+        assertTrue("with a permit, not released untracked", parked.task.isThrottleCounted());
     }
 
-    public void testRequiresQueueRelease() {
+    public void testCanWaitIn() {
         Settings nodeLimit = Settings.builder().put("node_limit", 1).build();
-        WorkloadGroup nodeOnly = queueingGroup("wg-1", nodeLimit, queueOf(10));
-        assertTrue(
-            "by change",
-            WorkloadGroupService.requiresQueueRelease(
-                nodeOnly,
-                queueingGroup("wg-1", Settings.builder().put("by", "username").put("node_limit", 1).build(), queueOf(10))
-            )
-        );
-        assertTrue(
-            "tier switch",
-            WorkloadGroupService.requiresQueueRelease(
-                nodeOnly,
-                queueingGroup("wg-1", Settings.builder().put("shared_limit", 1).build(), queueOf(10))
-            )
-        );
-        // Only a node_limit denial queues, so nothing waits before the node tier exists.
+        String bucket = groupBucket("wg-1");
+        assertTrue("same config", WorkloadGroupService.canWaitIn(queueingGroup("wg-1", nodeLimit, queueOf(10)), bucket));
+        assertFalse("group deleted", WorkloadGroupService.canWaitIn(null, bucket));
+        WorkloadGroup byUser = queueingGroup("wg-1", Settings.builder().put("by", "username").put("node_limit", 1).build(), queueOf(10));
+        assertFalse("by change", WorkloadGroupService.canWaitIn(byUser, bucket));
+        assertTrue("a bucket of the new dimension", WorkloadGroupService.canWaitIn(byUser, "wg-1:username:alice"));
         assertFalse(
-            "node tier added",
-            WorkloadGroupService.requiresQueueRelease(
-                queueingGroup("wg-1", Settings.builder().put("shared_limit", 1).build(), queueOf(10)),
-                nodeOnly
-            )
+            "node tier removed",
+            WorkloadGroupService.canWaitIn(queueingGroup("wg-1", Settings.builder().put("shared_limit", 1).build(), queueOf(10)), bucket)
         );
-        // Waiters only wait on node permits, so a shared_limit change leaves the queue alone.
         assertFalse(
-            "shared tier added",
-            WorkloadGroupService.requiresQueueRelease(
-                nodeOnly,
-                queueingGroup("wg-1", Settings.builder().put("node_limit", 1).put("shared_limit", 1).build(), queueOf(10))
-            )
-        );
-        assertTrue(
-            "entering MONITOR",
-            WorkloadGroupService.requiresQueueRelease(
-                nodeOnly,
-                queueingGroup("wg-1", nodeLimit, queueOf(10), MutableWorkloadGroupFragment.ResiliencyMode.MONITOR)
-            )
-        );
-
-        // A limit below 1 turns its tier off, the same as unset, so moving between 0 and unset changes no admission contract.
-        assertFalse(
-            "0 to unset",
-            WorkloadGroupService.requiresQueueRelease(
+            "a node_limit below 1 turns the tier off",
+            WorkloadGroupService.canWaitIn(
                 queueingGroup("wg-1", Settings.builder().put("node_limit", 0).put("shared_limit", 2).build(), queueOf(10)),
-                queueingGroup("wg-1", Settings.builder().put("shared_limit", 2).build(), queueOf(10))
+                bucket
             )
         );
         assertFalse(
+            "entering MONITOR",
+            WorkloadGroupService.canWaitIn(
+                queueingGroup("wg-1", nodeLimit, queueOf(10), MutableWorkloadGroupFragment.ResiliencyMode.MONITOR),
+                bucket
+            )
+        );
+        // Waiters only wait on node permits of their own bucket, so these changes keep it.
+        assertTrue(
+            "shared tier added",
+            WorkloadGroupService.canWaitIn(
+                queueingGroup("wg-1", Settings.builder().put("node_limit", 1).put("shared_limit", 1).build(), queueOf(10)),
+                bucket
+            )
+        );
+        assertTrue(
             "numeric change",
-            WorkloadGroupService.requiresQueueRelease(
-                queueingGroup("wg-1", Settings.builder().put("node_limit", 1).put("shared_limit", 2).build(), queueOf(10)),
-                queueingGroup("wg-1", Settings.builder().put("node_limit", 3).put("shared_limit", 4).build(), queueOf(10))
-            )
+            WorkloadGroupService.canWaitIn(queueingGroup("wg-1", Settings.builder().put("node_limit", 3).build(), queueOf(10)), bucket)
         );
-        WorkloadGroup resizedQueue = queueingGroup("wg-1", nodeLimit, queueOf(20));
-        assertFalse("queue resize", WorkloadGroupService.requiresQueueRelease(nodeOnly, resizedQueue));
-        assertFalse(
+        assertTrue("queue resize", WorkloadGroupService.canWaitIn(queueingGroup("wg-1", nodeLimit, queueOf(20)), bucket));
+        assertTrue(
             "SOFT",
-            WorkloadGroupService.requiresQueueRelease(
-                resizedQueue,
-                queueingGroup("wg-1", nodeLimit, queueOf(20), MutableWorkloadGroupFragment.ResiliencyMode.SOFT)
+            WorkloadGroupService.canWaitIn(
+                queueingGroup("wg-1", nodeLimit, queueOf(20), MutableWorkloadGroupFragment.ResiliencyMode.SOFT),
+                bucket
             )
         );
+    }
+
+    public void testConfigChangeReleasesOnlyBucketsTheNewConfigNoLongerQueuesIn() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        WorkloadGroup byGroup = queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(10));
+        stubAndApplyGroup(byGroup);
+        assertNotNull(admitOrPark("wg-1").permit.get());
+        Admission oldConfig = admitOrPark("wg-1");
+
+        // The new state is visible, and alice's search parks under it before the listener runs.
+        WorkloadGroup byUser = queueingGroup("wg-1", Settings.builder().put("by", "username").put("node_limit", 1).build(), queueOf(10));
+        stubClusterStateWithGroup(byUser);
+        assertNotNull(admitOrPark("wg-1", "username|alice").permit.get());
+        Admission newConfig = admitOrPark("wg-1", "username|alice");
+        applyWorkloadGroups(Map.of("wg-1", byGroup), Map.of("wg-1", byUser));
+
+        assertNotNull("the search queued under the old config is released", oldConfig.permit.get());
+        assertFalse("released untracked", oldConfig.task.isThrottleCounted());
+        assertFalse("the search queued under the new config keeps waiting", newConfig.completed.get());
+        assertEquals(1, queueService.waitingDepth("wg-1"));
+    }
+
+    public void testSearchQueuedUnderAnOldConfigIsReleasedByTheSweep() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        Settings nodeLimit = Settings.builder().put("node_limit", 1).build();
+        WorkloadGroup enforced = queueingGroup("wg-1", nodeLimit, queueOf(10));
+        stubAndApplyGroup(enforced);
+        assertNotNull(admitOrPark("wg-1").permit.get());
+        WorkloadGroup monitor = queueingGroup("wg-1", nodeLimit, queueOf(10), MutableWorkloadGroupFragment.ResiliencyMode.MONITOR);
+        applyWorkloadGroups(Map.of("wg-1", enforced), Map.of("wg-1", monitor));
+
+        // It read the ENFORCED config just before the change and parks just after the listener settled the queue.
+        AtomicInteger admissions = new AtomicInteger();
+        enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), admissions);
+        workloadGroupService.doRun();
+
+        assertEquals("MONITOR never queues, so the sweep releases it", 1, admissions.get());
+    }
+
+    public void testPlanUsesTheQueueSizeOfTheGroupItRead() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        Settings nodeLimit = Settings.builder().put("node_limit", 1).build();
+        stubAndApplyGroup(queueingGroup("wg-1", nodeLimit, queueOf(1)));
+
+        // The new state is visible, and the listener has not refreshed the cached queue size yet.
+        stubClusterStateWithGroup(queueingGroup("wg-1", nodeLimit, queueOf(2)));
+        assertNotNull(admitOrPark("wg-1").permit.get());
+        assertFalse(admitOrPark("wg-1").completed.get());
+
+        assertFalse("the new size takes a second waiter", admitOrPark("wg-1").completed.get());
+        assertEquals(2, queueService.waitingDepth("wg-1"));
     }
 
     public void testConfigChangeDispatchesQueueReleaseOffTheClusterApplierThread() {
@@ -1333,65 +1379,21 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         WorkloadGroupQueueService queueService = newDirectQueueService();
         AtomicInteger admissions = new AtomicInteger();
         enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), admissions);
-        enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), admissions);
 
         Settings throttling = Settings.builder().put("node_limit", 1).build();
         WorkloadGroup enforced = queueingGroup("wg-1", throttling, queueOf(10));
         WorkloadGroup monitor = queueingGroup("wg-1", throttling, queueOf(10), MutableWorkloadGroupFragment.ResiliencyMode.MONITOR);
         applyWorkloadGroups(Map.of("wg-1", enforced), Map.of("wg-1", monitor));
 
-        // One task for the whole release. Releasing inline would dispatch one admission per request.
         ArgumentCaptor<Runnable> releaseTask = ArgumentCaptor.forClass(Runnable.class);
         verify(delayedExecutor).execute(releaseTask.capture());
+        assertEquals("the cluster-applier callback must only schedule the release", 1, queueService.waitingDepth("wg-1"));
         assertEquals(0, admissions.get());
 
         when(mockThreadPool.executor(ThreadPool.Names.GENERIC)).thenReturn(OpenSearchExecutors.newDirectExecutorService());
         releaseTask.getValue().run();
 
-        assertEquals(2, admissions.get());
-    }
-
-    public void testSearchThatReadsTheNewConfigIsNotReleasedWithTheOldQueue() {
-        ExecutorService delayedExecutor = Mockito.mock(ExecutorService.class);
-        when(mockThreadPool.executor(ThreadPool.Names.GENERIC)).thenReturn(delayedExecutor);
-        WorkloadGroupQueueService queueService = newDirectQueueService();
-        AtomicInteger oldAdmissions = new AtomicInteger();
-        enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), oldAdmissions);
-        WorkloadGroup byGroup = queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(10));
-        WorkloadGroup byUser = queueingGroup("wg-1", Settings.builder().put("by", "username").put("node_limit", 1).build(), queueOf(10));
-        ClusterChangedEvent change = workloadGroupsChanged(
-            Map.of("wg-1", byGroup),
-            Map.of("wg-1", byUser),
-            Set.of(WorkloadGroupMetadata.TYPE)
-        );
-
-        // ClusterApplierService runs appliers, then makes the new state visible, then runs listeners. A search that reads
-        // the new config in between parks before the listener runs.
-        workloadGroupService.applyClusterState(change);
-        AtomicInteger newAdmissions = new AtomicInteger();
-        enqueueWaitingRequest(queueService, "wg-1", "wg-1:username:alice", newAdmissions);
-        workloadGroupService.clusterChanged(change);
-        ArgumentCaptor<Runnable> releaseTask = ArgumentCaptor.forClass(Runnable.class);
-        verify(delayedExecutor).execute(releaseTask.capture());
-        when(mockThreadPool.executor(ThreadPool.Names.GENERIC)).thenReturn(OpenSearchExecutors.newDirectExecutorService());
-        releaseTask.getValue().run();
-
-        assertEquals("the request waiting before the change is released", 1, oldAdmissions.get());
-        assertEquals("the request that read the new config keeps waiting", 0, newAdmissions.get());
-        assertEquals(1, queueService.waitingDepth("wg-1"));
-    }
-
-    public void testSearchThatParksAfterItsGroupIsRetiredIsReleasedWhenTheDeletionApplies() {
-        WorkloadGroupQueueService queueService = newDirectQueueService();
-        WorkloadGroup group = queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(10));
-        ClusterChangedEvent deletion = workloadGroupsChanged(Map.of("wg-1", group), Map.of(), Set.of(WorkloadGroupMetadata.TYPE));
-
-        // It read the old config before the deletion and parks after the applier retired the group's queue.
-        workloadGroupService.applyClusterState(deletion);
-        AtomicInteger admissions = new AtomicInteger();
-        enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), admissions);
-        workloadGroupService.clusterChanged(deletion);
-
+        assertEquals(0, queueService.waitingDepth("wg-1"));
         assertEquals(1, admissions.get());
     }
 
@@ -1571,7 +1573,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         }
         assertEquals(3, queueService.waitingDepth("wg-1"));
 
-        // A numeric node_limit increase is not a queue release (see requiresQueueRelease), and no completion hands the
+        // A numeric node_limit increase is not a queue release (see canWaitIn), and no completion hands the
         // added slots to the backlog.
         stubClusterStateWithGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 4).build(), queueOf(5)));
         workloadGroupService.doRun();

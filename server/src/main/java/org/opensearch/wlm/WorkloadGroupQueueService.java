@@ -39,16 +39,16 @@ import static org.opensearch.action.search.SearchAdmission.NOOP_PERMIT;
  *   <li><b>backstop sweep</b>: {@link #sweep} periodically re-attempts admission for every bucket with waiting requests,
  *       oldest first while node permits are free, in case a race interrupted the hand-off or a live {@code node_limit}
  *       increase added slots no completion will hand over (see {@link WorkloadGroupService#sweepDrainNode}).</li>
- *   <li><b>policy-change release</b>: a live config change retires the group's queue and releases it untracked
- *       ({@link #retire}, {@link #releaseRetired}), and WLM leaving {@code ENABLED} releases the group's waiting requests
- *       untracked ({@link #releaseAllUntracked(String)}).</li>
+ *   <li><b>policy-change release</b>: a live config change releases, untracked, the buckets its new config no longer
+ *       queues in (see {@link WorkloadGroupService#canWaitIn}), and WLM leaving {@code ENABLED} releases every waiting
+ *       request ({@link #releaseAllUntracked(String)}).</li>
  * </ul>
  * Concurrency: each bucket's request set is guarded by a per-bucket lock ({@link KeyedLock}), and group totals are atomics
  * inside {@link WorkloadGroupQueue}. A waiting request's listener is never completed while a bucket lock is held, and is
  * always completed on an executor.
  * <p>
  * Every admission against a permit marks the task as throttle-counted (see {@link WorkloadGroupTask#setThrottleCounted}),
- * so a nested search inherits the charge. A policy-change release does not (see {@link #releaseRetired}).
+ * so a nested search inherits the charge. A policy-change release does not (see {@link #releaseAllUntracked(String, String)}).
  * <p>
  * Queue stats: a waiting request records its wait in {@code queue.wait_time_in_millis} and counts once in
  * {@code queue.completions} when it leaves the queue, for admission or on cancellation (see
@@ -93,22 +93,16 @@ class WorkloadGroupQueueService {
             task,
             threadPool.preciseRelativeTimeInNanos()
         );
-        while (true) {
-            final WorkloadGroupQueue queue = queuesByGroup.computeIfAbsent(groupId, k -> new WorkloadGroupQueue());
-            // Cancellation is registered after a successful offer (it references the enqueued request) but still under the
-            // bucket lock. An admission takes the same lock, so it cannot poll the request before its cancellation handle
-            // exists, which would leave the callback registered on an already-admitted task. addOnCancelledCallback runs the
-            // callback at once if the task is already cancelled, so a cancellation that lands during enqueue is not lost.
-            try (Releasable ignored = bucketLocks.acquire(bucketKey)) {
-                if (queue.offer(req, sizePerBucket)) {
-                    req.cancellationHandle = task.addOnCancelledCallback(() -> evictCancelled(groupId, queue, req));
-                    return true;
-                }
+        WorkloadGroupQueue queue = queuesByGroup.computeIfAbsent(groupId, k -> new WorkloadGroupQueue());
+        // Cancellation is registered after a successful offer (it references the enqueued request) but still under the bucket
+        // lock. An admission takes the same lock, so it cannot poll the request before its cancellation handle exists, which
+        // would leave the callback registered on an already-admitted task. addOnCancelledCallback runs the callback at once
+        // if the task is already cancelled, so a cancellation that lands during enqueue is not lost.
+        try (Releasable ignored = bucketLocks.acquire(bucketKey)) {
+            if (queue.offer(req, sizePerBucket)) {
+                req.cancellationHandle = task.addOnCancelledCallback(() -> evictCancelled(groupId, req));
+                return true;
             }
-            if (queue.isRetired() == false) {
-                break;
-            }
-            // A config change retired this queue after the lookup above, so offer the request to its replacement.
         }
         recordQueueRejection(groupId);
         return false;
@@ -201,24 +195,29 @@ class WorkloadGroupQueueService {
     }
 
     /**
-     * Retires the group's queue, if it has one, and returns it for {@link #releaseRetired}. A request that parks after this
-     * call waits in a fresh queue, so the release takes only requests that parked before it. Cheap enough for the cluster
-     * applier thread.
+     * Best-effort admission of a group's waiting requests across all bucket keys observed by this call, untracked (see
+     * {@link #releaseAllUntracked(String, String)}).
      *
-     * @return the retired queue, or {@code null} if the group had none
+     * @return the number of requests admitted
      */
-    WorkloadGroupQueue retire(String groupId) {
-        final WorkloadGroupQueue queue = queuesByGroup.remove(groupId);
-        if (queue != null) {
-            queue.retire();
+    int releaseAllUntracked(String groupId) {
+        WorkloadGroupQueue queue = queuesByGroup.get(groupId);
+        if (queue == null) {
+            return 0;
         }
-        return queue;
+        int released = 0;
+        // Snapshot the bucket keys, since an emptied bucket is pruned from the live view.
+        for (String bucketKey : new ArrayList<>(queue.bucketKeys())) {
+            released += releaseAllUntracked(groupId, bucketKey);
+        }
+        return released;
     }
 
     /**
-     * Releases every request in a queue that {@link #retire} returned. Called when a live policy change invalidates the
-     * queue's old admission contract (see {@link WorkloadGroupService#requiresQueueRelease}), so waiting for a permit could
-     * strand them or apply a policy they did not queue under.
+     * Releases the requests waiting on {@code bucketKey}, with an untracked (no-op) permit. Called when a live policy change
+     * invalidates the queue's old admission contract (see {@link WorkloadGroupService#canWaitIn}), so waiting
+     * for a permit could strand them or apply a policy they did not queue under. Also used by
+     * {@link WorkloadGroupService#sweepDrainNode}.
      * <p>
      * The request runs untracked. Its no-op permit's {@code close()} does nothing and the task is not marked
      * throttle-counted, because it holds no throttle slot. Requests are collected under the bucket lock but completed by
@@ -226,42 +225,11 @@ class WorkloadGroupQueueService {
      *
      * @return the number of requests admitted
      */
-    int releaseRetired(String groupId, WorkloadGroupQueue retired) {
-        return releaseAll(groupId, retired);
-    }
-
-    /**
-     * Releases every request waiting in the group's current queue, untracked, the same way as {@link #releaseRetired}. Used
-     * while WLM is not {@code ENABLED}.
-     *
-     * @return the number of requests admitted
-     */
-    int releaseAllUntracked(String groupId) {
-        final WorkloadGroupQueue queue = queuesByGroup.get(groupId);
-        return queue == null ? 0 : releaseAll(groupId, queue);
-    }
-
-    /**
-     * Releases every request waiting on {@code bucketKey} in the group's current queue, untracked, the same way as
-     * {@link #releaseRetired}. Used by {@link WorkloadGroupService#sweepDrainNode} when no node permit can admit them.
-     *
-     * @return the number of requests admitted
-     */
     int releaseAllUntracked(String groupId, String bucketKey) {
-        final WorkloadGroupQueue queue = queuesByGroup.get(groupId);
-        return queue == null ? 0 : releaseUntracked(groupId, queue, bucketKey);
-    }
-
-    private int releaseAll(String groupId, WorkloadGroupQueue queue) {
-        int released = 0;
-        // Snapshot the bucket keys, since an emptied bucket is pruned from the live view.
-        for (String bucketKey : new ArrayList<>(queue.bucketKeys())) {
-            released += releaseUntracked(groupId, queue, bucketKey);
+        WorkloadGroupQueue queue = queuesByGroup.get(groupId);
+        if (queue == null) {
+            return 0;
         }
-        return released;
-    }
-
-    private int releaseUntracked(String groupId, WorkloadGroupQueue queue, String bucketKey) {
         final List<WorkloadGroupQueue.QueuedRequest> toRelease = new ArrayList<>();
         try (Releasable ignored = bucketLocks.acquire(bucketKey)) {
             WorkloadGroupQueue.QueuedRequest req;
@@ -345,7 +313,11 @@ class WorkloadGroupQueueService {
     // reentrant, so re-acquiring below does not deadlock). The failure is dispatched on the GENERIC executor so the
     // listener is never completed while a bucket lock is held (consistent with admit). A call that finds the entry already
     // removed by an admission records nothing, since admit recorded its wait.
-    private void evictCancelled(String groupId, WorkloadGroupQueue queue, WorkloadGroupQueue.QueuedRequest req) {
+    private void evictCancelled(String groupId, WorkloadGroupQueue.QueuedRequest req) {
+        WorkloadGroupQueue queue = queuesByGroup.get(groupId);
+        if (queue == null) {
+            return;
+        }
         final boolean removed;
         try (Releasable ignored = bucketLocks.acquire(req.bucketKey)) {
             removed = queue.remove(req);
