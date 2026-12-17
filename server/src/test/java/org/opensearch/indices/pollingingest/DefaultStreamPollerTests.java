@@ -49,6 +49,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -652,6 +653,59 @@ public class DefaultStreamPollerTests extends OpenSearchTestCase {
 
         assertBusy(() -> verify(reinitializedConsumer).readNext(eq(queuedPointer), eq(true), anyLong(), anyInt()), 30, TimeUnit.SECONDS);
         blockingQueueContainer.close();
+    }
+
+    public void testReinitializationRequestedWhileTheConsumerCannotBeCreatedUsesTheNewMetadata() throws Exception {
+        IndexMetadata corrected = IndexMetadata.builder(indexMetadata).version(indexMetadata.getVersion() + 1).build();
+        IngestionShardConsumer consumer = mock(IngestionShardConsumer.class);
+        when(consumer.getShardId()).thenReturn(0);
+        when(consumer.readNext(any(), anyBoolean(), anyLong(), anyInt())).thenReturn(Collections.emptyList());
+        when(consumer.readNext(anyLong(), anyInt())).thenReturn(Collections.emptyList());
+
+        // creation fails for as long as the poller only has the original (misconfigured) metadata
+        IngestionConsumerFactory factory = mock(IngestionConsumerFactory.class);
+        when(factory.createShardConsumer(anyString(), anyInt(), (IndexMetadata) any())).thenAnswer(invocation -> {
+            if (invocation.getArgument(2) != corrected) {
+                throw new IllegalArgumentException("misconfigured");
+            }
+            return consumer;
+        });
+
+        poller = new DefaultStreamPoller(
+            new FakeIngestionSource.FakeIngestionShardPointer(0),
+            factory,
+            "",
+            0,
+            partitionedBlockingQueueContainer,
+            StreamPoller.ResetState.NONE,
+            "",
+            errorStrategy,
+            StreamPoller.State.NONE,
+            1000,
+            1000,
+            10000,
+            indexSettings,
+            new DefaultIngestionMessageMapper(),
+            new IngestionSource.WarmupConfig(TimeValue.timeValueMillis(-1), 0),
+            indexMetadata,
+            new XContentIngestionPayloadDecoder()
+        );
+        poller.start();
+        assertBusy(
+            () -> verify(factory, atLeastOnce()).createShardConsumer(anyString(), anyInt(), eq(indexMetadata)),
+            30,
+            TimeUnit.SECONDS
+        );
+        assertNull(poller.getConsumer());
+
+        // the request must not block while the poller thread is in the creation retry sleep
+        long startNanos = System.nanoTime();
+        poller.requestConsumerReinitialization(corrected);
+        long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        assertTrue("requestConsumerReinitialization blocked for " + elapsedMillis + " ms", elapsedMillis < 2000);
+
+        // the creation retry picks up the corrected metadata
+        assertBusy(() -> assertSame(consumer, poller.getConsumer()), 30, TimeUnit.SECONDS);
     }
 
     public void testClusterStateChange() {
