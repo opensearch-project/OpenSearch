@@ -31,6 +31,7 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.CancellableThreads;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.index.IndexService;
@@ -45,6 +46,7 @@ import org.opensearch.index.engine.ReadOnlyEngine;
 import org.opensearch.index.engine.exec.EngineBackedIndexerFactory;
 import org.opensearch.index.engine.exec.coord.CatalogSnapshot;
 import org.opensearch.index.mapper.MapperService;
+import org.opensearch.index.mapper.SourceToParse;
 import org.opensearch.index.replication.OpenSearchIndexLevelReplicationTestCase;
 import org.opensearch.index.replication.TestReplicationSource;
 import org.opensearch.index.snapshots.IndexShardSnapshotStatus;
@@ -1159,6 +1161,29 @@ public class SegmentReplicationIndexShardTests extends OpenSearchIndexLevelRepli
         try (ReplicationGroup shards = createGroup(1, settings, indexMapping, new NRTReplicationEngineFactory(), createTempDir())) {
             final IndexShard primaryShard = shards.getPrimary();
             assertEquals(ReplicationCheckpoint.empty(primaryShard.shardId), primaryShard.computeReplicationCheckpoint((SegmentInfos) null));
+        }
+    }
+
+    public void testSegRepReplicaTranslogKeepsRouting() throws Exception {
+        final IndexShard replica = newStartedShard(false, settings, new EngineBackedIndexerFactory(new NRTReplicationEngineFactory()));
+        try {
+            replica.applyIndexOperationOnReplica(
+                "doc1",
+                0,
+                replica.getOperationPrimaryTerm(),
+                1,
+                IndexRequest.UNSET_AUTO_GENERATED_TIMESTAMP,
+                false,
+                new SourceToParse(replica.shardId().getIndexName(), "doc1", new BytesArray("{}"), MediaTypeRegistry.JSON, "customer-1")
+            );
+            // the translog op is what gets replayed if this replica is promoted to primary
+            try (Translog.Snapshot snapshot = getTranslog(replica).newSnapshot()) {
+                Translog.Operation op = snapshot.next();
+                assertNotNull(op);
+                assertEquals("customer-1", ((Translog.Index) op).routing());
+            }
+        } finally {
+            closeShards(replica);
         }
     }
 
