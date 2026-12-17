@@ -12,7 +12,6 @@ import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
 import org.opensearch.common.settings.Settings;
 import org.opensearch.index.query.QueryBuilders;
-import org.opensearch.plugin.wlm.rule.WorkloadGroupFeatureType;
 import org.opensearch.plugin.wlm.spi.AttributeExtractorExtension;
 import org.opensearch.plugins.Plugin;
 import org.opensearch.rule.RuleAttribute;
@@ -22,7 +21,6 @@ import org.opensearch.rule.action.DeleteRuleAction;
 import org.opensearch.rule.action.DeleteRuleRequest;
 import org.opensearch.rule.attribute_extractor.AttributeExtractor;
 import org.opensearch.rule.autotagging.Attribute;
-import org.opensearch.rule.autotagging.AutoTaggingRegistry;
 import org.opensearch.rule.autotagging.FeatureType;
 import org.opensearch.rule.autotagging.Rule;
 import org.joda.time.Instant;
@@ -66,7 +64,7 @@ public class WlmAutoTaggingWithPrincipalIT extends WlmAutoTaggingIT {
         updateWorkloadGroupInClusterState(PUT, createWorkloadGroup("shared_group", workloadGroupId));
 
         // Neither rule sets the principal, so both store the group under its empty value
-        FeatureType featureType = AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME);
+        FeatureType featureType = WlmAutoTaggingIT.featureType();
         createRule("wlm_auto_tag_kept_rule", "kept rule", keptIndex, featureType, workloadGroupId);
         createRule("wlm_auto_tag_deleted_rule", "deleted rule", deletedIndex, featureType, workloadGroupId);
         indexDocument(keptIndex);
@@ -95,7 +93,7 @@ public class WlmAutoTaggingWithPrincipalIT extends WlmAutoTaggingIT {
         updateWorkloadGroupInClusterState(PUT, createWorkloadGroup("sentinel_group", sentinelGroupId));
 
         // Both rules set the same index_pattern for the same group and differ in the principal
-        FeatureType featureType = AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME);
+        FeatureType featureType = WlmAutoTaggingIT.featureType();
         createPrincipalRule("wlm_auto_tag_test_user_rule", sharedIndex, "username|test_user", featureType, workloadGroupId);
         createPrincipalRule("wlm_auto_tag_other_user_rule", sharedIndex, "username|other_user", featureType, workloadGroupId);
         // Searches only match test_user's rule, so a later sentinel rule shows when a node has synced the other user's rule
@@ -128,7 +126,7 @@ public class WlmAutoTaggingWithPrincipalIT extends WlmAutoTaggingIT {
         updateWorkloadGroupInClusterState(PUT, createWorkloadGroup("combined_sentinel_group", sentinelGroupId));
 
         // Each rule allows one user on one index; test_user on other_user_metrics is allowed by neither
-        FeatureType featureType = AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME);
+        FeatureType featureType = WlmAutoTaggingIT.featureType();
         createPrincipalRule("wlm_auto_tag_test_user_logs_rule", testUserIndex, "username|test_user", featureType, workloadGroupId);
         createPrincipalRule("wlm_auto_tag_other_user_metrics_rule", otherUserIndex, "username|other_user", featureType, workloadGroupId);
         createRule("wlm_auto_tag_combined_sentinel_rule", "sentinel rule", sentinelIndex, featureType, sentinelGroupId);

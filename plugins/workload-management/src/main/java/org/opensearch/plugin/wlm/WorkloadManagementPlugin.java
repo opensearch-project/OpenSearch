@@ -84,13 +84,7 @@ import static org.opensearch.rule.service.IndexStoredRulePersistenceService.MAX_
 /**
  * Plugin class for WorkloadManagement
  */
-public class WorkloadManagementPlugin extends Plugin
-    implements
-        ActionPlugin,
-        SystemIndexPlugin,
-        DiscoveryPlugin,
-        ExtensiblePlugin,
-        RuleFrameworkExtension {
+public class WorkloadManagementPlugin extends Plugin implements ActionPlugin, SystemIndexPlugin, DiscoveryPlugin, ExtensiblePlugin {
 
     /**
      * The name of the index where rules are stored.
@@ -104,10 +98,10 @@ public class WorkloadManagementPlugin extends Plugin
      * Principal attribute name.
      */
     public static final String PRINCIPAL_ATTRIBUTE_NAME = "principal";
-    private static FeatureType featureType;
-    private static RulePersistenceService rulePersistenceService;
-    private static RuleRoutingService ruleRoutingService;
-    private static final Map<Attribute, Integer> orderedAttributes = new HashMap<>();
+    private FeatureType featureType;
+    private RulePersistenceService rulePersistenceService;
+    private RuleRoutingService ruleRoutingService;
+    private final Map<Attribute, Integer> orderedAttributes = new HashMap<>();
     private WlmClusterSettingValuesProvider wlmClusterSettingValuesProvider;
     private AutoTaggingActionFilter autoTaggingActionFilter;
     private final Map<Attribute, AttributeExtractorExtension> attributeExtractorExtensions = new HashMap<>();
@@ -232,30 +226,49 @@ public class WorkloadManagementPlugin extends Plugin
         return List.of(new WorkloadManagementPluginModule());
     }
 
-    @Override
-    public Supplier<RulePersistenceService> getRulePersistenceServiceSupplier() {
-        return () -> rulePersistenceService;
-    }
+    /** The extension loader supplies the WLM plugin belonging to this node. */
+    public static final class RuleExtension implements RuleFrameworkExtension {
+        private final WorkloadManagementPlugin plugin;
 
-    @Override
-    public Supplier<RuleRoutingService> getRuleRoutingServiceSupplier() {
-        return () -> ruleRoutingService;
-    }
+        /**
+         * Binds the suppliers before the plugin creates its components.
+         * @param plugin the WLM plugin instance on this node
+         */
+        public RuleExtension(WorkloadManagementPlugin plugin) {
+            this.plugin = plugin;
+        }
 
-    @Override
-    public Supplier<FeatureType> getFeatureTypeSupplier() {
-        return () -> featureType;
-    }
+        @Override
+        public Supplier<RulePersistenceService> getRulePersistenceServiceSupplier() {
+            return () -> plugin.rulePersistenceService;
+        }
 
-    @Override
-    public void setAttributes(List<Attribute> attributes) {
-        for (Attribute attribute : attributes) {
-            if (attribute.getName().equals(PRINCIPAL_ATTRIBUTE_NAME)) {
-                orderedAttributes.put(attribute, 1);
+        @Override
+        public Supplier<RuleRoutingService> getRuleRoutingServiceSupplier() {
+            return () -> plugin.ruleRoutingService;
+        }
+
+        @Override
+        public Supplier<FeatureType> getFeatureTypeSupplier() {
+            return () -> plugin.featureType;
+        }
+
+        @Override
+        public String getFeatureTypeName() {
+            return WorkloadGroupFeatureType.NAME;
+        }
+
+        @Override
+        public void setAttributes(List<Attribute> attributes) {
+            for (Attribute attribute : attributes) {
+                if (attribute.getName().equals(PRINCIPAL_ATTRIBUTE_NAME)) {
+                    plugin.orderedAttributes.put(attribute, 1);
+                }
             }
         }
     }
 
+    @Override
     public void loadExtensions(ExtensionLoader loader) {
         for (AttributeExtractorExtension ext : loader.loadExtensions(AttributeExtractorExtension.class)) {
             attributeExtractorExtensions.put(ext.getAttributeExtractor().getAttribute(), ext);

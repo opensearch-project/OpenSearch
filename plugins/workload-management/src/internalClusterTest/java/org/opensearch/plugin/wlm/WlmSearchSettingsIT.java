@@ -38,20 +38,13 @@ import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.indices.TermsLookup;
 import org.opensearch.plugin.wlm.WlmNodeThrottlingIT.ScriptedBlockPlugin;
-import org.opensearch.plugin.wlm.rule.WorkloadGroupFeatureType;
 import org.opensearch.plugin.wlm.rule.sync.RefreshBasedSyncMechanism;
 import org.opensearch.plugins.Plugin;
 import org.opensearch.plugins.PluginsService;
 import org.opensearch.rest.action.search.RestMultiSearchAction;
 import org.opensearch.rule.RuleAttribute;
-import org.opensearch.rule.RuleFrameworkPlugin;
-import org.opensearch.rule.RulePersistenceServiceRegistry;
-import org.opensearch.rule.RuleRoutingServiceRegistry;
 import org.opensearch.rule.action.CreateRuleAction;
 import org.opensearch.rule.action.CreateRuleRequest;
-import org.opensearch.rule.autotagging.AutoTaggingRegistry;
-import org.opensearch.rule.autotagging.AutoTaggingRegistryTestUtils;
-import org.opensearch.rule.autotagging.FeatureType;
 import org.opensearch.rule.autotagging.Rule;
 import org.opensearch.script.Script;
 import org.opensearch.script.ScriptType;
@@ -73,7 +66,6 @@ import org.opensearch.wlm.stats.WlmStats;
 import org.opensearch.wlm.stats.WorkloadGroupStats.WorkloadGroupStatsHolder;
 import org.joda.time.Instant;
 import org.junit.After;
-import org.junit.Before;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -111,7 +103,6 @@ public class WlmSearchSettingsIT extends OpenSearchIntegTestCase {
     protected Collection<Class<? extends Plugin>> nodePlugins() {
         List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
         plugins.add(WlmAutoTaggingIT.TestWorkloadManagementPlugin.class);
-        plugins.add(RuleFrameworkPlugin.class);
         plugins.add(ScriptedBlockPlugin.class);
         return plugins;
     }
@@ -123,24 +114,6 @@ public class WlmSearchSettingsIT extends OpenSearchIntegTestCase {
             .put(super.nodeSettings(nodeOrdinal))
             .put(RefreshBasedSyncMechanism.RULE_SYNC_REFRESH_INTERVAL_SETTING_NAME, 1000)
             .build();
-    }
-
-    @Before
-    public void registerFeatureTypeIfMissingOnAllNodes() {
-        // The registry is JVM-static but each test gets a new cluster, so re-register this cluster's feature type.
-        FeatureType featureType = WlmAutoTaggingIT.TestWorkloadManagementPlugin.featureType;
-        AutoTaggingRegistryTestUtils.replaceFeatureType(featureType);
-
-        for (String node : internalCluster().getNodeNames()) {
-            RulePersistenceServiceRegistry persistenceRegistry = internalCluster().getInstance(RulePersistenceServiceRegistry.class, node);
-            RuleRoutingServiceRegistry routingRegistry = internalCluster().getInstance(RuleRoutingServiceRegistry.class, node);
-            try {
-                routingRegistry.getRuleRoutingService(featureType);
-            } catch (IllegalArgumentException ex) {
-                persistenceRegistry.register(featureType, WlmAutoTaggingIT.TestWorkloadManagementPlugin.rulePersistenceService);
-                routingRegistry.register(featureType, WlmAutoTaggingIT.TestWorkloadManagementPlugin.ruleRoutingService);
-            }
-        }
     }
 
     @After
@@ -621,7 +594,7 @@ public class WlmSearchSettingsIT extends OpenSearchIntegTestCase {
             ruleId,
             "cancel after rule",
             Map.of(RuleAttribute.INDEX_PATTERN, Set.of(indexPattern)),
-            AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME),
+            WlmAutoTaggingIT.featureType(),
             workloadGroupId,
             Instant.now().toString()
         );

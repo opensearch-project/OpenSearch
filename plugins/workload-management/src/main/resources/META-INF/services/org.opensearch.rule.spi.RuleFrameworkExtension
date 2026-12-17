@@ -6,4 +6,4 @@
 # compatible open source license.
 #
 
-org.opensearch.plugin.wlm.WorkloadManagementPlugin
+org.opensearch.plugin.wlm.WorkloadManagementPlugin$RuleExtension

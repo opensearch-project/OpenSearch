@@ -35,7 +35,6 @@ import org.opensearch.rest.RestHandler;
 import org.opensearch.rule.RulePersistenceService;
 import org.opensearch.rule.attribute_extractor.AttributeExtractor;
 import org.opensearch.rule.autotagging.Attribute;
-import org.opensearch.rule.autotagging.FeatureType;
 import org.opensearch.rule.service.IndexStoredRulePersistenceService;
 import org.opensearch.script.ScriptService;
 import org.opensearch.test.OpenSearchTestCase;
@@ -117,7 +116,7 @@ public class WorkloadManagementPluginTests extends OpenSearchTestCase {
             () -> mock(RepositoriesService.class)
         );
 
-        RulePersistenceService service = plugin.getRulePersistenceServiceSupplier().get();
+        RulePersistenceService service = new WorkloadManagementPlugin.RuleExtension(plugin).getRulePersistenceServiceSupplier().get();
         assertNotNull(service);
         assertTrue(service instanceof IndexStoredRulePersistenceService);
     }
@@ -129,7 +128,27 @@ public class WorkloadManagementPluginTests extends OpenSearchTestCase {
         assertEquals(".wlm_rules", descriptor.getIndexPattern());
     }
 
-    public void testGetFeatureTypeReturnsWorkloadGroupFeatureType() {
+    public void testRuleExtensionUsesItsOwnPluginComponents() throws Exception {
+        try (WorkloadManagementPlugin other = new WorkloadManagementPlugin()) {
+            var first = new WorkloadManagementPlugin.RuleExtension(plugin);
+            var second = new WorkloadManagementPlugin.RuleExtension(other);
+            Attribute principal = mock(Attribute.class);
+            when(principal.getName()).thenReturn(PRINCIPAL_ATTRIBUTE_NAME);
+            first.setAttributes(List.of(principal));
+            var firstFeature = first.getFeatureTypeSupplier();
+
+            createRuleComponents(plugin);
+            createRuleComponents(other);
+
+            assertEquals("workload_group", firstFeature.get().getName());
+            assertTrue(firstFeature.get().getOrderedAttributes().containsKey(principal));
+            assertFalse(second.getFeatureTypeSupplier().get().getOrderedAttributes().containsKey(principal));
+            assertNotSame(first.getRulePersistenceServiceSupplier().get(), second.getRulePersistenceServiceSupplier().get());
+            assertNotSame(first.getRuleRoutingServiceSupplier().get(), second.getRuleRoutingServiceSupplier().get());
+        }
+    }
+
+    private void createRuleComponents(WorkloadManagementPlugin plugin) {
         plugin.createComponents(
             mock(Client.class),
             mockClusterService,
@@ -143,8 +162,6 @@ public class WorkloadManagementPluginTests extends OpenSearchTestCase {
             mock(IndexNameExpressionResolver.class),
             () -> mock(RepositoriesService.class)
         );
-        FeatureType featureType = plugin.getFeatureTypeSupplier().get();
-        assertEquals("workload_group", featureType.getName());
     }
 
     public void testGetSettingsIncludesMaxWorkloadGroupCount() {
@@ -189,14 +206,6 @@ public class WorkloadManagementPluginTests extends OpenSearchTestCase {
         );
 
         assertThat(components.stream().filter(c -> c instanceof RefreshBasedSyncMechanism).count(), equalTo(1L));
-    }
-
-    public void testSetAttributesWithMock() {
-        WorkloadManagementPlugin plugin = mock(WorkloadManagementPlugin.class);
-        Attribute attribute = mock(Attribute.class);
-        when(attribute.getName()).thenReturn(PRINCIPAL_ATTRIBUTE_NAME);
-        plugin.setAttributes(List.of(attribute));
-        verify(plugin, times(1)).setAttributes(List.of(attribute));
     }
 
     @SuppressWarnings("unchecked")
