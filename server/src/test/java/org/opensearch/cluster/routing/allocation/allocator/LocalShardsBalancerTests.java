@@ -40,7 +40,11 @@ import java.util.Set;
 import java.util.function.Function;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 public class LocalShardsBalancerTests extends OpenSearchAllocationTestCase {
@@ -194,6 +198,115 @@ public class LocalShardsBalancerTests extends OpenSearchAllocationTestCase {
 
         List<ShardRouting> unassignedShards = allocation.routingNodes().unassigned().ignored();
         assertEquals(4, unassignedShards.size());
+    }
+
+    public void testAveragesOfAGroupCountItsOwnNodesAndShardCopies() {
+        // six shards, one replica and two search replicas: twelve copies for data nodes and twelve for search nodes
+        Metadata metadata = buildMetadata(Metadata.builder(), 1, 6, 1, 2);
+        ClusterState state = ClusterState.builder(ClusterName.CLUSTER_NAME_SETTING.getDefault(Settings.EMPTY))
+            .metadata(metadata)
+            .routingTable(buildRoutingTable(metadata))
+            .nodes(
+                DiscoveryNodes.builder()
+                    .add(node1)
+                    .add(node2)
+                    .add(node3)
+                    .add(newSearchNode("search1"))
+                    .add(newSearchNode("search2"))
+                    .add(newSearchNode("search3"))
+                    .add(newSearchNode("search4"))
+            )
+            .build();
+
+        ShardsBalancer dataNodes = newBalancer(state, LocalShardsBalancer.NodeGroup.DATA);
+        assertEquals(4f, dataNodes.avgShardsPerNode("test_0"), 0f);
+        assertEquals(2f, dataNodes.avgPrimaryShardsPerNode("test_0"), 0f);
+        assertEquals(2f, dataNodes.avgPrimaryShardsPerNode(), 0f);
+
+        ShardsBalancer searchNodes = newBalancer(state, LocalShardsBalancer.NodeGroup.SEARCH);
+        assertEquals(3f, searchNodes.avgShardsPerNode("test_0"), 0f);
+
+        ShardsBalancer allNodes = newBalancer(state, LocalShardsBalancer.NodeGroup.ALL);
+        assertEquals(24f / 7, allNodes.avgShardsPerNode("test_0"), 0f);
+        assertEquals(6f / 7, allNodes.avgPrimaryShardsPerNode("test_0"), 0f);
+        assertEquals(6f / 7, allNodes.avgPrimaryShardsPerNode(), 0f);
+
+        // a node that an allocation filter shuts out leaves the average of its own group, and of no other
+        assertEquals(6f, newBalancer(state, LocalShardsBalancer.NodeGroup.DATA, "node3", "search4").avgShardsPerNode("test_0"), 0f);
+        assertEquals(4f, newBalancer(state, LocalShardsBalancer.NodeGroup.SEARCH, "node3", "search4").avgShardsPerNode("test_0"), 0f);
+    }
+
+    public void testSearchNodesCarryNoLimitOnPrimaries() {
+        ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
+        BalancedShardsAllocator allocator = new BalancedShardsAllocator(Settings.EMPTY, clusterSettings);
+        clusterSettings.applySettings(
+            Settings.builder()
+                .put(BalancedShardsAllocator.PREFER_PRIMARY_SHARD_BALANCE.getKey(), true)
+                .put(BalancedShardsAllocator.PREFER_PRIMARY_SHARD_REBALANCE.getKey(), true)
+                .build()
+        );
+        // a node without primaries, as every search node is, where a limit on primaries rounds to zero
+        ShardsBalancer balancer = mock(ShardsBalancer.class);
+        when(balancer.avgShardsPerNode("index")).thenReturn(1f);
+        BalancedShardsAllocator.ModelNode node = new BalancedShardsAllocator.ModelNode(
+            new RoutingNode("search1", newSearchNode("search1"))
+        );
+
+        BalancedShardsAllocator.WeightFunction search = allocator.weightFunction(LocalShardsBalancer.NodeGroup.SEARCH);
+        float weight = search.weight(balancer, node, "index");
+        assertEquals(weight, search.weightWithAllocationConstraints(balancer, node, "index"), 0f);
+        assertEquals(weight, search.weightWithRebalanceConstraints(balancer, node, "index"), 0f);
+
+        BalancedShardsAllocator.WeightFunction data = allocator.weightFunction(LocalShardsBalancer.NodeGroup.DATA);
+        assertTrue(data.weightWithAllocationConstraints(balancer, node, "index") > weight);
+        assertTrue(data.weightWithRebalanceConstraints(balancer, node, "index") > weight);
+    }
+
+    public void testSearchBalancerSkipsIndicesWithoutSearchReplicas() {
+        Metadata metadata = Metadata.builder()
+            .put(
+                IndexMetadata.builder("with")
+                    .settings(settings(Version.CURRENT))
+                    .numberOfShards(1)
+                    .numberOfReplicas(0)
+                    .numberOfSearchReplicas(1)
+            )
+            .put(IndexMetadata.builder("without").settings(settings(Version.CURRENT)).numberOfShards(1).numberOfReplicas(0))
+            .build();
+        ClusterState state = ClusterState.builder(ClusterName.CLUSTER_NAME_SETTING.getDefault(Settings.EMPTY))
+            .metadata(metadata)
+            .routingTable(buildRoutingTable(metadata))
+            .nodes(DiscoveryNodes.builder().add(node1).add(newSearchNode("search1")).add(newSearchNode("search2")))
+            .build();
+        BalancedShardsAllocator.WeightFunction weight = mock(BalancedShardsAllocator.WeightFunction.class);
+
+        newBalancer(state, LocalShardsBalancer.NodeGroup.SEARCH, weight).balance();
+        verify(weight, atLeastOnce()).weightWithRebalanceConstraints(any(), any(), eq("with"));
+        verify(weight, never()).weightWithRebalanceConstraints(any(), any(), eq("without"));
+
+        newBalancer(state, LocalShardsBalancer.NodeGroup.DATA, weight).balance();
+        verify(weight, never()).weightWithRebalanceConstraints(any(), any(), eq("without"));
+    }
+
+    private ShardsBalancer newBalancer(ClusterState state, LocalShardsBalancer.NodeGroup group, String... excludedNodes) {
+        return newBalancer(state, group, mock(BalancedShardsAllocator.WeightFunction.class), excludedNodes);
+    }
+
+    private ShardsBalancer newBalancer(
+        ClusterState state,
+        LocalShardsBalancer.NodeGroup group,
+        BalancedShardsAllocator.WeightFunction weight,
+        String... excludedNodes
+    ) {
+        RoutingAllocation allocation = new RoutingAllocation(
+            new AllocationDeciders(Collections.singletonList(new StaticClusterFilterDecider(Set.of(excludedNodes)))),
+            new RoutingNodes(state, false),
+            state,
+            ClusterInfo.EMPTY,
+            null,
+            System.nanoTime()
+        );
+        return new LocalShardsBalancer(logger, allocation, null, weight, 0, false, false, true, false, null, group);
     }
 
     private RoutingTable buildRoutingTable(Metadata metadata) {

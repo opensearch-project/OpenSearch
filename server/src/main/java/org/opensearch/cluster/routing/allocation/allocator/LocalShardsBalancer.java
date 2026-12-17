@@ -42,7 +42,9 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.function.ToIntFunction;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 
@@ -56,7 +58,64 @@ import static org.opensearch.cluster.routing.ShardRoutingState.RELOCATING;
  * @opensearch.internal
  */
 public class LocalShardsBalancer extends ShardsBalancer {
+
+    /**
+     * The nodes one balancer works on, and the shard copies that live on them. Search nodes hold search replicas and nothing else,
+     * and every other node holds primaries and write replicas and nothing else, so the two are balanced apart: each has its own
+     * model, its own averages and its own weights, and a change to one never moves a shard of the other.
+     *
+     * @opensearch.internal
+     */
+    enum NodeGroup {
+        /** Every node and every shard copy in one model. This is what the constructor without a group gives. */
+        ALL(node -> true, shard -> true, IndexMetadata::getTotalNumberOfShards),
+        /** Nodes without the search role, with the primaries and write replicas. */
+        DATA(
+            node -> isSearchNode(node) == false,
+            shard -> shard.isSearchOnly() == false,
+            index -> index.getNumberOfShards() * (1 + index.getNumberOfReplicas())
+        ),
+        /** Nodes with the search role, with the search replicas. */
+        SEARCH(
+            NodeGroup::isSearchNode,
+            ShardRouting::isSearchOnly,
+            index -> index.getNumberOfShards() * index.getNumberOfSearchOnlyReplicas()
+        );
+
+        private final Predicate<RoutingNode> nodes;
+        private final Predicate<ShardRouting> shards;
+        private final ToIntFunction<IndexMetadata> shardCopies;
+
+        NodeGroup(Predicate<RoutingNode> nodes, Predicate<ShardRouting> shards, ToIntFunction<IndexMetadata> shardCopies) {
+            this.nodes = nodes;
+            this.shards = shards;
+            this.shardCopies = shardCopies;
+        }
+
+        static NodeGroup of(ShardRouting shard) {
+            return shard.isSearchOnly() ? SEARCH : DATA;
+        }
+
+        boolean contains(RoutingNode node) {
+            return nodes.test(node);
+        }
+
+        boolean contains(ShardRouting shard) {
+            return shards.test(shard);
+        }
+
+        /** The number of shard copies of the index that belong on the nodes of this group. */
+        int shardCopies(IndexMetadata index) {
+            return shardCopies.applyAsInt(index);
+        }
+
+        private static boolean isSearchNode(RoutingNode node) {
+            return node.node() != null && node.node().isSearchNode();
+        }
+    }
+
     private final Logger logger;
+    private final NodeGroup group;
     private final Map<String, BalancedShardsAllocator.ModelNode> nodes;
     private final RoutingAllocation allocation;
     private final RoutingNodes routingNodes;
@@ -91,29 +150,59 @@ public class LocalShardsBalancer extends ShardsBalancer {
         boolean ignoreThrottleInRestore,
         Supplier<Boolean> timedOutFunc
     ) {
+        this(
+            logger,
+            allocation,
+            shardMovementStrategy,
+            weight,
+            threshold,
+            preferPrimaryBalance,
+            preferPrimaryRebalance,
+            clusterAllocationFilterAwareBalanceEnabled,
+            ignoreThrottleInRestore,
+            timedOutFunc,
+            NodeGroup.ALL
+        );
+    }
+
+    LocalShardsBalancer(
+        Logger logger,
+        RoutingAllocation allocation,
+        ShardMovementStrategy shardMovementStrategy,
+        BalancedShardsAllocator.WeightFunction weight,
+        float threshold,
+        boolean preferPrimaryBalance,
+        boolean preferPrimaryRebalance,
+        boolean clusterAllocationFilterAwareBalanceEnabled,
+        boolean ignoreThrottleInRestore,
+        Supplier<Boolean> timedOutFunc,
+        NodeGroup group
+    ) {
         this.logger = logger;
+        this.group = group;
         this.allocation = allocation;
         this.weight = weight;
         this.threshold = threshold;
         this.routingNodes = allocation.routingNodes();
         this.metadata = allocation.metadata();
+        nodes = Collections.unmodifiableMap(buildModelFromAssigned());
         int primaryShardCount = StreamSupport.stream(metadata.spliterator(), false).mapToInt(IndexMetadata::getNumberOfShards).sum();
-        int balanceNodeCount = routingNodes.size();
+        int balanceNodeCount = nodes.size();
         final Set<String> excludedNodeIds = new HashSet<>();
         if (clusterAllocationFilterAwareBalanceEnabled) {
             int eligibleNodeCount = 0;
-            for (RoutingNode routingNode : routingNodes) {
-                if (allocation.deciders().canAllocateAnyShardToNode(routingNode, allocation).type() != Decision.Type.NO) {
+            for (BalancedShardsAllocator.ModelNode node : nodes.values()) {
+                if (allocation.deciders().canAllocateAnyShardToNode(node.getRoutingNode(), allocation).type() != Decision.Type.NO) {
                     eligibleNodeCount++;
                 } else {
-                    excludedNodeIds.add(routingNode.nodeId());
+                    excludedNodeIds.add(node.getNodeId());
                 }
             }
             if (eligibleNodeCount > 0) {
                 balanceNodeCount = eligibleNodeCount;
             }
             // When every node is excluded (eligibleNodeCount == 0), balanceNodeCount deliberately
-            // falls back to the full node count to avoid a zero/negative balance denominator, while
+            // falls back to the group's node count to avoid a zero/negative balance denominator, while
             // clusterExcludedNodeIds still contains every node. Weight ordering then keeps only the excluded
             // nodes that still hold shards, but no relocation is possible because there is
             // no eligible target; balanceByWeights() additionally rejects each move via canAllocate(). The two
@@ -122,7 +211,6 @@ public class LocalShardsBalancer extends ShardsBalancer {
         this.clusterExcludedNodeIds = Collections.unmodifiableSet(excludedNodeIds);
         this.balanceNodeCount = balanceNodeCount;
         avgPrimaryShardsPerNode = ((float) primaryShardCount) / this.balanceNodeCount;
-        nodes = Collections.unmodifiableMap(buildModelFromAssigned());
         sorter = newNodeSorter();
         inEligibleTargetNode = new HashSet<>();
         this.preferPrimaryBalance = preferPrimaryBalance;
@@ -144,7 +232,7 @@ public class LocalShardsBalancer extends ShardsBalancer {
      */
     @Override
     public float avgShardsPerNode(String index) {
-        return ((float) metadata.index(index).getTotalNumberOfShards()) / balanceNodeCount;
+        return ((float) group.shardCopies(metadata.index(index))) / balanceNodeCount;
     }
 
     @Override
@@ -254,7 +342,7 @@ public class LocalShardsBalancer extends ShardsBalancer {
                 break;
             }
         }
-        assert currentNode != null : "currently assigned node could not be found";
+        assert currentNode != null : "a shard that can remain where it is sits on a node of its balancer's group";
 
         // balance the shard, if a better node can be found
         final String idxName = shard.getIndexName();
@@ -342,6 +430,7 @@ public class LocalShardsBalancer extends ShardsBalancer {
                 : AllocationDecision.WORSE_BALANCE;
             nodeDecisions.add(new NodeAllocationResult(result.v1().getRoutingNode().node(), nodeDecision, result.v2(), ++weightRanking));
         }
+        explainNodesOutsideGroup(shard, nodeDecisions, weightRanking);
 
         if (canRebalance.type() != Decision.Type.YES || allocation.hasPendingAsyncFetch()) {
             AllocationDecision allocationDecision = allocation.hasPendingAsyncFetch()
@@ -524,7 +613,9 @@ public class LocalShardsBalancer extends ShardsBalancer {
 
         final List<String> localIndices = new ArrayList<>();
         for (String index : allocation.routingTable().indicesRouting().keySet().toArray(new String[0])) {
-            if (RoutingPool.LOCAL_ONLY.equals(RoutingPool.getIndexPool(metadata.index(index)))) {
+            IndexMetadata indexMetadata = metadata.index(index);
+            // an index without a shard copy in this group has nothing to balance here
+            if (RoutingPool.LOCAL_ONLY.equals(RoutingPool.getIndexPool(indexMetadata)) && group.shardCopies(indexMetadata) > 0) {
                 localIndices.add(index);
             }
         }
@@ -596,8 +687,10 @@ public class LocalShardsBalancer extends ShardsBalancer {
      * @return true if the shard can be skipped, false otherwise
      */
     private boolean canShardBeSkipped(ShardRouting shardRouting) {
-        return (RoutingPool.REMOTE_CAPABLE.equals(RoutingPool.getShardPool(shardRouting, allocation))
-            && !(FeatureFlags.isEnabled(FeatureFlags.WRITABLE_WARM_INDEX_EXPERIMENTAL_FLAG) && isPartialShard(shardRouting, allocation)));
+        return group.contains(shardRouting) == false
+            || (RoutingPool.REMOTE_CAPABLE.equals(RoutingPool.getShardPool(shardRouting, allocation))
+                && !(FeatureFlags.isEnabled(FeatureFlags.WRITABLE_WARM_INDEX_EXPERIMENTAL_FLAG)
+                    && isPartialShard(shardRouting, allocation)));
     }
 
     /**
@@ -616,6 +709,10 @@ public class LocalShardsBalancer extends ShardsBalancer {
         // shard movements, the goal of this iteration order is to achieve a fairer movement of shards from the nodes that are
         // offloading the shards.
 
+        if (nodes.isEmpty()) {
+            // no node of this group to move a shard to
+            return;
+        }
         // Trying to eliminate target nodes so that we do not unnecessarily iterate over source nodes
         // when no target is eligible
         for (BalancedShardsAllocator.ModelNode currentNode : sorter.modelNodes) {
@@ -679,8 +776,11 @@ public class LocalShardsBalancer extends ShardsBalancer {
             if (moveDecision.isDecisionTaken() && moveDecision.forceMove()) {
                 final BalancedShardsAllocator.ModelNode sourceNode = nodes.get(shardRouting.currentNodeId());
                 final BalancedShardsAllocator.ModelNode targetNode = nodes.get(moveDecision.getTargetNode().getId());
-                sourceNode.removeShard(shardRouting);
-                --totalShardCount;
+                if (sourceNode != null) {
+                    // the shard is not in the model when it sits on a node outside this balancer's group
+                    sourceNode.removeShard(shardRouting);
+                    --totalShardCount;
+                }
                 Tuple<ShardRouting, ShardRouting> relocatingShards = routingNodes.relocateShard(
                     shardRouting,
                     targetNode.getNodeId(),
@@ -728,8 +828,8 @@ public class LocalShardsBalancer extends ShardsBalancer {
 
         final boolean explain = allocation.debugDecision();
         final BalancedShardsAllocator.ModelNode sourceNode = nodes.get(shardRouting.currentNodeId());
-        assert sourceNode != null && sourceNode.containsShard(shardRouting);
-        RoutingNode routingNode = sourceNode.getRoutingNode();
+        assert sourceNode == null || sourceNode.containsShard(shardRouting);
+        RoutingNode routingNode = routingNodes.node(shardRouting.currentNodeId());
         Decision canRemain = allocation.deciders().canRemain(shardRouting, routingNode, allocation);
         if (canRemain.type() != Decision.Type.NO) {
             return MoveDecision.stay(canRemain);
@@ -781,6 +881,9 @@ public class LocalShardsBalancer extends ShardsBalancer {
             }
         }
 
+        if (explain) {
+            explainNodesOutsideGroup(shardRouting, nodeExplanationMap, weightRanking);
+        }
         return MoveDecision.cannotRemain(
             canRemain,
             AllocationDecision.fromDecisionType(bestDecision),
@@ -801,13 +904,18 @@ public class LocalShardsBalancer extends ShardsBalancer {
     private Map<String, BalancedShardsAllocator.ModelNode> buildModelFromAssigned() {
         Map<String, BalancedShardsAllocator.ModelNode> nodes = new HashMap<>();
         for (RoutingNode rn : routingNodes) {
+            if (group.contains(rn) == false) {
+                continue;
+            }
             BalancedShardsAllocator.ModelNode node = new BalancedShardsAllocator.ModelNode(rn);
             nodes.put(rn.nodeId(), node);
             for (ShardRouting shard : rn) {
                 assert rn.nodeId().equals(shard.currentNodeId());
                 /* we skip relocating shards here since we expect an initializing shard with the same id coming in */
-                if ((RoutingPool.LOCAL_ONLY.equals(RoutingPool.getShardPool(shard, allocation))
-                    || (FeatureFlags.isEnabled(FeatureFlags.WRITABLE_WARM_INDEX_EXPERIMENTAL_FLAG) && isPartialShard(shard, allocation)))
+                if (group.contains(shard)
+                    && (RoutingPool.LOCAL_ONLY.equals(RoutingPool.getShardPool(shard, allocation))
+                        || (FeatureFlags.isEnabled(FeatureFlags.WRITABLE_WARM_INDEX_EXPERIMENTAL_FLAG)
+                            && isPartialShard(shard, allocation)))
                     && shard.state() != RELOCATING) {
                     node.addShard(shard);
                     ++totalShardCount;
@@ -827,7 +935,6 @@ public class LocalShardsBalancer extends ShardsBalancer {
     @Override
     void allocateUnassigned() {
         RoutingNodes.UnassignedShards unassigned = routingNodes.unassigned();
-        assert !nodes.isEmpty();
         if (logger.isTraceEnabled()) {
             logger.trace("Start allocating unassigned shards");
         }
@@ -877,7 +984,7 @@ public class LocalShardsBalancer extends ShardsBalancer {
          */
         List<ShardRouting> primaryList = new ArrayList<>();
         for (ShardRouting shard : unassigned.drain()) {
-            if (RoutingPool.LOCAL_ONLY.equals(RoutingPool.getShardPool(shard, allocation))) {
+            if (group.contains(shard) && RoutingPool.LOCAL_ONLY.equals(RoutingPool.getShardPool(shard, allocation))) {
                 primaryList.add(shard);
             } else {
                 routingNodes.unassigned().add(shard);
@@ -1083,8 +1190,22 @@ public class LocalShardsBalancer extends ShardsBalancer {
                 NodeAllocationResult current = nodeExplanationMap.get(nodeWeight.v1());
                 nodeDecisions.add(new NodeAllocationResult(current.getNode(), current.getCanAllocateDecision(), ++weightRanking));
             }
+            explainNodesOutsideGroup(shard, nodeDecisions, weightRanking);
         }
         return AllocateUnassignedDecision.fromDecision(decision, minNode != null ? minNode.getRoutingNode().node() : null, nodeDecisions);
+    }
+
+    /**
+     * For the allocation explain output: adds the nodes outside this balancer's group, ranked after the nodes of the group.
+     * The balancer never places the shard on them, and each entry carries the deciders' reason.
+     */
+    private void explainNodesOutsideGroup(ShardRouting shard, List<NodeAllocationResult> nodeDecisions, int weightRanking) {
+        for (RoutingNode node : routingNodes) {
+            if (group.contains(node) == false && node.nodeId().equals(shard.currentNodeId()) == false) {
+                Decision canAllocate = allocation.deciders().canAllocate(shard, node, allocation);
+                nodeDecisions.add(new NodeAllocationResult(node.node(), canAllocate, ++weightRanking));
+            }
+        }
     }
 
     private static final Comparator<ShardRouting> BY_DESCENDING_SHARD_ID = Comparator.comparing(ShardRouting::shardId).reversed();
