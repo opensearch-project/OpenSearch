@@ -43,11 +43,24 @@ public class StarTreeTraversalUtil {
     private static final Logger logger = LogManager.getLogger(StarTreeTraversalUtil.class);
 
     /**
+     * Star-tree pre-computation covers whole segments: on a partition of a segment it would add the whole segment once
+     * per partition. The search service never partitions a request the star-tree resolves; this keeps that invariant
+     * checked with assertions disabled, failing the request rather than returning multiplied results. Every star-tree
+     * result is computed here, and a cached one was computed here for the same request first.
+     */
+    private static void requireWholeSegments(SearchContext context) {
+        if (context.shouldUseIntraSegmentSearch()) {
+            throw new IllegalStateException("star-tree pre-computation covers whole segments, not partitions");
+        }
+    }
+
+    /**
          *   First go over the star tree and try to match as many dimensions as possible
          *   For the remaining columns, use star-tree doc values to match them
      */
     public static FixedBitSet getStarTreeResult(StarTreeValues starTreeValues, StarTreeFilter starTreeFilter, SearchContext searchContext)
         throws IOException {
+        requireWholeSegments(searchContext);
 
         // The request's filter is shared by concurrent search slices, which traverse other segments at the same time
         StarTreeFilter segmentFilter = starTreeFilter.forSegment(starTreeValues, searchContext);
