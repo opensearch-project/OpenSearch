@@ -37,6 +37,7 @@ import org.opensearch.test.OpenSearchTestCase;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -149,6 +150,38 @@ public class VisibleSubsetBlendedStatisticsTests extends OpenSearchTestCase {
         }
         assertEquals(expected, collected);
         assertNotEquals("the blend must change a statistic, or this test proves nothing", rawDocFreqs(expected.keySet()), expected);
+    }
+
+    public void testABlendOverFieldStatisticsFromNormsKeepsTheBlendedDocFreqs() throws IOException {
+        // Values of 24 tokens or more make the BM25 field length come from norm buckets, not from the postings.
+        String filler = String.join(" ", Collections.nCopies(40, "filler"));
+        try (Directory dir = newDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()))) {
+                for (int i = 0; i < VISIBLE_DOCS.length; i++) {
+                    String[] doc = VISIBLE_DOCS[i];
+                    writer.addDocument(doc("visible", "v" + i, new String[] { doc[0] + " " + filler, doc[1] + " " + filler + " x" + i }));
+                }
+            }
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                ContextIndexSearcher scoped = searcher(reader);
+                scoped.visibleSubsetFilter(new MatchAllDocsQuery());
+                assertNotEquals(
+                    "the field length must come from the norms",
+                    new IndexSearcher(reader).collectionStatistics("body").sumTotalTermFreq(),
+                    scoped.visibleSubsetCollectionStatistics("body").sumTotalTermFreq()
+                );
+                Query query = crossFields("quick");
+                Map<Term, Long> expected = blendedDocFreqs(searcher(reader).rewrite(query));
+                Map<Term, Long> collected = new HashMap<>();
+                for (Term term : terms(scoped.rewrite(query))) {
+                    collected.put(
+                        term,
+                        scoped.visibleSubsetTermStatistics(term, reader.docFreq(term), reader.totalTermFreq(term)).docFreq()
+                    );
+                }
+                assertEquals(expected, collected);
+            }
+        }
     }
 
     public void testWithoutASubsetNoTermGetsGivenStatistics() throws IOException {
