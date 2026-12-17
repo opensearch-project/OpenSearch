@@ -237,6 +237,7 @@ public abstract class TopDocsCollectorContext extends QueryCollectorContext impl
         private final Sort sort;
         private final boolean sortByScore;
         private final FieldDoc searchAfter;
+        private final int totalHitsThreshold;
 
         /**
          * Ctr
@@ -246,6 +247,7 @@ public abstract class TopDocsCollectorContext extends QueryCollectorContext impl
          * @param numHits The number of collapsed top hits to retrieve.
          * @param trackMaxScore True if max score should be tracked
          * @param searchAfter The search after value
+         * @param trackTotalHitsUpTo The total hit count up to which an accurate count is required
          */
         private CollapsingTopDocsCollectorContext(
             SearchContext searchContext,
@@ -253,7 +255,8 @@ public abstract class TopDocsCollectorContext extends QueryCollectorContext impl
             @Nullable SortAndFormats sortAndFormats,
             int numHits,
             boolean trackMaxScore,
-            FieldDoc searchAfter
+            FieldDoc searchAfter,
+            int trackTotalHitsUpTo
         ) {
             super(REASON_SEARCH_TOP_HITS, numHits);
             assert numHits > 0;
@@ -263,6 +266,7 @@ public abstract class TopDocsCollectorContext extends QueryCollectorContext impl
             this.sortFmt = sortAndFormats == null ? new DocValueFormat[] { DocValueFormat.RAW } : sortAndFormats.formats;
             this.collapseContext = collapseContext;
             this.searchAfter = searchAfter;
+            this.totalHitsThreshold = trackTotalHitsUpTo == SearchContext.TRACK_TOTAL_HITS_DISABLED ? 0 : trackTotalHitsUpTo;
             this.topDocsCollector = newCollapsingCollector();
             this.trackMaxScore = trackMaxScore;
             this.sortByScore = sortAndFormats == null || SortField.FIELD_SCORE.equals(sortAndFormats.sort.getSort()[0]);
@@ -289,7 +293,13 @@ public abstract class TopDocsCollectorContext extends QueryCollectorContext impl
         }
 
         private CollapsingTopDocsCollector<?> newCollapsingCollector() {
-            CollapsingTopDocsCollector<?> collector = collapseContext.createTopDocs(sort, numHits, searchAfter, searchContext.bigArrays());
+            CollapsingTopDocsCollector<?> collector = collapseContext.createTopDocs(
+                sort,
+                numHits,
+                searchAfter,
+                totalHitsThreshold,
+                searchContext.bigArrays()
+            );
             searchContext.addReleasable(collector);
             return collector;
         }
@@ -857,7 +867,8 @@ public abstract class TopDocsCollectorContext extends QueryCollectorContext impl
                 searchContext.sort(),
                 numDocs,
                 searchContext.trackScores(),
-                searchContext.searchAfter()
+                searchContext.searchAfter(),
+                searchContext.trackTotalHitsUpTo()
             );
         } else {
             int numDocs = Math.min(searchContext.from() + searchContext.size(), totalNumDocs);
