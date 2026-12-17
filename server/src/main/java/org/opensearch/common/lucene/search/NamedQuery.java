@@ -24,7 +24,6 @@ import java.util.Objects;
 
 /**
  * A transparent query wrapper that includes a query name in its explanation.
- * 23046
  * @opensearch.internal
  */
 public final class NamedQuery extends Query {
@@ -67,7 +66,7 @@ public final class NamedQuery extends Query {
 
     @Override
     public void visit(QueryVisitor visitor) {
-        query.visit(visitor.getSubVisitor(BooleanClause.Occur.MUST, this));
+        query.visit(visitor);
     }
 
     @Override
