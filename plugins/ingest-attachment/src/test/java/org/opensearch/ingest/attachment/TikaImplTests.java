@@ -32,6 +32,8 @@
 
 package org.opensearch.ingest.attachment;
 
+import org.apache.fontbox.FontBoxFont;
+import org.apache.fontbox.ttf.TrueTypeFont;
 import org.apache.pdfbox.cos.COSArray;
 import org.apache.pdfbox.cos.COSDictionary;
 import org.apache.pdfbox.cos.COSInteger;
@@ -42,11 +44,13 @@ import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.pdmodel.PDPage;
 import org.apache.pdfbox.pdmodel.font.CIDFontMapping;
 import org.apache.pdfbox.pdmodel.font.FontMappers;
+import org.apache.pdfbox.pdmodel.font.FontMapping;
 import org.apache.tika.metadata.Metadata;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 
@@ -65,6 +69,27 @@ public class TikaImplTests extends OpenSearchTestCase {
         assertTrue(mapping.isFallback());
         assertFalse(mapping.isCIDFont());
         assertNotNull(mapping.getTrueTypeFont());
+
+        FontMapping<TrueTypeFont> ttfMapping = FontMappers.instance().getTrueTypeFont("Helvetica", null);
+        assertNotNull(ttfMapping);
+        assertTrue(ttfMapping.isFallback());
+        assertNotNull(ttfMapping.getFont());
+
+        FontMapping<FontBoxFont> fontBoxMapping = FontMappers.instance().getFontBoxFont("Helvetica", null);
+        assertNotNull(fontBoxMapping);
+        assertTrue(fontBoxMapping.isFallback());
+        assertNotNull(fontBoxMapping.getFont());
+    }
+
+    public void testLoadFallbackFontHandlesNullAndIOException() {
+        assertNull(TikaImpl.loadFallbackFont(null));
+        InputStream failingStream = new InputStream() {
+            @Override
+            public int read() throws IOException {
+                throw new IOException("simulated read error");
+            }
+        };
+        assertNull(TikaImpl.loadFallbackFont(failingStream));
     }
 
     public void testParsePdfWithNonEmbeddedCidFontType2() throws Exception {
