@@ -19,6 +19,7 @@ import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.metadata.WorkloadGroup;
 import org.opensearch.cluster.metadata.WorkloadGroupMetadata;
 import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.Nullable;
 import org.opensearch.common.annotation.InternalApi;
 import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.lifecycle.AbstractLifecycleComponent;
@@ -68,6 +69,21 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
      */
     static final String BUCKET_KEY_DELIMITER = ":";
 
+    // Why the shared tier cannot admit the requests retained in a group's buckets (see sharedTierRefusal), which the
+    // node tier logs when it releases them.
+    private static final String NO_ELIGIBLE_OWNER = "no node can own its shared_limit bucket";
+    private static final String OWNER_PREDATES_QUEUEING = "a node that can own shared_limit buckets is on a version before "
+        + WorkloadGroupQueueSettings.MIN_SUPPORTED_VERSION;
+
+    /**
+     * The workload group id, which is the bucket key's first segment. Group ids are base64 UUIDs, so they never contain
+     * the delimiter. The key is built in {@link #resolveThrottlePlan}.
+     */
+    static String groupIdOf(String bucketKey) {
+        final int idx = bucketKey.indexOf(BUCKET_KEY_DELIMITER);
+        return idx < 0 ? bucketKey : bucketKey.substring(0, idx);
+    }
+
     private final WorkloadGroupTaskCancellationService taskCancellationService;
     private volatile Scheduler.Cancellable scheduledFuture;
     private final ThreadPool threadPool;
@@ -85,7 +101,8 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
     private volatile Map<String, QueueSize> queueSizePerBucketByGroup;
     // Whether the applied cluster state has any workload group; see isResourceLimitCheckActive.
     private volatile boolean hasWorkloadGroups;
-    // Node-local permits per throttle bucket and the queues of searches a node limit denied.
+    // Node-local permits per throttle bucket, and this coordinator's request queues, where a search either tier refused
+    // waits. The shared tier retains its requests in the same queues (see setSharedThrottleService).
     private final WorkloadGroupNodeThrottleService nodeThrottleService;
 
     public WorkloadGroupService(
@@ -169,7 +186,12 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         this.hasWorkloadGroups = activeWorkloadGroups.isEmpty() == false;
         this.deletedWorkloadGroups = deletedWorkloadGroups;
         this.workloadGroupsStateAccessor = workloadGroupsStateAccessor;
-        this.nodeThrottleService = new WorkloadGroupNodeThrottleService(threadPool, queueService, this::getWorkloadGroupById);
+        this.nodeThrottleService = new WorkloadGroupNodeThrottleService(
+            threadPool,
+            queueService,
+            this::getWorkloadGroupById,
+            this::sharedTierRefusal
+        );
         activeWorkloadGroups.forEach(workloadGroup -> this.workloadGroupsStateAccessor.addNewWorkloadGroup(workloadGroup.get_id()));
         this.workloadGroupsStateAccessor.addNewWorkloadGroup(WorkloadGroupTask.DEFAULT_WORKLOAD_GROUP_ID_SUPPLIER.get());
         this.clusterService.addListener(this);
@@ -419,15 +441,23 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         });
     }
 
-    /** Late-binds the cluster-level ({@code shared_limit}) tier, which needs the transport service built after this one. */
+    /**
+     * Late-binds the cluster-level ({@code shared_limit}) tier, which needs the transport service built after this one.
+     * It also gives the shared tier this node's request queues and the node tier's settle step, so a request the shared
+     * tier refuses can wait in the queues, and a grant the bucket's owner pushes admits a retained request (see
+     * {@link WorkloadGroupSharedThrottleService#acquireOrPark}).
+     */
     public void setSharedThrottleService(WorkloadGroupSharedThrottleService sharedThrottleService) {
+        sharedThrottleService.setQueueService(nodeThrottleService.queueService(), nodeThrottleService::settle);
         this.sharedThrottleService = sharedThrottleService;
     }
 
     /**
      * Whether the search task {@code taskId}, coordinated by this node, is parked in workload group
-     * {@code workloadGroupId}'s request queue waiting for a throttle permit. A point-in-time answer that a racing admission
-     * or cancellation can change at once. For monitoring callers such as Query Insights live queries.
+     * {@code workloadGroupId}'s request queue waiting for a throttle permit. Only a request that was refused a permit
+     * and fit the queue counts, not one whose shared-tier acquire the owner has not answered yet. A point-in-time
+     * answer that a racing admission or cancellation can change at once. For monitoring callers such as Query Insights
+     * live queries.
      *
      * @param workloadGroupId the task's workload group id
      * @param taskId the coordinator-local search task id
@@ -444,12 +474,17 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
      * full. While no node can own a shared bucket ({@link WorkloadGroupSharedThrottleService#hasEligibleOwner}),
      * {@code shared_limit} is treated as unset. Only shared admission and a queued request complete asynchronously. A
      * counted parent exempts nested searches at both tiers.
-     * MONITOR records would-be throttling without rejecting; SOFT and ENFORCED reject at the effective limit. A request
-     * denied by {@code node_limit} with no {@code shared_limit} to try waits for a node permit instead, if the group's
-     * {@code queue.size_per_bucket} allows it (see {@link #parkOrRejectNodeTierBreach}). While its bucket has waiting
-     * requests, a request first gives any free node permits to them, oldest first, so after a {@code node_limit} increase a
-     * new request waits behind them. Search actions reach this through {@link ThrottleAdmissionPolicy};
-     * {@link SearchExecutionGate#execute} releases the permit.
+     * MONITOR records would-be throttling without rejecting. SOFT and ENFORCED reject at the effective limit, unless
+     * the group's {@code queue.size_per_bucket} lets the request wait for a permit instead (see
+     * {@link #parkOrRejectNodeTierBreach} and {@link WorkloadGroupSharedThrottleService#acquireOrPark}). Retained
+     * requests come first. While its bucket retains requests, a request first gives any free node permits to them,
+     * oldest first, so after a {@code node_limit} increase a new request waits behind them. On the shared tier, the
+     * bucket's owner first offers its free slots, round-robin, to the coordinators registered as waiting for the
+     * bucket, and grants a new acquire only if more slots are free than coordinators wait. So a new request waits
+     * behind the coordinators already registered with the owner, except that slots beyond one per waiting coordinator
+     * can go to new requests while the waiters' grants catch up (see
+     * {@link WorkloadGroupSharedThrottleService#handleAcquire}). Search actions reach this through
+     * {@link ThrottleAdmissionPolicy}, and {@link SearchExecutionGate#execute} releases the permit.
      *
      * @param task the search task to mark as counted when admitted against a throttle
      * @param parentAlreadyCounted supplies whether this task inherits an existing throttle charge
@@ -511,11 +546,78 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         }
         WorkloadGroupSharedThrottleService sharedService = sharedThrottleService;
         if (sharedService == null) {
-            // Defensive (only test-built instances lack it): fail closed like any unanswerable shared acquire.
+            // Defensive, since only test-built instances lack it. Fail closed like any unanswerable shared acquire, even if
+            // the group queues, because without the shared service no registration or grant could ever wake a parked request.
             deliverThrottleBreach(plan, true, false, task, listener);
             return;
         }
-        final boolean monitor = plan.workloadGroup().getResiliencyMode() == MutableWorkloadGroupFragment.ResiliencyMode.MONITOR;
+        // A request that may not park (see mayPark), or one while a node that can own shared buckets predates shared-tier
+        // queueing, takes the unqueued path. Otherwise the shared tier retains the request and parks it on a refusal. It calls
+        // back here for the queue size that applies when a refused request is about to wait, and for the breach of a request
+        // that cannot wait.
+        if (mayPark(plan, task) && isSharedTierQueueingSupported()) {
+            sharedService.acquireOrPark(
+                plan.workloadGroup().get_id(),
+                plan.bucketKey(),
+                plan.sharedLimit(),
+                task,
+                () -> queueSizePerBucketWhenWaiting(plan),
+                listener,
+                (sharedUnavailable, queueFull) -> deliverThrottleBreach(plan, sharedUnavailable, queueFull, task, listener)
+            );
+            return;
+        }
+        acquireSharedPermitUnqueued(plan, task, sharedService, listener);
+    }
+
+    // Shared-tier queueing needs every node that can own a shared bucket on WorkloadGroupQueueSettings.MIN_SUPPORTED_VERSION
+    // or later, which the shared tier reads from its owner ring (see WorkloadGroupSharedThrottleService#ownersSupportQueueing).
+    // An older owner ignores wants_queue and has no REGISTER_WAITER handler, so it would never push a grant to a parked
+    // request. While such a node is in the cluster, a shared-tier denial is therefore a 429, as without queueing, and a
+    // request already waiting in a bucket only the shared tier could admit is released (see sharedTierRefusal). Node-tier
+    // queueing is local and unaffected.
+    private boolean isSharedTierQueueingSupported() {
+        final WorkloadGroupSharedThrottleService sharedService = sharedThrottleService;
+        return sharedService != null && sharedService.ownersSupportQueueing();
+    }
+
+    // Why the shared tier cannot admit retained requests at the moment, or null if it can admit those of a group with a
+    // positive shared_limit. It refuses while no node can own a shared bucket, since admission then treats shared_limit as
+    // unset (see effectiveSharedLimit), and while shared-tier queueing is not supported (see isSharedTierQueueingSupported),
+    // which reads the same owner ring. Without a shared service, which only an instance built for a test lacks, this node
+    // can ask no owner, so it refuses as for an empty ring. The node tier reads it to decide whether a request can still wait
+    // in its bucket, and to say why it releases the ones that cannot (see WorkloadGroupNodeThrottleService#canWaitIn).
+    @Nullable
+    private String sharedTierRefusal() {
+        final WorkloadGroupSharedThrottleService sharedService = sharedThrottleService;
+        if (sharedService == null || sharedService.hasEligibleOwner() == false) {
+            return NO_ELIGIBLE_OWNER;
+        }
+        return sharedService.ownersSupportQueueing() ? null : OWNER_PREDATES_QUEUEING;
+    }
+
+    // The queue.size_per_bucket that applies when a request the shared tier refused is about to wait. While requests can
+    // still wait in the bucket (see WorkloadGroupNodeThrottleService#canWaitIn), that is the live size, so a size change made
+    // while the acquire was in flight applies to the request, and a live size of 0 means it does not wait. Otherwise the
+    // plan's size applies. The request then waits, and the settle that follows releases it untracked, as the sweep releases
+    // every request of a bucket where requests can no longer wait.
+    private int queueSizePerBucketWhenWaiting(ThrottlePlan plan) {
+        final WorkloadGroup liveGroup = getWorkloadGroupById(plan.workloadGroup().get_id());
+        if (nodeThrottleService.canWaitIn(liveGroup, plan.bucketKey()) == false) {
+            return plan.queueSizePerBucket();
+        }
+        return queueSizePerBucket(liveGroup);
+    }
+
+    // Shared-tier admission for a request that may not wait in its group's queue. A grant admits it, while a denial or an
+    // acquire the shared tier could not answer rejects it, or observes it in MONITOR.
+    private void acquireSharedPermitUnqueued(
+        ThrottlePlan plan,
+        WorkloadGroupTask task,
+        WorkloadGroupSharedThrottleService sharedService,
+        ActionListener<Releasable> listener
+    ) {
+        final boolean monitor = isMonitor(plan);
         // MONITOR proceeds on every outcome, so the shared tier never delivers a search-pool rejection for it.
         sharedService.acquireAsync(plan.bucketKey(), plan.sharedLimit(), task.getId(), monitor, ActionListener.wrap(permit -> {
             task.setThrottleCounted(true);
@@ -524,10 +626,12 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
             if (WorkloadGroupSharedThrottleService.isDenial(e)) {
                 deliverThrottleBreach(plan, false, false, task, listener);
             } else if (e instanceof OpenSearchRejectedExecutionException && monitor == false) {
-                // The search pool rejected the hand-off (permit already released): a real 429, not a throttle breach.
+                // The search pool rejected the hand-off, which already released the permit. That is a real 429, not a
+                // throttle breach.
                 listener.onFailure(e);
             } else {
-                // The shared tier could not answer: fail closed so shared_limit is never silently exceeded (MONITOR admits).
+                // The shared tier could not answer, and this path cannot park the request. Fail closed so shared_limit is
+                // never silently exceeded (MONITOR admits).
                 if (WorkloadGroupSharedThrottleService.isUnavailable(e) == false) {
                     logger.debug(() -> "Shared throttle for workload group [" + task.getWorkloadGroupId() + "] failed", e);
                 }
@@ -553,14 +657,10 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
     }
 
     // Parks a node-tier breach if the group queues and has room, else delivers the breach (the queue-full wording if the
-    // group queues but had no room). MONITOR never parks.
+    // group queues but had no room). MONITOR and scroll pages never park (see mayPark).
     private void parkOrRejectNodeTierBreach(ThrottlePlan plan, WorkloadGroupTask task, ActionListener<Releasable> listener) {
         final String groupId = plan.workloadGroup().get_id();
-        // A scroll page is not queued. It is not cancelled when its client disconnects, so a page that waited past the client's
-        // timeout would still run later and consume the page the client retries for.
-        if (plan.queueSizePerBucket() <= 0
-            || plan.workloadGroup().getResiliencyMode() == MutableWorkloadGroupFragment.ResiliencyMode.MONITOR
-            || SearchScrollAction.NAME.equals(task.getAction())) {
+        if (mayPark(plan, task) == false) {
             deliverThrottleBreach(plan, false, false, task, listener);
             return;
         }
@@ -568,6 +668,18 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
             // Queueing is enabled (checked above), so a refusal means the bucket or group queue is full.
             deliverThrottleBreach(plan, false, true, task, listener);
         }
+    }
+
+    // Whether a request that a tier refuses may wait in the group's queue rather than get the 429 at once. The group must
+    // queue, and MONITOR never parks. A scroll page is not queued either, at either tier. It is not cancelled when its client
+    // disconnects, so a page that waited past the client's timeout would still run later and consume the page the client
+    // retries for.
+    private static boolean mayPark(ThrottlePlan plan, WorkloadGroupTask task) {
+        return plan.queueSizePerBucket() > 0 && isMonitor(plan) == false && SearchScrollAction.NAME.equals(task.getAction()) == false;
+    }
+
+    private static boolean isMonitor(ThrottlePlan plan) {
+        return plan.workloadGroup().getResiliencyMode() == MutableWorkloadGroupFragment.ResiliencyMode.MONITOR;
     }
 
     // queueFull: the group queues, but its queue had no room for this request (never true in MONITOR, which never parks).
@@ -629,12 +741,7 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
             return null;
         }
         int nodeLimit = WorkloadGroupThrottleSettings.NODE_LIMIT.get(throttling);
-        int sharedLimit = WorkloadGroupThrottleSettings.SHARED_LIMIT.get(throttling);
-        // With no eligible owner, no node counts shared_limit: treat it as unset, so node_limit alone decides.
-        final WorkloadGroupSharedThrottleService sharedService = sharedThrottleService;
-        if (sharedLimit >= 1 && sharedService != null && sharedService.hasEligibleOwner() == false) {
-            sharedLimit = WorkloadGroupThrottleSettings.UNSET_LIMIT;
-        }
+        int sharedLimit = effectiveSharedLimit(WorkloadGroupThrottleSettings.SHARED_LIMIT.get(throttling));
         if (nodeLimit < 1 && sharedLimit < 1) {
             return null;
         }
@@ -646,6 +753,17 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         String bucketKey = workloadGroupId + BUCKET_KEY_DELIMITER + by + BUCKET_KEY_DELIMITER + byValue;
         int queueSizePerBucket = queueSizePerBucket(workloadGroup);
         return new ThrottlePlan(workloadGroup, bucketKey, by, byValue, nodeLimit, sharedLimit, queueSizePerBucket);
+    }
+
+    // The shared_limit that admission applies. With no eligible owner no node counts it, so it is treated as unset and
+    // node_limit alone decides. A retained request uses the same rule to tell whether the shared tier can still admit
+    // it (see sharedTierRefusal).
+    private int effectiveSharedLimit(int sharedLimit) {
+        final WorkloadGroupSharedThrottleService sharedService = sharedThrottleService;
+        if (sharedLimit >= 1 && sharedService != null && sharedService.hasEligibleOwner() == false) {
+            return WorkloadGroupThrottleSettings.UNSET_LIMIT;
+        }
+        return sharedLimit;
     }
 
     // The cached size if it was read from the same queue settings as this group's, else this group's own size. The cache is

@@ -18,16 +18,25 @@ import java.util.Map;
 /**
  * Keys of the workload group {@code queue} object, a nested {@link Settings} bag alongside {@code throttling}.
  * <p>
- * {@code size_per_bucket} is the maximum number of requests that wait per throttle bucket on each coordinator after the
- * group's {@code node_limit} denied them. {@code 0} disables queueing, and MONITOR groups never queue. A fixed per-group
- * ceiling ({@link #MAX_GROUP_QUEUE_DEPTH}) bounds all waiting requests of a group on one coordinator. A request denied by
- * {@code shared_limit} is not queued yet. It gets the same immediate rejection as without a queue.
+ * {@code size_per_bucket} is the maximum number of requests that wait for a throttle permit per throttle bucket on each
+ * coordinator, after the group's {@code node_limit} or {@code shared_limit} could not grant them one. {@code 0} disables
+ * queueing, and MONITOR groups never queue. A fixed per-group ceiling ({@link #MAX_GROUP_QUEUE_DEPTH}) bounds the requests
+ * a group retains on one coordinator, both the waiting ones and those whose {@code shared_limit} acquire is still in flight.
  * <p>
  * There is no queue timeout, since legitimate wait grows with backlog and any fixed timeout would cancel healthy requests
  * under a large slow burst. A waiting request leaves when admitted or when its task is cancelled. A search is cancelled on
  * client disconnect or by its {@code cancel_after_time_interval}. A scroll page is not queued and gets the same immediate
  * rejection, since a page that waited past its client's timeout would still consume the page the client retries for. Freed
- * permits go to waiting requests first, so a scroll page is rejected for as long as its bucket has a backlog.
+ * permits go to the queue first, so a scroll page is rejected while its bucket has a backlog, unless the bucket's owner
+ * has more free shared permits than coordinators waiting for them.
+ * <p>
+ * Queueing on {@code shared_limit} needs every node that can own a {@code shared_limit} bucket on or after
+ * {@link #MIN_SUPPORTED_VERSION}, since the bucket's owner must push a freed permit to the waiting coordinator. Those are
+ * the data nodes on {@link WorkloadGroupThrottleSettings#MIN_SUPPORTED_VERSION} or later, so the version of a dedicated
+ * cluster-manager or coordinating-only node does not matter. While one of them is on an older version, a request that
+ * {@code shared_limit} denies, or that the shared tier cannot answer, gets the same immediate rejection as without a
+ * queue, and a waiting request that only {@code shared_limit} could admit is admitted without a permit. Queueing on
+ * {@code node_limit} is local to each coordinator.
  * <p>
  * Workload group XContent writes {@code size_per_bucket} as a JSON number when its stored value is an integer. Any other
  * value, and every other stored key, is written verbatim as a string.
@@ -46,8 +55,9 @@ public class WorkloadGroupQueueSettings {
     public static final int DEFAULT_SIZE_PER_BUCKET = 0;
 
     /**
-     * Fixed ceiling on the waiting requests of one group across all its buckets on one coordinator. It is not a setting
-     * because it bounds coordinator memory when buckets follow principals, whose number clients control.
+     * Fixed ceiling on the requests one group retains across all its buckets on one coordinator, both the waiting ones
+     * and those whose {@code shared_limit} acquire is still in flight. It is not a setting because it bounds
+     * coordinator memory when buckets follow principals, whose number clients control.
      */
     public static final int MAX_GROUP_QUEUE_DEPTH = 1_000;
 

@@ -20,6 +20,7 @@ import org.opensearch.action.support.WriteRequest;
 import org.opensearch.cluster.metadata.WorkloadGroup;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.plugins.Plugin;
 import org.opensearch.plugins.PluginsService;
 import org.opensearch.rule.RuleAttribute;
@@ -36,6 +37,9 @@ import org.opensearch.script.Script;
 import org.opensearch.script.ScriptType;
 import org.opensearch.search.lookup.LeafFieldsLookup;
 import org.opensearch.test.OpenSearchIntegTestCase;
+import org.opensearch.wlm.MutableWorkloadGroupFragment;
+import org.opensearch.wlm.ResourceType;
+import org.opensearch.wlm.WorkloadGroupQueueSettings;
 import org.opensearch.wlm.WorkloadManagementSettings;
 import org.opensearch.wlm.stats.WlmStats;
 import org.opensearch.wlm.stats.WorkloadGroupStats.WorkloadGroupStatsHolder;
@@ -110,6 +114,22 @@ public abstract class WlmThrottlingIntegTestCase extends OpenSearchIntegTestCase
         return sumGroupStat(groupId, WorkloadGroupStatsHolder::getThrottled);
     }
 
+    protected long getQueueCurrent(String groupId) throws Exception {
+        return sumGroupStat(groupId, WorkloadGroupStatsHolder::getQueueCurrent);
+    }
+
+    protected long getQueueCompletions(String groupId) throws Exception {
+        return sumGroupStat(groupId, WorkloadGroupStatsHolder::getQueueCompletions);
+    }
+
+    protected long getQueueRejections(String groupId) throws Exception {
+        return sumGroupStat(groupId, WorkloadGroupStatsHolder::getQueueRejections);
+    }
+
+    protected long getQueueWaitTimeMillis(String groupId) throws Exception {
+        return sumGroupStat(groupId, WorkloadGroupStatsHolder::getQueueWaitTimeMillis);
+    }
+
     /**
      * Sums one stat for a workload group across every node's WLM stats, read from the response objects directly. The
      * group may be absent from a node that has not registered it yet, which contributes nothing.
@@ -128,8 +148,16 @@ public abstract class WlmThrottlingIntegTestCase extends OpenSearchIntegTestCase
     }
 
     protected SearchRequestBuilder blockingSearch(String indexName) {
-        return client().prepareSearch(indexName)
-            .setQuery(scriptQuery(new Script(ScriptType.INLINE, "mockscript", ScriptedBlockPlugin.SCRIPT_NAME, Collections.emptyMap())));
+        return client().prepareSearch(indexName).setQuery(blockingQuery());
+    }
+
+    /** A blocking search that {@code node} coordinates. */
+    protected SearchRequestBuilder blockingSearch(String node, String indexName) {
+        return client(node).prepareSearch(indexName).setQuery(blockingQuery());
+    }
+
+    private static QueryBuilder blockingQuery() {
+        return scriptQuery(new Script(ScriptType.INLINE, "mockscript", ScriptedBlockPlugin.SCRIPT_NAME, Collections.emptyMap()));
     }
 
     protected List<ScriptedBlockPlugin> initBlockFactory() {
@@ -149,13 +177,18 @@ public abstract class WlmThrottlingIntegTestCase extends OpenSearchIntegTestCase
     }
 
     protected void awaitBlockedCount(List<ScriptedBlockPlugin> plugins, int expected) throws Exception {
-        assertBusy(() -> {
-            int blocked = 0;
-            for (ScriptedBlockPlugin plugin : plugins) {
-                blocked += plugin.hits.get();
-            }
-            assertThat("expected searches to reach the blocking script", blocked, greaterThanOrEqualTo(expected));
-        });
+        assertBusy(
+            () -> assertThat("expected searches to reach the blocking script", blockedCount(plugins), greaterThanOrEqualTo(expected))
+        );
+    }
+
+    /** How many searches have reached the blocking script since {@link #initBlockFactory}, summed over the data nodes. */
+    protected static int blockedCount(List<ScriptedBlockPlugin> plugins) {
+        int blocked = 0;
+        for (ScriptedBlockPlugin plugin : plugins) {
+            blocked += plugin.hits.get();
+        }
+        return blocked;
     }
 
     protected void disableBlocks(List<ScriptedBlockPlugin> plugins) {
@@ -183,11 +216,35 @@ public abstract class WlmThrottlingIntegTestCase extends OpenSearchIntegTestCase
         assertAcked(client().admin().cluster().updateSettings(request).get());
     }
 
+    /**
+     * A workload group with the given {@code throttling} settings. A {@code queueSizePerBucket} of 0 configures no queue, so a
+     * request the throttle denies is rejected. A larger value lets it wait in the queue.
+     */
+    protected WorkloadGroup createThrottledGroup(String name, String id, Settings throttling, int queueSizePerBucket) {
+        Settings queue = queueSizePerBucket > 0
+            ? Settings.builder().put(WorkloadGroupQueueSettings.SIZE_PER_BUCKET.getKey(), queueSizePerBucket).build()
+            : Settings.EMPTY;
+        return new WorkloadGroup(
+            name,
+            id,
+            new MutableWorkloadGroupFragment(
+                MutableWorkloadGroupFragment.ResiliencyMode.SOFT,
+                Map.of(ResourceType.CPU, 0.9, ResourceType.MEMORY, 0.9),
+                Settings.EMPTY,
+                throttling,
+                queue
+            ),
+            Instant.now().getMillis()
+        );
+    }
+
     protected void indexDocument(String indexName) {
         assertAcked(
             client().admin()
                 .indices()
                 .prepareCreate(indexName)
+                // One shard, so each search makes exactly one blocking script hit. Admission is on the coordinator,
+                // wherever the shard lives.
                 .setSettings(Settings.builder().put("index.number_of_shards", 1).put("index.number_of_replicas", 0))
         );
         IndexResponse response = client().prepareIndex(indexName)

@@ -33,6 +33,9 @@ import java.util.TreeMap;
  *   <li><b>{@link #VIRTUAL_NODES} virtual nodes</b> per node spread buckets evenly and redistribute a departing node's
  *       share across all survivors.</li>
  *   <li><b>Empty ring:</b> with no eligible node, {@link #ownerFor} is empty and the shared tier is unavailable.</li>
+ *   <li><b>Queueing support:</b> {@link #ownersSupportQueueing} says whether every eligible node also supports request
+ *       queueing. Only eligible nodes can own a bucket, so a node outside the ring, such as a dedicated cluster-manager
+ *       or a coordinating-only node, never affects it.</li>
  * </ul>
  * <p>
  * Accepted rebalance effect: when a bucket moves, the former owner keeps the permits of requests already in flight
@@ -47,10 +50,15 @@ final class ThrottleOwnerSelector {
     // Ring position -> node id.
     private final NavigableMap<Integer, String> ring;
     private final Map<String, DiscoveryNode> nodesById;
+    // Whether every eligible node supports request queueing, computed once since the snapshot never changes.
+    private final boolean ownersSupportQueueing;
 
     private ThrottleOwnerSelector(NavigableMap<Integer, String> ring, Map<String, DiscoveryNode> nodesById) {
         this.ring = ring;
         this.nodesById = nodesById;
+        this.ownersSupportQueueing = nodesById.values()
+            .stream()
+            .allMatch(node -> node.getVersion().onOrAfter(WorkloadGroupQueueSettings.MIN_SUPPORTED_VERSION));
     }
 
     /** Builds a ring from the eligible nodes (see the class javadoc). */
@@ -74,6 +82,16 @@ final class ThrottleOwnerSelector {
     /** Whether the ring has no eligible node, so no bucket has an owner. */
     boolean isEmpty() {
         return ring.isEmpty();
+    }
+
+    /**
+     * Whether every node in this ring is on {@link WorkloadGroupQueueSettings#MIN_SUPPORTED_VERSION} or later, so whichever
+     * node owns a bucket registers the coordinators waiting for it and pushes them grants. True for an empty ring, which
+     * has no owner at all (see {@link #isEmpty}). A node's version changes only when it restarts, which gives it a new
+     * ephemeral id, so the ring is rebuilt and this is computed again.
+     */
+    boolean ownersSupportQueueing() {
+        return ownersSupportQueueing;
     }
 
     /**
