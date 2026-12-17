@@ -32,10 +32,17 @@
 
 package org.opensearch.search.aggregations.metrics;
 
+import org.opensearch.common.xcontent.XContentHelper;
+import org.opensearch.common.xcontent.XContentType;
+import org.opensearch.common.xcontent.json.JsonXContent;
+import org.opensearch.core.common.bytes.BytesReference;
+import org.opensearch.core.xcontent.ToXContent;
+import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.aggregations.ParsedAggregation;
 import org.opensearch.test.InternalAggregationTestCase;
 
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -114,5 +121,17 @@ public class InternalWeightedAvgTests extends InternalAggregationTestCase<Intern
                 throw new AssertionError("Illegal randomisation branch");
         }
         return new InternalWeightedAvg(name, sum, weight, formatter, metadata);
+    }
+
+    public void testValueAsStringSerializedAsString() throws IOException {
+        for (DocValueFormat testFormat : new DocValueFormat[] { DocValueFormat.BOOLEAN, DocValueFormat.UNSIGNED_LONG }) {
+            InternalWeightedAvg weightedAvg = new InternalWeightedAvg("weighted_avg", 10.0, 2.0, testFormat, null);
+            XContentBuilder builder = JsonXContent.contentBuilder();
+            builder.startObject();
+            weightedAvg.doXContentBody(builder, ToXContent.EMPTY_PARAMS);
+            builder.endObject();
+            Map<String, Object> parsed = XContentHelper.convertToMap(BytesReference.bytes(builder), false, XContentType.JSON).v2();
+            assertEquals(testFormat.format(weightedAvg.getValue()).toString(), parsed.get("value_as_string"));
+        }
     }
 }

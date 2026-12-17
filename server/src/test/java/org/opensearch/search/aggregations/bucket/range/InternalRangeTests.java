@@ -33,11 +33,18 @@
 package org.opensearch.search.aggregations.bucket.range;
 
 import org.opensearch.common.collect.Tuple;
+import org.opensearch.common.xcontent.XContentHelper;
+import org.opensearch.common.xcontent.XContentType;
+import org.opensearch.common.xcontent.json.JsonXContent;
+import org.opensearch.core.common.bytes.BytesReference;
+import org.opensearch.core.xcontent.ToXContent;
+import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.aggregations.InternalAggregations;
 import org.opensearch.search.aggregations.InternalMultiBucketAggregation;
 import org.opensearch.search.aggregations.ParsedMultiBucketAggregation;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -160,5 +167,18 @@ public class InternalRangeTests extends InternalRangeTestCase<InternalRange> {
                 throw new AssertionError("Illegal randomisation branch");
         }
         return new InternalRange<>(name, buckets, format, keyed, metadata);
+    }
+
+    public void testAsStringFieldsSerializedAsStrings() throws IOException {
+        for (DocValueFormat testFormat : new DocValueFormat[] { DocValueFormat.BOOLEAN, DocValueFormat.UNSIGNED_LONG }) {
+            double from = testFormat == DocValueFormat.BOOLEAN ? 0.0 : 5.0;
+            double to = testFormat == DocValueFormat.BOOLEAN ? 1.0 : 10.0;
+            InternalRange.Bucket bucket = new InternalRange.Bucket("bucket", from, to, 3, InternalAggregations.EMPTY, false, testFormat);
+            XContentBuilder builder = JsonXContent.contentBuilder();
+            bucket.toXContent(builder, ToXContent.EMPTY_PARAMS);
+            Map<String, Object> parsed = XContentHelper.convertToMap(BytesReference.bytes(builder), false, XContentType.JSON).v2();
+            assertEquals(testFormat.format(from).toString(), parsed.get("from_as_string"));
+            assertEquals(testFormat.format(to).toString(), parsed.get("to_as_string"));
+        }
     }
 }

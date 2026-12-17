@@ -36,8 +36,14 @@ import org.apache.lucene.tests.util.TestUtil;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.MockBigArrays;
 import org.opensearch.common.util.MockPageCacheRecycler;
+import org.opensearch.common.xcontent.XContentHelper;
+import org.opensearch.common.xcontent.XContentType;
+import org.opensearch.common.xcontent.json.JsonXContent;
 import org.opensearch.core.common.breaker.CircuitBreaker;
+import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.indices.breaker.NoneCircuitBreakerService;
+import org.opensearch.core.xcontent.ToXContent;
+import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.script.ScriptService;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.aggregations.InternalAggregation;
@@ -47,6 +53,7 @@ import org.opensearch.search.aggregations.ParsedMultiBucketAggregation;
 import org.opensearch.search.aggregations.pipeline.PipelineAggregator;
 import org.opensearch.test.InternalMultiBucketAggregationTestCase;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -466,5 +473,26 @@ public class InternalVariableWidthHistogramTests extends InternalMultiBucketAggr
     protected void assertReduced(InternalVariableWidthHistogram reduced, List<InternalVariableWidthHistogram> inputs) {
         // It's very difficult to determine what the buckets should be without running the clustering algorithm.
         // For now, randomized tests are avoided. Refer to the hardcoded written tests above.
+    }
+
+    public void testAsStringFieldsSerializedAsStrings() throws IOException {
+        for (DocValueFormat testFormat : new DocValueFormat[] { DocValueFormat.BOOLEAN, DocValueFormat.UNSIGNED_LONG }) {
+            double min = testFormat == DocValueFormat.BOOLEAN ? 0.0 : 3.0;
+            double key = testFormat == DocValueFormat.BOOLEAN ? 0.5 : 5.0;
+            double max = testFormat == DocValueFormat.BOOLEAN ? 1.0 : 7.0;
+            InternalVariableWidthHistogram.Bucket bucket = new InternalVariableWidthHistogram.Bucket(
+                key,
+                new InternalVariableWidthHistogram.Bucket.BucketBounds(min, max),
+                2,
+                testFormat,
+                InternalAggregations.EMPTY
+            );
+            XContentBuilder builder = JsonXContent.contentBuilder();
+            bucket.toXContent(builder, ToXContent.EMPTY_PARAMS);
+            Map<String, Object> parsed = XContentHelper.convertToMap(BytesReference.bytes(builder), false, XContentType.JSON).v2();
+            assertEquals(testFormat.format(min).toString(), parsed.get("min_as_string"));
+            assertEquals(testFormat.format(key).toString(), parsed.get("key_as_string"));
+            assertEquals(testFormat.format(max).toString(), parsed.get("max_as_string"));
+        }
     }
 }
