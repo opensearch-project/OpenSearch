@@ -110,6 +110,32 @@ public class VisibleSubsetBlendedTermStatisticsIT extends OpenSearchIntegTestCas
         assertScopedScores(QueryBuilders.matchQuery("body", "quick").fuzziness(Fuzziness.ONE));
     }
 
+    public void testCrossFieldsTermOnlyInHiddenDocumentsOfAShard() {
+        indexTermsOnlyInHiddenDocumentsOfShardA();
+        assertScopedScores(multiMatch("wolf", MultiMatchQueryBuilder.Type.CROSS_FIELDS));
+    }
+
+    public void testFuzzyTermOnlyInHiddenDocumentsOfAShard() {
+        indexTermsOnlyInHiddenDocumentsOfShardA();
+        assertScopedScores(QueryBuilders.matchQuery("body", "lynx").fuzziness(Fuzziness.ONE));
+    }
+
+    /**
+     * On the shard of routing a, title:wolf and body:lunx occur only in hidden documents, in more documents than any
+     * visible document holds a term of the same blend. On the shard of routing b, visible documents hold both terms.
+     */
+    private void indexTermsOnlyInHiddenDocumentsOfShardA() {
+        for (String index : List.of("docs", "reference")) {
+            indexVisible(index, "7", "a", "dog", "wolf lynx");
+            indexVisible(index, "8", "b", "wolf", "wolf lunx");
+            indexVisible(index, "9", "b", "fox", "lynx lynx");
+        }
+        for (int i = 0; i < 3; i++) {
+            indexHidden("a", "wolf", "lunx");
+        }
+        refresh();
+    }
+
     private static MultiMatchQueryBuilder multiMatch(String text, MultiMatchQueryBuilder.Type type) {
         return QueryBuilders.multiMatchQuery(text, "title", "body").type(type);
     }
