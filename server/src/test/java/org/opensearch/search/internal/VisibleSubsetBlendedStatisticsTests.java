@@ -37,20 +37,17 @@ import org.apache.lucene.search.similarities.Similarity;
 import org.apache.lucene.store.Directory;
 import org.opensearch.common.lucene.search.function.FunctionScoreQuery;
 import org.opensearch.common.lucene.search.function.WeightFactorFunction;
-import org.opensearch.index.shard.IndexShard;
-import org.opensearch.index.shard.SearchOperationListener;
 import org.opensearch.lucene.queries.BlendedTermQuery;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Stream;
-
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
 /**
  * Queries that blend term statistics across terms must blend the statistics of the visible subset. The oracle is a
@@ -139,25 +136,19 @@ public class VisibleSubsetBlendedStatisticsTests extends OpenSearchTestCase {
     }
 
     public void testCrossFieldBlendScoresAsOnAFilteredIndex() throws IOException {
-        Query query = crossFields("quick", "fox");
-        assertScores(scores(new IndexSearcher(referenceReader), query), scores(scopedSearcher(VISIBLE), scoped(query, VISIBLE)));
+        assertBlendScoresAsOnAFilteredIndex(crossFields("quick", "fox"));
     }
 
     public void testCrossFieldBlendOverEveryDocumentScoresAsWithoutASubset() throws IOException {
-        Query query = crossFields("quick", "fox");
-        Query everything = new MatchAllDocsQuery();
-        assertScores(scores(unscopedSearcher(), query), scores(scopedSearcher(everything), scoped(query, everything)));
+        assertScoresAsWithoutASubset(crossFields("quick", "fox"));
     }
 
     public void testFuzzyBlendScoresAsOnAFilteredIndex() throws IOException {
-        Query query = new FuzzyQuery(new Term("body", "quick"), 1);
-        assertScores(scores(new IndexSearcher(referenceReader), query), scores(scopedSearcher(VISIBLE), scoped(query, VISIBLE)));
+        assertBlendScoresAsOnAFilteredIndex(new FuzzyQuery(new Term("body", "quick"), 1));
     }
 
     public void testFuzzyBlendOverEveryDocumentScoresAsWithoutASubset() throws IOException {
-        Query query = new FuzzyQuery(new Term("body", "quick"), 1);
-        Query everything = new MatchAllDocsQuery();
-        assertScores(scores(unscopedSearcher(), query), scores(scopedSearcher(everything), scoped(query, everything)));
+        assertScoresAsWithoutASubset(new FuzzyQuery(new Term("body", "quick"), 1));
     }
 
     public void testATermQueryBesideTheBlendKeepsItsOwnStatistics() throws IOException {
@@ -165,7 +156,7 @@ public class VisibleSubsetBlendedStatisticsTests extends OpenSearchTestCase {
         Query query = new BooleanQuery.Builder().add(crossFields("quick", "fox"), BooleanClause.Occur.SHOULD)
             .add(new TermQuery(new Term("title", "quick")), BooleanClause.Occur.SHOULD)
             .build();
-        assertScores(scores(new IndexSearcher(referenceReader), query), scores(scopedSearcher(VISIBLE), scoped(query, VISIBLE)));
+        assertBlendScoresAsOnAFilteredIndex(query);
     }
 
     public void testDfsCollectsTheBlendedStatistics() throws IOException {
@@ -182,7 +173,7 @@ public class VisibleSubsetBlendedStatisticsTests extends OpenSearchTestCase {
         IndexSearcher reference = new IndexSearcher(referenceReader);
         reference.setSimilarity(similarity);
         for (Query query : List.of(crossFields("quick", "fox"), new FuzzyQuery(new Term("body", "quick"), 1))) {
-            assertScores(scores(reference, query), scores(scopedSearcher(VISIBLE, similarity), scoped(query, VISIBLE)));
+            assertScores(scores(reference, query), scores(searcher(VISIBLE, similarity), scoped(query, VISIBLE)));
         }
     }
 
@@ -225,12 +216,13 @@ public class VisibleSubsetBlendedStatisticsTests extends OpenSearchTestCase {
             List.of(new FuzzyQuery(new Term("title", "quick"), 1), new FuzzyQuery(new Term("body", "quick"), 1)),
             0f
         );
-        assertScores(scores(new IndexSearcher(referenceReader), query), scores(scopedSearcher(VISIBLE), scoped(query, VISIBLE)));
+        assertBlendScoresAsOnAFilteredIndex(query);
     }
 
     public void testFuzzyBlendUnderFunctionScoreScoresAsOnAFilteredIndex() throws IOException {
-        Query query = new FunctionScoreQuery(new FuzzyQuery(new Term("body", "quick"), 1), new WeightFactorFunction(2f));
-        assertScores(scores(new IndexSearcher(referenceReader), query), scores(scopedSearcher(VISIBLE), scoped(query, VISIBLE)));
+        assertBlendScoresAsOnAFilteredIndex(
+            new FunctionScoreQuery(new FuzzyQuery(new Term("body", "quick"), 1), new WeightFactorFunction(2f))
+        );
     }
 
     public void testTwoFuzzyBlendsThatShareATermKeepTheirOwnStatistics() throws IOException {
@@ -247,8 +239,16 @@ public class VisibleSubsetBlendedStatisticsTests extends OpenSearchTestCase {
         assertBlendScoresAsOnAFilteredIndex(query);
     }
 
+    public void testFuzzyBlendOverEveryDocumentRegistersLuceneBlend() throws IOException {
+        // Pins the docFreq and totalTermFreq rule to Lucene's BlendedTermQuery, so a Lucene change to the rule fails here.
+        Query query = new FuzzyQuery(new Term("body", "quick"), 1);
+        Map<Term, TermStatistics> lucene = blendedStatistics(new IndexSearcher(scopedReader), query);
+        assertEquals(lucene, blendedStatistics(searcher(new MatchAllDocsQuery()), query));
+        assertBlendChangesStatistics(scopedReader, lucene);
+    }
+
     public void testWithoutASubsetNoTermGetsGivenStatistics() throws IOException {
-        expectThrows(IllegalStateException.class, () -> unscopedSearcher().withVisibleSubsetStatistics(new Term("body", "quick"), 1, 1));
+        expectThrows(IllegalStateException.class, () -> searcher(null).withVisibleSubsetStatistics(new Term("body", "quick"), 1, 1));
     }
 
     private static Query crossFields(String... words) {
@@ -267,32 +267,44 @@ public class VisibleSubsetBlendedStatisticsTests extends OpenSearchTestCase {
     }
 
     private void assertBlendScoresAsOnAFilteredIndex(Query query) throws IOException {
-        assertScores(scores(new IndexSearcher(referenceReader), query), scores(scopedSearcher(VISIBLE), scoped(query, VISIBLE)));
+        assertScores(scores(new IndexSearcher(referenceReader), query), scores(searcher(VISIBLE), scoped(query, VISIBLE)));
+    }
+
+    /** A subset of every document must score as no subset. */
+    private void assertScoresAsWithoutASubset(Query query) throws IOException {
+        Query everything = new MatchAllDocsQuery();
+        assertScores(scores(searcher(null), query), scores(searcher(everything), scoped(query, everything)));
     }
 
     /** The blend must give the term this docFreq over the visible subset, or the cap does not bind. */
     private void assertBlendedDocFreq(Query query, Term term, long docFreq) throws IOException {
-        assertEquals(docFreq, blendedStatistics(scopedSearcher(VISIBLE).rewrite(query)).get(term).docFreq());
+        assertEquals(docFreq, blendedStatistics(searcher(VISIBLE), query).get(term).docFreq());
     }
 
     /** The dfs phase must collect the docFreq and totalTermFreq that the blend gives each term on a filtered index. */
     private void assertDfsCollectsTheBlend(Query query) throws IOException {
-        Map<Term, TermStatistics> expected = blendedStatistics(new IndexSearcher(referenceReader).rewrite(query));
-        ContextIndexSearcher searcher = scopedSearcher(VISIBLE);
+        Map<Term, TermStatistics> expected = blendedStatistics(new IndexSearcher(referenceReader), query);
+        ContextIndexSearcher searcher = searcher(VISIBLE);
         Map<Term, TermStatistics> collected = new HashMap<>();
-        for (Term term : terms(searcher.rewrite(query))) {
+        Set<Term> terms = new HashSet<>();
+        searcher.rewrite(query).visit(QueryVisitor.termCollector(terms));
+        for (Term term : terms) {
             collected.put(term, searcher.visibleSubsetTermStatistics(term, scopedReader.docFreq(term), scopedReader.totalTermFreq(term)));
         }
         assertEquals(expected, collected);
-        Map<Term, TermStatistics> raw = rawStatistics(expected.keySet());
-        assertTrue(
-            "the blend must change a docFreq, or this test proves nothing",
-            expected.keySet().stream().anyMatch(term -> expected.get(term).docFreq() != raw.get(term).docFreq())
-        );
-        assertTrue(
-            "the blend must change a totalTermFreq, or this test proves nothing",
-            expected.keySet().stream().anyMatch(term -> expected.get(term).totalTermFreq() != raw.get(term).totalTermFreq())
-        );
+        assertBlendChangesStatistics(referenceReader, expected);
+    }
+
+    /** The blend must change a docFreq and a totalTermFreq of the reader, or the test that compares it proves nothing. */
+    private static void assertBlendChangesStatistics(IndexReader reader, Map<Term, TermStatistics> blended) throws IOException {
+        boolean docFreqChanged = false;
+        boolean totalTermFreqChanged = false;
+        for (Map.Entry<Term, TermStatistics> entry : blended.entrySet()) {
+            docFreqChanged |= entry.getValue().docFreq() != reader.docFreq(entry.getKey());
+            totalTermFreqChanged |= entry.getValue().totalTermFreq() != reader.totalTermFreq(entry.getKey());
+        }
+        assertTrue("the blend must change a docFreq, or this test proves nothing", docFreqChanged);
+        assertTrue("the blend must change a totalTermFreq, or this test proves nothing", totalTermFreqChanged);
     }
 
     private static Query scoped(Query query, Query filter) {
@@ -315,18 +327,17 @@ public class VisibleSubsetBlendedStatisticsTests extends OpenSearchTestCase {
         }
     }
 
-    /** The docFreq and totalTermFreq each scoring TermQuery of a rewritten query carries. */
-    private static Map<Term, TermStatistics> blendedStatistics(Query rewritten) {
-        Map<Term, TermStatistics> statistics = new HashMap<>();
-        rewritten.visit(new QueryVisitor() {
+    /**
+     * The docFreq and totalTermFreq that the searcher serves for each scoring TermQuery of the rewritten query. A
+     * searcher with a visible subset serves the blend that the rewrite registered for the term.
+     */
+    private static Map<Term, TermStatistics> blendedStatistics(IndexSearcher searcher, Query query) throws IOException {
+        List<TermQuery> termQueries = new ArrayList<>();
+        searcher.rewrite(query).visit(new QueryVisitor() {
             @Override
-            public void consumeTerms(Query query, Term... terms) {
-                if (query instanceof TermQuery termQuery && termQuery.getTermStates() != null) {
-                    TermStates states = termQuery.getTermStates();
-                    statistics.put(
-                        termQuery.getTerm(),
-                        new TermStatistics(termQuery.getTerm().bytes(), states.docFreq(), states.totalTermFreq())
-                    );
+            public void consumeTerms(Query source, Term... terms) {
+                if (source instanceof TermQuery termQuery && termQuery.getTermStates() != null) {
+                    termQueries.add(termQuery);
                 }
             }
 
@@ -335,71 +346,33 @@ public class VisibleSubsetBlendedStatisticsTests extends OpenSearchTestCase {
                 return this;
             }
         });
-        return statistics;
-    }
-
-    private Map<Term, TermStatistics> rawStatistics(Iterable<Term> terms) throws IOException {
         Map<Term, TermStatistics> statistics = new HashMap<>();
-        for (Term term : terms) {
-            statistics.put(term, new TermStatistics(term.bytes(), referenceReader.docFreq(term), referenceReader.totalTermFreq(term)));
+        for (TermQuery termQuery : termQueries) {
+            TermStates states = termQuery.getTermStates();
+            statistics.put(termQuery.getTerm(), searcher.termStatistics(termQuery.getTerm(), states.docFreq(), states.totalTermFreq()));
         }
         return statistics;
     }
 
-    private static List<Term> terms(Query rewritten) {
-        List<Term> terms = new ArrayList<>();
-        rewritten.visit(new QueryVisitor() {
-            @Override
-            public void consumeTerms(Query query, Term... queryTerms) {
-                terms.addAll(List.of(queryTerms));
-            }
-
-            @Override
-            public QueryVisitor getSubVisitor(BooleanClause.Occur occur, Query parent) {
-                return this;
-            }
-        });
-        return terms;
+    /** A searcher over the scoped index, with the filter as its visible subset unless it is null. */
+    private ContextIndexSearcher searcher(Query filter) throws IOException {
+        return searcher(filter, IndexSearcher.getDefaultSimilarity());
     }
 
-    private ContextIndexSearcher unscopedSearcher() throws IOException {
-        return searcher(scopedReader);
-    }
-
-    private ContextIndexSearcher scopedSearcher(Query filter) throws IOException {
-        return scopedSearcher(filter, IndexSearcher.getDefaultSimilarity());
-    }
-
-    private ContextIndexSearcher scopedSearcher(Query filter, Similarity similarity) throws IOException {
-        ContextIndexSearcher searcher = searcher(scopedReader, similarity);
-        searcher.visibleSubsetFilter(filter);
-        return searcher;
-    }
-
-    private static ContextIndexSearcher searcher(IndexReader reader) throws IOException {
-        return searcher(reader, IndexSearcher.getDefaultSimilarity());
-    }
-
-    private static ContextIndexSearcher searcher(IndexReader reader, Similarity similarity) throws IOException {
-        SearchContext context = mock(SearchContext.class);
-        IndexShard indexShard = mock(IndexShard.class);
-        when(context.indexShard()).thenReturn(indexShard);
-        when(indexShard.getSearchOperationListener()).thenReturn(new SearchOperationListener() {
-        });
-        when(context.bucketCollectorProcessor()).thenReturn(SearchContext.NO_OP_BUCKET_COLLECTOR_PROCESSOR);
-        return new ContextIndexSearcher(
-            reader,
+    private ContextIndexSearcher searcher(Query filter, Similarity similarity) throws IOException {
+        ContextIndexSearcher searcher = new ContextIndexSearcher(
+            scopedReader,
             similarity,
             IndexSearcher.getDefaultQueryCache(),
             IndexSearcher.getDefaultQueryCachingPolicy(),
             true,
             null,
-            context
+            ContextIndexSearcherFilteredStatisticsTests.baseContext()
         );
-    }
-
-    private static Document doc(String dept, String id, String[] titleAndBody) {
-        return document(dept, id, new String[] { "title", titleAndBody[0], "body", titleAndBody[1] });
+        if (filter != null) {
+            searcher.visibleSubsetFilter(filter);
+        }
+        return searcher;
     }
 
     private static Document document(String dept, String id, String[] fieldsAndValues) {

@@ -142,12 +142,11 @@ public abstract class BlendedTermQuery extends Query {
         int[] blendedDocFreqs = docFreqs.clone();
         blend(blendedDocFreqs, totalTermFreqs, sumTotalTermFreqs, docCounts, maxDoc);
         Term[] scored = terms.clone();
-        IndexReaderContext readerContext = searcher.getIndexReader().getContext();
         for (int i = 0; i < terms.length; i++) {
-            // A term that no visible document holds keeps the searcher's placeholder statistics.
+            // A term that no visible document holds keeps the searcher's placeholder statistics. The searcher serves
+            // the blend for the copy, so ctx keeps the shard statistics.
             if (docFreqs[i] > 0) {
                 scored[i] = searcher.withVisibleSubsetStatistics(terms[i], blendedDocFreqs[i], totalTermFreqs[i]);
-                ctx[i] = withStatistics(readerContext, ctx[i], blendedDocFreqs[i], totalTermFreqs[i]);
             }
         }
         return topLevelQuery(scored, ctx, docFreqs, maxDoc);
@@ -156,6 +155,9 @@ public abstract class BlendedTermQuery extends Query {
     protected abstract Query topLevelQuery(Term[] terms, TermStates[] ctx, int[] docFreqs, int maxDoc);
 
     protected void blend(final TermStates[] contexts, int maxDoc, IndexReader reader) throws IOException {
+        if (contexts.length <= 1) {
+            return;
+        }
         int[] docFreqs = new int[contexts.length];
         long[] totalTermFreqs = new long[contexts.length];
         long[] sumTotalTermFreqs = new long[contexts.length];
@@ -163,7 +165,7 @@ public abstract class BlendedTermQuery extends Query {
         for (int i = 0; i < contexts.length; i++) {
             docFreqs[i] = contexts[i].docFreq();
             totalTermFreqs[i] = contexts[i].totalTermFreq();
-            if (contexts.length > 1 && totalTermFreqs[i] > 0) {
+            if (totalTermFreqs[i] > 0) {
                 sumTotalTermFreqs[i] = reader.getSumTotalTermFreq(terms[i].field());
                 docCounts[i] = reader.getDocCount(terms[i].field());
             }
