@@ -86,7 +86,7 @@ public interface SearchPhaseContext extends Executor {
     void sendSearchResponse(InternalSearchResponse internalSearchResponse, AtomicArray<SearchPhaseResult> queryResults);
 
     /**
-     * Notifies the top-level listener of the provided exception
+     * Fails the current phase, unless it already ended, and notifies the top-level listener of the provided exception
      */
     void onFailure(Exception e);
 
