@@ -267,7 +267,8 @@ public class VisibleSubsetBlendedStatisticsTests extends OpenSearchTestCase {
                     scoped.visibleSubsetCollectionStatistics("body").sumTotalTermFreq()
                 );
                 Query query = crossFields("quick");
-                Map<Term, Long> expected = blendedDocFreqs(searcher(reader).rewrite(query));
+                Map<Term, Long> expected = new HashMap<>();
+                blendedStatistics(searcher(reader).rewrite(query)).forEach((term, stats) -> expected.put(term, stats.docFreq()));
                 Map<Term, Long> collected = new HashMap<>();
                 for (Term term : terms(scoped.rewrite(query))) {
                     collected.put(
