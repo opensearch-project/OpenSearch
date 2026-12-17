@@ -1271,25 +1271,28 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
     public void testCanWaitIn() {
         Settings nodeLimit = Settings.builder().put("node_limit", 1).build();
         String bucket = groupBucket("wg-1");
-        assertTrue("same config", WorkloadGroupService.canWaitIn(queueingGroup("wg-1", nodeLimit, queueOf(10)), bucket));
-        assertFalse("group deleted", WorkloadGroupService.canWaitIn(null, bucket));
+        assertTrue("same config", WorkloadGroupNodeThrottleService.canWaitIn(queueingGroup("wg-1", nodeLimit, queueOf(10)), bucket));
+        assertFalse("group deleted", WorkloadGroupNodeThrottleService.canWaitIn(null, bucket));
         WorkloadGroup byUser = queueingGroup("wg-1", Settings.builder().put("by", "username").put("node_limit", 1).build(), queueOf(10));
-        assertFalse("by change", WorkloadGroupService.canWaitIn(byUser, bucket));
-        assertTrue("a bucket of the new dimension", WorkloadGroupService.canWaitIn(byUser, "wg-1:username:alice"));
+        assertFalse("by change", WorkloadGroupNodeThrottleService.canWaitIn(byUser, bucket));
+        assertTrue("a bucket of the new dimension", WorkloadGroupNodeThrottleService.canWaitIn(byUser, "wg-1:username:alice"));
         assertFalse(
             "node tier removed",
-            WorkloadGroupService.canWaitIn(queueingGroup("wg-1", Settings.builder().put("shared_limit", 1).build(), queueOf(10)), bucket)
+            WorkloadGroupNodeThrottleService.canWaitIn(
+                queueingGroup("wg-1", Settings.builder().put("shared_limit", 1).build(), queueOf(10)),
+                bucket
+            )
         );
         assertFalse(
             "a node_limit below 1 turns the tier off",
-            WorkloadGroupService.canWaitIn(
+            WorkloadGroupNodeThrottleService.canWaitIn(
                 queueingGroup("wg-1", Settings.builder().put("node_limit", 0).put("shared_limit", 2).build(), queueOf(10)),
                 bucket
             )
         );
         assertFalse(
             "entering MONITOR",
-            WorkloadGroupService.canWaitIn(
+            WorkloadGroupNodeThrottleService.canWaitIn(
                 queueingGroup("wg-1", nodeLimit, queueOf(10), MutableWorkloadGroupFragment.ResiliencyMode.MONITOR),
                 bucket
             )
@@ -1297,19 +1300,22 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         // Waiters only wait on node permits of their own bucket, so these changes keep it.
         assertTrue(
             "shared tier added",
-            WorkloadGroupService.canWaitIn(
+            WorkloadGroupNodeThrottleService.canWaitIn(
                 queueingGroup("wg-1", Settings.builder().put("node_limit", 1).put("shared_limit", 1).build(), queueOf(10)),
                 bucket
             )
         );
         assertTrue(
             "numeric change",
-            WorkloadGroupService.canWaitIn(queueingGroup("wg-1", Settings.builder().put("node_limit", 3).build(), queueOf(10)), bucket)
+            WorkloadGroupNodeThrottleService.canWaitIn(
+                queueingGroup("wg-1", Settings.builder().put("node_limit", 3).build(), queueOf(10)),
+                bucket
+            )
         );
-        assertTrue("queue resize", WorkloadGroupService.canWaitIn(queueingGroup("wg-1", nodeLimit, queueOf(20)), bucket));
+        assertTrue("queue resize", WorkloadGroupNodeThrottleService.canWaitIn(queueingGroup("wg-1", nodeLimit, queueOf(20)), bucket));
         assertTrue(
             "SOFT",
-            WorkloadGroupService.canWaitIn(
+            WorkloadGroupNodeThrottleService.canWaitIn(
                 queueingGroup("wg-1", nodeLimit, queueOf(20), MutableWorkloadGroupFragment.ResiliencyMode.SOFT),
                 bucket
             )

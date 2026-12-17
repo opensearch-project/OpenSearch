@@ -45,7 +45,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 
 import static org.opensearch.wlm.tracker.WorkloadGroupResourceUsageTrackerService.TRACKED_RESOURCES;
@@ -78,8 +77,6 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
     private final Set<WorkloadGroup> deletedWorkloadGroups;
     private final NodeDuressTrackers nodeDuressTrackers;
     private final WorkloadGroupsStateAccessor workloadGroupsStateAccessor;
-    // Node-local in-flight counters per throttle bucket.
-    private final WorkloadGroupThrottleTracker throttleTracker = new WorkloadGroupThrottleTracker();
     private volatile WorkloadGroupSharedThrottleService sharedThrottleService;
     // Whether any workload group in the applied cluster state configures throttling; see isThrottlingActive.
     private volatile boolean throttlingConfigured;
@@ -88,8 +85,8 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
     private volatile Map<String, QueueSize> queueSizePerBucketByGroup;
     // Whether the applied cluster state has any workload group; see isResourceLimitCheckActive.
     private volatile boolean hasWorkloadGroups;
-    // Coordinator-local request queues for searches a node limit denied.
-    private final WorkloadGroupQueueService queueService;
+    // Node-local permits per throttle bucket and the queues of searches a node limit denied.
+    private final WorkloadGroupNodeThrottleService nodeThrottleService;
 
     public WorkloadGroupService(
         WorkloadGroupTaskCancellationService taskCancellationService,
@@ -172,7 +169,7 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         this.hasWorkloadGroups = activeWorkloadGroups.isEmpty() == false;
         this.deletedWorkloadGroups = deletedWorkloadGroups;
         this.workloadGroupsStateAccessor = workloadGroupsStateAccessor;
-        this.queueService = queueService;
+        this.nodeThrottleService = new WorkloadGroupNodeThrottleService(threadPool, queueService, this::getWorkloadGroupById);
         activeWorkloadGroups.forEach(workloadGroup -> this.workloadGroupsStateAccessor.addNewWorkloadGroup(workloadGroup.get_id()));
         this.workloadGroupsStateAccessor.addNewWorkloadGroup(WorkloadGroupTask.DEFAULT_WORKLOAD_GROUP_ID_SUPPLIER.get());
         this.clusterService.addListener(this);
@@ -184,59 +181,16 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
     void doRun() {
         final WlmMode wlmMode = workloadManagementSettings.getWlmMode();
         if (wlmMode != WlmMode.ENABLED) {
-            releaseQueuedRequestsWhileNotEnabled();
+            nodeThrottleService.releaseQueuedRequestsWhileNotEnabled();
             if (wlmMode == WlmMode.DISABLED) {
                 return;
             }
         }
         taskCancellationService.cancelTasks(nodeDuressTrackers::isNodeInDuress, activeWorkloadGroups, deletedWorkloadGroups);
         taskCancellationService.pruneDeletedWorkloadGroups(deletedWorkloadGroups);
-        // Queue backstop. Fills slots a node_limit increase added and recovers a missed hand-off (see sweepDrainNode).
-        queueService.sweep(this::sweepDrainNode);
-    }
-
-    // While WLM is not ENABLED, queued requests would still wait for node permits under limits WLM no longer enforces, and
-    // while DISABLED the backstop sweep never runs. So each run releases them untracked, including one that parks after the
-    // switch. With an empty queue this only reads each group's depth. Unlike a config change, this release does not check
-    // the bucket against the live config, so a park racing a re-enable is released too, which is accepted since mode
-    // switches are rare.
-    private void releaseQueuedRequestsWhileNotEnabled() {
-        if (queueService.hasWaitingRequests() == false) {
-            return;
-        }
-        for (String groupId : queueService.queuedGroupIds()) {
-            if (queueService.waitingDepth(groupId) > 0) {
-                releaseQueuedGroup(groupId, "WLM is not enabled");
-            }
-        }
-    }
-
-    private void releaseQueuedGroup(String groupId, String reason) {
-        try {
-            final int released = queueService.releaseAllUntracked(groupId);
-            if (released > 0) {
-                logger.info("Released {} queued request(s) for workload group [{}]: {}.", released, groupId, reason);
-            }
-        } catch (Exception e) {
-            logger.warn("Failed to release the queued backlog for workload group [" + groupId + "]", e);
-        }
-    }
-
-    /**
-     * The group's <em>current</em> {@code node_limit} from cluster state, or {@link WorkloadGroupThrottleSettings#UNSET_LIMIT}
-     * if the group is gone, the tier is not configured, or its config cannot be read. Read fresh (not captured) everywhere
-     * a drain re-acquires, so a live limit update takes effect on the very next drain.
-     */
-    private int currentNodeLimit(String groupId) {
-        try {
-            WorkloadGroup workloadGroup = getWorkloadGroupById(groupId);
-            if (workloadGroup == null) {
-                return WorkloadGroupThrottleSettings.UNSET_LIMIT;
-            }
-            return WorkloadGroupThrottleSettings.NODE_LIMIT.get(workloadGroup.getMutableWorkloadGroupFragment().getThrottling());
-        } catch (Exception e) {
-            return WorkloadGroupThrottleSettings.UNSET_LIMIT;
-        }
+        // Queue backstop. Fills slots a node_limit increase added, recovers a missed hand-off, and releases the buckets the
+        // live config no longer queues in.
+        nodeThrottleService.sweep();
     }
 
     /**
@@ -305,7 +259,7 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         this.throttlingConfigured = anyGroupConfiguresThrottling(currentWorkloadGroups.values());
         this.queueSizePerBucketByGroup = queueSizesByGroup(currentWorkloadGroups.values());
         this.hasWorkloadGroups = activeWorkloadGroups.isEmpty() == false;
-        sweepGroupsAsync(changedGroupIds);
+        nodeThrottleService.sweepGroupsAsync(changedGroupIds);
     }
 
     private static boolean anyGroupConfiguresThrottling(Iterable<WorkloadGroup> workloadGroups) {
@@ -333,72 +287,6 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
      */
     public boolean isResourceLimitCheckActive() {
         return hasWorkloadGroups && workloadManagementSettings.getWlmMode() == WlmMode.ENABLED;
-    }
-
-    /**
-     * Whether a request can still wait in {@code bucketKey} under the group's live config {@code liveGroup}. A request waits
-     * only for a node permit of its own bucket, so the live group must exist, must not be in {@code MONITOR}, must have a
-     * node tier, and must still throttle by the dimension the bucket key names. A {@code node_limit} below 1 turns the node
-     * tier off, the same as unset. When this returns false, no request that read the live config can be waiting there, so
-     * the bucket holds only requests that queued under an older config, and {@link #sweepDrainNode} releases them untracked. That covers a deleted group, a {@code by} change, a removed
-     * {@code node_limit} and a switch to {@code MONITOR}. Numeric limit, {@code shared_limit} and queue size changes keep the
-     * bucket, and a raised {@code node_limit} is filled oldest first. {@link #doRun} releases everything while global WLM is
-     * not {@code ENABLED}.
-     * <p>
-     * The release is a best-effort cutover. The released backlog (at most
-     * {@link WorkloadGroupQueueSettings#MAX_GROUP_QUEUE_DEPTH} requests per group on each coordinator) starts at once with
-     * no permit on top of new arrivals. That briefly exceeds the new limits after a rare operator action, which is accepted.
-     * Package-private for tests.
-     */
-    static boolean canWaitIn(WorkloadGroup liveGroup, String bucketKey) {
-        if (liveGroup == null || liveGroup.getResiliencyMode() == MutableWorkloadGroupFragment.ResiliencyMode.MONITOR) {
-            return false;
-        }
-        final Settings throttling = liveGroup.getMutableWorkloadGroupFragment().getThrottling();
-        if (isNodeTierActive(throttling) == false) {
-            return false;
-        }
-        final String by = effectiveBy(throttling);
-        return by != null && bucketKey.startsWith(liveGroup.get_id() + BUCKET_KEY_DELIMITER + by + BUCKET_KEY_DELIMITER);
-    }
-
-    // The effective throttle dimension, or null if this node cannot interpret the throttling config.
-    private static String effectiveBy(Settings throttling) {
-        try {
-            return WorkloadGroupThrottleSettings.getEffectiveBy(throttling);
-        } catch (IllegalArgumentException e) {
-            return null;
-        }
-    }
-
-    private static boolean isNodeTierActive(Settings throttling) {
-        try {
-            return WorkloadGroupThrottleSettings.NODE_LIMIT.get(throttling) > 0;
-        } catch (IllegalArgumentException e) {
-            return false;
-        }
-    }
-
-    /**
-     * Settles the queues of the supplied groups under their new config on one asynchronous task. Each waiting bucket goes
-     * through {@link #sweepDrainNode}, which releases the buckets the new config no longer queues in and fills permits a
-     * raised limit added. It runs after the new state is visible, so it reads the new config and never releases a request
-     * that queued under it. Config updates run on cluster-state application threads, which must not poll deep queues and
-     * complete one listener per request.
-     */
-    private void sweepGroupsAsync(Set<String> groupIds) {
-        if (groupIds.isEmpty()) {
-            return;
-        }
-        threadPool.executor(ThreadPool.Names.GENERIC).execute(() -> queueService.sweep((groupId, bucketKey) -> {
-            if (groupIds.contains(groupId)) {
-                try {
-                    sweepDrainNode(groupId, bucketKey);
-                } catch (Exception e) {
-                    logger.warn("Failed to settle the queued backlog for workload group [" + groupId + "]", e);
-                }
-            }
-        }));
     }
 
     /**
@@ -434,7 +322,7 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
                 boolean shouldInclude = workloadGroupIds.contains("_all") || workloadGroupIds.contains(workloadGroupId);
                 if (shouldInclude) {
                     if (requestedBreached == null || requestedBreached == resourceLimitBreached(workloadGroupId, currentState)) {
-                        long queueCurrent = queueService.waitingDepth(workloadGroupId);
+                        long queueCurrent = nodeThrottleService.waitingDepth(workloadGroupId);
                         statsHolderMap.put(workloadGroupId, WorkloadGroupStatsHolder.from(currentState, queueCurrent));
                     }
                 }
@@ -547,7 +435,7 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
      */
     @InternalApi
     public boolean isQueued(String workloadGroupId, long taskId) {
-        return workloadGroupId != null && queueService.isWaiting(workloadGroupId, taskId);
+        return workloadGroupId != null && nodeThrottleService.isQueued(workloadGroupId, taskId);
     }
 
     /**
@@ -599,12 +487,7 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
             final String groupId = plan.workloadGroup().get_id();
             final Releasable localPermit;
             try {
-                // Queued requests come first. Give any free slots to the bucket's backlog, oldest first, before this request
-                // tries for one.
-                if (queueService.hasWaiting(groupId, plan.bucketKey())) {
-                    sweepDrainNode(groupId, plan.bucketKey());
-                }
-                localPermit = acquireNodePermit(groupId, plan.bucketKey(), plan.nodeLimit());
+                localPermit = nodeThrottleService.tryAcquire(groupId, plan.bucketKey(), plan.nodeLimit());
             } catch (Exception e) {
                 logger.debug(
                     () -> "Skipping node-level throttle for workload group [" + task.getWorkloadGroupId() + "] due to an error",
@@ -681,97 +564,9 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
             deliverThrottleBreach(plan, false, false, task, listener);
             return;
         }
-        if (queueService.tryEnqueue(groupId, plan.bucketKey(), task, plan.queueSizePerBucket(), listener) == false) {
+        if (nodeThrottleService.park(groupId, plan.bucketKey(), task, plan.queueSizePerBucket(), listener) == false) {
             // Queueing is enabled (checked above), so a refusal means the bucket or group queue is full.
             deliverThrottleBreach(plan, false, true, task, listener);
-            return;
-        }
-        // Closes the deny-then-park race. A completion that freed its slot after this request's acquire failed, but before
-        // the request was queued, saw an empty queue and released the slot to nobody. Retry once now that the request is
-        // visible. Like the sweep, this admits the bucket head only against a slot it actually acquires. It also releases
-        // the bucket untracked if the config changed after this request read its plan (see canWaitIn).
-        sweepDrainNode(groupId, plan.bucketKey());
-    }
-
-    // Acquires a node-local permit for admission, wrapped so its close() can hand the slot to a queued request.
-    private Releasable acquireNodePermit(String groupId, String bucketKey, int nodeLimit) {
-        return wrapNodePermit(throttleTracker.tryAcquire(bucketKey, nodeLimit), groupId, bucketKey);
-    }
-
-    // Wraps a raw node permit so its close() atomically hands the still-held tracker slot to the oldest queued request
-    // for this bucket. The tracker count remains occupied while the queue lock is held, so a racing new arrival cannot
-    // barge ahead in a release-then-reacquire window. Only when there is no queued request is the raw slot released.
-    // Every handed-off request receives a fresh one-shot wrapper around the same raw permit, so the chain can continue
-    // until the queue empties, at which point the underlying tracker permit is closed exactly once.
-    //
-    // node_limit is re-read on every handoff. If a live decrease leaves the bucket above its new limit (or the node tier
-    // is no longer active), this completion releases instead of transferring, and the reacquire path then admits only after
-    // the count falls below the new ceiling. This preserves dynamic-limit enforcement while keeping the normal
-    // steady-limit path atomic.
-    private Releasable wrapNodePermit(Releasable raw, String groupId, String bucketKey) {
-        if (raw == null) {
-            return null;
-        }
-        final AtomicBoolean closed = new AtomicBoolean(false);
-        return () -> {
-            if (closed.compareAndSet(false, true) == false) {
-                return;
-            }
-
-            // Keep the raw tracker slot occupied while selecting the queue head. At or under the current limit it is safe
-            // to transfer an existing slot. Above a lowered limit, release it so concurrency can converge downward.
-            // Checked per bucket, since a node permit can only admit a request queued on its own bucket.
-            if (queueService.hasWaiting(groupId, bucketKey)) {
-                final int liveNodeLimit = currentNodeLimit(groupId);
-                if (liveNodeLimit > 0
-                    && throttleTracker.inFlight(bucketKey) <= liveNodeLimit
-                    && queueService.handoffNodePermit(groupId, bucketKey, wrapNodePermit(raw, groupId, bucketKey))) {
-                    return;
-                }
-            }
-
-            raw.close();
-
-            // Recovery path for a concurrent enqueue or a live limit decrease. The normal steady-state queue handoff
-            // returned above without exposing a free slot, so only these uncommon cases retain the reacquire race.
-            if (queueService.hasWaiting(groupId, bucketKey)) {
-                final int liveNodeLimit = currentNodeLimit(groupId);
-                if (liveNodeLimit > 0) {
-                    queueService.drainNode(groupId, bucketKey, () -> acquireNodePermit(groupId, bucketKey, liveNodeLimit));
-                }
-            }
-        };
-    }
-
-    /**
-     * Settles one bucket under the group's live config. Run by the sweep, by a config change (see {@link #sweepGroupsAsync}),
-     * before a new request tries for a node permit in a bucket with waiting requests, and once right after a request parks.
-     * If the live config no longer queues in this bucket (see {@link #canWaitIn}), its requests are released untracked.
-     * Otherwise it admits the bucket's requests, oldest first, while node permits are free, and is a no-op if none is. This
-     * recovers a request the completion hand-off missed and fills slots a raised {@code node_limit} added, without re-running
-     * full admission and without dequeuing and re-parking, so a still-waiting request stays parked in place.
-     */
-    private void sweepDrainNode(String groupId, String bucketKey) {
-        // One live read of the group, the same live read the completion hand-off uses.
-        final WorkloadGroup workloadGroup = getWorkloadGroupById(groupId);
-        if (canWaitIn(workloadGroup, bucketKey) == false) {
-            // Re-checked under the bucket lock, so a request that parked under a newer config in the meantime stays.
-            final int released = queueService.releaseAllUntracked(
-                groupId,
-                bucketKey,
-                () -> canWaitIn(getWorkloadGroupById(groupId), bucketKey) == false
-            );
-            if (released > 0) {
-                logger.info("Released {} queued request(s) for workload group [{}]: its config no longer queues them.", released, groupId);
-            }
-            return;
-        }
-        final int nodeLimit = WorkloadGroupThrottleSettings.NODE_LIMIT.get(workloadGroup.getMutableWorkloadGroupFragment().getThrottling());
-        // Fill every free slot, oldest first, not just one, since a raised node_limit adds several slots that no completion
-        // will hand to the backlog. tryAcquire against the live limit stops the loop, and the count cap is only a backstop.
-        int admitted = 0;
-        while (admitted < nodeLimit && queueService.drainNode(groupId, bucketKey, () -> acquireNodePermit(groupId, bucketKey, nodeLimit))) {
-            admitted++;
         }
     }
 

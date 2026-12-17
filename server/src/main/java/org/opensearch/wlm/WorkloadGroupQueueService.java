@@ -39,9 +39,9 @@ import static org.opensearch.action.search.SearchAdmission.NOOP_PERMIT;
  *       permit.</li>
  *   <li><b>backstop sweep</b>: {@link #sweep} periodically re-attempts admission for every bucket with waiting requests,
  *       oldest first while node permits are free, in case a race interrupted the hand-off or a live {@code node_limit}
- *       increase added slots no completion will hand over (see {@link WorkloadGroupService#sweepDrainNode}).</li>
+ *       increase added slots no completion will hand over (see {@link WorkloadGroupNodeThrottleService#sweepDrainNode}).</li>
  *   <li><b>policy-change release</b>: a live config change releases, untracked, the buckets its new config no longer
- *       queues in (see {@link WorkloadGroupService#canWaitIn}), and WLM leaving {@code ENABLED} releases every waiting
+ *       queues in (see {@link WorkloadGroupNodeThrottleService#canWaitIn}), and WLM leaving {@code ENABLED} releases every waiting
  *       request ({@link #releaseAllUntracked(String)}).</li>
  * </ul>
  * Concurrency: each bucket's request set is guarded by a per-bucket lock ({@link KeyedLock}), and group totals are atomics
@@ -217,8 +217,8 @@ class WorkloadGroupQueueService {
 
     /**
      * Releases the requests waiting on {@code bucketKey}, with an untracked (no-op) permit, if {@code release} still holds
-     * once the bucket lock is held. {@link WorkloadGroupService#sweepDrainNode} calls it when the live config no longer
-     * queues in the bucket (see {@link WorkloadGroupService#canWaitIn}), and {@link #releaseAllUntracked(String)} while WLM
+     * once the bucket lock is held. {@link WorkloadGroupNodeThrottleService#sweepDrainNode} calls it when the live config no longer
+     * queues in the bucket (see {@link WorkloadGroupNodeThrottleService#canWaitIn}), and {@link #releaseAllUntracked(String)} while WLM
      * is not {@code ENABLED}. A request parks under the same lock after it read its config, so a check made under the lock
      * sees that config or a newer one, and a request that queued under a newer config than the caller read is not released.
      * <p>
@@ -252,7 +252,7 @@ class WorkloadGroupQueueService {
     /**
      * Periodic backstop sweep. Runs {@code drain} for every bucket with waiting requests. Normal completion hands its
      * still-held slot over directly ({@link #handoffNodePermit}), so the sweep is a backstop (see
-     * {@link WorkloadGroupService#sweepDrainNode}).
+     * {@link WorkloadGroupNodeThrottleService#sweepDrainNode}).
      * <p>
      * Cancellation is deliberately not scanned here. Every waiting request registers a task-cancellation callback under
      * the same bucket lock used by admission, and {@link #admit} rechecks cancellation after dequeueing. Those two paths
@@ -262,7 +262,7 @@ class WorkloadGroupQueueService {
      * same queue between an emptiness check and its removal, which would orphan that request. The leak is one small empty
      * object per group ever used, which is negligible since groups are few and long-lived.
      *
-     * @param drain drains one (groupId, bucketKey), typically {@link WorkloadGroupService#sweepDrainNode}, from the periodic
+     * @param drain drains one (groupId, bucketKey), typically {@link WorkloadGroupNodeThrottleService#sweepDrainNode}, from the periodic
      *              backstop or from the sweep after a config change
      */
     void sweep(BiConsumer<String, String> drain) {
