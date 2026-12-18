@@ -55,15 +55,11 @@ import org.opensearch.http.HttpServerChannel;
 import org.opensearch.telemetry.tracing.Tracer;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.NettyAllocator;
-import org.opensearch.transport.NettyByteBufSizer;
 import org.opensearch.transport.SharedGroupFactory;
 import org.opensearch.transport.netty4.Netty4Utils;
 
 import java.net.InetSocketAddress;
 import java.net.SocketOption;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.concurrent.TimeUnit;
 
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
@@ -79,18 +75,11 @@ import io.netty.channel.RecvByteBufAllocator;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.socket.nio.NioChannelOption;
 import io.netty.handler.codec.ByteToMessageDecoder;
-import io.netty.handler.codec.compression.Brotli;
-import io.netty.handler.codec.compression.CompressionOptions;
-import io.netty.handler.codec.compression.DeflateOptions;
-import io.netty.handler.codec.compression.GzipOptions;
-import io.netty.handler.codec.compression.StandardCompressionOptions;
-import io.netty.handler.codec.compression.ZstdEncoder;
 import io.netty.handler.codec.http.HttpContentCompressor;
 import io.netty.handler.codec.http.HttpContentDecompressor;
 import io.netty.handler.codec.http.HttpContentEncoder;
 import io.netty.handler.codec.http.HttpDecoderConfig;
 import io.netty.handler.codec.http.HttpMessage;
-import io.netty.handler.codec.http.HttpObjectAggregator;
 import io.netty.handler.codec.http.HttpRequestDecoder;
 import io.netty.handler.codec.http.HttpResponseEncoder;
 import io.netty.handler.codec.http.HttpServerCodec;
@@ -108,7 +97,6 @@ import io.netty.handler.codec.http2.Http2StreamFrameToHttpObjectCodec;
 import io.netty.handler.logging.LogLevel;
 import io.netty.handler.logging.LoggingHandler;
 import io.netty.handler.timeout.ReadTimeoutException;
-import io.netty.handler.timeout.ReadTimeoutHandler;
 import io.netty.util.AsciiString;
 import io.netty.util.AttributeKey;
 import io.netty.util.ReferenceCountUtil;
@@ -391,11 +379,9 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
     protected static class HttpChannelHandler extends ChannelInitializer<Channel> {
 
         private final Netty4HttpServerTransport transport;
-        private final NettyByteBufSizer byteBufSizer;
-        private final Netty4HttpRequestCreator requestCreator;
         private final Netty4HttpRequestHandler requestHandler;
-        private final Netty4HttpResponseCreator responseCreator;
         private final HttpHandlingSettings handlingSettings;
+        private final Netty4HttpPipelineStages stages;
 
         protected HttpChannelHandler(final Netty4HttpServerTransport transport, final HttpHandlingSettings handlingSettings) {
             this(transport, handlingSettings, HttpResponseHeadersFactories.newDefault());
@@ -408,10 +394,16 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
         ) {
             this.transport = transport;
             this.handlingSettings = handlingSettings;
-            this.byteBufSizer = new NettyByteBufSizer();
-            this.requestCreator = new Netty4HttpRequestCreator(responseHeadersFactory);
             this.requestHandler = new Netty4HttpRequestHandler(transport, HTTP_CHANNEL_KEY);
-            this.responseCreator = new Netty4HttpResponseCreator();
+            this.stages = new Netty4HttpPipelineStages(
+                logger,
+                handlingSettings,
+                transport.readTimeoutMillis,
+                transport.maxCompositeBufferComponents,
+                transport.pipeliningMaxEvents,
+                options -> new HttpContentCompressor(0, transport.pipelineMaxDepth, options),
+                new Netty4HttpRequestCreator(responseHeadersFactory)
+            );
         }
 
         public ChannelHandler getRequestHandler() {
@@ -422,8 +414,7 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
         protected void initChannel(Channel ch) throws Exception {
             Netty4HttpChannel nettyHttpChannel = new Netty4HttpChannel(ch);
             ch.attr(HTTP_CHANNEL_KEY).set(nettyHttpChannel);
-            ch.pipeline().addLast("byte_buf_sizer", byteBufSizer);
-            ch.pipeline().addLast("read_timeout", new ReadTimeoutHandler(transport.readTimeoutMillis, TimeUnit.MILLISECONDS));
+            stages.appendTo(ch.pipeline()).channelGuards();
 
             configurePipeline(ch);
             transport.serverAcceptedChannel(nettyHttpChannel);
@@ -470,29 +461,17 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
             ch.pipeline().addLast(cleartextUpgradeHandler).addLast(new SimpleChannelInboundHandler<HttpMessage>() {
                 @Override
                 protected void channelRead0(ChannelHandlerContext ctx, HttpMessage msg) throws Exception {
-                    final HttpObjectAggregator aggregator = new HttpObjectAggregator(handlingSettings.getMaxContentLength());
-                    aggregator.setMaxCumulationBufferComponents(transport.maxCompositeBufferComponents);
-
-                    // If this handler is hit then no upgrade has been attempted and the client is just talking HTTP
+                    // If this handler is hit then no upgrade has been attempted and the client is just talking HTTP.
+                    // The request handler goes in first: the handlers that are added next (the header verifier of a plugin
+                    // notably) may place their own handlers relative to it, and those have to stay ahead of the dispatch.
                     final ChannelPipeline pipeline = ctx.pipeline();
                     pipeline.addAfter(ctx.name(), "handler", getRequestHandler());
-                    pipeline.replace(this, "header_verifier", transport.createHeaderVerifier());
-                    pipeline.addAfter("header_verifier", "decoder_compress", transport.createDecompressor());
-                    pipeline.addAfter("decoder_compress", "aggregator", aggregator);
-                    if (handlingSettings.isCompression()) {
-                        pipeline.addAfter(
-                            "aggregator",
-                            "encoder_compress",
-                            new HttpContentCompressor(
-                                0,
-                                transport.pipelineMaxDepth,
-                                defaultCompressionOptions(handlingSettings.getCompressionLevel())
-                            )
-                        );
-                    }
-                    pipeline.addBefore("handler", "request_creator", requestCreator);
-                    pipeline.addBefore("handler", "response_creator", responseCreator);
-                    pipeline.addBefore("handler", "pipelining", new Netty4HttpPipeliningHandler(logger, transport.pipeliningMaxEvents));
+                    stages.inPlaceOf(pipeline, this)
+                        .headerVerifier(transport.createHeaderVerifier())
+                        .decompressor("decoder_compress", transport.createDecompressor())
+                        .aggregator()
+                        .responseCompressor();
+                    stages.before(pipeline, "handler").requestDispatch();
 
                     ctx.fireChannelRead(ReferenceCountUtil.retain(msg));
                 }
@@ -506,27 +485,15 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
                 handlingSettings.getMaxChunkSize()
             );
             decoder.setCumulator(ByteToMessageDecoder.COMPOSITE_CUMULATOR);
-            pipeline.addLast("decoder", decoder);
-            pipeline.addLast("header_verifier", transport.createHeaderVerifier());
-            pipeline.addLast("decoder_compress", transport.createDecompressor());
-            pipeline.addLast("encoder", new HttpResponseEncoder());
-            final HttpObjectAggregator aggregator = new HttpObjectAggregator(handlingSettings.getMaxContentLength());
-            aggregator.setMaxCumulationBufferComponents(transport.maxCompositeBufferComponents);
-            pipeline.addLast("aggregator", aggregator);
-            if (handlingSettings.isCompression()) {
-                pipeline.addLast(
-                    "encoder_compress",
-                    new HttpContentCompressor(
-                        0,
-                        transport.pipelineMaxDepth,
-                        defaultCompressionOptions(handlingSettings.getCompressionLevel())
-                    )
-                );
-            }
-            pipeline.addLast("request_creator", requestCreator);
-            pipeline.addLast("response_creator", responseCreator);
-            pipeline.addLast("pipelining", new Netty4HttpPipeliningHandler(logger, transport.pipeliningMaxEvents));
-            pipeline.addLast("handler", requestHandler);
+            stages.appendTo(pipeline)
+                .add("decoder", decoder)
+                .headerVerifier(transport.createHeaderVerifier())
+                .decompressor("decoder_compress", transport.createDecompressor())
+                .add("encoder", new HttpResponseEncoder())
+                .aggregator()
+                .responseCompressor()
+                .requestDispatch()
+                .add("handler", requestHandler);
         }
 
         protected void configureDefaultHttp2Pipeline(ChannelPipeline pipeline) {
@@ -563,34 +530,19 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
                     final Netty4HttpChannel nettyHttpChannel = new Netty4HttpChannel(childChannel, inboundPipeline);
                     childChannel.attr(HTTP_CHANNEL_KEY).set(nettyHttpChannel);
 
-                    final HttpObjectAggregator aggregator = new HttpObjectAggregator(handlingSettings.getMaxContentLength());
-                    aggregator.setMaxCumulationBufferComponents(transport.maxCompositeBufferComponents);
                     childChannel.pipeline()
                         .addLast(new LoggingHandler(LogLevel.DEBUG))
-                        .addLast(new Http2StreamFrameToHttpObjectCodec(true))
-                        .addLast("byte_buf_sizer", byteBufSizer)
-                        .addLast("read_timeout", new ReadTimeoutHandler(transport.readTimeoutMillis, TimeUnit.MILLISECONDS))
-                        .addLast("header_verifier", transport.createHeaderVerifier())
-                        .addLast("decoder_decompress", transport.createDecompressor());
-
-                    if (handlingSettings.isCompression()) {
-                        childChannel.pipeline()
-                            .addLast(
-                                "encoder_compress",
-                                new HttpContentCompressor(
-                                    0,
-                                    transport.pipelineMaxDepth,
-                                    defaultCompressionOptions(handlingSettings.getCompressionLevel())
-                                )
-                            );
-                    }
-
-                    childChannel.pipeline()
-                        .addLast("aggregator", aggregator)
-                        .addLast("request_creator", requestCreator)
-                        .addLast("response_creator", responseCreator)
-                        .addLast("pipelining", new Netty4HttpPipeliningHandler(logger, transport.pipeliningMaxEvents))
-                        .addLast("handler", getRequestHandler());
+                        .addLast(new Http2StreamFrameToHttpObjectCodec(true));
+                    // The stream keeps its historical differences from HTTP/1.1: the name of the decompressor and
+                    // the response compressor being ahead of the aggregator
+                    stages.appendTo(childChannel.pipeline())
+                        .channelGuards()
+                        .headerVerifier(transport.createHeaderVerifier())
+                        .decompressor("decoder_decompress", transport.createDecompressor())
+                        .responseCompressor()
+                        .aggregator()
+                        .requestDispatch()
+                        .add("handler", getRequestHandler());
                 }
             };
         }
@@ -633,59 +585,4 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
     protected ChannelInboundHandlerAdapter createDecompressor() {
         return new HttpContentDecompressor(UNLIMITED_DECOMPRESSOR_BUFFER);
     }
-
-    /**
-     * Copy of {@link HttpContentCompressor} default compression options with ZSTD excluded:
-     * although zstd-jni is on the classpath, {@link ZstdEncoder} requires direct buffers support
-     * which by default {@link NettyAllocator} does not provide.
-     *
-     * @param compressionLevel
-     *        {@code 1} yields the fastest compression and {@code 9} yields the
-     *        best compression.  {@code 0} means no compression.  The default
-     *        compression level is {@code 6}.
-     *
-     * @return default compression options
-     */
-    private static CompressionOptions[] defaultCompressionOptions(int compressionLevel) {
-        return defaultCompressionOptions(compressionLevel, 15, 8);
-    }
-
-    /**
-     * Copy of {@link HttpContentCompressor} default compression options with ZSTD excluded:
-     * although zstd-jni is on the classpath, {@link ZstdEncoder} requires direct buffers support
-     * which by default {@link NettyAllocator} does not provide.
-     *
-     * @param compressionLevel
-     *        {@code 1} yields the fastest compression and {@code 9} yields the
-     *        best compression.  {@code 0} means no compression.  The default
-     *        compression level is {@code 6}.
-     * @param windowBits
-     *        The base two logarithm of the size of the history buffer.  The
-     *        value should be in the range {@code 9} to {@code 15} inclusive.
-     *        Larger values result in better compression at the expense of
-     *        memory usage.  The default value is {@code 15}.
-     * @param memLevel
-     *        How much memory should be allocated for the internal compression
-     *        state.  {@code 1} uses minimum memory and {@code 9} uses maximum
-     *        memory.  Larger values result in better and faster compression
-     *        at the expense of memory usage.  The default value is {@code 8}
-     *
-     * @return default compression options
-     */
-    private static CompressionOptions[] defaultCompressionOptions(int compressionLevel, int windowBits, int memLevel) {
-        final List<CompressionOptions> options = new ArrayList<CompressionOptions>(4);
-        final GzipOptions gzipOptions = StandardCompressionOptions.gzip(compressionLevel, windowBits, memLevel);
-        final DeflateOptions deflateOptions = StandardCompressionOptions.deflate(compressionLevel, windowBits, memLevel);
-
-        options.add(gzipOptions);
-        options.add(deflateOptions);
-        options.add(StandardCompressionOptions.snappy());
-
-        if (Brotli.isAvailable()) {
-            options.add(StandardCompressionOptions.brotli());
-        }
-
-        return options.toArray(new CompressionOptions[0]);
-    }
-
 }

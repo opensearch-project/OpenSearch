@@ -36,7 +36,6 @@ import org.opensearch.plugins.TransportExceptionHandler;
 import org.opensearch.telemetry.tracing.Tracer;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.NettyAllocator;
-import org.opensearch.transport.NettyByteBufSizer;
 import org.opensearch.transport.SharedGroupFactory;
 import org.opensearch.transport.TransportAdapterProvider;
 import org.opensearch.transport.netty4.Netty4Utils;
@@ -45,7 +44,6 @@ import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLEngine;
 
 import java.net.InetSocketAddress;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
@@ -63,15 +61,8 @@ import io.netty.channel.FixedRecvByteBufAllocator;
 import io.netty.channel.RecvByteBufAllocator;
 import io.netty.channel.socket.nio.NioDatagramChannel;
 import io.netty.handler.codec.DecoderException;
-import io.netty.handler.codec.compression.Brotli;
-import io.netty.handler.codec.compression.CompressionOptions;
-import io.netty.handler.codec.compression.DeflateOptions;
-import io.netty.handler.codec.compression.GzipOptions;
-import io.netty.handler.codec.compression.StandardCompressionOptions;
-import io.netty.handler.codec.compression.ZstdEncoder;
 import io.netty.handler.codec.http.HttpContentCompressor;
 import io.netty.handler.codec.http.HttpContentDecompressor;
-import io.netty.handler.codec.http.HttpObjectAggregator;
 import io.netty.handler.codec.http3.DefaultHttp3SettingsFrame;
 import io.netty.handler.codec.http3.Http3;
 import io.netty.handler.codec.http3.Http3FrameToHttpObjectCodec;
@@ -84,7 +75,6 @@ import io.netty.handler.codec.quic.QuicSslEngine;
 import io.netty.handler.codec.quic.QuicStreamChannel;
 import io.netty.handler.ssl.ClientAuth;
 import io.netty.handler.timeout.ReadTimeoutException;
-import io.netty.handler.timeout.ReadTimeoutHandler;
 import io.netty.util.AttributeKey;
 
 import static org.opensearch.http.HttpTransportSettings.SETTING_HTTP_CONNECT_TIMEOUT;
@@ -380,22 +370,25 @@ public class Netty4Http3ServerTransport extends AbstractHttpServerTransport {
     protected static class HttpChannelHandler extends ChannelInitializer<QuicStreamChannel> {
 
         private final Netty4Http3ServerTransport transport;
-        private final NettyByteBufSizer byteBufSizer;
-        private final Netty4Http3RequestCreator requestCreator;
         private final Netty4HttpRequestHandler requestHandler;
-        private final Netty4HttpResponseCreator responseCreator;
-        private final HttpHandlingSettings handlingSettings;
+        private final Netty4HttpPipelineStages stages;
 
         protected HttpChannelHandler(final Netty4Http3ServerTransport transport, final HttpHandlingSettings handlingSettings) {
             this.transport = transport;
-            this.handlingSettings = handlingSettings;
-            this.byteBufSizer = new NettyByteBufSizer();
-            this.requestCreator = new Netty4Http3RequestCreator(
-                transport.maxInitialLineLength,
-                HttpResponseHeadersFactories.newHttp2Aware(transport.settings, transport)
-            );
             this.requestHandler = new Netty4HttpRequestHandler(transport, HTTP_CHANNEL_KEY);
-            this.responseCreator = new Netty4HttpResponseCreator();
+            this.stages = new Netty4HttpPipelineStages(
+                logger,
+                handlingSettings,
+                transport.readTimeoutMillis,
+                transport.maxCompositeBufferComponents,
+                transport.pipeliningMaxEvents,
+                // Unlike HTTP/1.1 and HTTP/2, no content size threshold and no pipelining depth: a stream serves one request
+                HttpContentCompressor::new,
+                new Netty4Http3RequestCreator(
+                    transport.maxInitialLineLength,
+                    HttpResponseHeadersFactories.newHttp2Aware(transport.settings, transport)
+                )
+            );
         }
 
         public ChannelHandler getRequestHandler() {
@@ -406,8 +399,7 @@ public class Netty4Http3ServerTransport extends AbstractHttpServerTransport {
         protected void initChannel(QuicStreamChannel ch) throws Exception {
             final Netty4HttpChannel nettyHttpChannel = new Netty4HttpChannel(ch, HTTP_SERVER_ENGINE_KEY);
             ch.attr(HTTP_CHANNEL_KEY).set(nettyHttpChannel);
-            ch.pipeline().addLast("byte_buf_sizer", byteBufSizer);
-            ch.pipeline().addLast("read_timeout", new ReadTimeoutHandler(transport.readTimeoutMillis, TimeUnit.MILLISECONDS));
+            stages.appendTo(ch.pipeline()).channelGuards();
 
             configurePipeline(ch);
             transport.serverAcceptedChannel(nettyHttpChannel);
@@ -430,22 +422,13 @@ public class Netty4Http3ServerTransport extends AbstractHttpServerTransport {
 
         protected void configurePipeline(Channel ch) {
             ch.pipeline().addLast(new Http3FrameToHttpObjectCodec(true));
-            ch.pipeline().addLast("header_verifier", transport.createHeaderVerifier());
-            ch.pipeline().addLast("decoder_compress", transport.createDecompressor());
-            final HttpObjectAggregator aggregator = new HttpObjectAggregator(handlingSettings.getMaxContentLength());
-            aggregator.setMaxCumulationBufferComponents(transport.maxCompositeBufferComponents);
-            ch.pipeline().addLast("aggregator", aggregator);
-            if (handlingSettings.isCompression()) {
-                ch.pipeline()
-                    .addLast(
-                        "encoder_compress",
-                        new HttpContentCompressor(defaultCompressionOptions(handlingSettings.getCompressionLevel()))
-                    );
-            }
-            ch.pipeline().addLast("request_creator", requestCreator);
-            ch.pipeline().addLast("response_creator", responseCreator);
-            ch.pipeline().addLast("pipelining", new Netty4HttpPipeliningHandler(logger, transport.pipeliningMaxEvents));
-            ch.pipeline().addLast("handler", requestHandler);
+            stages.appendTo(ch.pipeline())
+                .headerVerifier(transport.createHeaderVerifier())
+                .decompressor("decoder_compress", transport.createDecompressor())
+                .aggregator()
+                .responseCompressor()
+                .requestDispatch()
+                .add("handler", requestHandler);
         }
 
         private NioDatagramChannel parent(Channel channel) {
@@ -478,59 +461,4 @@ public class Netty4Http3ServerTransport extends AbstractHttpServerTransport {
     protected ChannelInboundHandlerAdapter createDecompressor() {
         return decompressorProvider.create(settings, this, ChannelInboundHandlerAdapter.class).orElseGet(HttpContentDecompressor::new);
     }
-
-    /**
-     * Copy of {@link HttpContentCompressor} default compression options with ZSTD excluded:
-     * although zstd-jni is on the classpath, {@link ZstdEncoder} requires direct buffers support
-     * which by default {@link NettyAllocator} does not provide.
-     *
-     * @param compressionLevel
-     *        {@code 1} yields the fastest compression and {@code 9} yields the
-     *        best compression.  {@code 0} means no compression.  The default
-     *        compression level is {@code 6}.
-     *
-     * @return default compression options
-     */
-    private static CompressionOptions[] defaultCompressionOptions(int compressionLevel) {
-        return defaultCompressionOptions(compressionLevel, 15, 8);
-    }
-
-    /**
-     * Copy of {@link HttpContentCompressor} default compression options with ZSTD excluded:
-     * although zstd-jni is on the classpath, {@link ZstdEncoder} requires direct buffers support
-     * which by default {@link NettyAllocator} does not provide.
-     *
-     * @param compressionLevel
-     *        {@code 1} yields the fastest compression and {@code 9} yields the
-     *        best compression.  {@code 0} means no compression.  The default
-     *        compression level is {@code 6}.
-     * @param windowBits
-     *        The base two logarithm of the size of the history buffer.  The
-     *        value should be in the range {@code 9} to {@code 15} inclusive.
-     *        Larger values result in better compression at the expense of
-     *        memory usage.  The default value is {@code 15}.
-     * @param memLevel
-     *        How much memory should be allocated for the internal compression
-     *        state.  {@code 1} uses minimum memory and {@code 9} uses maximum
-     *        memory.  Larger values result in better and faster compression
-     *        at the expense of memory usage.  The default value is {@code 8}
-     *
-     * @return default compression options
-     */
-    private static CompressionOptions[] defaultCompressionOptions(int compressionLevel, int windowBits, int memLevel) {
-        final List<CompressionOptions> options = new ArrayList<CompressionOptions>(4);
-        final GzipOptions gzipOptions = StandardCompressionOptions.gzip(compressionLevel, windowBits, memLevel);
-        final DeflateOptions deflateOptions = StandardCompressionOptions.deflate(compressionLevel, windowBits, memLevel);
-
-        options.add(gzipOptions);
-        options.add(deflateOptions);
-        options.add(StandardCompressionOptions.snappy());
-
-        if (Brotli.isAvailable()) {
-            options.add(StandardCompressionOptions.brotli());
-        }
-
-        return options.toArray(new CompressionOptions[0]);
-    }
-
 }
