@@ -259,7 +259,7 @@ public class RemoteFsTranslogTests extends OpenSearchTestCase {
         return getTranslogConfig(path, settings, "");
     }
 
-    private TranslogConfig getTranslogConfig(final Path path, final Settings settings, final String nodeId) {
+    protected TranslogConfig getTranslogConfig(final Path path, final Settings settings, final String nodeId) {
         final ByteSizeValue bufferSize = randomFrom(
             TranslogConfig.DEFAULT_BUFFER_SIZE,
             new ByteSizeValue(8, ByteSizeUnit.KB),
@@ -2339,7 +2339,7 @@ public class RemoteFsTranslogTests extends OpenSearchTestCase {
      * Creates a repository that is isolated from the one backing {@link #translog}, so that a second translog
      * instance for the same shard id does not collide with it on remote paths.
      */
-    private BlobStoreRepository createIsolatedRepository() {
+    protected BlobStoreRepository createIsolatedRepository() {
         // createRepository() rebinds the shared fail/slowDown switches; keep the ones the setUp translog observes.
         final TestTranslog.FailSwitch currentFail = fail;
         final TestTranslog.SlowDownWriteSwitch currentSlowDown = slowDown;
@@ -2456,6 +2456,66 @@ public class RemoteFsTranslogTests extends OpenSearchTestCase {
 
             assertTrue(fenced.isRemoteStoreFenceSuperseded());
             fenced.trimUnreferencedReaders(); // gated: skips the remote deletion, does not throw
+            // The skip gives back the deletion permits it took, or no later trim of this translog could run.
+            assertTrue(fenced.isRemoteGenerationDeletionPermitsAvailable());
+        }
+    }
+
+    /**
+     * Reading who owns the fence is a remote listing. A trim that is going to be skipped anyway - here because a
+     * remote deletion is already in flight and holds the permits - must not pay for it.
+     */
+    public void testTrimDoesNotReadTheFenceWhileDeletionPermitsAreTaken() throws Exception {
+        final AtomicInteger fenceReads = new AtomicInteger();
+        final BlobStoreRepository fencedRepository = createIsolatedRepository();
+        final Path path = createTempDir();
+        final String translogUUID = Translog.createEmptyTranslog(path, SequenceNumbers.NO_OPS_PERFORMED, shardId, primaryTerm.get());
+        final Settings settings = Settings.builder()
+            .put(IndexMetadata.SETTING_VERSION_CREATED, org.opensearch.Version.CURRENT)
+            .put(IndexMetadata.SETTING_REPLICATION_TYPE, ReplicationType.SEGMENT)
+            .put(IndexMetadata.SETTING_REMOTE_STORE_ENABLED, true)
+            .put(IndexMetadata.SETTING_REMOTE_STORE_FENCING_ENABLED, true)
+            .build();
+        final TranslogConfig config = getTranslogConfig(path, settings, "node-old");
+        try (
+            RemoteFsTranslog fenced = new RemoteFsTranslog(
+                config,
+                translogUUID,
+                createTranslogDeletionPolicy(config.getIndexSettings()),
+                () -> globalCheckpoint.get(),
+                primaryTerm::get,
+                getPersistedSeqNoConsumer(),
+                fencedRepository,
+                threadPool,
+                primaryMode::get,
+                new RemoteTranslogTransferTracker(shardId, 10),
+                DefaultRemoteStoreSettings.INSTANCE,
+                TranslogOperationHelper.DEFAULT,
+                null,
+                false
+            ) {
+                @Override
+                public boolean isRemoteStoreFenceSuperseded() throws IOException {
+                    fenceReads.incrementAndGet();
+                    return super.isRemoteStoreFenceSuperseded();
+                }
+            }
+        ) {
+            fenced.add(new Translog.Index("1", 0, primaryTerm.get(), new byte[] { 1 }));
+            fenced.sync();
+
+            fenced.remoteGenerationDeletionPermits.acquire(RemoteFsTranslog.REMOTE_DELETION_PERMITS);
+            try {
+                fenced.trimUnreferencedReaders();
+                assertEquals("a trim that cannot delete must not read the fence", 0, fenceReads.get());
+            } finally {
+                fenced.remoteGenerationDeletionPermits.release(RemoteFsTranslog.REMOTE_DELETION_PERMITS);
+            }
+
+            // With the permits free the trim goes ahead, and the fence gates it.
+            fenced.trimUnreferencedReaders();
+            assertEquals(1, fenceReads.get());
+            assertBusy(() -> assertTrue(fenced.isRemoteGenerationDeletionPermitsAvailable()));
         }
     }
 
