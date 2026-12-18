@@ -28,6 +28,7 @@ import org.opensearch.telemetry.tracing.noop.NoopTracer;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.TestThreadPool;
 import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.transport.NettyAllocator;
 import org.opensearch.transport.SharedGroupFactory;
 import org.junit.After;
 import org.junit.Before;
@@ -45,16 +46,34 @@ import java.util.zip.Deflater;
 import java.util.zip.DeflaterOutputStream;
 import java.util.zip.GZIPOutputStream;
 
+import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelDuplexHandler;
+import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelPromise;
+import io.netty.channel.EventLoopGroup;
 import io.netty.channel.PendingWriteQueue;
+import io.netty.channel.SimpleChannelInboundHandler;
+import io.netty.channel.nio.NioEventLoopGroup;
 import io.netty.channel.socket.DuplexChannel;
 import io.netty.handler.codec.http.HttpContentDecompressor;
+import io.netty.handler.codec.http2.DefaultHttp2DataFrame;
+import io.netty.handler.codec.http2.DefaultHttp2Headers;
+import io.netty.handler.codec.http2.DefaultHttp2HeadersFrame;
+import io.netty.handler.codec.http2.Http2DataFrame;
+import io.netty.handler.codec.http2.Http2FrameCodecBuilder;
+import io.netty.handler.codec.http2.Http2Headers;
+import io.netty.handler.codec.http2.Http2HeadersFrame;
+import io.netty.handler.codec.http2.Http2MultiplexHandler;
+import io.netty.handler.codec.http2.Http2ResetFrame;
+import io.netty.handler.codec.http2.Http2StreamChannelBootstrap;
+import io.netty.handler.codec.http2.Http2StreamFrame;
 
 import static org.opensearch.http.TestDispatcherBuilder.dispatcherBuilderWithDefaults;
 import static org.hamcrest.Matchers.equalTo;
@@ -131,6 +150,86 @@ public class Netty4HttpOversizedRequestTests extends OpenSearchTestCase {
 
     public void testOversizedUpgradeUploadGetsResponseThenCleanEndOfStream() throws Exception {
         assertUploadRejected(h2cUpgrade(post().body(Encoding.IDENTITY, incompressible(8 * LIMIT)).chunked(true)).bytes());
+    }
+
+    public void testHttp2OversizedUploadGetsCompleteResponseAndKeepsConnectionUsable() throws Exception {
+        final EventLoopGroup group = new NioEventLoopGroup(1);
+        try {
+            final Channel connection = new Bootstrap().group(group)
+                .channel(NettyAllocator.getChannelType())
+                .handler(new ChannelInitializer<Channel>() {
+                    @Override
+                    protected void initChannel(Channel ch) {
+                        ch.pipeline()
+                            .addLast(Http2FrameCodecBuilder.forClient().build())
+                            .addLast(new Http2MultiplexHandler(new ChannelInboundHandlerAdapter()));
+                    }
+                })
+                .connect(transport.boundAddress().boundAddresses()[0].address())
+                .sync()
+                .channel();
+            try {
+                final Http2StreamResponse rejection = new Http2StreamResponse();
+                final Channel upload = new Http2StreamChannelBootstrap(connection).handler(rejection).open().get(10, TimeUnit.SECONDS);
+                final Http2StreamResponse siblingResponse = new Http2StreamResponse();
+                final Channel sibling = new Http2StreamChannelBootstrap(connection).handler(siblingResponse)
+                    .open()
+                    .get(10, TimeUnit.SECONDS);
+
+                writeHttp2Frame(upload, new DefaultHttp2HeadersFrame(http2RequestHeaders("POST")));
+                writeHttp2Frame(sibling, new DefaultHttp2HeadersFrame(http2RequestHeaders("GET")));
+                writeHttp2Frame(upload, new DefaultHttp2DataFrame(Unpooled.wrappedBuffer(new byte[LIMIT])));
+                // Leave the upload open so the response must arrive before the client finishes sending the request.
+                writeHttp2Frame(upload, new DefaultHttp2DataFrame(Unpooled.wrappedBuffer(new byte[1])));
+                assertEquals("413", rejection.status.get(10, TimeUnit.SECONDS));
+
+                writeHttp2Frame(sibling, new DefaultHttp2DataFrame(true));
+                assertEquals("200", siblingResponse.status.get(10, TimeUnit.SECONDS));
+                assertEquals(1, dispatched.get());
+            } finally {
+                connection.close().syncUninterruptibly();
+            }
+        } finally {
+            group.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
+        }
+    }
+
+    private static Http2Headers http2RequestHeaders(String method) {
+        return new DefaultHttp2Headers().method(method).scheme("http").authority("localhost").path("/");
+    }
+
+    private static void writeHttp2Frame(Channel stream, Http2StreamFrame frame) throws InterruptedException {
+        final ChannelFuture write = stream.writeAndFlush(frame);
+        assertTrue("HTTP/2 write did not complete", write.await(10, TimeUnit.SECONDS));
+        assertTrue("HTTP/2 write failed: " + write.cause(), write.isSuccess());
+    }
+
+    private static final class Http2StreamResponse extends SimpleChannelInboundHandler<Http2StreamFrame> {
+        final CompletableFuture<String> status = new CompletableFuture<>();
+        private String responseStatus;
+
+        @Override
+        protected void channelRead0(ChannelHandlerContext ctx, Http2StreamFrame frame) {
+            if (frame instanceof Http2HeadersFrame headers) {
+                if (headers.headers().status() != null) {
+                    responseStatus = headers.headers().status().toString();
+                }
+                if (headers.isEndStream()) {
+                    status.complete(responseStatus);
+                }
+            } else if (frame instanceof Http2DataFrame data && data.isEndStream()) {
+                status.complete(responseStatus);
+            }
+        }
+
+        @Override
+        public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
+            if (evt instanceof Http2ResetFrame frame) {
+                status.completeExceptionally(new IllegalStateException("HTTP/2 reset before the response ended: " + frame.errorCode()));
+            } else {
+                super.userEventTriggered(ctx, evt);
+            }
+        }
     }
 
     public void testDecodedSizeIsLimitedWhenEncodedSizeIsWithinLimit() throws Exception {
