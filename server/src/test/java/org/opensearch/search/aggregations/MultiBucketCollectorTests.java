@@ -43,6 +43,7 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -192,7 +193,7 @@ public class MultiBucketCollectorTests extends OpenSearchTestCase {
                 expectedCounts.put(collector, expectedCount);
                 collectors.add(new TerminateAfterBucketCollector(collector, terminateAfter));
             }
-            searcher.search(MatchAllDocsQuery.INSTANCE, MultiBucketCollector.wrap(collectors));
+            SequentialSearch.search(searcher, MatchAllDocsQuery.INSTANCE, MultiBucketCollector.wrap(collectors));
             for (Map.Entry<TotalHitCountBucketCollector, Integer> expectedCount : expectedCounts.entrySet()) {
                 assertEquals(expectedCount.getValue().intValue(), expectedCount.getKey().getTotalHits());
             }

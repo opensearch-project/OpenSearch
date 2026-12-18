@@ -74,6 +74,7 @@ import org.opensearch.search.aggregations.metrics.AvgAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.MaxAggregationBuilder;
 import org.opensearch.search.aggregations.pipeline.PipelineAggregator;
 import org.opensearch.search.aggregations.support.AggregationInspectionHelper;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.time.ZoneId;
@@ -1888,7 +1889,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
 
                 CountingAggregator aggregator = createCountingAggregator(query, aggregationBuilder, indexSearcher, fieldType);
                 aggregator.preCollection();
-                indexSearcher.search(query, aggregator);
+                SequentialSearch.search(indexSearcher, query, aggregator);
                 aggregator.postCollection();
 
                 MultiBucketConsumerService.MultiBucketConsumer reduceBucketConsumer = new MultiBucketConsumerService.MultiBucketConsumer(

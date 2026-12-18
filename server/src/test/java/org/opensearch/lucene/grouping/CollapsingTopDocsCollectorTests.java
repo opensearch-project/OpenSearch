@@ -81,6 +81,7 @@ import org.opensearch.index.mapper.MappedFieldType;
 import org.opensearch.index.mapper.MockFieldMapper;
 import org.opensearch.search.collapse.CollapseContext;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -170,8 +171,8 @@ public class CollapsingTopDocsCollectorTests extends OpenSearchTestCase {
 
         TopFieldCollector topFieldCollector = new TopFieldCollectorManager(sort, totalHits, null, Integer.MAX_VALUE, false).newCollector();
         Query query = MatchAllDocsQuery.INSTANCE;
-        searcher.search(query, collapsingCollector);
-        searcher.search(query, topFieldCollector);
+        SequentialSearch.search(searcher, query, collapsingCollector);
+        SequentialSearch.search(searcher, query, topFieldCollector);
         CollapseTopFieldDocs collapseTopFieldDocs = collapsingCollector.getTopDocs();
         TopFieldDocs topDocs = topFieldCollector.topDocs();
         assertEquals(collapseField.getField(), collapseTopFieldDocs.field);
@@ -421,7 +422,7 @@ public class CollapsingTopDocsCollectorTests extends OpenSearchTestCase {
         Sort sort = new Sort(sortField);
 
         final CollapsingTopDocsCollector<?> collapsingCollector = CollapsingTopDocsCollector.createNumeric("group", fieldType, sort, 10);
-        searcher.search(MatchAllDocsQuery.INSTANCE, collapsingCollector);
+        SequentialSearch.search(searcher, MatchAllDocsQuery.INSTANCE, collapsingCollector);
         CollapseTopFieldDocs collapseTopFieldDocs = collapsingCollector.getTopDocs();
         assertEquals(4, collapseTopFieldDocs.scoreDocs.length);
         assertEquals(4, collapseTopFieldDocs.collapseValues.length);
@@ -460,7 +461,7 @@ public class CollapsingTopDocsCollectorTests extends OpenSearchTestCase {
         Sort sort = new Sort(new SortField("group", SortField.Type.STRING));
 
         final CollapsingTopDocsCollector<?> collapsingCollector = CollapsingTopDocsCollector.createKeyword("group", fieldType, sort, 10);
-        searcher.search(MatchAllDocsQuery.INSTANCE, collapsingCollector);
+        SequentialSearch.search(searcher, MatchAllDocsQuery.INSTANCE, collapsingCollector);
         CollapseTopFieldDocs collapseTopFieldDocs = collapsingCollector.getTopDocs();
         assertEquals(4, collapseTopFieldDocs.scoreDocs.length);
         assertEquals(4, collapseTopFieldDocs.collapseValues.length);
@@ -604,7 +605,7 @@ public class CollapsingTopDocsCollectorTests extends OpenSearchTestCase {
             ? CollapsingTopDocsCollector.createNumeric(collapseField.getField(), fieldType, sort, 5, null)
             : CollapsingTopDocsCollector.createKeyword(collapseField.getField(), fieldType, sort, 5, null);
 
-        searcher.search(MatchAllDocsQuery.INSTANCE, collector1);
+        SequentialSearch.search(searcher, MatchAllDocsQuery.INSTANCE, collector1);
         CollapseTopFieldDocs results1 = collector1.getTopDocs();
 
         assertTrue("Should have results", results1.scoreDocs.length > 0);
@@ -617,7 +618,7 @@ public class CollapsingTopDocsCollectorTests extends OpenSearchTestCase {
             ? CollapsingTopDocsCollector.createNumeric(collapseField.getField(), fieldType, sort, 5, after)
             : CollapsingTopDocsCollector.createKeyword(collapseField.getField(), fieldType, sort, 5, after);
 
-        searcher.search(MatchAllDocsQuery.INSTANCE, collector2);
+        SequentialSearch.search(searcher, MatchAllDocsQuery.INSTANCE, collector2);
         CollapseTopFieldDocs results2 = collector2.getTopDocs();
 
         // Verify no overlap between pages
@@ -658,7 +659,7 @@ public class CollapsingTopDocsCollectorTests extends OpenSearchTestCase {
 
         CollapsingTopDocsCollector<?> collector = CollapsingTopDocsCollector.createNumeric("group", fieldType, sort, 10, after);
 
-        searcher.search(MatchAllDocsQuery.INSTANCE, collector);
+        SequentialSearch.search(searcher, MatchAllDocsQuery.INSTANCE, collector);
         CollapseTopFieldDocs results = collector.getTopDocs();
 
         assertEquals("Should have no results after last document", 0, results.scoreDocs.length);
@@ -709,7 +710,7 @@ public class CollapsingTopDocsCollectorTests extends OpenSearchTestCase {
         final int totalDocs = docsPerSegment * segments;
 
         CollapsingTopDocsCollector<?> collector = CollapsingTopDocsCollector.createKeyword("group", fieldType, sort, topN);
-        searcher.search(MatchAllDocsQuery.INSTANCE, collector);
+        SequentialSearch.search(searcher, MatchAllDocsQuery.INSTANCE, collector);
         CollapseTopFieldDocs topDocs = collector.getTopDocs();
 
         assertEquals(uniqueGroups, topDocs.scoreDocs.length);
@@ -742,7 +743,7 @@ public class CollapsingTopDocsCollectorTests extends OpenSearchTestCase {
 
             MockBigArrays bigArrays = new MockBigArrays(new MockPageCacheRecycler(Settings.EMPTY), new NoneCircuitBreakerService());
             try (CollapsingTopDocsCollector<?> collector = collapseContext.createTopDocs(sort, 5, null, bigArrays)) {
-                searcher.search(MatchAllDocsQuery.INSTANCE, collector);
+                SequentialSearch.search(searcher, MatchAllDocsQuery.INSTANCE, collector);
                 CollapseTopFieldDocs topDocs = collector.getTopDocs();
                 assertEquals(4, topDocs.scoreDocs.length);
             }

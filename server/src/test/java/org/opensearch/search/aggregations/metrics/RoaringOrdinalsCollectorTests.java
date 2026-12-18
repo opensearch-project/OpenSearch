@@ -48,6 +48,7 @@ import org.opensearch.search.aggregations.metrics.CardinalityAggregator.HybridCo
 import org.opensearch.search.aggregations.metrics.CardinalityAggregator.MurmurHash3Values;
 import org.opensearch.search.aggregations.metrics.CardinalityAggregator.OrdinalsCollector;
 import org.opensearch.search.aggregations.metrics.CardinalityAggregator.RoaringOrdinalsCollector;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -854,7 +855,7 @@ public class RoaringOrdinalsCollectorTests extends AggregatorTestCase {
         // Look the cardinality aggregator up before collection starts, when it isn't wrapped by a breadth-first parent yet.
         Aggregator card = aggregator.subAggregator("card");
         aggregator.preCollection();
-        searcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+        SequentialSearch.search(searcher, MatchAllDocsQuery.INSTANCE, aggregator);
         aggregator.postCollection();
         Terms result = (Terms) aggregator.buildTopLevel();
         card.collectDebugInfo(cardDebug::put);
