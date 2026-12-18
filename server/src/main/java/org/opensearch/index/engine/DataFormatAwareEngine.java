@@ -70,6 +70,7 @@ import org.opensearch.index.engine.exec.FilesListener;
 import org.opensearch.index.engine.exec.IndexReaderProvider;
 import org.opensearch.index.engine.exec.Indexer;
 import org.opensearch.index.engine.exec.LiveDocsSource;
+import org.opensearch.index.engine.exec.PolicyAwareGet;
 import org.opensearch.index.engine.exec.PrimaryTermFieldType;
 import org.opensearch.index.engine.exec.Segment;
 import org.opensearch.index.engine.exec.WriterFileSet;
@@ -2345,7 +2346,7 @@ public class DataFormatAwareEngine implements Indexer, SearcherSupplierProvider 
      * Throws {@link UnsupportedOperationException} if no plugin is wired.
      */
     @Override
-    public Engine.GetResult getById(Engine.Get get, BiFunction<String, Engine.SearcherScope, Engine.Searcher> searcherFactory)
+    public Engine.GetResult getById(PolicyAwareGet get, BiFunction<String, Engine.SearcherScope, Engine.Searcher> searcherFactory)
         throws IOException {
         if (documentLookup.isSupported() == false) {
             throw new UnsupportedOperationException("getById not supported: no DocumentLookupProvider installed");
@@ -2384,15 +2385,19 @@ public class DataFormatAwareEngine implements Indexer, SearcherSupplierProvider 
                             Translog.Operation operation = translogManager.readOperation(versionValue.getLocation());
                             if (operation != null) {
                                 Translog.Index index = (Translog.Index) operation;
-                                return new DocumentLookupResult(
-                                    get.id(),
-                                    index.version(),
-                                    true,
-                                    index.source(),
-                                    index.seqNo(),
-                                    index.primaryTerm(),
-                                    Map.of(),
-                                    Map.of()
+                                // The translog contains the unfiltered source.
+                                return documentLookup.applyReadAccessPolicy(
+                                    get,
+                                    new DocumentLookupResult(
+                                        get.id(),
+                                        index.version(),
+                                        true,
+                                        index.source(),
+                                        index.seqNo(),
+                                        index.primaryTerm(),
+                                        Map.of(),
+                                        Map.of()
+                                    )
                                 ).toGetResult();
                             }
                         } catch (IOException e) {

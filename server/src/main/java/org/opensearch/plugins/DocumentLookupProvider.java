@@ -10,9 +10,9 @@ package org.opensearch.plugins;
 
 import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.core.index.Index;
-import org.opensearch.index.engine.Engine;
 import org.opensearch.index.engine.exec.DocumentMetadataResolver;
 import org.opensearch.index.engine.exec.IndexReaderProvider;
+import org.opensearch.index.engine.exec.PolicyAwareGet;
 import org.opensearch.index.get.DocumentLookupResult;
 
 import java.io.IOException;
@@ -30,16 +30,22 @@ import java.util.List;
 public interface DocumentLookupProvider {
 
     /**
-     * Resolve the document referenced by {@code get} against {@code reader}.
+     * Resolve the document referenced by {@code get} against {@code reader}. The caller enforces the read-access policy
+     * carried by {@code get}:
+     * <ul>
+     *   <li>Gets subject to document-level restrictions or field value transformations are rejected before this method
+     *       is called; they are not supported for pluggable lookups yet.</li>
+     *   <li>The fields hidden by the field-level policy are removed from the returned source and document fields.</li>
+     * </ul>
      *
-     * @param get the get request (id, realtime flag, etc.)
+     * @param get the get request including its effective read-access policy
      * @param reader a point-in-time index reader acquired by the caller
      * @param index the index, used by implementations as the scan table name
      * @param resolver the {@link DocumentMetadataResolver} used to resolve a document's row location
      * @return the lookup result; never {@code null}
      * @throws IOException if resolution fails
      */
-    DocumentLookupResult getById(Engine.Get get, IndexReaderProvider.Reader reader, Index index, DocumentMetadataResolver resolver)
+    DocumentLookupResult getById(PolicyAwareGet get, IndexReaderProvider.Reader reader, Index index, DocumentMetadataResolver resolver)
         throws IOException;
 
     /**
