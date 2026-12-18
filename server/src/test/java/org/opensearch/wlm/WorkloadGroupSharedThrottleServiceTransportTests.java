@@ -177,8 +177,17 @@ public class WorkloadGroupSharedThrottleServiceTransportTests extends OpenSearch
         applyState(coordinatorClusterService, clusterState(bothNodes, Map.of()));
         applyState(ownerClusterService, clusterState(DiscoveryNodes.builder(bothNodes).localNodeId(ownerNode.getId()).build(), Map.of()));
         wireQueue(ownerService, (bucketKey, permit) -> NOT_ADMITTED);
+        // The ring change below schedules a re-registration on GENERIC that reads this node's queue when it runs. Wait for it
+        // here, so it cannot run after a test has wired in a real queue and register that test's parked requests again.
+        final CountDownLatch reRegistrationRan = new CountDownLatch(1);
+        final WorkloadGroupQueueService coordinatorStandIn = wireQueue(coordinatorService, (bucketKey, permit) -> NOT_ADMITTED);
+        when(coordinatorStandIn.retainedBucketKeys()).thenAnswer(invocation -> {
+            reRegistrationRan.countDown();
+            return Set.of();
+        });
         deliverNodes(coordinatorService, bothNodes);
         deliverNodes(ownerService, bothNodes);
+        assertTrue("the ring change's re-registration must run before the test", reRegistrationRan.await(10, TimeUnit.SECONDS));
 
         remoteKey = findKeyOwnedBy(ownerNode, coordinatorService, ownerService);
     }

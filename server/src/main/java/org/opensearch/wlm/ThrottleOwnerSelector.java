@@ -38,10 +38,12 @@ import java.util.TreeMap;
  *       or a coordinating-only node, never affects it.</li>
  * </ul>
  * <p>
- * Accepted rebalance effect: when a bucket moves, the former owner keeps the permits of requests already in flight
- * (and refuses new ones) while the new owner counts from zero, so the cluster can briefly admit up to ~2x
- * {@code shared_limit} until they drain. Conversely, a node that regains a bucket counts its retained records until
- * they drain.
+ * Accepted rebalance effect. Each node switches rings when it applies the new cluster state, so when a bucket moves,
+ * the former and the new owner both admit for it until every node has applied the membership change. After that the
+ * former owner refuses new requests but keeps the permits of requests already in flight, while the new owner counts
+ * from zero. So the cluster can briefly admit up to ~2x {@code shared_limit}, until every node has applied the change
+ * and the former owner's in-flight permits drain. Conversely, a node that regains a bucket counts its retained records
+ * until they drain.
  */
 final class ThrottleOwnerSelector {
 

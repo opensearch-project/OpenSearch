@@ -2151,7 +2151,9 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
     // Accepted: that release deliberately does not go to the node that issued the grant, which the grant does not name.
     // If this coordinator's ring had already moved the bucket by then, the release is a no-op on that node, and the
     // issuing owner frees the slot at its expiry check, once the admitted search its reservation was re-keyed to is
-    // gone. A ring change after the grant arrived does not redirect the release.
+    // gone. Until then that owner counts the slot, for up to PERMIT_TTL, which only affects requests still routed to it,
+    // during the membership apply window or if the bucket returns to it. A ring change after the grant arrived does not
+    // redirect the release.
     private Releasable reservedPermit(DiscoveryNode owner, String bucketKey, String permitId) {
         if (owner == null) {
             return () -> {}; // ring empty, so the re-keyed reservation's expiry check reclaims it once its search ends
