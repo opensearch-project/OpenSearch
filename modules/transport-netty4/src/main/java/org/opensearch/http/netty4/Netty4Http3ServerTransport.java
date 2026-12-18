@@ -424,7 +424,7 @@ public class Netty4Http3ServerTransport extends AbstractHttpServerTransport {
             ch.pipeline().addLast(new Http3FrameToHttpObjectCodec(true));
             stages.appendTo(ch.pipeline())
                 .headerVerifier(transport.createHeaderVerifier())
-                .decompressor("decoder_compress", transport.createDecompressor())
+                .decompressor(transport.createDecompressor())
                 .aggregator()
                 .responseCompressor()
                 .requestDispatch()

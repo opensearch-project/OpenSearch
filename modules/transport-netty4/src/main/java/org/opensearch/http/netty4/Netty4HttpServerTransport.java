@@ -468,7 +468,7 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
                     pipeline.addAfter(ctx.name(), "handler", getRequestHandler());
                     stages.inPlaceOf(pipeline, this)
                         .headerVerifier(transport.createHeaderVerifier())
-                        .decompressor("decoder_compress", transport.createDecompressor())
+                        .decompressor(transport.createDecompressor())
                         .aggregator()
                         .responseCompressor();
                     stages.before(pipeline, "handler").requestDispatch();
@@ -488,7 +488,7 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
             stages.appendTo(pipeline)
                 .add("decoder", decoder)
                 .headerVerifier(transport.createHeaderVerifier())
-                .decompressor("decoder_compress", transport.createDecompressor())
+                .decompressor(transport.createDecompressor())
                 .add("encoder", new HttpResponseEncoder())
                 .aggregator()
                 .responseCompressor()
@@ -538,7 +538,7 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
                     stages.appendTo(childChannel.pipeline())
                         .channelGuards()
                         .headerVerifier(transport.createHeaderVerifier())
-                        .decompressor("decoder_decompress", transport.createDecompressor())
+                        .http2Decompressor(transport.createDecompressor())
                         .responseCompressor()
                         .aggregator()
                         .requestDispatch()

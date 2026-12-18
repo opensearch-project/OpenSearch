@@ -65,7 +65,7 @@ import io.netty.handler.timeout.ReadTimeoutHandler;
  * <ol>
  *   <li>{@link Assembly#channelGuards()}: {@code byte_buf_sizer}, {@code read_timeout}</li>
  *   <li>{@link Assembly#headerVerifier(ChannelHandler)}: {@code header_verifier}, sees the request head before any content</li>
- *   <li>{@link Assembly#decompressor(String, ChannelHandler)}: request content decompression</li>
+ *   <li>{@link Assembly#decompressor(ChannelHandler)}: request content decompression</li>
  *   <li>{@link Assembly#aggregator()}: {@code aggregator}, enforces the max content length</li>
  *   <li>{@link Assembly#responseCompressor()}: {@code encoder_compress}, only if compression is enabled</li>
  *   <li>{@link Assembly#requestDispatch()}: {@code request_creator}, {@code response_creator}, {@code pipelining}</li>
@@ -173,9 +173,13 @@ final class Netty4HttpPipelineStages {
             return add("header_verifier", headerVerifier);
         }
 
-        /** The name is {@code decoder_compress} but for the HTTP/2 streams, where it has always been {@code decoder_decompress}. */
-        Assembly decompressor(String name, ChannelHandler decompressor) {
-            return add(name, decompressor);
+        Assembly decompressor(ChannelHandler handler) {
+            return add("decoder_compress", handler);
+        }
+
+        // Preserve the historical name on HTTP/2 stream pipelines.
+        Assembly http2Decompressor(ChannelHandler handler) {
+            return add("decoder_decompress", handler);
         }
 
         /** The only place where the request content is aggregated and its max length is enforced. */

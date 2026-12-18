@@ -121,14 +121,23 @@ public class Netty4HttpPipelineOrderTests extends OpenSearchTestCase {
     }
 
     public void testNegotiatedHttp1() {
-        final ObservingTransport transport = new ObservingTransport(settings(true), false);
+        assertNegotiatedHttp1(true);
+    }
+
+    public void testNegotiatedHttp1WithoutCompression() {
+        assertNegotiatedHttp1(false);
+    }
+
+    private void assertNegotiatedHttp1(boolean compression) {
+        final ObservingTransport transport = new ObservingTransport(settings(compression), false);
         final EmbeddedChannel channel = new EmbeddedChannel();
         try {
             // What the TLS transport does once HTTP/1.1 is negotiated (or no ALPN took place at all)
             transport.newChannelHandler().configureDefaultHttpPipeline(channel.pipeline());
 
             assertEquals(
-                List.of(
+                expectedHandlers(
+                    compression,
                     "decoder",
                     "header_verifier",
                     "decoder_compress",
@@ -149,7 +158,15 @@ public class Netty4HttpPipelineOrderTests extends OpenSearchTestCase {
     }
 
     public void testHttp2PriorKnowledgeStream() {
-        final ObservingTransport transport = new ObservingTransport(settings(true), false);
+        assertHttp2PriorKnowledgeStream(true);
+    }
+
+    public void testHttp2PriorKnowledgeStreamWithoutCompression() {
+        assertHttp2PriorKnowledgeStream(false);
+    }
+
+    private void assertHttp2PriorKnowledgeStream(boolean compression) {
+        final ObservingTransport transport = new ObservingTransport(settings(compression), false);
         final EmbeddedChannel server = new EmbeddedChannel(transport.configureServerChannelHandler());
         final EmbeddedChannel client = new EmbeddedChannel(
             Http2FrameCodecBuilder.forClient().build(),
@@ -181,7 +198,8 @@ public class Netty4HttpPipelineOrderTests extends OpenSearchTestCase {
             assertEquals(Http2StreamFrameToHttpObjectCodec.class, streamPipeline.get(streamPipeline.names().get(1)).getClass());
             // The stream differs from HTTP/1.1 by the name of the decompressor and by compressing ahead of the aggregator
             assertEquals(
-                List.of(
+                expectedHandlers(
+                    compression,
                     "byte_buf_sizer",
                     "read_timeout",
                     "header_verifier",
@@ -213,8 +231,16 @@ public class Netty4HttpPipelineOrderTests extends OpenSearchTestCase {
     }
 
     public void testHttp3RequestStream() {
+        assertHttp3RequestStream(true);
+    }
+
+    public void testHttp3RequestStreamWithoutCompression() {
+        assertHttp3RequestStream(false);
+    }
+
+    private void assertHttp3RequestStream(boolean compression) {
         final List<String> events = new ArrayList<>();
-        final Settings nodeSettings = settings(true);
+        final Settings nodeSettings = settings(compression);
         final SecureHttpTransportSettingsProvider secureSettingsProvider = new SecureHttpTransportSettingsProvider() {
             @Override
             public Optional<TransportExceptionHandler> buildHttpServerExceptionHandler(Settings settings, HttpServerTransport transport) {
@@ -269,7 +295,8 @@ public class Netty4HttpPipelineOrderTests extends OpenSearchTestCase {
             new ObservingHttp3Transport().newChannelHandler().configurePipeline(channel);
 
             assertEquals(
-                List.of(
+                expectedHandlers(
+                    compression,
                     "header_verifier",
                     "decoder_compress",
                     "aggregator",
@@ -281,12 +308,22 @@ public class Netty4HttpPipelineOrderTests extends OpenSearchTestCase {
                 ),
                 namedHandlers(channel.pipeline())
             );
-            assertEquals(HttpContentCompressor.class, channel.pipeline().get("encoder_compress").getClass());
+            if (compression) {
+                assertEquals(HttpContentCompressor.class, channel.pipeline().get("encoder_compress").getClass());
+            }
             assertEquals(Netty4Http3RequestCreator.class, channel.pipeline().get("request_creator").getClass());
             assertEquals(List.of("createHeaderVerifier", "header_verifier added", "createDecompressor"), events);
         } finally {
             channel.finishAndReleaseAll();
         }
+    }
+
+    private static List<String> expectedHandlers(boolean compression, String... names) {
+        final List<String> expected = new ArrayList<>(List.of(names));
+        if (compression == false) {
+            assertTrue(expected.remove("encoder_compress"));
+        }
+        return expected;
     }
 
     private static Settings settings(boolean compression) {
