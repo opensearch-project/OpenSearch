@@ -4,6 +4,18 @@ teardown:
       search_pipeline.delete:
         id: "my_pipeline"
         ignore: 404
+  - do:
+      search_pipeline.delete:
+        id: "my_pipeline_nested_top"
+        ignore: 404
+  - do:
+      search_pipeline.delete:
+        id: "my_pipeline_nested_inplace"
+        ignore: 404
+  - do:
+      search_pipeline.delete:
+        id: "my_pipeline_object"
+        ignore: 404
 
 ---
 "Test filter_query processor":
@@ -178,3 +190,115 @@ teardown:
           "docvalue_fields": [ "a" ]
         }
   - match: { hits.hits.0.fields: { "b": [ "foo" ] } }
+
+---
+"Test rename_field processor on object and nested fields":
+  - do:
+      search_pipeline.put:
+        id: "my_pipeline_nested_top"
+        body: >
+          {
+            "description": "rename nested field to top-level",
+            "response_processors": [
+              {
+                "rename_field": {
+                  "field": "patients.name",
+                  "target_field": "pName"
+                }
+              }
+            ]
+          }
+  - match: { acknowledged: true }
+
+  - do:
+      search_pipeline.put:
+        id: "my_pipeline_nested_inplace"
+        body: >
+          {
+            "description": "rename nested field in place",
+            "response_processors": [
+              {
+                "rename_field": {
+                  "field": "patients.name",
+                  "target_field": "patients.pName"
+                }
+              }
+            ]
+          }
+  - match: { acknowledged: true }
+
+  - do:
+      search_pipeline.put:
+        id: "my_pipeline_object"
+        body: >
+          {
+            "description": "rename object field",
+            "response_processors": [
+              {
+                "rename_field": {
+                  "field": "meta.country",
+                  "target_field": "country"
+                }
+              }
+            ]
+          }
+  - match: { acknowledged: true }
+
+  - do:
+      indices.create:
+        index: test_nested_rename
+        body:
+          mappings:
+            properties:
+              meta:
+                type: object
+              patients:
+                type: nested
+
+  - do:
+      index:
+        index: test_nested_rename
+        id: 1
+        body:
+          meta:
+            country: USA
+            region: west
+          patients:
+            - name: John Doe
+              age: 56
+            - name: Mary Major
+              age: 85
+
+  - do:
+      indices.refresh:
+        index: test_nested_rename
+
+  - do:
+      search:
+        index: test_nested_rename
+        search_pipeline: "my_pipeline_nested_top"
+        body: { }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._source.pName: [ "John Doe", "Mary Major" ] }
+  - is_false: hits.hits.0._source.patients.0.name
+  - match: { hits.hits.0._source.patients.0.age: 56 }
+
+  - do:
+      search:
+        index: test_nested_rename
+        search_pipeline: "my_pipeline_nested_inplace"
+        body: { }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._source.patients.0.pName: "John Doe" }
+  - match: { hits.hits.0._source.patients.1.pName: "Mary Major" }
+  - is_false: hits.hits.0._source.patients.0.name
+
+  - do:
+      search:
+        index: test_nested_rename
+        search_pipeline: "my_pipeline_object"
+        body: { }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._source.country: "USA" }
+  - is_false: hits.hits.0._source.meta.country
+  - match: { hits.hits.0._source.meta.region: "west" }
