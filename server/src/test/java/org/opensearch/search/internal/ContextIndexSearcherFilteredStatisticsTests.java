@@ -22,6 +22,7 @@ import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.CollectionStatistics;
 import org.apache.lucene.search.CombinedFieldQuery;
 import org.apache.lucene.search.IndexSearcher;
@@ -52,6 +53,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -173,7 +175,14 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
                 List<Query> queries = List.of(
                     new TermQuery(new Term("note", "only_hidden")),
                     new SynonymQuery.Builder("note").addTerm(new Term("note", "only_hidden")).addTerm(new Term("note", "other")).build(),
-                    new CombinedFieldQuery.Builder("only_hidden").addField("note").build()
+                    // Boost creates the combined_fields weight without the searcher, so the wrapper decides in rewrite.
+                    new BoostQuery(
+                        new VisibleSubsetFieldsQuery(
+                            new CombinedFieldQuery.Builder("only_hidden").addField("note").build(),
+                            Set.of("note")
+                        ),
+                        2f
+                    )
                 );
                 for (Query text : queries) {
                     Query query = new BooleanQuery.Builder().add(text, BooleanClause.Occur.MUST)

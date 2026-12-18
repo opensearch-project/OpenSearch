@@ -108,10 +108,20 @@ public class VisibleSubsetCombinedFieldsIT extends OpenSearchIntegTestCase {
     }
 
     public void testEveryFieldOnlyOutsideTheSubset() {
-        for (SearchType type : List.of(SearchType.QUERY_THEN_FETCH, SearchType.DFS_QUERY_THEN_FETCH)) {
-            QueryBuilder text = QueryBuilders.combinedFieldsQuery("zebra", "extra");
-            assertTrue(type + " filtered index", scores("reference", type, text).isEmpty());
-            assertTrue(type + " subset", scores("docs", type, scoped(text, QueryBuilders.termQuery("tenant", VISIBLE))).isEmpty());
+        // Queries that create the combined_fields weight directly, without the searcher, as a boost or a function score.
+        List<QueryBuilder> queries = List.of(
+            QueryBuilders.combinedFieldsQuery("zebra", "extra"),
+            QueryBuilders.combinedFieldsQuery("zebra", "extra").boost(2f),
+            QueryBuilders.functionScoreQuery(QueryBuilders.combinedFieldsQuery("zebra", "extra"))
+        );
+        for (QueryBuilder text : queries) {
+            for (SearchType type : List.of(SearchType.QUERY_THEN_FETCH, SearchType.DFS_QUERY_THEN_FETCH)) {
+                assertTrue(type + " filtered index: " + text, scores("reference", type, text).isEmpty());
+                assertTrue(
+                    type + " subset: " + text,
+                    scores("docs", type, scoped(text, QueryBuilders.termQuery("tenant", VISIBLE))).isEmpty()
+                );
+            }
         }
     }
 
