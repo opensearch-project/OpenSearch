@@ -256,6 +256,15 @@ public class RemoteStoreFence {
         try {
             cas(primaryTerm, versionToken, attemptedSeq);
         } catch (BlobVersionConflictException e) {
+            // A refused precondition is not yet proof that another writer holds the chain. A repository client may
+            // retry transport failures on its own (the S3 SDK does): if our PUT landed and only the response was lost,
+            // the client re-sends the same If-Match, the store now holds the ETag that PUT produced, and the retry is
+            // refused with 412 - indistinguishable, from here, from being fenced. Resolve it the same way as a lost
+            // response: by identity. A blob carrying our term, allocation id and node id at exactly the seq we
+            // attempted can only be the write we just issued, so adopt its token and carry on.
+            if (adoptOwnWriteIfItLanded(primaryTerm, attemptedSeq)) {
+                return;
+            }
             // Fenced is terminal: our acknowledgement path was either taken over by an equal-term twin or deleted by a
             // higher-term successor, so this instance can never acknowledge again. Re-read to report who superseded us.
             throw fencedException(e);
@@ -306,6 +315,10 @@ public class RemoteStoreFence {
                 );
                 return true;
             }
+        } catch (NoSuchFileException swept) {
+            // The expected shape of being fenced by a higher term: our path was deleted by the successor's sweep.
+            // Not an anomaly worth a stack trace; the caller reports the fencing verdict with the successor's identity.
+            logger.debug("No fence object at term [{}] to resolve the write against", primaryTerm);
         } catch (Exception unresolved) {
             // Cannot tell, so report the retryable answer rather than guessing.
             logger.warn("Could not determine whether the fence write at term [" + primaryTerm + "] landed", unresolved);
@@ -351,6 +364,34 @@ public class RemoteStoreFence {
             arbitrateSameTerm(primaryTerm);
         }
 
+        // From here on this instance holds a token for its own path, but the claim is NOT complete until the sweep has
+        // landed and been verified below. If any step after the create fails retryably, the token must be dropped:
+        // otherwise the next validateAndAdvance would see a token, do a plain CAS, succeed, and skip the sweep - leaving
+        // the lower-term incumbent's path standing with a valid token, so two terms acknowledge at once. Dropping the
+        // token makes the next call re-enter claim(); the create then conflicts and arbitrateSameTerm re-adopts the
+        // path this copy already records as its own, and the sweep runs again. A fencing verdict is left alone: it is
+        // terminal and has already set the state it needs.
+        try {
+            completeClaim(primaryTerm, created);
+        } catch (TranslogFencedException e) {
+            throw e;
+        } catch (IOException | RuntimeException e) {
+            versionToken = null;
+            term = -1;
+            seq = -1;
+            throw e;
+        }
+        logger.info(
+            "Fence claimed: term [{}] allocation [{}] node [{}] created [{}]",
+            primaryTerm,
+            ownerAllocationId,
+            ownerNodeId,
+            created
+        );
+    }
+
+    /** The sweep-and-verify half of {@link #claim}; see there for the ordering argument. */
+    private void completeClaim(long primaryTerm, boolean created) throws IOException {
         deleteTermsBelow(primaryTerm);
 
         // Re-assert that we still hold our own path, which is VerifyClaim's wHeld = pathToken guard. One GET, and
@@ -383,7 +424,7 @@ public class RemoteStoreFence {
         // retryably: nothing has been acknowledged at this point.
         Set<Long> remaining = listTerms();
         Optional<Long> survivor = remaining.stream().filter(t -> t < primaryTerm).findFirst();
-        higher = remaining.stream().max(Long::compareTo).orElse(primaryTerm);
+        long higher = remaining.stream().max(Long::compareTo).orElse(primaryTerm);
         // Order follows VerifyClaim in FenceTakeover.tla, where no-surviving-lower-term is an unconditional
         // precondition of completing a claim rather than a test on one branch of it. Checking it first can cost a
         // wasted retry when a higher term is also present, which is a price worth paying to keep "the sweep landed"
@@ -412,13 +453,6 @@ public class RemoteStoreFence {
                 )
             );
         }
-        logger.info(
-            "Fence claimed: term [{}] allocation [{}] node [{}] created [{}]",
-            primaryTerm,
-            ownerAllocationId,
-            ownerNodeId,
-            created
-        );
     }
 
     /**
@@ -537,7 +571,11 @@ public class RemoteStoreFence {
         try {
             cas(primaryTerm, versionToken, attemptedSeq, targetAllocationId);
         } catch (BlobVersionConflictException e) {
-            throw fencedException(e);
+            // As on the ack path: the client's own retry of a transfer that landed is refused with 412. A blob recording
+            // the target at exactly the attempted seq, written from this node, can only be this transfer - adopt it.
+            if (adoptOwnWriteIfItLanded(primaryTerm, attemptedSeq, targetAllocationId) == false) {
+                throw fencedException(e);
+            }
         } catch (IOException e) {
             // Ambiguous, exactly as on the ack path: the transfer may have landed with only the response lost. Left
             // unresolved, this copy would keep a stale token, and an aborted handoff's revert would then wrongly
@@ -566,6 +604,12 @@ public class RemoteStoreFence {
         try {
             cas(primaryTerm, versionToken, attemptedSeq, ownerAllocationId);
         } catch (BlobVersionConflictException e) {
+            // The client's own retry of a revert that landed is refused with 412; a blob recording us at the attempted
+            // seq from this node is that revert, and the source may resume on its token.
+            if (adoptOwnWriteIfItLanded(primaryTerm, attemptedSeq, ownerAllocationId)) {
+                logger.info("Fence ownership reclaimed at term [{}] after an aborted relocation handoff", primaryTerm);
+                return true;
+            }
             logger.info(
                 "Fence ownership at term [{}] is no longer ours - the target took it up, or a higher term swept it; standing down",
                 primaryTerm
