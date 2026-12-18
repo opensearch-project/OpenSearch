@@ -406,7 +406,7 @@ public final class AsyncTransferManager {
                     uploadRequest.getContentLength(),
                     maxRetryablePartSize
                 );
-                AsyncRequestBody asyncRequestBody = AsyncRequestBody.fromInputStream(
+                AsyncRequestBody asyncRequestBody = AsyncPartsHandler.retryableRequestBody(
                     inputStream,
                     inputStreamContainer.getContentLength(),
                     streamReadExecutor
