@@ -92,7 +92,7 @@ public class GlobalAggregatorTests extends AggregatorTestCase {
 
         GlobalAggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
         aggregator.preCollection();
-        indexSearcher.search(new MatchAllDocsQuery(), aggregator);
+        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
         aggregator.postCollection();
         InternalGlobal result = (InternalGlobal) aggregator.buildTopLevel();
         verify.accept(result, (InternalMin) result.getAggregations().asMap().get("in_global"));

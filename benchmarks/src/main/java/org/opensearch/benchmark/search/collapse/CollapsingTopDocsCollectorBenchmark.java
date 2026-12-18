@@ -154,7 +154,7 @@ public class CollapsingTopDocsCollectorBenchmark {
         IndexSearcher countingSearcher = new IndexSearcher(countingReader);
         countingSearcher.setQueryCache(null);
         CollapsingTopDocsCollector<?> collector = CollapsingTopDocsCollector.createKeyword("group", fieldType, sort, topN);
-        countingSearcher.search(new MatchAllDocsQuery(), collector);
+        countingSearcher.search(MatchAllDocsQuery.INSTANCE, collector);
         CollapseTopFieldDocs topDocs = collector.getTopDocs();
         if (topDocs.scoreDocs.length != cardinality) {
             throw new IllegalStateException("expected " + cardinality + " collapsed hits, got " + topDocs.scoreDocs.length);
@@ -183,7 +183,7 @@ public class CollapsingTopDocsCollectorBenchmark {
             ? CollapsingTopDocsCollector.createKeyword("group", fieldType, sort, topN)
             : CollapsingTopDocsCollector.createNumeric("group", fieldType, sort, topN);
         try {
-            searcher.search(new MatchAllDocsQuery(), collector);
+            searcher.search(MatchAllDocsQuery.INSTANCE, collector);
             return collector.getTopDocs();
         } catch (IOException e) {
             throw new UncheckedIOException(e);

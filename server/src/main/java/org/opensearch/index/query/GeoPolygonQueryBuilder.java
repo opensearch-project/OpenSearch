@@ -175,7 +175,7 @@ public class GeoPolygonQueryBuilder extends AbstractQueryBuilder<GeoPolygonQuery
         MappedFieldType fieldType = context.fieldMapper(fieldName);
         if (fieldType == null) {
             if (ignoreUnmapped) {
-                return new MatchNoDocsQuery();
+                return MatchNoDocsQuery.INSTANCE;
             } else {
                 throw new QueryShardException(context, "failed to find geo_point field [" + fieldName + "]");
             }

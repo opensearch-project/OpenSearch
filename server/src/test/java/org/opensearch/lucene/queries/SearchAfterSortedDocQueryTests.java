@@ -114,7 +114,7 @@ public class SearchAfterSortedDocQueryTests extends OpenSearchTestCase {
                 FieldDoc after = (FieldDoc) topDocs.scoreDocs[topDocs.scoreDocs.length - 1];
                 topDocs = searcher.search(new SearchAfterSortedDocQuery(sort, after), step, sort);
             } else {
-                topDocs = searcher.search(new MatchAllDocsQuery(), step, sort);
+                topDocs = searcher.search(MatchAllDocsQuery.INSTANCE, step, sort);
             }
             i += step;
             for (ScoreDoc topDoc : topDocs.scoreDocs) {

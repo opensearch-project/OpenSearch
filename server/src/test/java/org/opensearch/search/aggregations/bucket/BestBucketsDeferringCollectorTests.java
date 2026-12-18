@@ -100,12 +100,12 @@ public class BestBucketsDeferringCollectorTests extends AggregatorTestCase {
             assertTrue("expected docid [" + scoreDoc.doc + "] is missing", deferredCollectedDocIds.contains(scoreDoc.doc));
         }
 
-        topDocs = indexSearcher.search(new MatchAllDocsQuery(), numDocs);
+        topDocs = indexSearcher.search(MatchAllDocsQuery.INSTANCE, numDocs);
         collector = new BestBucketsDeferringCollector(searchContext, true);
         deferredCollectedDocIds = new HashSet<>();
         collector.setDeferredCollector(Collections.singleton(bla(deferredCollectedDocIds)));
         collector.preCollection();
-        indexSearcher.search(new MatchAllDocsQuery(), collector);
+        indexSearcher.search(MatchAllDocsQuery.INSTANCE, collector);
         collector.postCollection();
         collector.prepareSelectedBuckets(0);
 
