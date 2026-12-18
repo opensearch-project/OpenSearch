@@ -8,9 +8,12 @@
 
 package org.opensearch.plugin.wlm.action;
 
+import org.opensearch.Version;
 import org.opensearch.common.io.stream.BytesStreamOutput;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.common.io.stream.StreamInput;
+import org.opensearch.core.tasks.TaskId;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.VersionUtils;
 import org.opensearch.wlm.MutableWorkloadGroupFragment;
@@ -97,6 +100,53 @@ public class UpdateWorkloadGroupRequestTests extends OpenSearchTestCase {
         BytesStreamOutput legacyOutput = new BytesStreamOutput();
         legacyOutput.setVersion(VersionUtils.getPreviousVersion(WorkloadGroupThrottleSettings.MIN_SUPPORTED_VERSION));
         new UpdateWorkloadGroupRequest(NAME_ONE, new MutableWorkloadGroupFragment(null, Map.of())).writeTo(legacyOutput);
+    }
+
+    // The parent task id and cluster_manager_timeout reach the cluster manager, so the forwarded update is a child of the
+    // entry node's task and the cluster manager applies the caller's timeout.
+    public void testSuperclassFieldsSurviveTheWire() throws IOException {
+        UpdateWorkloadGroupRequest request = new UpdateWorkloadGroupRequest(
+            NAME_ONE,
+            new MutableWorkloadGroupFragment(ResiliencyMode.SOFT, Map.of(ResourceType.MEMORY, 0.4))
+        );
+        TaskId parent = new TaskId("node", 7);
+        TimeValue timeout = TimeValue.timeValueSeconds(45);
+        request.setParentTask(parent);
+        request.clusterManagerNodeTimeout(timeout);
+        BytesStreamOutput out = new BytesStreamOutput();
+        request.writeTo(out);
+        StreamInput in = out.bytes().streamInput();
+        UpdateWorkloadGroupRequest restored = new UpdateWorkloadGroupRequest(in);
+        assertEquals(0, in.available());
+        assertEquals(parent, restored.getParentTask());
+        assertEquals(timeout, restored.clusterManagerNodeTimeout());
+        assertEquals(NAME_ONE, restored.getName());
+        assertEquals(request.getmMutableWorkloadGroupFragment(), restored.getmMutableWorkloadGroupFragment());
+    }
+
+    // An older peer neither writes nor reads the superclass fields, so its format is unchanged in both directions.
+    public void testOlderPeerFormatIsUnchanged() throws IOException {
+        Version older = VersionUtils.getPreviousVersion(Version.V_3_11_0);
+        MutableWorkloadGroupFragment fragment = new MutableWorkloadGroupFragment(ResiliencyMode.SOFT, Map.of(ResourceType.MEMORY, 0.4));
+        UpdateWorkloadGroupRequest request = new UpdateWorkloadGroupRequest(NAME_ONE, fragment);
+        request.setParentTask(new TaskId("node", 7));
+        request.clusterManagerNodeTimeout(TimeValue.timeValueSeconds(3));
+
+        BytesStreamOutput expected = new BytesStreamOutput();
+        expected.setVersion(older);
+        expected.writeString(NAME_ONE);
+        fragment.writeTo(expected);
+        BytesStreamOutput actual = new BytesStreamOutput();
+        actual.setVersion(older);
+        request.writeTo(actual);
+        assertEquals(expected.bytes(), actual.bytes());
+
+        StreamInput in = expected.bytes().streamInput();
+        in.setVersion(older);
+        UpdateWorkloadGroupRequest decoded = new UpdateWorkloadGroupRequest(in);
+        assertEquals(0, in.available());
+        assertEquals(NAME_ONE, decoded.getName());
+        assertEquals(fragment, decoded.getmMutableWorkloadGroupFragment());
     }
 
     /**

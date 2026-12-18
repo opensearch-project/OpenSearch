@@ -282,6 +282,8 @@ import org.opensearch.action.ingest.PutPipelineAction;
 import org.opensearch.action.ingest.PutPipelineTransportAction;
 import org.opensearch.action.ingest.SimulatePipelineAction;
 import org.opensearch.action.ingest.SimulatePipelineTransportAction;
+import org.opensearch.action.ingestion.IngestionBulkAction;
+import org.opensearch.action.ingestion.TransportIngestionBulkAction;
 import org.opensearch.action.main.MainAction;
 import org.opensearch.action.main.TransportMainAction;
 import org.opensearch.action.search.ClearScrollAction;
@@ -491,6 +493,8 @@ import org.opensearch.rest.action.document.RestGetSourceAction;
 import org.opensearch.rest.action.document.RestIndexAction;
 import org.opensearch.rest.action.document.RestIndexAction.AutoIdHandler;
 import org.opensearch.rest.action.document.RestIndexAction.CreateHandler;
+import org.opensearch.rest.action.document.RestIngestionBulkAction;
+import org.opensearch.rest.action.document.RestIngestionDocAction;
 import org.opensearch.rest.action.document.RestMultiGetAction;
 import org.opensearch.rest.action.document.RestMultiTermVectorsAction;
 import org.opensearch.rest.action.document.RestTermVectorsAction;
@@ -876,6 +880,7 @@ public class ActionModule extends AbstractModule {
         actions.register(PauseIngestionAction.INSTANCE, TransportPauseIngestionAction.class);
         actions.register(ResumeIngestionAction.INSTANCE, TransportResumeIngestionAction.class);
         actions.register(GetIngestionStateAction.INSTANCE, TransportGetIngestionStateAction.class);
+        actions.register(IngestionBulkAction.INSTANCE, TransportIngestionBulkAction.class);
         actions.register(UpdateIngestionStateAction.INSTANCE, TransportUpdateIngestionStateAction.class);
 
         // Tiering status actions
@@ -1129,6 +1134,8 @@ public class ActionModule extends AbstractModule {
         registerHandler.accept(new RestPauseIngestionAction());
         registerHandler.accept(new RestResumeIngestionAction());
         registerHandler.accept(new RestGetIngestionStateAction());
+        registerHandler.accept(new RestIngestionBulkAction());
+        registerHandler.accept(new RestIngestionDocAction());
 
         // Tiering status api
         if (FeatureFlags.isEnabled(FeatureFlags.WRITABLE_WARM_INDEX_EXPERIMENTAL_FLAG)) {

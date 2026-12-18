@@ -35,7 +35,10 @@ import java.util.function.Supplier;
  * <p>
  * Scoped statistics are computed over only the documents a filter admits: a per-segment bitset of those documents,
  * then per-field and per-term counts over it. Segments are immutable and a view's filter is stable, so the result is
- * the same for every query on the same (segment, filter) pair, and it is cached after the first.
+ * the same for every query on the same (segment, filter) pair, and it is cached after the first. That holds only for
+ * readers that show the segment's content unchanged, so a search through a reader that hides fields, documents or
+ * values computes its own statistics and does not keep them; see
+ * {@link org.opensearch.common.lucene.index.ContentPreservingWrapper}.
  * <p>
  * Entries live in the node-level {@link IndicesFilteredStatsCache}, which bounds them in bytes across all indices and
  * drops a segment's entries when the segment closes. This class tracks what one index holds there, and which filters

@@ -20,6 +20,7 @@ import org.opensearch.common.cache.Cache;
 import org.opensearch.common.cache.CacheBuilder;
 import org.opensearch.common.cache.RemovalNotification;
 import org.opensearch.common.cache.RemovalReason;
+import org.opensearch.common.lucene.index.ContentPreservingWrapper;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Setting.Property;
 import org.opensearch.common.settings.Settings;
@@ -104,7 +105,8 @@ public final class IndicesFilteredStatsCache implements Closeable {
 
     /**
      * Returns the statistics of a segment under a filter, building its visible bitset on a miss; concurrent misses
-     * build it once.
+     * build it once. A reader that does not show its segment's content unchanged gets statistics that are computed for
+     * it alone and not kept, because the key does not say which fields, documents or values the reader shows.
      */
     FilteredSegmentStats segment(
         FilteredStatsCache owner,
@@ -113,7 +115,7 @@ public final class IndicesFilteredStatsCache implements Closeable {
         FilteredStatsCache.Computation<BitSet> bitSet
     ) throws IOException {
         final IndexReader.CacheHelper cacheHelper = ctx.reader().getCoreCacheHelper();
-        if (enabled == false || cacheHelper == null) {
+        if (enabled == false || cacheHelper == null || ContentPreservingWrapper.showsSegmentContent(ctx.reader()) == false) {
             return FilteredSegmentStats.uncached(bitSet.compute());
         }
         final IndexReader.CacheKey readerKey = cacheHelper.getKey();

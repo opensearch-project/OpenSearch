@@ -224,7 +224,7 @@ public class Netty4HttpServerTransportTests extends OpenSearchTestCase {
         }
     }
 
-    public void testStatsReportEventLoopPendingTasks() {
+    public void testStatsReportEventLoopPendingTasks() throws Exception {
         final Settings settings = createSettings();
         try (
             Netty4HttpServerTransport transport = new Netty4HttpServerTransport(
@@ -243,8 +243,9 @@ public class Netty4HttpServerTransportTests extends OpenSearchTestCase {
             assertNull(transport.stats().getEventLoopPendingTasks());
 
             transport.start();
+            // bind completes before the event loop runs the channel-active task it queued, so wait for that to drain;
             // a running task is not pending, so an idle transport reports an empty array
-            assertArrayEquals(new int[0], transport.stats().getEventLoopPendingTasks());
+            assertBusy(() -> assertArrayEquals(new int[0], transport.stats().getEventLoopPendingTasks()));
         }
     }
 
