@@ -457,6 +457,47 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         });
     }
 
+    public void testRegexpMatchingOneValueFindsIt() throws IOException {
+        MapperService mapperService = createMapperService(fieldMapping(this::minimalMapping));
+        QueryShardContext context = createQueryShardContext(mapperService);
+        when(context.sourcePath(FIELD_NAME)).thenReturn(Set.of(FIELD_NAME));
+        withLuceneIndex(mapperService, iw -> {
+            for (String value : List.of("ab-123", "ab-124", "a\"b")) {
+                iw.addDocument(mapperService.documentMapper().parse(source(b -> b.field(FIELD_NAME, value))).rootDoc());
+            }
+        }, reader -> {
+            IndexSearcher searcher = new IndexSearcher(reader);
+            // Each pattern matches only ab-123, written a different way
+            for (String pattern : List.of("ab-123", "ab\\-123", "\"ab-1\"23", "ab[-]123", "ab-123&ab.*", "ab-123&.*3")) {
+                Query query = mapperService.fieldType(FIELD_NAME).regexpQuery(pattern, RegExp.ALL, 0, 10_000, null, context);
+                assertEquals(pattern, 1, searcher.count(query));
+            }
+            Query quote = mapperService.fieldType(FIELD_NAME).regexpQuery("a\\\"b", RegExp.ALL, 0, 10_000, null, context);
+            assertEquals(1, searcher.count(quote));
+            Query other = mapperService.fieldType(FIELD_NAME).regexpQuery("ab\\-125", RegExp.ALL, 0, 10_000, null, context);
+            assertEquals(0, searcher.count(other));
+        });
+    }
+
+    public void testPrefixMatchesWildcardCharactersLiterally() throws IOException {
+        MapperService mapperService = createMapperService(fieldMapping(this::minimalMapping));
+        QueryShardContext context = createQueryShardContext(mapperService);
+        when(context.sourcePath(FIELD_NAME)).thenReturn(Set.of(FIELD_NAME));
+        withLuceneIndex(mapperService, iw -> {
+            for (String value : List.of("A*b", "Axb", "A?c", "Ayc", "A\\d", "Ad")) {
+                iw.addDocument(mapperService.documentMapper().parse(source(b -> b.field(FIELD_NAME, value))).rootDoc());
+            }
+        }, reader -> {
+            IndexSearcher searcher = new IndexSearcher(reader);
+            MappedFieldType fieldType = mapperService.fieldType(FIELD_NAME);
+            assertEquals(1, searcher.count(fieldType.prefixQuery("A*", null, false, context)));
+            assertEquals(1, searcher.count(fieldType.prefixQuery("A?", null, false, context)));
+            assertEquals(1, searcher.count(fieldType.prefixQuery("A\\", null, false, context)));
+            assertEquals(1, searcher.count(fieldType.prefixQuery("a*", null, true, context)));
+            assertEquals(6, searcher.count(fieldType.prefixQuery("A", null, false, context)));
+        });
+    }
+
     public void testRequiredTermsQueryMatchesLongRegexpCaseInsensitive() throws IOException {
         String value = longValueExceedingClauseLimit();
         Set<String> requiredTerms = WildcardFieldMapper.WildcardFieldType.getRequiredNGrams("*" + value + "*", true);
