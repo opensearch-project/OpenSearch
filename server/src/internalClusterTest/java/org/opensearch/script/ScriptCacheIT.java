@@ -92,7 +92,6 @@ public class ScriptCacheIT extends ParameterizedStaticSettingsOpenSearchIntegTes
             mocks.add(MockHttpTransport.TestPlugin.class);
         }
         mocks.add(TestSeedPlugin.class);
-        mocks.add(AssertActionNamePlugin.class);
         if (addMockGeoShapeFieldMapper()) {
             mocks.add(TestGeoShapeFieldMapperPlugin.class);
         }

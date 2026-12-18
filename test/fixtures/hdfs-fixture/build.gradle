@@ -91,7 +91,7 @@ dependencies {
   api "org.eclipse.jetty:jetty-server:${versions.jetty}"
   api "org.eclipse.jetty.websocket:javax-websocket-server-impl:${versions.jetty}"
 
-  api 'org.apache.zookeeper:zookeeper:3.9.7'
+  api 'org.apache.zookeeper:zookeeper:3.10.0'
   api "org.apache.commons:commons-text:1.15.0"
   api "commons-net:commons-net:3.13.0"
   api "org.jboss.xnio:xnio-nio:3.8.17.Final"
@@ -103,7 +103,7 @@ dependencies {
     exclude group: "org.jline"
   }
   runtimeOnly "com.google.guava:guava:${versions.guava}"
-  runtimeOnly("com.squareup.okhttp3:okhttp:5.5.0") {
+  runtimeOnly("com.squareup.okhttp3:okhttp:5.5.1") {
     exclude group: "com.squareup.okio"
   }
   runtimeOnly "com.squareup.okio:okio:3.18.2"

@@ -83,7 +83,7 @@ public final class SegmentFileTransferHandler {
      * Returns a closeable {@link MultiChunkTransfer} to initiate sending a list of files.
      * Callers are responsible for starting the transfer and closing the resource.
      * @param store {@link Store}
-     * @param files {@link StoreFileMetadata[]}
+     * @param files {@link StoreFileMetadata}[]
      * @param translogOps {@link IntSupplier}
      * @param listener {@link ActionListener}
      * @return {@link MultiChunkTransfer}

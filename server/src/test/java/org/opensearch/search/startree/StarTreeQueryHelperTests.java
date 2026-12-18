@@ -11,9 +11,11 @@ package org.opensearch.search.startree;
 import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.search.aggregations.SearchContextAggregations;
+import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.internal.AliasFilter;
 import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.internal.ShardSearchRequest;
+import org.opensearch.search.slice.SliceBuilder;
 import org.opensearch.test.OpenSearchTestCase;
 
 import static org.mockito.Mockito.mock;
@@ -29,6 +31,9 @@ public class StarTreeQueryHelperTests extends OpenSearchTestCase {
         when(context.mapperService()).thenReturn(mapperService);
         when(context.aggregations()).thenReturn(mock(SearchContextAggregations.class));
         when(context.request()).thenReturn(request);
+        // A request without min_score: Mockito would otherwise answer 0 for the boxed score
+        when(context.minimumScore()).thenReturn(null);
+        when(context.terminateAfter()).thenReturn(SearchContext.DEFAULT_TERMINATE_AFTER);
         return context;
     }
 
@@ -50,5 +55,28 @@ public class StarTreeQueryHelperTests extends OpenSearchTestCase {
     public void testFilteredAliasIsNotSupported() {
         AliasFilter filtered = new AliasFilter(QueryBuilders.termQuery("f", "v"), "filtered");
         assertFalse(StarTreeQueryHelper.isStarTreeSupported(contextWithRequest(requestWith(filtered))));
+    }
+
+    /** The star-tree pre-computes whole segments, so it cannot apply a minimum score. */
+    public void testMinScoreIsNotSupported() {
+        SearchContext context = contextWithRequest(null);
+        when(context.minimumScore()).thenReturn(1.0f);
+        assertFalse(StarTreeQueryHelper.isStarTreeSupported(context));
+    }
+
+    /** The star-tree pre-computes whole segments, so it cannot stop after a number of documents. */
+    public void testTerminateAfterIsNotSupported() {
+        SearchContext context = contextWithRequest(null);
+        when(context.terminateAfter()).thenReturn(10);
+        assertFalse(StarTreeQueryHelper.isStarTreeSupported(context));
+    }
+
+    /** The star-tree pre-computes whole segments, so it cannot keep only one slice's documents. */
+    public void testSliceIsNotSupported() {
+        ShardSearchRequest request = requestWith(null);
+        when(request.source()).thenReturn(new SearchSourceBuilder().slice(new SliceBuilder(0, 2)));
+        assertFalse(StarTreeQueryHelper.isStarTreeSupported(contextWithRequest(request)));
+        when(request.source()).thenReturn(new SearchSourceBuilder());
+        assertTrue(StarTreeQueryHelper.isStarTreeSupported(contextWithRequest(request)));
     }
 }

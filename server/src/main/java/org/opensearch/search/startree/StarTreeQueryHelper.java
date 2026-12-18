@@ -55,7 +55,12 @@ public class StarTreeQueryHelper {
         return context.aggregations() != null
             && context.mapperService().isCompositeIndexPresent()
             && context.parsedPostFilter() == null
-            && hasAliasFilter(context) == false;
+            && hasAliasFilter(context) == false
+            // The star-tree pre-computes whole segments: it cannot apply a minimum score, stop after a number of documents,
+            // or keep only one slice's documents
+            && context.minimumScore() == null
+            && context.terminateAfter() == SearchContext.DEFAULT_TERMINATE_AFTER
+            && (context.request() == null || context.request().source() == null || context.request().source().slice() == null);
     }
 
     // Star-tree values cover the user's query only, so a filtered alias takes the normal path, as a post_filter does.
@@ -280,7 +285,8 @@ public class StarTreeQueryHelper {
         List<DimensionFilter> dimensionFiltersToMerge = new ArrayList<>(initialDimensionFilters);
 
         for (Aggregator subAgg : subAggregators) {
-            if (subAgg instanceof StarTreePreComputeCollector collector) {
+            // With profile, every sub-aggregator is wrapped in a ProfilingAggregator
+            if (subAgg.unwrapAggregator() instanceof StarTreePreComputeCollector collector) {
                 List<DimensionFilter> childFilters = collector.getDimensionFilters();
                 dimensionFiltersToMerge.addAll(childFilters != null ? childFilters : Collections.emptyList());
             }
