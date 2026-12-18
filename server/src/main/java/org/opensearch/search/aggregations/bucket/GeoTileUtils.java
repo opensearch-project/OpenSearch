@@ -34,6 +34,7 @@ package org.opensearch.search.aggregations.bucket;
 import org.apache.lucene.geo.GeoEncodingUtils;
 import org.apache.lucene.util.SloppyMath;
 import org.opensearch.OpenSearchParseException;
+import org.opensearch.common.geo.GeoBoundingBox;
 import org.opensearch.common.geo.GeoPoint;
 import org.opensearch.common.geo.GeoShapeDocValue;
 import org.opensearch.common.util.OpenSearchSloppyMath;
@@ -65,6 +66,7 @@ public final class GeoTileUtils {
     private GeoTileUtils() {}
 
     private static final double PI_DIV_2 = Math.PI / 2;
+    private static final int DIRECT_SHAPE_SCAN_LIMIT = 64;
 
     /**
      * Largest number of tiles (precision) to use.
@@ -297,8 +299,16 @@ public final class GeoTileUtils {
      * @return {@link List} of {@link Long}
      */
     public static List<Long> encodeShape(final GeoShapeDocValue geoShapeDocValue, final int precision) {
-        final GeoShapeDocValue.BoundingRectangle boundingRectangle = geoShapeDocValue.getBoundingRectangle();
-        // generate all the grid long values that this shape intersects.
+        return encodeShape(geoShapeDocValue, precision, null);
+    }
+
+    public static List<Long> encodeShape(final GeoShapeDocValue geoShapeDocValue, final int precision, final Rectangle bounds) {
+        final GeoShapeDocValue.BoundingRectangle shapeBounds = geoShapeDocValue.getBoundingRectangle();
+        final Rectangle boundingRectangle = bounds == null ? shapeBounds.toRectangle() : shapeBounds.intersect(bounds);
+        if (boundingRectangle.isEmpty()) {
+            return List.of();
+        }
+        // Generate the grid values for cells that intersect the shape and overlap the bounds, if supplied.
         final long totalTilesAtPrecision = 1L << checkPrecisionRange(precision);
         int maxXTile = getXTile(boundingRectangle.getMaxX(), totalTilesAtPrecision);
         int minXTile = getXTile(boundingRectangle.getMinX(), totalTilesAtPrecision);
@@ -306,7 +316,22 @@ public final class GeoTileUtils {
         // take maxY and for maxYTile we need to take minY.
         int minYTile = getYTile(boundingRectangle.getMaxY(), totalTilesAtPrecision);
         int maxYTile = getYTile(boundingRectangle.getMinY(), totalTilesAtPrecision);
+        // Rounding can place a bound just short of a tile edge in the next tile; the overlap check below drops the extra tiles.
+        if (bounds != null) {
+            minXTile = Math.max(minXTile - 1, getXTile(shapeBounds.getMinX(), totalTilesAtPrecision));
+            maxXTile = Math.min(maxXTile + 1, getXTile(shapeBounds.getMaxX(), totalTilesAtPrecision));
+            minYTile = Math.max(minYTile - 1, getYTile(shapeBounds.getMaxY(), totalTilesAtPrecision));
+            maxYTile = Math.min(maxYTile + 1, getYTile(shapeBounds.getMinY(), totalTilesAtPrecision));
+        }
         final List<Long> encodedValues = new ArrayList<>();
+        if (bounds != null) {
+            final long candidateCount = (long) (maxXTile - minXTile + 1) * (maxYTile - minYTile + 1);
+            if (candidateCount > DIRECT_SHAPE_SCAN_LIMIT) {
+                final TileRange range = new TileRange(minXTile, maxXTile, minYTile, maxYTile, bounds);
+                collectShapeTiles(geoShapeDocValue, precision, range, 0, 0, 0, encodedValues);
+                return encodedValues;
+            }
+        }
         for (int x = minXTile; x <= maxXTile; x++) {
             for (int y = minYTile; y <= maxYTile; y++) {
                 // Convert the precision, x , y to encoded value.
@@ -314,12 +339,49 @@ public final class GeoTileUtils {
                 // Convert encoded value to rectangle
                 final Rectangle tileRectangle = toBoundingBox(encodedValue);
                 // check to see if the GeoShape is intersecting with the rectangle.
-                if (geoShapeDocValue.isIntersectingRectangle(tileRectangle)) {
+                if ((bounds == null || GeoBoundingBox.cellOverlapsBounds(tileRectangle, bounds))
+                    && geoShapeDocValue.isIntersectingRectangle(tileRectangle)) {
                     encodedValues.add(encodedValue);
                 }
             }
         }
         return encodedValues;
+    }
+
+    private record TileRange(int minX, int maxX, int minY, int maxY, Rectangle bounds) {
+        boolean overlapsDescendants(int x, int y, int span) {
+            int firstX = x * span;
+            int firstY = y * span;
+            return firstX <= maxX && firstX + span > minX && firstY <= maxY && firstY + span > minY;
+        }
+    }
+
+    private static void collectShapeTiles(
+        final GeoShapeDocValue geoShapeDocValue,
+        int precision,
+        TileRange range,
+        int x,
+        int y,
+        int zoom,
+        List<Long> cells
+    ) {
+        int span = 1 << (precision - zoom);
+        if (range.overlapsDescendants(x, y, span) == false) {
+            return;
+        }
+        Rectangle tile = toBoundingBox(x, y, zoom);
+        if (GeoBoundingBox.cellOverlapsBounds(tile, range.bounds) == false || geoShapeDocValue.isIntersectingRectangle(tile) == false) {
+            return;
+        }
+        if (zoom == precision) {
+            cells.add(longEncodeTiles(precision, x, y));
+            return;
+        }
+        for (int dx = 0; dx < 2; dx++) {
+            for (int dy = 0; dy < 2; dy++) {
+                collectShapeTiles(geoShapeDocValue, precision, range, 2 * x + dx, 2 * y + dy, zoom + 1, cells);
+            }
+        }
     }
 
     public static Rectangle toBoundingBox(int xTile, int yTile, int precision) {
