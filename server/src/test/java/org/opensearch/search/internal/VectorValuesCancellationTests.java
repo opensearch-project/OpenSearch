@@ -23,6 +23,7 @@ import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.KnnVectorValues;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.VectorSimilarityFunction;
+import org.apache.lucene.search.DocAndFloatFeatureBuffer;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.VectorScorer;
 import org.apache.lucene.store.Directory;
@@ -198,12 +199,76 @@ public class VectorValuesCancellationTests extends OpenSearchTestCase {
         assertNull(leaf.getBinaryDocValues("no_such_field"));
     }
 
+    public void testFloatVectorScorerIterationIsCancelled() throws IOException {
+        CountingCancellation cancellation = new CountingCancellation(true, 1);
+        FloatVectorValues values = wrap(cancellation).getFloatVectorValues(FLOAT_FIELD);
+        VectorScorer scorer = values.scorer(new float[DIM]);
+        assertTrue(scorer instanceof ExitableDirectoryReader.ExitableVectorScorer);
+        DocIdSetIterator it = scorer.iterator();
+        expectThrows(TestCancelledException.class, () -> {
+            for (int doc = it.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = it.nextDoc()) {
+                scorer.score();
+            }
+        });
+    }
+
+    public void testByteVectorScorerIterationIsCancelled() throws IOException {
+        CountingCancellation cancellation = new CountingCancellation(true, 1);
+        ByteVectorValues values = wrap(cancellation).getByteVectorValues(BYTE_FIELD);
+        VectorScorer scorer = values.scorer(new byte[DIM]);
+        assertTrue(scorer instanceof ExitableDirectoryReader.ExitableVectorScorer);
+        DocIdSetIterator it = scorer.iterator();
+        expectThrows(TestCancelledException.class, () -> {
+            for (int doc = it.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = it.nextDoc()) {
+                scorer.score();
+            }
+        });
+    }
+
+    public void testFloatVectorBulkScoringIsCancelled() throws IOException {
+        // exact search scores through VectorScorer.Bulk, not the values iterator
+        CountingCancellation cancellation = new CountingCancellation(true, 1);
+        FloatVectorValues values = wrap(cancellation).getFloatVectorValues(FLOAT_FIELD);
+        VectorScorer.Bulk bulk = values.scorer(new float[DIM]).bulk(null);
+        DocAndFloatFeatureBuffer buffer = new DocAndFloatFeatureBuffer();
+        expectThrows(TestCancelledException.class, () -> {
+            do {
+                bulk.nextDocsAndScores(DocIdSetIterator.NO_MORE_DOCS, null, buffer);
+            } while (buffer.size > 0);
+        });
+    }
+
+    public void testFloatVectorScorerScoresUnchanged() throws IOException {
+        // a cancellation that never fires: wrapped scores must equal the codec's own, doc for doc
+        LeafReader leaf = wrap(new CountingCancellation(true, Integer.MAX_VALUE));
+        LeafReader raw = reader.leaves().get(0).reader();
+        float[] query = new float[] { 1, 2, 3, 4 };
+        VectorScorer wrapped = leaf.getFloatVectorValues(FLOAT_FIELD).scorer(query);
+        VectorScorer expected = raw.getFloatVectorValues(FLOAT_FIELD).scorer(query);
+        DocIdSetIterator wrappedIt = wrapped.iterator();
+        DocIdSetIterator expectedIt = expected.iterator();
+        int scored = 0;
+        while (expectedIt.nextDoc() != DocIdSetIterator.NO_MORE_DOCS) {
+            assertEquals(expectedIt.docID(), wrappedIt.nextDoc());
+            assertEquals(expected.score(), wrapped.score(), 0f);
+            scored++;
+        }
+        assertEquals(DocIdSetIterator.NO_MORE_DOCS, wrappedIt.nextDoc());
+        assertEquals(NUM_DOCS, scored);
+    }
+
+    public void testVectorScorerNotWrappedWhenCancellationDisabled() throws IOException {
+        CountingCancellation cancellation = new CountingCancellation(false, 0);
+        VectorScorer scorer = wrap(cancellation).getFloatVectorValues(FLOAT_FIELD).scorer(new float[DIM]);
+        assertFalse(scorer instanceof ExitableDirectoryReader.ExitableVectorScorer);
+    }
+
     public void testFloatVectorWrapperDelegatesRescorerPrefetchAndAcceptOrds() throws IOException {
         List<String> calls = new ArrayList<>();
         FloatVectorValues values = wrapRecording(calls).getFloatVectorValues(FLOAT_FIELD);
         assertTrue(values instanceof ExitableDirectoryReader.ExitableFloatVectorValues);
         // rescorer() must reach the codec's own rescorer; Lucene's default would fall back to scorer()
-        assertSame(RecordingFloatVectorValues.RESCORER, values.rescorer(new float[DIM]));
+        assertTrue(values.rescorer(new float[DIM]) instanceof ExitableDirectoryReader.ExitableVectorScorer);
         values.prefetch(new int[] { 0, 1 }, 2);
         assertSame(RecordingFloatVectorValues.ACCEPT_ORDS, values.getAcceptOrds(null));
         assertEquals(RecordingFloatVectorValues.BYTE_LENGTH, values.getVectorByteLength());
@@ -214,7 +279,7 @@ public class VectorValuesCancellationTests extends OpenSearchTestCase {
         List<String> calls = new ArrayList<>();
         ByteVectorValues values = wrapRecording(calls).getByteVectorValues(BYTE_FIELD);
         assertTrue(values instanceof ExitableDirectoryReader.ExitableByteVectorValues);
-        assertSame(RecordingByteVectorValues.RESCORER, values.rescorer(new byte[DIM]));
+        assertTrue(values.rescorer(new byte[DIM]) instanceof ExitableDirectoryReader.ExitableVectorScorer);
         values.prefetch(new int[] { 0, 1 }, 2);
         assertSame(RecordingByteVectorValues.ACCEPT_ORDS, values.getAcceptOrds(null));
         assertEquals(RecordingByteVectorValues.BYTE_LENGTH, values.getVectorByteLength());
