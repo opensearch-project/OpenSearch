@@ -109,6 +109,9 @@ public class MetadataUpdateSettingsService {
 
     private AwarenessReplicaBalance awarenessReplicaBalance;
 
+    // upper-case ingestion source types with a registered writer; null until set, which skips that check
+    private volatile Set<String> ingestionWriterTypes;
+
     @Inject
     public MetadataUpdateSettingsService(
         ClusterService clusterService,
@@ -129,6 +132,15 @@ public class MetadataUpdateSettingsService {
 
         // Task is onboarded for throttling, it will get retried from associated TransportClusterManagerNodeAction.
         updateSettingsTaskKey = clusterService.registerClusterManagerTask(UPDATE_SETTINGS, true);
+    }
+
+    /**
+     * Sets the ingestion source types whose plugins provide a writer, checked when writes are enabled on an index.
+     *
+     * @param ingestionWriterTypes the upper-case source types with a registered writer
+     */
+    public void setIngestionWriterTypes(Set<String> ingestionWriterTypes) {
+        this.ingestionWriterTypes = Set.copyOf(ingestionWriterTypes);
     }
 
     public void updateSettings(
@@ -415,6 +427,16 @@ public class MetadataUpdateSettingsService {
                         )) {
                         for (String index : actualIndices) {
                             MetadataCreateIndexService.validateIngestionWriteParams(metadataBuilder.get(index).getSettings());
+                        }
+                    }
+                    // checked on the resulting settings, so enabling writes and changing a related setting together is covered
+                    if (normalizedSettings.keySet()
+                        .stream()
+                        .anyMatch(
+                            key -> key.startsWith("index.ingestion_source.") || key.equals(IndexMetadata.SETTING_ROUTING_PARTITION_SIZE)
+                        )) {
+                        for (String index : actualIndices) {
+                            WriteEnabledIndexValidator.validate(metadataBuilder.get(index).getSettings(), ingestionWriterTypes);
                         }
                     }
                     // an update can add write settings during a rolling upgrade

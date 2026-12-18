@@ -88,6 +88,7 @@ import org.opensearch.cluster.metadata.MetadataCreateIndexService;
 import org.opensearch.cluster.metadata.MetadataDataStreamsService;
 import org.opensearch.cluster.metadata.MetadataIndexUpgradeService;
 import org.opensearch.cluster.metadata.MetadataMappingService;
+import org.opensearch.cluster.metadata.MetadataUpdateSettingsService;
 import org.opensearch.cluster.metadata.SystemIndexMetadataUpgradeService;
 import org.opensearch.cluster.metadata.TemplateUpgradeService;
 import org.opensearch.cluster.node.DiscoveryNode;
@@ -1222,6 +1223,13 @@ public class Node implements Closeable {
                 .forEach(
                     p -> p.getAdditionalIndexSettingProviders().forEach(metadataCreateIndexService::addAdditionalIndexSettingProvider)
                 );
+            // the source types whose plugins provide a writer, checked when writes are enabled on an index
+            final Set<String> ingestionWriterTypes = pluginsService.filterPlugins(IngestionConsumerPlugin.class)
+                .stream()
+                .flatMap(plugin -> plugin.getIngestionWriterFactories().keySet().stream())
+                .map(type -> type.toUpperCase(Locale.ROOT))
+                .collect(Collectors.toSet());
+            metadataCreateIndexService.setIngestionWriterTypes(ingestionWriterTypes);
             pluginsService.filterPlugins(Plugin.class)
                 .forEach(p -> p.getIndexCreationValidators().forEach(metadataCreateIndexService::addIndexCreationValidator));
 
@@ -1948,6 +1956,7 @@ public class Node implements Closeable {
                 }
             });
             injector = modules.createInjector();
+            injector.getInstance(MetadataUpdateSettingsService.class).setIngestionWriterTypes(ingestionWriterTypes);
 
             // Register the index creation validators for mapping updates as well, so a mapping
             // rejected at creation cannot be introduced later through PUT _mapping.
