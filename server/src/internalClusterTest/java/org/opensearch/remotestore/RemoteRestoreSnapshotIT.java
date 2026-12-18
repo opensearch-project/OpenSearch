@@ -530,6 +530,56 @@ public class RemoteRestoreSnapshotIT extends RemoteSnapshotIT {
         assertDocsPresentInIndex(client(), indexName1, numDocsInIndex1);
     }
 
+    public void testRestoreWithPreserveIndexUuidRejectedForRemoteStoreIndex() throws Exception {
+        internalCluster().startClusterManagerOnlyNode();
+        internalCluster().startDataAndWarmNodes(1);
+
+        String indexName = "testindex1";
+        String snapshotRepoName = "test-restore-snapshot-repo";
+        String snapshotName = "test-restore-snapshot1";
+        Path absolutePath = randomRepoPath().toAbsolutePath();
+        createRepository(snapshotRepoName, "fs", getRepositorySettings(absolutePath, true));
+
+        createIndex(indexName, getIndexSettings(1, 0).build());
+        final int numDocs = randomIntBetween(5, 10);
+        indexDocuments(client(), indexName, numDocs);
+        flushAndRefresh(indexName);
+        ensureGreen(indexName);
+        final String originalUuid = client().admin().cluster().prepareState().get().getState().metadata().index(indexName).getIndexUUID();
+
+        SnapshotInfo snapshotInfo = createSnapshot(snapshotRepoName, snapshotName, new ArrayList<>(List.of(indexName)));
+        assertThat(snapshotInfo.state(), equalTo(SnapshotState.SUCCESS));
+        assertThat(snapshotInfo.successfulShards(), equalTo(snapshotInfo.totalShards()));
+
+        assertAcked(client().admin().indices().delete(new DeleteIndexRequest(indexName)).get());
+        assertFalse(indexExists(indexName));
+
+        SnapshotRestoreException exception = expectThrows(
+            SnapshotRestoreException.class,
+            () -> client().admin()
+                .cluster()
+                .prepareRestoreSnapshot(snapshotRepoName, snapshotName)
+                .setWaitForCompletion(true)
+                .setIndices(indexName)
+                .setPreserveIndexUuid(true)
+                .get()
+        );
+        assertTrue(exception.getMessage().contains("not supported for remote-store backed indices"));
+        assertFalse(indexExists(indexName));
+
+        RestoreSnapshotResponse restoreSnapshotResponse = client().admin()
+            .cluster()
+            .prepareRestoreSnapshot(snapshotRepoName, snapshotName)
+            .setWaitForCompletion(true)
+            .setIndices(indexName)
+            .get();
+        assertThat(restoreSnapshotResponse.getRestoreInfo().failedShards(), equalTo(0));
+        ensureGreen(indexName);
+        assertDocsPresentInIndex(client(), indexName, numDocs);
+        final IndexMetadata restored = client().admin().cluster().prepareState().get().getState().metadata().index(indexName);
+        assertNotEquals(originalUuid, restored.getIndexUUID());
+    }
+
     public void testSuccessfulIndexRestoredFromSnapshotWithUpdatedSetting() throws IOException, ExecutionException, InterruptedException {
         internalCluster().startClusterManagerOnlyNode();
         internalCluster().startDataAndWarmNodes(2);

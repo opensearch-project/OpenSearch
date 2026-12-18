@@ -37,7 +37,7 @@ import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.indices.TermsLookup;
-import org.opensearch.plugin.wlm.WlmNodeThrottlingIT.ScriptedBlockPlugin;
+import org.opensearch.plugin.wlm.WlmThrottlingIntegTestCase.ScriptedBlockPlugin;
 import org.opensearch.plugin.wlm.rule.WorkloadGroupFeatureType;
 import org.opensearch.plugin.wlm.rule.sync.RefreshBasedSyncMechanism;
 import org.opensearch.plugins.Plugin;

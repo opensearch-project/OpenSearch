@@ -33,6 +33,7 @@ public class StreamSearchQueryThenFetchAsyncAction extends SearchQueryThenFetchA
     private final AtomicInteger streamResultsReceived = new AtomicInteger(0);
     private final AtomicInteger streamResultsConsumeCallback = new AtomicInteger(0);
     private final AtomicBoolean shardResultsConsumed = new AtomicBoolean(false);
+    private final AtomicBoolean phaseDoneTriggered = new AtomicBoolean(false);
 
     StreamSearchQueryThenFetchAsyncAction(
         Logger logger,
@@ -158,7 +159,7 @@ public class StreamSearchQueryThenFetchAsyncAction extends SearchQueryThenFetchA
                         getSearchRequestContext().setStreamingRequest(true);
                     }
                     getLogger().debug("Stream results consumption has called back, let shard consumption callback trigger onPhaseDone");
-                    onPhaseDone();
+                    triggerOnPhaseDone();
                 } else {
                     assert streamResultsReceived.get() > streamResultsConsumeCallback.get();
                     getLogger().debug(
@@ -185,11 +186,25 @@ public class StreamSearchQueryThenFetchAsyncAction extends SearchQueryThenFetchA
                 if (shardResultsConsumed.get()) {
                     getSearchRequestContext().setStreamingRequest(true);
                     getLogger().debug("Stream consumption trigger onPhaseDone");
-                    onPhaseDone();
+                    triggerOnPhaseDone();
                 }
             }
         } catch (final Exception ex) {
             onPhaseFailure(this, "The phase has failed", ex);
+        }
+    }
+
+    /**
+     * End the query phase at most once. The last shard result and the last stream result callback can
+     * finish concurrently on different threads (a stream callback may run on the reduce task while a
+     * shard result is handled on the receiving thread), and each side checks the other's state after
+     * publishing its own, so both can observe completion and reach this point. Only the thread that
+     * wins the compare-and-set calls {@code onPhaseDone()}; the other returns without starting a
+     * second fetch phase over the same buffered results.
+     */
+    private void triggerOnPhaseDone() {
+        if (phaseDoneTriggered.compareAndSet(false, true)) {
+            onPhaseDone();
         }
     }
 }

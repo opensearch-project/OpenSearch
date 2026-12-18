@@ -523,6 +523,26 @@ public class MultiValueDocCountAggregatorTests extends AggregatorTestCase {
         assertTrue(AggregationInspectionHelper.hasValue(internalValueCount));
     }
 
+    public void testKeywordFieldWithDocumentWithoutValues() throws IOException {
+        // A document without values in the same segment as a multi-valued document must be
+        // skipped, not fail the aggregation: docValueCount() is only legal after advanceExact.
+        testAggregation(new MatchAllDocsQuery(), ValueType.STRING, iw -> {
+            Document document1 = new Document();
+            document1.add(new SortedSetDocValuesField(FIELD_NAME, new BytesRef("a")));
+            document1.add(new SortedSetDocValuesField(FIELD_NAME, new BytesRef("b")));
+            iw.addDocument(document1);
+
+            iw.addDocument(new Document());
+
+            Document document3 = new Document();
+            document3.add(new SortedSetDocValuesField(FIELD_NAME, new BytesRef("c")));
+            iw.addDocument(document3);
+        }, count -> {
+            assertEquals(1L, count.getValue());
+            assertTrue(AggregationInspectionHelper.hasValue(count));
+        });
+    }
+
     public void testEmptyValues() throws IOException {
         final String field = "keywords";
         MultiValueDocCountAggregationBuilder aggregationBuilder = new MultiValueDocCountAggregationBuilder("name").field(field);

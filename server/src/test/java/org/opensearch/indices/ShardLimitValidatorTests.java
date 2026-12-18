@@ -72,6 +72,15 @@ import static org.mockito.Mockito.when;
 
 public class ShardLimitValidatorTests extends OpenSearchTestCase {
 
+    public void testDefaultShardLimitsPerNode() {
+        assertEquals(1000, (int) SETTING_CLUSTER_MAX_SHARDS_PER_NODE.get(Settings.EMPTY));
+        assertEquals(4000, (int) SETTING_CLUSTER_MAX_REMOTE_CAPABLE_SHARDS_PER_NODE.get(Settings.EMPTY));
+        assertEquals(
+            4 * SETTING_CLUSTER_MAX_SHARDS_PER_NODE.get(Settings.EMPTY),
+            (int) SETTING_CLUSTER_MAX_REMOTE_CAPABLE_SHARDS_PER_NODE.get(Settings.EMPTY)
+        );
+    }
+
     public void testOverShardLimit() {
         int nodesInCluster = randomIntBetween(1, 90);
         ShardCounts counts = forDataNodeCount(nodesInCluster);

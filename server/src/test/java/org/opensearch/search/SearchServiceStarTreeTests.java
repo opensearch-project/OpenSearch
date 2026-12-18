@@ -19,6 +19,7 @@ import org.opensearch.common.Rounding;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.core.common.Strings;
+import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.index.IndexService;
 import org.opensearch.index.compositeindex.CompositeIndexSettings;
 import org.opensearch.index.compositeindex.datacube.DateDimension;
@@ -31,7 +32,6 @@ import org.opensearch.index.compositeindex.datacube.startree.StarTreeField;
 import org.opensearch.index.compositeindex.datacube.startree.StarTreeFieldConfiguration;
 import org.opensearch.index.compositeindex.datacube.startree.StarTreeIndexSettings;
 import org.opensearch.index.compositeindex.datacube.startree.utils.date.DateTimeUnitAdapter;
-import org.opensearch.index.engine.Segment;
 import org.opensearch.index.mapper.CompositeDataCubeFieldType;
 import org.opensearch.index.mapper.DateFieldMapper;
 import org.opensearch.index.mapper.MapperService;
@@ -43,7 +43,13 @@ import org.opensearch.index.query.TermQueryBuilder;
 import org.opensearch.index.query.TermsQueryBuilder;
 import org.opensearch.index.shard.IndexShard;
 import org.opensearch.indices.IndicesService;
+import org.opensearch.plugins.Plugin;
+import org.opensearch.script.MockScriptEngine;
+import org.opensearch.script.MockScriptPlugin;
+import org.opensearch.script.Script;
+import org.opensearch.script.ScriptType;
 import org.opensearch.search.aggregations.AbstractAggregationBuilder;
+import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.Aggregator;
 import org.opensearch.search.aggregations.AggregatorFactories;
@@ -64,6 +70,7 @@ import org.opensearch.search.aggregations.support.MultiTermsValuesSourceConfig;
 import org.opensearch.search.aggregations.support.ValuesSourceAggregationBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.internal.AliasFilter;
+import org.opensearch.search.internal.ContextIndexSearcher;
 import org.opensearch.search.internal.ReaderContext;
 import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.internal.ShardSearchRequest;
@@ -72,13 +79,17 @@ import org.opensearch.test.OpenSearchSingleNodeTestCase;
 
 import java.io.IOException;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static org.opensearch.search.aggregations.AggregationBuilders.count;
@@ -106,6 +117,23 @@ public class SearchServiceStarTreeTests extends OpenSearchSingleNodeTestCase {
     private static final String TIMESTAMP_FIELD = "@timestamp";
     private static final String STATUS = "status";
     private static final String SIZE = "size";
+    private static final String DATE_SCRIPT = "date_script";
+
+    /**
+     * Provides a script, so that a date_histogram on a script can be parsed.
+     */
+    public static class DateScriptPlugin extends MockScriptPlugin {
+        @Override
+        protected Map<String, Function<Map<String, Object>, Object>> pluginScripts() {
+            return Map.of(DATE_SCRIPT, params -> 0L);
+        }
+    }
+
+    @Override
+    protected Collection<Class<? extends Plugin>> getPlugins() {
+        return List.of(DateScriptPlugin.class);
+    }
+
     Settings starStreeEnabledIndexSettings = Settings.builder()
         .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
         .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 1)
@@ -581,7 +609,90 @@ public class SearchServiceStarTreeTests extends OpenSearchSingleNodeTestCase {
             -1
         );
 
+        // Case 11: Date histogram with a "missing" default - the star-tree has no such values, so it cannot be used
+        dateHistogramAggregationBuilder = dateHistogram("by_day").field(TIMESTAMP_FIELD)
+            .calendarInterval(DateHistogramInterval.DAY)
+            .missing("2024-01-01")
+            .subAggregation(maxAggNoSub);
+        sourceBuilder = new SearchSourceBuilder().size(0).aggregation(dateHistogramAggregationBuilder);
+        assertStarTreeContext(request, sourceBuilder, null, -1);
+
+        // Case 12: Date histogram on a script - the star-tree has no such values, so it cannot be used
+        dateHistogramAggregationBuilder = dateHistogram("by_day").script(
+            new Script(ScriptType.INLINE, MockScriptEngine.NAME, DATE_SCRIPT, Collections.emptyMap())
+        ).calendarInterval(DateHistogramInterval.DAY).subAggregation(maxAggNoSub);
+        sourceBuilder = new SearchSourceBuilder().size(0).aggregation(dateHistogramAggregationBuilder);
+        assertStarTreeContext(request, sourceBuilder, null, -1);
+
         setStarTreeIndexSetting(null);
+    }
+
+    /**
+     * A date histogram on a date field that is not the star-tree's date dimension must not use the star-tree.
+     */
+    public void testDateHistogramOnAnotherDateFieldDoesNotUseStarTree() throws IOException {
+        setStarTreeIndexSetting("true");
+
+        CreateIndexRequestBuilder builder = client().admin()
+            .indices()
+            .prepareCreate("test")
+            .setSettings(starStreeEnabledIndexSettings)
+            .setMapping(DateHistogramAggregatorTests.getExpandedMapping(1, false, List.of("other_date")));
+        createIndex("test", builder);
+        client().admin()
+            .indices()
+            .preparePutMapping("test")
+            .setSource(
+                "{\"properties\":{\"timestamp_alias\":{\"type\":\"alias\",\"path\":\"" + TIMESTAMP_FIELD + "\"}}}",
+                MediaTypeRegistry.JSON
+            )
+            .get();
+
+        IndexService indexService = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex("test"));
+        IndexShard indexShard = indexService.getShard(0);
+        ShardSearchRequest request = new ShardSearchRequest(
+            OriginalIndices.NONE,
+            new SearchRequest().allowPartialSearchResults(true),
+            indexShard.shardId(),
+            1,
+            new AliasFilter(null, Strings.EMPTY_ARRAY),
+            1.0f,
+            -1,
+            null,
+            null
+        );
+
+        MaxAggregationBuilder maxAgg = max("max").field(STATUS);
+
+        // A date field that is not the star-tree's date dimension
+        DateHistogramAggregationBuilder otherField = dateHistogram("by_day").field("other_date")
+            .calendarInterval(DateHistogramInterval.DAY)
+            .subAggregation(maxAgg);
+        assertStarTreeContext(request, new SearchSourceBuilder().size(0).aggregation(otherField), null, -1);
+
+        // The star-tree's own date dimension is still used
+        DateHistogramAggregationBuilder dimensionField = dateHistogram("by_day").field(TIMESTAMP_FIELD)
+            .calendarInterval(DateHistogramInterval.DAY)
+            .subAggregation(maxAgg);
+        assertStarTreeContextPresent(request, new SearchSourceBuilder().size(0).aggregation(dimensionField));
+
+        // So is a field alias of the date dimension, which resolves to the dimension's field
+        DateHistogramAggregationBuilder aliasField = dateHistogram("by_day").field("timestamp_alias")
+            .calendarInterval(DateHistogramInterval.DAY)
+            .subAggregation(maxAgg);
+        assertStarTreeContextPresent(request, new SearchSourceBuilder().size(0).aggregation(aliasField));
+
+        setStarTreeIndexSetting(null);
+    }
+
+    private void assertStarTreeContextPresent(ShardSearchRequest request, SearchSourceBuilder sourceBuilder) throws IOException {
+        request.source(sourceBuilder);
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        try (ReaderContext reader = searchService.createOrGetReaderContext(request, false)) {
+            SearchContext context = searchService.createContext(reader, request, null, true);
+            assertNotNull(context.getQueryShardContext().getStarTreeQueryContext());
+            searchService.doStop();
+        }
     }
 
     public void testCacheCreationInStarTreeQueryContext() throws IOException {
@@ -603,15 +714,14 @@ public class SearchServiceStarTreeTests extends OpenSearchSingleNodeTestCase {
         QueryBuilder baseQuery = new MatchAllQueryBuilder();
         SearchContext searchContext = mock(SearchContext.class);
         MapperService mapperService = mock(MapperService.class);
-        IndexShard indexShard = mock(IndexShard.class);
-        Segment segment = mock(Segment.class);
         SearchContextAggregations searchContextAggregations = mock(SearchContextAggregations.class);
         AggregatorFactories aggregatorFactories = mock(AggregatorFactories.class);
 
         when(mapperService.getCompositeFieldTypes()).thenReturn(Set.of(compositeDataCubeFieldType));
         when(searchContext.mapperService()).thenReturn(mapperService);
-        when(searchContext.indexShard()).thenReturn(indexShard);
-        when(indexShard.segments(false)).thenReturn(List.of(segment, segment));
+        ContextIndexSearcher searcher = mock(ContextIndexSearcher.class);
+        when(searchContext.searcher()).thenReturn(searcher);
+        when(searcher.getLeafContexts()).thenReturn(Collections.nCopies(2, null));
         when(searchContext.aggregations()).thenReturn(searchContextAggregations);
         when(searchContextAggregations.factories()).thenReturn(aggregatorFactories);
         when(aggregatorFactories.getFactories()).thenReturn(new AggregatorFactory[] { null, null });
@@ -1092,12 +1202,144 @@ public class SearchServiceStarTreeTests extends OpenSearchSingleNodeTestCase {
         setStarTreeIndexSetting(null);
     }
 
+    /**
+     * Star-tree pre-computation covers a whole segment, so it must not run on intra-segment partitions, which would each
+     * add the whole segment. The decision depends on the
+     * star-tree query context, so the context must already be set when it is made. Segment-level concurrent search is
+     * still used, and requests the star-tree cannot resolve are unaffected.
+     */
+    public void testStarTreeRequestsAreNotPartitioned() throws IOException {
+        try {
+            setStarTreeIndexSetting("true");
+            CreateIndexRequestBuilder builder = client().admin()
+                .indices()
+                .prepareCreate("test")
+                .setSettings(starStreeEnabledIndexSettings)
+                .setMapping(
+                    StarTreeFilterTests.getExpandedMapping(
+                        1,
+                        false,
+                        StarTreeFilterTests.DIMENSION_TYPE_MAP,
+                        StarTreeFilterTests.METRIC_TYPE_MAP
+                    )
+                );
+            createIndex("test", builder);
+            IndexShard indexShard = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex("test")).getShard(0);
+            ShardSearchRequest request = new ShardSearchRequest(
+                OriginalIndices.NONE,
+                new SearchRequest().allowPartialSearchResults(true),
+                indexShard.shardId(),
+                1,
+                new AliasFilter(null, Strings.EMPTY_ARRAY),
+                1.0f,
+                -1,
+                null,
+                null
+            );
+            // No query and a metric aggregation: eligible for intra-segment search unless the star-tree resolves it
+            SearchSourceBuilder starTreeSource = new SearchSourceBuilder().size(0).aggregation(max("test").field("field"));
+            // "dv" is a dimension but not a star-tree metric, so the star-tree cannot resolve this one
+            SearchSourceBuilder regularSource = new SearchSourceBuilder().size(0).aggregation(max("test").field("dv"));
+            for (String mode : List.of(
+                SearchService.CONCURRENT_SEGMENT_SEARCH_MODE_AUTO,
+                SearchService.CONCURRENT_SEGMENT_SEARCH_MODE_ALL
+            )) {
+                setConcurrentSearchMode(mode);
+                assertSearchDecisions(request, starTreeSource, true, true, false);
+                assertSearchDecisions(request, regularSource, false, true, true);
+            }
+        } finally {
+            setConcurrentSearchMode(null);
+            setStarTreeIndexSetting(null);
+        }
+    }
+
+    private void setConcurrentSearchMode(String mode) {
+        setTransientSetting(SearchService.CLUSTER_CONCURRENT_SEGMENT_SEARCH_MODE.getKey(), mode);
+    }
+
+    /**
+     * Bucket aggregations that opt into intra-segment search on their own, a date_histogram that the filter-rewrite path
+     * cannot answer (a time zone other than UTC) and a range with overlapping ranges, are not
+     * partitioned either when the star-tree resolves them: its pre-computation covers whole segments, so every partition
+     * would add the whole segment. The same requests with star-tree search off, which are partitioned, are the control.
+     */
+    public void testStarTreeBucketRequestsAreNotPartitioned() throws IOException {
+        try {
+            setStarTreeIndexSetting("true");
+            CreateIndexRequestBuilder builder = client().admin()
+                .indices()
+                .prepareCreate("test")
+                .setSettings(starStreeEnabledIndexSettings)
+                .setMapping(DateHistogramAggregatorTests.getExpandedMapping(1, false));
+            createIndex("test", builder);
+            IndexShard indexShard = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex("test")).getShard(0);
+            ShardSearchRequest request = new ShardSearchRequest(
+                OriginalIndices.NONE,
+                new SearchRequest().allowPartialSearchResults(true),
+                indexShard.shardId(),
+                1,
+                new AliasFilter(null, Strings.EMPTY_ARRAY),
+                1.0f,
+                -1,
+                null,
+                null
+            );
+            // Each shape takes the metric under its innermost bucket aggregation
+            List<Function<AggregationBuilder, AggregationBuilder>> shapes = List.of(
+                metric -> dateHistogram("by_day").field("@timestamp")
+                    .calendarInterval(DateHistogramInterval.DAY)
+                    .timeZone(ZoneId.of("+01:00"))
+                    .subAggregation(metric),
+                metric -> range("by_status").field("status").addRange(0, 10).addRange(5, 15).subAggregation(metric)
+            );
+            for (String mode : List.of(
+                SearchService.CONCURRENT_SEGMENT_SEARCH_MODE_AUTO,
+                SearchService.CONCURRENT_SEGMENT_SEARCH_MODE_ALL
+            )) {
+                setConcurrentSearchMode(mode);
+                for (Function<AggregationBuilder, AggregationBuilder> shape : shapes) {
+                    SearchSourceBuilder source = new SearchSourceBuilder().size(0).aggregation(shape.apply(sum("sum").field("size")));
+                    assertSearchDecisions(request, source, true, true, false);
+                    // The control: the same request with star-tree search off is partitioned
+                    setStarTreeIndexSetting("false");
+                    assertSearchDecisions(request, source, false, true, true);
+                    setStarTreeIndexSetting("true");
+                }
+            }
+        } finally {
+            setConcurrentSearchMode(null);
+            setStarTreeIndexSetting(null);
+        }
+    }
+
+    private void assertSearchDecisions(
+        ShardSearchRequest request,
+        SearchSourceBuilder sourceBuilder,
+        boolean expectStarTree,
+        boolean expectConcurrent,
+        boolean expectIntraSegment
+    ) throws IOException {
+        request.source(sourceBuilder);
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        try (
+            ReaderContext reader = searchService.createOrGetReaderContext(request, false);
+            SearchContext context = searchService.createContext(reader, request, null, true)
+        ) {
+            String shape = sourceBuilder.toString();
+            assertEquals(shape, expectStarTree, context.getQueryShardContext().getStarTreeQueryContext() != null);
+            assertEquals(shape, expectConcurrent, context.shouldUseConcurrentSearch());
+            assertEquals(shape, expectIntraSegment, context.shouldUseIntraSegmentSearch());
+        }
+    }
+
     private void setStarTreeIndexSetting(String value) {
-        client().admin()
-            .cluster()
-            .prepareUpdateSettings()
-            .setTransientSettings(Settings.builder().put(CompositeIndexSettings.STAR_TREE_INDEX_ENABLED_SETTING.getKey(), value).build())
-            .execute();
+        setTransientSetting(CompositeIndexSettings.STAR_TREE_INDEX_ENABLED_SETTING.getKey(), value);
+    }
+
+    /** Applies a transient cluster setting before returning, so the next search sees it; null resets it. */
+    private void setTransientSetting(String key, String value) {
+        client().admin().cluster().prepareUpdateSettings().setTransientSettings(Settings.builder().put(key, value).build()).get();
     }
 
     private void assertStarTreeContext(
@@ -1173,7 +1415,7 @@ public class SearchServiceStarTreeTests extends OpenSearchSingleNodeTestCase {
     }
 
     private static List<Supplier<ValuesSourceAggregationBuilder<?>>> getAggregationSuppliers() {
-        String TIMESTAMP_FIELD = "timestamp";
+        String TIMESTAMP_FIELD = "@timestamp"; // mapped in the test index, unlike "timestamp"
         String KEYWORD_FIELD = "clientip";
         String SIZE = "size";
         String STATUS = "status";
@@ -1188,7 +1430,7 @@ public class SearchServiceStarTreeTests extends OpenSearchSingleNodeTestCase {
     }
 
     private static Dimension getDimensionByIndex(int index) {
-        String TIMESTAMP_FIELD = "timestamp";
+        String TIMESTAMP_FIELD = "@timestamp"; // mapped in the test index, unlike "timestamp"
         String KEYWORD_FIELD = "clientip";
         String SIZE = "size";
         String STATUS = "status";
@@ -1389,5 +1631,138 @@ public class SearchServiceStarTreeTests extends OpenSearchSingleNodeTestCase {
         assertStarTreeContext(request, sourceBuilder, null, -1);
 
         setStarTreeIndexSetting(null);
+    }
+
+    /** The star-tree pre-computes whole segments, so it must not answer requests that keep only some documents. */
+    public void testRequestsThatLimitDocumentsAreNotResolvedByTheStarTree() throws Exception {
+        CreateIndexRequestBuilder builder = client().admin()
+            .indices()
+            .prepareCreate("test")
+            .setSettings(starStreeEnabledIndexSettings)
+            .setMapping(
+                StarTreeFilterTests.getExpandedMapping(
+                    1,
+                    false,
+                    StarTreeFilterTests.DIMENSION_TYPE_MAP,
+                    StarTreeFilterTests.METRIC_TYPE_MAP
+                )
+            );
+        createIndex("test", builder);
+        IndexShard indexShard = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex("test")).getShard(0);
+        ShardSearchRequest request = new ShardSearchRequest(
+            OriginalIndices.NONE,
+            new SearchRequest().allowPartialSearchResults(true),
+            indexShard.shardId(),
+            1,
+            new AliasFilter(null, Strings.EMPTY_ARRAY),
+            1.0f,
+            -1,
+            null,
+            null
+        );
+        assertTrue(starTreeResolves(request, new SearchSourceBuilder().size(0).aggregation(max("max").field("field"))));
+        assertFalse(starTreeResolves(request, new SearchSourceBuilder().size(0).minScore(1f).aggregation(max("max").field("field"))));
+        assertFalse(starTreeResolves(request, new SearchSourceBuilder().size(0).terminateAfter(10).aggregation(max("max").field("field"))));
+    }
+
+    private boolean starTreeResolves(ShardSearchRequest request, SearchSourceBuilder source) throws IOException {
+        request.source(source);
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        try (
+            ReaderContext reader = searchService.createOrGetReaderContext(request, false);
+            SearchContext context = searchService.createContext(reader, request, null, true)
+        ) {
+            return context.getQueryShardContext().getStarTreeQueryContext() != null;
+        }
+    }
+
+    /**
+     * The star-tree stores the date dimension only as its calendar-interval sub-dimensions, which cannot give a term per
+     * timestamp: it must not resolve a terms or multi_terms aggregation on the date field, and still resolves them on other
+     * dimensions.
+     */
+    public void testTermsOnTheDateFieldAreNotResolvedByTheStarTree() throws Exception {
+        CreateIndexRequestBuilder builder = client().admin()
+            .indices()
+            .prepareCreate("test")
+            .setSettings(starStreeEnabledIndexSettings)
+            .setMapping(DateHistogramAggregatorTests.getExpandedMapping(1, false));
+        createIndex("test", builder);
+        IndexShard indexShard = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex("test")).getShard(0);
+        ShardSearchRequest request = new ShardSearchRequest(
+            OriginalIndices.NONE,
+            new SearchRequest().allowPartialSearchResults(true),
+            indexShard.shardId(),
+            1,
+            new AliasFilter(null, Strings.EMPTY_ARRAY),
+            1.0f,
+            -1,
+            null,
+            null
+        );
+        assertTrue(starTreeResolves(request, new SearchSourceBuilder().size(0).aggregation(termsWithMax(STATUS))));
+        assertFalse(starTreeResolves(request, new SearchSourceBuilder().size(0).aggregation(termsWithMax(TIMESTAMP_FIELD))));
+        assertTrue(starTreeResolves(request, new SearchSourceBuilder().size(0).aggregation(multiTermsWithMax(STATUS, SIZE))));
+        assertFalse(starTreeResolves(request, new SearchSourceBuilder().size(0).aggregation(multiTermsWithMax(TIMESTAMP_FIELD, STATUS))));
+    }
+
+    private static TermsAggregationBuilder termsWithMax(String field) {
+        return terms("terms").field(field).subAggregation(max("max").field(STATUS));
+    }
+
+    private static MultiTermsAggregationBuilder multiTermsWithMax(String... fields) {
+        return multiTerms("multi_terms").terms(
+            Arrays.stream(fields).map(field -> new MultiTermsValuesSourceConfig.Builder().setFieldName(field).build()).toList()
+        ).subAggregation(max("max").field(STATUS));
+    }
+
+    /**
+     * The node-id cache is indexed by the searcher's leaf ordinals. A reader kept across requests, such as a point in
+     * time, can have more segments than the shard has after a merge, so the cache must be sized from the searcher.
+     */
+    public void testNodeIdCacheIsSizedFromTheSearcher() throws Exception {
+        CreateIndexRequestBuilder builder = client().admin()
+            .indices()
+            .prepareCreate("test")
+            .setSettings(Settings.builder().put(starStreeEnabledIndexSettings).put("index.refresh_interval", "-1"))
+            .setMapping(
+                StarTreeFilterTests.getExpandedMapping(
+                    1,
+                    false,
+                    StarTreeFilterTests.DIMENSION_TYPE_MAP,
+                    StarTreeFilterTests.METRIC_TYPE_MAP
+                )
+            );
+        createIndex("test", builder);
+        for (int segment = 0; segment < 3; segment++) {
+            client().prepareIndex("test").setSource("sndv", segment, "field", segment).get();
+            client().admin().indices().prepareRefresh("test").get();
+        }
+        IndexShard indexShard = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex("test")).getShard(0);
+        ShardSearchRequest request = new ShardSearchRequest(
+            OriginalIndices.NONE,
+            new SearchRequest().allowPartialSearchResults(true),
+            indexShard.shardId(),
+            1,
+            new AliasFilter(null, Strings.EMPTY_ARRAY),
+            1.0f,
+            -1,
+            null,
+            null
+        );
+        // Two aggregations turn the cache on
+        request.source(new SearchSourceBuilder().size(0).aggregation(max("max").field("field")).aggregation(sum("sum").field("field")));
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        try (ReaderContext reader = searchService.createOrGetReaderContext(request, false)) {
+            client().admin().indices().prepareForceMerge("test").setMaxNumSegments(1).setFlush(true).get();
+            client().admin().indices().prepareRefresh("test").get();
+            assertEquals(1, indexShard.segments(false).size());
+            try (SearchContext context = searchService.createContext(reader, request, null, true)) {
+                assertEquals(3, context.searcher().getLeafContexts().size());
+                StarTreeQueryContext starTreeQueryContext = context.getQueryShardContext().getStarTreeQueryContext();
+                assertNotNull("the star-tree must resolve the request", starTreeQueryContext);
+                assertEquals(3, starTreeQueryContext.getAllCachedValues().length);
+            }
+        }
     }
 }
