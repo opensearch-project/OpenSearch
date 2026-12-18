@@ -102,6 +102,7 @@ public class RemoteFsTranslog extends Translog implements RemoteStoreFenceOwners
     protected final AtomicBoolean pauseSync = new AtomicBoolean(false);
     private final boolean isTranslogMetadataEnabled;
     private final boolean isServerSideEncryptionEnabled;
+    private final RemoteStoreSettings remoteStoreSettings;
 
     public RemoteFsTranslog(
         TranslogConfig config,
@@ -132,6 +133,7 @@ public class RemoteFsTranslog extends Translog implements RemoteStoreFenceOwners
         logger = Loggers.getLogger(getClass(), shardId);
         this.startedPrimarySupplier = startedPrimarySupplier;
         this.remoteTranslogTransferTracker = remoteTranslogTransferTracker;
+        this.remoteStoreSettings = remoteStoreSettings;
         fileTransferTracker = new FileTransferTracker(shardId, remoteTranslogTransferTracker);
         isTranslogMetadataEnabled = indexSettings().isTranslogMetadataEnabled();
         this.isServerSideEncryptionEnabled = isServerSideEncryptionEnabled;
@@ -575,11 +577,57 @@ public class RemoteFsTranslog extends Translog implements RemoteStoreFenceOwners
     @Override
     public boolean ensureSynced(Location location) throws IOException {
         assert location.generation <= current.getGeneration();
-        if (location.generation == current.getGeneration()) {
-            ensureOpen();
-            return prepareAndUpload(primaryTermSupplier.getAsLong(), location.generation);
+        if (isUploaded(location)) {
+            return false;
         }
-        return false;
+        if (startedPrimarySupplier.getAsBoolean() == false) {
+            return false;
+        }
+        ensureOpen();
+        ensureSyncNotPaused();
+        acquireSyncPermitForRequest();
+        try {
+            ensureOpen();
+            if (startedPrimarySupplier.getAsBoolean() == false) {
+                throw new TranslogUploadFailedException("Lost primary authority while waiting to upload translog");
+            }
+            ensureSyncNotPaused();
+            if (isUploaded(location)) {
+                return false;
+            }
+            if (prepareAndUploadWithPermit(primaryTermSupplier.getAsLong(), null) == false || isUploaded(location) == false) {
+                throw new TranslogUploadFailedException("Failed to upload translog location " + location);
+            }
+            return true;
+        } finally {
+            syncPermit.release(SYNC_PERMIT);
+        }
+    }
+
+    private boolean isUploaded(Location location) {
+        return maxRemoteTranslogGenerationUploaded >= location.generation;
+    }
+
+    private void ensureSyncNotPaused() throws TranslogUploadFailedException {
+        if (pauseSync.get()) {
+            throw new TranslogUploadFailedException("Cannot upload translog while remote translog syncs are paused");
+        }
+    }
+
+    private void acquireSyncPermitForRequest() throws TranslogUploadFailedException {
+        // Permit waiting and the upload itself are each bounded independently by the remote translog transfer timeout.
+        try {
+            if (syncPermit.tryAcquire(
+                SYNC_PERMIT,
+                remoteStoreSettings.getClusterRemoteTranslogTransferTimeout().millis(),
+                TimeUnit.MILLISECONDS
+            ) == false) {
+                throw new TranslogUploadFailedException("Timed out waiting for an in-flight translog upload");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new TranslogUploadFailedException("Interrupted while waiting for an in-flight translog upload", e);
+        }
     }
 
     @Override
