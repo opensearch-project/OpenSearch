@@ -82,6 +82,7 @@ class GoogleCloudStorageRetryingInputStream extends InputStream {
     private List<StorageException> failures = new ArrayList<>(MAX_SUPPRESSED_EXCEPTIONS);
     private long currentOffset;
     private boolean closed;
+    private boolean failed;
 
     GoogleCloudStorageRetryingInputStream(Storage client, BlobId blobId) throws IOException {
         this(client, blobId, 0, Long.MAX_VALUE - 1);
@@ -148,6 +149,7 @@ class GoogleCloudStorageRetryingInputStream extends InputStream {
                 throw StorageException.translateAndThrow(e);
             }
         } catch (StorageException e) {
+            failed = true;
             if (e.getCode() == 404) {
                 throw addSuppressedExceptions(
                     new NoSuchFileException("Blob object [" + blobId.getName() + "] not found: " + e.getMessage())
@@ -246,6 +248,7 @@ class GoogleCloudStorageRetryingInputStream extends InputStream {
     // TODO: check that object did not change when stream is reopened (e.g. based on etag)
     private void reopenStreamOrFail(StorageException e) throws IOException {
         if (attempt >= maxAttempts) {
+            failed = true;
             throw addSuppressedExceptions(e);
         }
         logger.debug(
@@ -268,7 +271,14 @@ class GoogleCloudStorageRetryingInputStream extends InputStream {
 
     @Override
     public void close() throws IOException {
-        currentStream.close();
+        // Apache HttpCore 5's ChunkedInputStream.close() tries to drain
+        // unread bytes and throws if the stream already timed out or closed prematurely,
+        // causing try (InputStream ...) to attach it as an extra suppressed exception.
+        if (failed) {
+            IOUtils.closeWhileHandlingException(currentStream);
+        } else {
+            IOUtils.close(currentStream);
+        }
         closed = true;
     }
 
