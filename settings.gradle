@@ -52,6 +52,7 @@ includeBuild("doc-tools/missing-doclet")
 List projects = [
   'build-tools',
   'build-tools:reaper',
+  'build-tools:version-catalog',
   'rest-api-spec',
   'docs',
   'formal-models',
@@ -165,6 +166,7 @@ include projects.toArray(new String[0])
 
 project(':build-tools').projectDir = new File(rootProject.projectDir, 'buildSrc')
 project(':build-tools:reaper').projectDir = new File(rootProject.projectDir, 'buildSrc/reaper')
+project(':build-tools:version-catalog').projectDir = new File(rootProject.projectDir, 'buildSrc/version-catalog')
 
 project(":libs").children.each { libsProject ->
   libsProject.name = "opensearch-${libsProject.name}"
