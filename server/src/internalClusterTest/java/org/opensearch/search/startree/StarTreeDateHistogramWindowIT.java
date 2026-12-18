@@ -14,6 +14,8 @@ import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.core.rest.RestStatus;
+import org.opensearch.index.query.QueryBuilder;
+import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.Aggregations;
@@ -260,5 +262,68 @@ public class StarTreeDateHistogramWindowIT extends OpenSearchIntegTestCase {
                 assertArrayEquals(aggregation.getType() + ": bucket " + entry.getKey(), entry.getValue(), actual.get(entry.getKey()));
             }
         }
+    }
+
+    private static final long DAY = 24 * HOUR;
+
+    /** A window and the service "A", with a histogram of the given interval. */
+    private void assertServiceHistogram(long start, long end, DateHistogramInterval interval, long width) {
+        QueryBuilder query = QueryBuilders.boolQuery().filter(windowQuery(start, end)).filter(QueryBuilders.termQuery("service", "A"));
+        Map<String, long[]> expected = expected(
+            j -> service(j).equals("A") && timestamp(j) >= start && timestamp(j) < end,
+            j -> String.valueOf(timestamp(j) - Math.floorMod(timestamp(j), width))
+        );
+        Aggregations aggregations = search(query, histogram(interval).subAggregation(AggregationBuilders.sum("total").field("value")));
+        Map<String, long[]> actual = new TreeMap<>();
+        readHistogram(aggregations, "", actual);
+        assertBuckets("[" + start + ", " + end + ") by " + interval, expected, actual);
+    }
+
+    private static QueryBuilder windowQuery(long start, long end) {
+        return QueryBuilders.rangeQuery("@timestamp").gte(start).lt(end).format("epoch_millis");
+    }
+
+    public void testWindowIsAppliedWithAHistogramOnTheWindowsInterval() throws Exception {
+        createStarTreeIndexWithDocuments();
+
+        long hourStart = T0 + 6 * HOUR;
+        long hourEnd = T0 + 30 * HOUR;
+        // An hour-aligned window: resolves on @timestamp_hour, like the hourly histogram
+        assertServiceHistogram(hourStart, hourEnd, DateHistogramInterval.HOUR, HOUR);
+        assertServiceHistogram(hourStart, hourEnd, DateHistogramInterval.DAY, DAY);
+        // A day-aligned window: resolves on @timestamp_day, under an hourly histogram
+        assertServiceHistogram(T0 + DAY, T0 + 2 * DAY, DateHistogramInterval.HOUR, HOUR);
+
+        // The hourly histogram nested under terms: its group-by reaches the merge through the parent
+        QueryBuilder window = windowQuery(hourStart, hourEnd);
+        Map<String, long[]> expected = expected(
+            j -> timestamp(j) >= hourStart && timestamp(j) < hourEnd,
+            j -> service(j) + "@" + timestamp(j)
+        );
+        Aggregations aggregations = search(
+            window,
+            AggregationBuilders.terms("services")
+                .field("service")
+                .subAggregation(histogram(DateHistogramInterval.HOUR).subAggregation(AggregationBuilders.sum("total").field("value")))
+        );
+        Map<String, long[]> actual = new TreeMap<>();
+        for (Terms.Bucket serviceBucket : ((Terms) aggregations.get("services")).getBuckets()) {
+            readHistogram(serviceBucket.getAggregations(), serviceBucket.getKeyAsString() + "@", actual);
+        }
+        assertBuckets("terms > hourly histogram", expected, actual);
+    }
+
+    /** Runs the request and checks that the star-tree answered it. */
+    private Aggregations search(QueryBuilder query, AggregationBuilder aggregation) {
+        long starTreeBefore = starTreeQueries();
+        SearchResponse response = client().prepareSearch(INDEX)
+            .setSize(0)
+            .setTrackTotalHits(false)
+            .setRequestCache(false)
+            .setQuery(query)
+            .addAggregation(aggregation)
+            .get();
+        assertEquals("requests the star-tree answered", starTreeBefore + 1, starTreeQueries());
+        return response.getAggregations();
     }
 }
