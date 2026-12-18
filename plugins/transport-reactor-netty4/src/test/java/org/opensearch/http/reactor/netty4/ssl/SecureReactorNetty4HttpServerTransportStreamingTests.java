@@ -62,7 +62,6 @@ import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.util.InsecureTrustManagerFactory;
 import io.netty.pkitesting.CertificateBuilder.Algorithm;
 
-import static org.opensearch.test.KeyStoreUtils.KEYSTORE_PASSWORD;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
@@ -83,8 +82,7 @@ public class SecureReactorNetty4HttpServerTransportStreamingTests extends Abstra
         bigArrays = new MockBigArrays(new MockPageCacheRecycler(Settings.EMPTY), new NoneCircuitBreakerService());
         clusterSettings = new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
 
-        var keyManagerFactory = KeyManagerFactory.getInstance("PKIX");
-        keyManagerFactory.init(KeyStoreUtils.createServerKeyStore(Algorithm.ecp384), KEYSTORE_PASSWORD);
+        var keyManagerFactory = KeyStoreUtils.createServerKeyManagerFactory(Algorithm.ecp384);
 
         secureHttpTransportSettingsProvider = new SecureHttpTransportSettingsProvider() {
             @Override

@@ -309,11 +309,8 @@ public class TransportScaleIndexAction extends TransportClusterManagerNodeAction
         final ClusterState currentState,
         final ActionListener<AcknowledgedResponse> listener
     ) {
-        IndexMetadata indexMetadata = currentState.metadata().index(index);
-        if (!validator.validateScalePrerequisites(indexMetadata, index, listener, false)) {
-            return;
-        }
-
+        // A failed validation is thrown to clusterManagerOperation, which fails the listener.
+        validator.validateScaleUp(currentState.metadata().index(index), index);
         clusterService.submitStateUpdateTask("scale-up-index", new ScaleUpClusterStateUpdateTask(index, listener));
     }
 
@@ -354,22 +351,13 @@ public class TransportScaleIndexAction extends TransportClusterManagerNodeAction
 
         @Override
         public ClusterState execute(final ClusterState currentState) {
-            IndexMetadata indexMetadata = currentState.metadata().index(index);
-            try {
-                validator.validateScalePrerequisites(indexMetadata, index, listener, true);
-                return scaleIndexClusterStateBuilder.buildScaleDownState(currentState, index, blockedIndices);
-            } catch (Exception e) {
-                return currentState;
-            }
+            // A failed validation fails this task: the cluster state is left unchanged and onFailure() fails the listener.
+            validator.validateScaleDown(currentState.metadata().index(index), index);
+            return scaleIndexClusterStateBuilder.buildScaleDownState(currentState, index, blockedIndices);
         }
 
         @Override
         public void clusterStateProcessed(String source, ClusterState oldState, ClusterState newState) {
-            if (oldState == newState) {
-                listener.onResponse(new AcknowledgedResponse(true));
-                return;
-            }
-
             IndexMetadata indexMetadata = newState.metadata().index(index);
             if (indexMetadata != null) {
                 Map<ShardId, String> primaryShardsNodes = scaleIndexShardSyncManager.getPrimaryShardAssignments(indexMetadata, newState);

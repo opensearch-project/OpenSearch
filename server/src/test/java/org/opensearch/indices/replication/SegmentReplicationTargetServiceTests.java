@@ -760,6 +760,29 @@ public class SegmentReplicationTargetServiceTests extends IndexShardTestCase {
         closeShards(shard);
     }
 
+    public void testAfterIndexShardClosed_CancelsReplicationStartedWhileClosing() throws Exception {
+        final Settings indexSettings = replicaShard.indexSettings().getSettings();
+        sut.beforeIndexShardClosed(replicaShard.shardId(), replicaShard, indexSettings);
+        // a round registers after the cancel above and before the shard is closed, and its source never answers
+        final SegmentReplicationTarget target = new SegmentReplicationTarget(
+            replicaShard,
+            primaryShard.getLatestReplicationCheckpoint(),
+            mock(SegmentReplicationSource.class),
+            mock(SegmentReplicationTargetService.SegmentReplicationListener.class)
+        );
+        sut.startReplication(target);
+        assertNotNull(sut.getOngoingEventSegmentReplicationState(replicaShard.shardId()));
+
+        // a shard creation under the same id that failed before it built a shard closes nothing
+        sut.afterIndexShardClosed(replicaShard.shardId(), null, indexSettings);
+        assertNotNull(sut.getOngoingEventSegmentReplicationState(replicaShard.shardId()));
+
+        sut.afterIndexShardClosed(replicaShard.shardId(), replicaShard, indexSettings);
+
+        assertNull(sut.getOngoingEventSegmentReplicationState(replicaShard.shardId()));
+        assertBusy(() -> assertEquals(0, target.refCount()));
+    }
+
     public void testShardRoutingChanged_DoesNothingForDocRepIndex() throws IOException {
         final SegmentReplicationSourceFactory sourceFactory = mock(SegmentReplicationSourceFactory.class);
         final IndicesService indicesService = mock(IndicesService.class);

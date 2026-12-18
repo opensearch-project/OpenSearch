@@ -259,6 +259,36 @@ public class RemoteStoreSettings {
     );
 
     /**
+     * When enabled, remote-store cleanup tasks that snapshot deletion submits to the {@code remote_purge} thread pool
+     * for shards of already-deleted indices are coalesced: at most one such task per shard is kept queued at a time.
+     * Each snapshot deletion otherwise re-submits the same per-shard cleanup for every deleted index the snapshot
+     * still references, which on high-churn clusters lets the queue grow without bound and exhaust the
+     * cluster-manager heap. Coalescing is safe because the task recomputes which blobs are unreferenced at run time.
+     * Cleanup for an index that is no longer referenced by any snapshot (force clean) is never coalesced.
+     * <p>
+     * This setting only controls whether duplicate submissions are skipped. Building the translog transfer manager
+     * when the task runs rather than when it is queued, holding a shard's cleanup marks until its asynchronous
+     * deletes have finished, and submitting force clean once per index per deletion request are not affected by it.
+     */
+    public static final Setting<Boolean> CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_COALESCE_ENABLED = Setting.boolSetting(
+        "cluster.remote_store.snapshot_cleanup.coalesce.enabled",
+        true,
+        Property.NodeScope,
+        Property.Dynamic
+    );
+
+    /**
+     * Whether the remote segment cleanup of a deleted index lists the metadata files page by page, where the repository supports it.
+     * When false, it lists them all at once. Read when each cleanup task starts.
+     */
+    public static final Setting<Boolean> CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_PAGED_LISTING_ENABLED = Setting.boolSetting(
+        "cluster.remote_store.snapshot_cleanup.paged_listing.enabled",
+        false,
+        Property.NodeScope,
+        Property.Dynamic
+    );
+
+    /**
      * Controls the ServerSideEncryption Settings.
      */
     public static final Setting<Boolean> CLUSTER_SERVER_SIDE_ENCRYPTION_ENABLED = Setting.boolSetting(
@@ -280,10 +310,13 @@ public class RemoteStoreSettings {
     private static volatile boolean isPinnedTimestampsEnabled;
     private static volatile TimeValue pinnedTimestampsSchedulerInterval;
     private static volatile TimeValue pinnedTimestampsLookbackInterval;
+    /** Seeded once from the node settings, then updated by cluster settings; later RemoteStoreSettings objects must not reset it. */
+    private static volatile Boolean snapshotCleanupPagedListingEnabled;
     private final String translogPathFixedPrefix;
     private final String segmentsPathFixedPrefix;
     private volatile int uploadedSegmentsCleanupThreshold;
     private volatile boolean flushOnUncommittedSegmentsEnabled;
+    private volatile boolean snapshotCleanupCoalesceEnabled;
     private volatile ByteSizeValue flushOnUncommittedSegmentsThresholdSize;
 
     public RemoteStoreSettings(Settings settings, ClusterSettings clusterSettings) {
@@ -337,6 +370,20 @@ public class RemoteStoreSettings {
         clusterSettings.addSettingsUpdateConsumer(
             CLUSTER_REMOTE_UPLOADED_SEGMENTS_CLEANUP_THRESHOLD_SETTING,
             this::setUploadedSegmentsCleanupThreshold
+        );
+
+        snapshotCleanupCoalesceEnabled = CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_COALESCE_ENABLED.get(settings);
+        clusterSettings.addSettingsUpdateConsumer(
+            CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_COALESCE_ENABLED,
+            this::setSnapshotCleanupCoalesceEnabled
+        );
+
+        if (snapshotCleanupPagedListingEnabled == null) {
+            snapshotCleanupPagedListingEnabled = CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_PAGED_LISTING_ENABLED.get(settings);
+        }
+        clusterSettings.addSettingsUpdateConsumer(
+            CLUSTER_REMOTE_STORE_SNAPSHOT_CLEANUP_PAGED_LISTING_ENABLED,
+            RemoteStoreSettings::setSnapshotCleanupPagedListingEnabled
         );
 
         flushOnUncommittedSegmentsEnabled = CLUSTER_REMOTE_STORE_FLUSH_ON_UNCOMMITTED_SEGMENTS_ENABLED.get(settings);
@@ -457,6 +504,22 @@ public class RemoteStoreSettings {
 
     private void setUploadedSegmentsCleanupThreshold(int uploadedSegmentsCleanupThreshold) {
         this.uploadedSegmentsCleanupThreshold = uploadedSegmentsCleanupThreshold;
+    }
+
+    public boolean isSnapshotCleanupCoalesceEnabled() {
+        return snapshotCleanupCoalesceEnabled;
+    }
+
+    private void setSnapshotCleanupCoalesceEnabled(boolean snapshotCleanupCoalesceEnabled) {
+        this.snapshotCleanupCoalesceEnabled = snapshotCleanupCoalesceEnabled;
+    }
+
+    public static boolean isSnapshotCleanupPagedListingEnabled() {
+        return Boolean.TRUE.equals(snapshotCleanupPagedListingEnabled);
+    }
+
+    private static void setSnapshotCleanupPagedListingEnabled(boolean snapshotCleanupPagedListingEnabled) {
+        RemoteStoreSettings.snapshotCleanupPagedListingEnabled = snapshotCleanupPagedListingEnabled;
     }
 
     public boolean isFlushOnUncommittedSegmentsEnabled() {
