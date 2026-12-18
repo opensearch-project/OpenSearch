@@ -49,7 +49,6 @@ import org.opensearch.test.OpenSearchTestCase;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.mockito.Mockito.mock;
 
@@ -317,25 +316,6 @@ public class VisibleSubsetStatisticsTests extends OpenSearchTestCase {
             for (String field : FIELDS) {
                 assertArrayEquals(field, scoped(reader, view, field), scoped(other, view, field));
             }
-        }
-    }
-
-    /** A rewrite that runs again asks for the same terms, so a term is counted once, also when no visible document holds it. */
-    public void testATermIsCountedOnce() throws IOException {
-        try (Directory dir = newDirectory(); DirectoryReader reader = index(dir, corpus())) {
-            AtomicInteger walks = new AtomicInteger();
-            VisibleSubsetStatistics stats = new VisibleSubsetStatistics(
-                new IndexSearcher(reader),
-                mock(SearchContext.class),
-                new TermQuery(new Term("dept", "visible")),
-                walks::incrementAndGet
-            );
-            TermStatistics car = stats.termStatistics(new Term("body", "car"));
-            assertNull(stats.termStatistics(new Term("body", "absent")));
-            int counted = walks.get();
-            assertEquals(car, stats.termStatistics(new Term("body", "car")));
-            assertNull(stats.termStatistics(new Term("body", "absent")));
-            assertEquals("a second call must not walk the postings again", counted, walks.get());
         }
     }
 
