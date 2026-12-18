@@ -8,6 +8,7 @@
 
 package org.opensearch.rule;
 
+import org.opensearch.Version;
 import org.opensearch.rule.action.UpdateRuleRequest;
 import org.opensearch.rule.autotagging.Attribute;
 import org.opensearch.rule.autotagging.Rule;
@@ -16,6 +17,8 @@ import org.opensearch.rule.utils.RuleTestUtils;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -160,4 +163,44 @@ public class RuleUtilsTests extends OpenSearchTestCase {
         assertTrue(result.containsKey("principal.role"));
         assertEquals(Set.of("user"), result.get("principal.role"));
     }
+
+    public void testValidateMinimumNodeVersionAllowsNoAttributes() {
+        RuleUtils.validateMinimumNodeVersion(null, Version.V_3_0_0);
+    }
+
+    public void testValidateMinimumNodeVersionAllowsOlderValuesOnAMixedCluster() {
+        RuleUtils.validateMinimumNodeVersion(Map.of(VERSIONED_ATTRIBUTE, Set.of("old|a")), Version.V_3_10_0);
+    }
+
+    public void testValidateMinimumNodeVersionRejectsValueNewerThanSomeNode() {
+        // Ordered so the value needing a newer version comes after an attribute using the default and an older value.
+        Map<Attribute, Set<String>> attributeMap = new LinkedHashMap<>();
+        attributeMap.put(RuleTestUtils.MockRuleAttributes.MOCK_RULE_ATTRIBUTE_ONE, Set.of(ATTRIBUTE_VALUE_ONE));
+        attributeMap.put(VERSIONED_ATTRIBUTE, new LinkedHashSet<>(List.of("old|a", "new|b")));
+        IllegalArgumentException e = assertThrows(
+            IllegalArgumentException.class,
+            () -> RuleUtils.validateMinimumNodeVersion(attributeMap, Version.V_3_10_0)
+        );
+        assertTrue(e.getMessage().contains("[new|b]"));
+        assertTrue(e.getMessage().contains("[versioned]"));
+        assertTrue(e.getMessage().contains(Version.CURRENT.toString()));
+        assertTrue(e.getMessage().contains(Version.V_3_10_0.toString()));
+    }
+
+    public void testValidateMinimumNodeVersionAllowsValueOnceEveryNodeIsOnItsVersion() {
+        RuleUtils.validateMinimumNodeVersion(Map.of(VERSIONED_ATTRIBUTE, Set.of("old|a", "new|b")), Version.CURRENT);
+    }
+
+    /** Values prefixed "new|" need the current version, as a value a newer version added would. */
+    private static final Attribute VERSIONED_ATTRIBUTE = new Attribute() {
+        @Override
+        public String getName() {
+            return "versioned";
+        }
+
+        @Override
+        public Version getMinimalSupportedVersion(String value) {
+            return value.startsWith("new|") ? Version.CURRENT : Version.V_EMPTY;
+        }
+    };
 }

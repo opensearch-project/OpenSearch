@@ -8,6 +8,7 @@
 
 package org.opensearch.rule;
 
+import org.opensearch.Version;
 import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.rule.action.UpdateRuleRequest;
 import org.opensearch.rule.autotagging.Attribute;
@@ -119,6 +120,36 @@ public class RuleUtils {
             requestLabel == null ? originalRule.getFeatureValue() : requestLabel,
             Instant.now().toString()
         );
+    }
+
+    /**
+     * Checks that every node in the cluster can read the given attribute values, see
+     * {@link Attribute#getMinimalSupportedVersion(String)}. Called before a rule is created or updated.
+     * @param attributeMap the attribute values to write, may be null or empty for an update that changes none
+     * @param minNodeVersion the lowest version of any node in the cluster
+     * @throws IllegalArgumentException if a value needs a newer version than some node runs
+     */
+    public static void validateMinimumNodeVersion(Map<Attribute, Set<String>> attributeMap, Version minNodeVersion) {
+        if (attributeMap == null) {
+            return;
+        }
+        for (Map.Entry<Attribute, Set<String>> entry : attributeMap.entrySet()) {
+            for (String value : entry.getValue()) {
+                Version required = entry.getKey().getMinimalSupportedVersion(value);
+                if (minNodeVersion.before(required)) {
+                    throw new IllegalArgumentException(
+                        "Attribute value ["
+                            + value
+                            + "] for ["
+                            + entry.getKey().getName()
+                            + "] requires all nodes to be on version "
+                            + required
+                            + " or later, but the cluster has a node on version "
+                            + minNodeVersion
+                    );
+                }
+            }
+        }
     }
 
     /**
