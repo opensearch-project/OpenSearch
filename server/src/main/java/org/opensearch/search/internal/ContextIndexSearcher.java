@@ -644,27 +644,14 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
                 return aggregate;
             }
         }
-        return hasVisibleSubset() ? scopedCollectionStatistics(field) : super.collectionStatistics(field);
-    }
-
-    /** Visible-subset collection statistics for local scoring, with a floor when no visible document has the field. */
-    private CollectionStatistics scopedCollectionStatistics(String field) throws IOException {
-        CollectionStatistics visible = subset.collectionStatistics(field);
-        if (visible == null && getIndexReader().maxDoc() > 0) {
-            // No visible document has the field. Lucene builds a scorer whenever term statistics are not null,
-            // and termStatistics substitutes a floor for a term with no visible document, so null here would
-            // reach the similarity and fail. Return the smallest statistics CollectionStatistics permits, as
-            // Lucene does for weights that need no scores. No visible document can match on this field, so
-            // the value never reaches a score. The dfs phase calls visibleSubsetCollectionStatistics instead.
-            return new CollectionStatistics(field, 1, 1, 1, 1);
-        }
-        return visible;
+        // Null when no visible document has the field, as Lucene returns for a field without documents. combined_fields
+        // adds the field lengths of its fields, so any other value would change the score of the other fields.
+        return hasVisibleSubset() ? subset.collectionStatistics(field) : super.collectionStatistics(field);
     }
 
     /**
      * Visible-subset collection statistics for the dfs phase. Returns null when no visible document has the field,
-     * so the shard adds nothing for the field to the coordinator's aggregate; {@link #collectionStatistics(String)}
-     * substitutes a floor for that case because it feeds local scoring.
+     * so the shard adds nothing for the field to the coordinator's aggregate.
      *
      * @param field the field
      * @return the statistics over the visible subset, or null when no visible document has the field
