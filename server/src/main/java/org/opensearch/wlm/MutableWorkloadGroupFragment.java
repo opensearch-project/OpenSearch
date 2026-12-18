@@ -86,11 +86,9 @@ public class MutableWorkloadGroupFragment extends AbstractDiffable<MutableWorklo
     }
 
     /**
-     * @param queue    the queue bag, reserved for request queueing. Carried as is and never validated: this version only
-     *                 parses, persists, emits and forwards it.
      * @param validate whether to eagerly validate the fields. Pass {@code false} only for internal reconstruction of an
-     *                 already-parsed fragment (e.g. WorkloadGroup normalizing away null clear-markers), where throttling is
-     *                 (re)checked by the WorkloadGroup constructor anyway.
+     *                 already-parsed fragment (e.g. WorkloadGroup normalizing away null clear-markers), where throttling and
+     *                 queue are (re)checked by the WorkloadGroup constructor anyway.
      */
     public MutableWorkloadGroupFragment(
         ResiliencyMode resiliencyMode,
@@ -104,6 +102,7 @@ public class MutableWorkloadGroupFragment extends AbstractDiffable<MutableWorklo
             validateResourceLimits(resourceLimits);
             WorkloadGroupSearchSettings.validate(settings);
             WorkloadGroupThrottleSettings.validate(throttling);
+            WorkloadGroupQueueSettings.validate(queue);
         }
         this.resiliencyMode = resiliencyMode;
         this.resourceLimits = resourceLimits;
@@ -186,7 +185,7 @@ public class MutableWorkloadGroupFragment extends AbstractDiffable<MutableWorklo
     }
 
     // A nested Settings bag (throttling, queue): JSON null clears the whole bag. Not validated here: the gateway read shares
-    // this parser and must stay lenient; WorkloadGroup's constructor validates throttling (see setThrottling/setQueue).
+    // this parser and must stay lenient. WorkloadGroup's constructor validates (see setThrottling/setQueue).
     static class SettingsBagParser implements FieldParser<Settings> {
         public Settings parseField(XContentParser parser) throws IOException {
             if (parser.currentToken() == XContentParser.Token.VALUE_NULL) {
@@ -461,8 +460,8 @@ public class MutableWorkloadGroupFragment extends AbstractDiffable<MutableWorklo
     }
 
     void setQueue(Settings queue) {
-        // No validation, here or later: the queue is reserved for request queueing, so this version only carries it (parse,
-        // persist, emit, forward). The gateway read shares this parser and must stay lenient anyway.
+        // No per-key validation here, as for throttling, because the gateway read shares this parser and must stay lenient.
+        // WorkloadGroup's constructor validates.
         this.queue = queue != null ? queue : Settings.EMPTY;
     }
 
