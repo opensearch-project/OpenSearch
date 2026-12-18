@@ -5122,6 +5122,179 @@ public class MetadataCreateIndexServiceTests extends OpenSearchTestCase {
         assertTrue(settingsBuilder.build().getAsBoolean(IndexMetadata.SETTING_REMOTE_STORE_FENCING_ENABLED, false));
     }
 
+    private static Settings.Builder fullyRemoteIndexSettings() {
+        return Settings.builder()
+            .put(IndexMetadata.SETTING_REMOTE_STORE_ENABLED, true)
+            .put(IndexMetadata.SETTING_REMOTE_SEGMENT_STORE_REPOSITORY, "segment-repo")
+            .put(IndexMetadata.SETTING_REMOTE_TRANSLOG_STORE_REPOSITORY, "translog-repo")
+            .put(IndexMetadata.SETTING_REPLICATION_TYPE, ReplicationType.SEGMENT);
+    }
+
+    private static ClusterSettings clusterSettingsOf(Settings settings) {
+        return new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
+    }
+
+    /**
+     * Only a primary that acknowledges through the remote translog upload touches the fence. A document replication
+     * index has no such primary, so an explicit request for fencing on one is refused instead of producing an index
+     * that reports itself fenced and is not.
+     */
+    public void testFencingCannotBeEnabledOnAnIndexThatIsNotRemoteStoreBacked() {
+        Settings.Builder settingsBuilder = Settings.builder()
+            .put(IndexMetadata.SETTING_REPLICATION_TYPE, ReplicationType.DOCUMENT)
+            .put(IndexMetadata.SETTING_REMOTE_STORE_FENCING_ENABLED, true);
+
+        IndexCreationException e = expectThrows(
+            IndexCreationException.class,
+            () -> MetadataCreateIndexService.updateRemoteStoreSettings(
+                settingsBuilder,
+                ClusterState.builder(ClusterName.DEFAULT).build(),
+                clusterSettingsOf(Settings.EMPTY),
+                Settings.EMPTY,
+                "test-index"
+            )
+        );
+        assertThat(e.getCause().getMessage(), containsString("requires a remote store backed index"));
+
+        // An explicit false, and no value at all, stay fine on such an index.
+        for (Settings.Builder unfenced : new Settings.Builder[] {
+            Settings.builder().put(IndexMetadata.SETTING_REMOTE_STORE_FENCING_ENABLED, false),
+            Settings.builder() }) {
+            MetadataCreateIndexService.updateRemoteStoreSettings(
+                unfenced,
+                ClusterState.builder(ClusterName.DEFAULT).build(),
+                clusterSettingsOf(Settings.builder().put(RemoteStoreSettings.CLUSTER_REMOTE_STORE_FENCING_ENABLED.getKey(), true).build()),
+                Settings.EMPTY,
+                "test-index"
+            );
+            assertFalse(unfenced.build().getAsBoolean(IndexMetadata.SETTING_REMOTE_STORE_FENCING_ENABLED, false));
+        }
+    }
+
+    /**
+     * In mixed compatibility mode a copy of an index can be on a document replication node. An explicit request for
+     * fencing is refused there; the cluster default is not applied, so that index creation keeps working during a
+     * migration.
+     */
+    public void testFencingIsNotEnabledInMixedCompatibilityMode() {
+        Settings mixed = Settings.builder()
+            .put(REMOTE_STORE_COMPATIBILITY_MODE_SETTING.getKey(), RemoteStoreNodeService.CompatibilityMode.MIXED)
+            .put(RemoteStoreSettings.CLUSTER_REMOTE_STORE_FENCING_ENABLED.getKey(), true)
+            .build();
+
+        Settings.Builder explicit = fullyRemoteIndexSettings().put(IndexMetadata.SETTING_REMOTE_STORE_FENCING_ENABLED, true);
+        IndexCreationException e = expectThrows(
+            IndexCreationException.class,
+            () -> MetadataCreateIndexService.updateRemoteStoreSettings(
+                explicit,
+                ClusterState.builder(ClusterName.DEFAULT).build(),
+                clusterSettingsOf(mixed),
+                Settings.EMPTY,
+                "test-index"
+            )
+        );
+        assertThat(
+            e.getCause().getMessage(),
+            containsString("cannot be enabled while [cluster.remote_store.compatibility_mode] is [mixed]")
+        );
+
+        Settings.Builder byDefault = fullyRemoteIndexSettings();
+        MetadataCreateIndexService.updateRemoteStoreSettings(
+            byDefault,
+            ClusterState.builder(ClusterName.DEFAULT).build(),
+            clusterSettingsOf(mixed),
+            Settings.EMPTY,
+            "test-index"
+        );
+        assertNull(byDefault.build().get(IndexMetadata.SETTING_REMOTE_STORE_FENCING_ENABLED));
+    }
+
+    /**
+     * A client-side encrypted repository does not pass conditional writes through, so every fenced primary on it
+     * would fail when it builds its translog. The index creation is refused with that reason instead, whether fencing
+     * was asked for explicitly or comes from the cluster default.
+     */
+    public void testFencingCannotBeEnabledOnAClientSideEncryptedTranslogRepository() {
+        RepositoryMetadata encrypted = new RepositoryMetadata(
+            "translog-repo",
+            "fs",
+            Settings.EMPTY,
+            new CryptoMetadata("key-provider", "key-provider-type", Settings.EMPTY)
+        );
+        RepositoryMetadata plain = new RepositoryMetadata("segment-repo", "fs", Settings.EMPTY);
+        ClusterState encryptedTranslogRepository = ClusterState.builder(ClusterName.DEFAULT)
+            .metadata(Metadata.builder().putCustom(RepositoriesMetadata.TYPE, new RepositoriesMetadata(List.of(encrypted, plain))))
+            .build();
+        Settings fencingByDefault = Settings.builder().put(RemoteStoreSettings.CLUSTER_REMOTE_STORE_FENCING_ENABLED.getKey(), true).build();
+
+        Settings.Builder explicit = fullyRemoteIndexSettings().put(IndexMetadata.SETTING_REMOTE_STORE_FENCING_ENABLED, true);
+        IndexCreationException e = expectThrows(
+            IndexCreationException.class,
+            () -> MetadataCreateIndexService.updateRemoteStoreSettings(
+                explicit,
+                encryptedTranslogRepository,
+                clusterSettingsOf(Settings.EMPTY),
+                Settings.EMPTY,
+                "test-index"
+            )
+        );
+        assertThat(e.getCause().getMessage(), containsString("translog repository [translog-repo] is client-side encrypted"));
+
+        e = expectThrows(
+            IndexCreationException.class,
+            () -> MetadataCreateIndexService.updateRemoteStoreSettings(
+                fullyRemoteIndexSettings(),
+                encryptedTranslogRepository,
+                clusterSettingsOf(fencingByDefault),
+                Settings.EMPTY,
+                "test-index"
+            )
+        );
+        assertThat(e.getCause().getMessage(), containsString("translog repository [translog-repo] is client-side encrypted"));
+        assertThat(e.getCause().getMessage(), containsString("Turn [cluster.remote_store.fencing.enabled] off"));
+
+        // Unfenced indices are still created on the encrypted repository.
+        Settings.Builder unfenced = fullyRemoteIndexSettings();
+        MetadataCreateIndexService.updateRemoteStoreSettings(
+            unfenced,
+            encryptedTranslogRepository,
+            clusterSettingsOf(Settings.EMPTY),
+            Settings.EMPTY,
+            "test-index"
+        );
+        assertNull(unfenced.build().get(IndexMetadata.SETTING_REMOTE_STORE_FENCING_ENABLED));
+
+        // And only the translog repository matters: the fence lives there.
+        ClusterState encryptedSegmentRepository = ClusterState.builder(ClusterName.DEFAULT)
+            .metadata(
+                Metadata.builder()
+                    .putCustom(
+                        RepositoriesMetadata.TYPE,
+                        new RepositoriesMetadata(
+                            List.of(
+                                new RepositoryMetadata("translog-repo", "fs", Settings.EMPTY),
+                                new RepositoryMetadata(
+                                    "segment-repo",
+                                    "fs",
+                                    Settings.EMPTY,
+                                    new CryptoMetadata("key-provider", "key-provider-type", Settings.EMPTY)
+                                )
+                            )
+                        )
+                    )
+            )
+            .build();
+        Settings.Builder stamped = fullyRemoteIndexSettings();
+        MetadataCreateIndexService.updateRemoteStoreSettings(
+            stamped,
+            encryptedSegmentRepository,
+            clusterSettingsOf(fencingByDefault),
+            Settings.EMPTY,
+            "test-index"
+        );
+        assertTrue(stamped.build().getAsBoolean(IndexMetadata.SETTING_REMOTE_STORE_FENCING_ENABLED, false));
+    }
+
     public void testCreateIndexAliasRejectsTheScoringModeWhileANodePredatesIt() throws Exception {
         withTemporaryClusterService(((clusterService, threadPool) -> {
             MetadataCreateIndexService checkerService = new MetadataCreateIndexService(
