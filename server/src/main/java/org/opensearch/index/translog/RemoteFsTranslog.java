@@ -20,7 +20,6 @@ import org.opensearch.common.blobstore.BlobPath;
 import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.lease.Releasables;
 import org.opensearch.common.logging.Loggers;
-import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.concurrent.ReleasableLock;
 import org.opensearch.common.util.io.IOUtils;
 import org.opensearch.core.index.shard.ShardId;
@@ -101,12 +100,11 @@ public class RemoteFsTranslog extends Translog implements RemoteStoreFenceOwners
 
     // These permits exist to allow any inflight background triggered upload.
     private static final int SYNC_PERMIT = 1;
-    /** How long a fenced write waits for an upload covering its generation; uploads themselves time out sooner. */
-    private static final TimeValue FENCED_SYNC_CONFIRMATION_TIMEOUT = TimeValue.timeValueMinutes(1);
     private final Semaphore syncPermit = new Semaphore(SYNC_PERMIT);
     protected final AtomicBoolean pauseSync = new AtomicBoolean(false);
     private final boolean isTranslogMetadataEnabled;
     private final boolean isServerSideEncryptionEnabled;
+    private final RemoteStoreSettings remoteStoreSettings;
 
     public RemoteFsTranslog(
         TranslogConfig config,
@@ -140,6 +138,7 @@ public class RemoteFsTranslog extends Translog implements RemoteStoreFenceOwners
         fileTransferTracker = new FileTransferTracker(shardId, remoteTranslogTransferTracker);
         isTranslogMetadataEnabled = indexSettings().isTranslogMetadataEnabled();
         this.isServerSideEncryptionEnabled = isServerSideEncryptionEnabled;
+        this.remoteStoreSettings = remoteStoreSettings;
         this.translogTransferManager = buildTranslogTransferManager(
             blobStoreRepository,
             threadPool,
@@ -607,7 +606,9 @@ public class RemoteFsTranslog extends Translog implements RemoteStoreFenceOwners
      * upload at all (not a started primary, or drained for a relocation handoff), as before.
      */
     private boolean ensureSyncedThroughTheFence(Location location) throws IOException {
-        final long deadlineNanos = System.nanoTime() + FENCED_SYNC_CONFIRMATION_TIMEOUT.nanos();
+        // A write waits for an upload covering its generation for as long as one translog transfer may take; an upload
+        // that has not confirmed it by then has itself timed out.
+        final long deadlineNanos = System.nanoTime() + remoteStoreSettings.getClusterRemoteTranslogTransferTimeout().nanos();
         boolean uploadedHere = false;
         try {
             while (true) {
