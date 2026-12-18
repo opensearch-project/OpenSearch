@@ -368,6 +368,7 @@ internalClusterTest {
   // Conditionally exclude based on FIPS mode
   if (FipsBuildParams.isFipsModeEnabled()) {
     exclude '**/GoogleCloudStorageBlobStoreRepositoryTests.class'
+    exclude '**/GoogleCloudStorageBlobStoreRepositoryStreamingTests.class'
   } else {
     exclude '**/GoogleCloudStorageBlobStoreRepositoryFipsTests.class'
   }
