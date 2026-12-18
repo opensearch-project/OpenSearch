@@ -63,7 +63,7 @@ public class DotExpanderProcessorFactoryTests extends OpenSearchTestCase {
     public void testValidFields() throws Exception {
         DotExpanderProcessor.Factory factory = new DotExpanderProcessor.Factory();
 
-        String[] fields = new String[] { "a.b", "a.b.c", "a.b.c.d", "ab.cd" };
+        String[] fields = new String[] { "*", "a.b", "a.b.c", "a.b.c.d", "ab.cd" };
         for (String field : fields) {
             Map<String, Object> config = new HashMap<>();
             config.put("field", field);
