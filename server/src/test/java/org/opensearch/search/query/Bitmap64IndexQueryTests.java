@@ -174,7 +174,7 @@ public class Bitmap64IndexQueryTests extends OpenSearchTestCase {
     public void testRewrite() throws IOException {
         Roaring64NavigableMap bitmap = new Roaring64NavigableMap();
         Bitmap64IndexQuery query = new Bitmap64IndexQuery("product_id", bitmap);
-        assertEquals(new MatchNoDocsQuery(), query.rewrite(searcher));
+        assertEquals(MatchNoDocsQuery.INSTANCE, query.rewrite(searcher));
     }
 
     // ---------------- Helpers ----------------

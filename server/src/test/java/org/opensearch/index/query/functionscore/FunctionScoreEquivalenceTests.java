@@ -66,7 +66,7 @@ public class FunctionScoreEquivalenceTests extends SearchEquivalenceTestBase {
         Query query = new TermQuery(term);
 
         FunctionScoreQuery fsq = new FunctionScoreQuery(query, Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY);
-        assertSameScores(new MatchNoDocsQuery(), fsq);
+        assertSameScores(MatchNoDocsQuery.INSTANCE, fsq);
     }
 
     public void testTwoPhaseMinScore() throws Exception {

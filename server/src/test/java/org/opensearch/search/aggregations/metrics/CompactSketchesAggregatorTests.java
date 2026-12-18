@@ -276,7 +276,7 @@ public class CompactSketchesAggregatorTests extends AggregatorTestCase {
                 // Every shard returns all its buckets, so the merged ranking is exact
                 final Terms terms = searchAndReduce(
                     searcher,
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     termsByCardinality(card, asc, size, groups.size()),
                     true,
                     FIELD_TYPES
@@ -557,7 +557,7 @@ public class CompactSketchesAggregatorTests extends AggregatorTestCase {
                 final int size = randomIntBetween(1, Math.min(100, groups.size()));
                 final Terms terms = searchAndReduce(
                     searcher,
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     termsByCardinality(
                         new CardinalityAggregationBuilder("card").field(KEYWORD)
                             .precisionThreshold(precisionThreshold)
@@ -834,7 +834,7 @@ public class CompactSketchesAggregatorTests extends AggregatorTestCase {
         final SearchContext searchContext = createSearchContext(
             searcher,
             createIndexSettings(),
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             new MultiBucketConsumerService.MultiBucketConsumer(Integer.MAX_VALUE, breakerService.getBreaker(CircuitBreaker.REQUEST)),
             breakerService,
             FIELD_TYPES
@@ -850,7 +850,7 @@ public class CompactSketchesAggregatorTests extends AggregatorTestCase {
                 ? aggregator.subAggregator("card")
                 : aggregator.subAggregator("groups").subAggregator("card");
             aggregator.preCollection();
-            searcher.search(new MatchAllDocsQuery(), aggregator);
+            searcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
             aggregator.postCollection();
             final Terms result = (Terms) aggregator.buildTopLevel();
             card.collectDebugInfo(cardDebug::put);

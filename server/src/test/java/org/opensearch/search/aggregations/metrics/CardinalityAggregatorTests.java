@@ -101,7 +101,7 @@ import static org.mockito.Mockito.when;
 public class CardinalityAggregatorTests extends AggregatorTestCase {
 
     public void testNoDocs() throws IOException {
-        testAggregation(new MatchAllDocsQuery(), iw -> {
+        testAggregation(MatchAllDocsQuery.INSTANCE, iw -> {
             // Intentionally not writing any docs
         }, card -> {
             assertEquals(0.0, card.getValue(), 0);
@@ -119,7 +119,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
         Set<RangeFieldMapper.Range> multiRecord = new HashSet<>(2);
         multiRecord.add(range1);
         multiRecord.add(range2);
-        testAggregation(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregation(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new BinaryDocValuesField(fieldName, rangeType.encodeRanges(singleton(range1)))));
             iw.addDocument(singleton(new BinaryDocValuesField(fieldName, rangeType.encodeRanges(singleton(range1)))));
             iw.addDocument(singleton(new BinaryDocValuesField(fieldName, rangeType.encodeRanges(singleton(range2)))));
@@ -131,7 +131,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
     }
 
     public void testNoMatchingField() throws IOException {
-        testAggregation(new MatchAllDocsQuery(), iw -> {
+        testAggregation(MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new SortedNumericDocValuesField("wrong_number", 7)));
             iw.addDocument(singleton(new SortedNumericDocValuesField("wrong_number", 1)));
         }, card -> {
@@ -183,7 +183,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
     public void testUnmappedMissingString() throws IOException {
         CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("name").field("number").missing("🍌🍌🍌");
 
-        testAggregation(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregation(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new NumericDocValuesField("unrelatedField", 7)));
             iw.addDocument(singleton(new NumericDocValuesField("unrelatedField", 8)));
             iw.addDocument(singleton(new NumericDocValuesField("unrelatedField", 9)));
@@ -196,7 +196,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
     public void testUnmappedMissingNumber() throws IOException {
         CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("name").field("number").missing(1234);
 
-        testAggregation(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregation(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new NumericDocValuesField("unrelatedField", 7)));
             iw.addDocument(singleton(new NumericDocValuesField("unrelatedField", 8)));
             iw.addDocument(singleton(new NumericDocValuesField("unrelatedField", 9)));
@@ -210,7 +210,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
         CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("name").field("number")
             .missing(new GeoPoint(42.39561, -71.13051));
 
-        testAggregation(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregation(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new NumericDocValuesField("unrelatedField", 7)));
             iw.addDocument(singleton(new NumericDocValuesField("unrelatedField", 8)));
             iw.addDocument(singleton(new NumericDocValuesField("unrelatedField", 9)));
@@ -317,7 +317,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
         final int externalStart = randomIntBetween(0, aggregated - 1);
         final int externalEnd = externalStart + valueCount;
 
-        testAggregation(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregation(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             for (long v = 0; v < aggregated; v++) {
                 iw.addDocument(singleton(docValue.apply(v)));
             }
@@ -481,7 +481,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
         int randomCardinality = randomIntBetween(1, 100);
         AtomicInteger counter = new AtomicInteger();
 
-        testDynamicPruning(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testDynamicPruning(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             for (int i = 0; i < randomCardinality; i++) {
                 iw.addDocument(
                     asList(
@@ -512,7 +512,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
         int randomNumSegments = randomIntBetween(1, 50);
         logger.info("Indexing [{}] segments", randomNumSegments);
 
-        testDynamicPruning(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testDynamicPruning(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             for (int i = 0; i < randomNumSegments; i++) {
                 iw.addDocument(
                     asList(
@@ -664,20 +664,23 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
         MappedFieldType fieldType = new NumberFieldMapper.NumberFieldType("number", NumberFieldMapper.NumberType.LONG);
         final CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("_name").field("number")
             .executionHint("invalid");
-        assertThrows(IllegalArgumentException.class, () -> testAggregationExecutionHint(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
-            iw.addDocument(singleton(new NumericDocValuesField("number", 7)));
-            iw.addDocument(singleton(new NumericDocValuesField("number", 8)));
-            iw.addDocument(singleton(new NumericDocValuesField("number", 9)));
-        }, card -> {
-            assertEquals(3, card.getValue(), 0);
-            assertTrue(AggregationInspectionHelper.hasValue(card));
-        }, collector -> { assertTrue(collector instanceof CardinalityAggregator.DirectCollector); }, fieldType));
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> testAggregationExecutionHint(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
+                iw.addDocument(singleton(new NumericDocValuesField("number", 7)));
+                iw.addDocument(singleton(new NumericDocValuesField("number", 8)));
+                iw.addDocument(singleton(new NumericDocValuesField("number", 9)));
+            }, card -> {
+                assertEquals(3, card.getValue(), 0);
+                assertTrue(AggregationInspectionHelper.hasValue(card));
+            }, collector -> { assertTrue(collector instanceof CardinalityAggregator.DirectCollector); }, fieldType)
+        );
     }
 
     public void testNoExecutionHintWithNumericDocValues() throws IOException {
         MappedFieldType fieldType = new NumberFieldMapper.NumberFieldType("number", NumberFieldMapper.NumberType.LONG);
         final CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("_name").field("number");
-        testAggregationExecutionHint(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregationExecutionHint(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new NumericDocValuesField("number", 7)));
             iw.addDocument(singleton(new NumericDocValuesField("number", 8)));
             iw.addDocument(singleton(new NumericDocValuesField("number", 9)));
@@ -691,7 +694,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
         MappedFieldType fieldType = new NumberFieldMapper.NumberFieldType("number", NumberFieldMapper.NumberType.LONG);
         final CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("_name").field("number")
             .executionHint("direct");
-        testAggregationExecutionHint(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregationExecutionHint(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new NumericDocValuesField("number", 7)));
             iw.addDocument(singleton(new NumericDocValuesField("number", 8)));
             iw.addDocument(singleton(new NumericDocValuesField("number", 9)));
@@ -705,7 +708,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
         MappedFieldType fieldType = new NumberFieldMapper.NumberFieldType("number", NumberFieldMapper.NumberType.LONG);
         final CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("_name").field("number")
             .executionHint("ordinals");
-        testAggregationExecutionHint(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregationExecutionHint(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new NumericDocValuesField("number", 7)));
             iw.addDocument(singleton(new NumericDocValuesField("number", 8)));
             iw.addDocument(singleton(new NumericDocValuesField("number", 9)));
@@ -719,7 +722,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
         MappedFieldType fieldType = new KeywordFieldMapper.KeywordFieldType("field");
         final CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("_name").field("field");
 
-        testAggregationExecutionHint(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregationExecutionHint(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new SortedDocValuesField("field", new BytesRef())));
         }, card -> {
             assertEquals(1, card.getValue(), 0);
@@ -731,7 +734,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
         MappedFieldType fieldType = new KeywordFieldMapper.KeywordFieldType("field");
         final CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("_name").field("field")
             .executionHint("direct");
-        testAggregationExecutionHint(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregationExecutionHint(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new SortedDocValuesField("field", new BytesRef())));
         }, card -> {
             assertEquals(1, card.getValue(), 0);
@@ -743,7 +746,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
         MappedFieldType fieldType = new KeywordFieldMapper.KeywordFieldType("field");
         final CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("_name").field("field")
             .executionHint("ordinals");
-        testAggregationExecutionHint(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregationExecutionHint(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new SortedDocValuesField("field", new BytesRef())));
         }, card -> {
             assertEquals(1, card.getValue(), 0);
@@ -818,7 +821,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
         MappedFieldType fieldType = new KeywordFieldMapper.KeywordFieldType("field");
         final CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("_name").field("field");
 
-        testAggregationHybridCollector(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregationHybridCollector(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new SortedSetDocValuesField("field", new BytesRef("a"))));
             iw.addDocument(singleton(new SortedSetDocValuesField("field", new BytesRef("b"))));
         }, card -> {
@@ -834,7 +837,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
         MappedFieldType fieldType = new KeywordFieldMapper.KeywordFieldType("field");
         final CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("_name").field("field");
 
-        testAggregationHybridCollector(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregationHybridCollector(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new SortedSetDocValuesField("field", new BytesRef("a"))));
             iw.addDocument(singleton(new SortedSetDocValuesField("field", new BytesRef("b"))));
         }, card -> {
@@ -847,7 +850,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
         MappedFieldType fieldType = new KeywordFieldMapper.KeywordFieldType("field");
         final CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("_name").field("field");
 
-        testAggregationHybridCollector(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregationHybridCollector(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             // Add many documents to potentially exceed memory threshold
             for (int i = 0; i < 1000; i++) {
                 iw.addDocument(singleton(new SortedSetDocValuesField("field", new BytesRef("value" + i))));
@@ -866,7 +869,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
         final CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("_name").field("field");
 
         // Test that DocIdStream collection works with hybrid collector
-        testAggregationHybridCollector(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregationHybridCollector(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             for (int i = 0; i < 100; i++) {
                 iw.addDocument(singleton(new SortedSetDocValuesField("field", new BytesRef("stream_value" + i))));
             }
@@ -881,7 +884,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
         final CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("_name").field("field");
 
         // Test that collectRange works with hybrid collector
-        testAggregationHybridCollector(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregationHybridCollector(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             for (int i = 0; i < 50; i++) {
                 iw.addDocument(singleton(new SortedSetDocValuesField("field", new BytesRef("range_value" + i))));
             }
@@ -895,7 +898,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
         MappedFieldType fieldType = new KeywordFieldMapper.KeywordFieldType("field");
         final CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("_name").field("field");
 
-        testAggregationHybridCollector(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregationHybridCollector(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             // Low cardinality data - should use OrdinalsCollector
             iw.addDocument(singleton(new SortedSetDocValuesField("field", new BytesRef("low1"))));
             iw.addDocument(singleton(new SortedSetDocValuesField("field", new BytesRef("low2"))));
@@ -913,7 +916,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
         MappedFieldType fieldType = new KeywordFieldMapper.KeywordFieldType("field");
         final CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("_name").field("field");
 
-        testAggregationHybridCollector(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregationHybridCollector(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             // High cardinality data with low memory threshold - should switch to DirectCollector
             for (int i = 0; i < 500; i++) {
                 iw.addDocument(singleton(new SortedSetDocValuesField("field", new BytesRef("high_card_" + i))));
@@ -931,7 +934,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
         MappedFieldType fieldType = new KeywordFieldMapper.KeywordFieldType("field");
         final CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("_name").field("field");
 
-        testAggregationHybridCollector(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregationHybridCollector(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             // High cardinality data to trigger memory threshold during DocIdStream collection
             for (int i = 0; i < 300; i++) {
                 iw.addDocument(singleton(new SortedSetDocValuesField("field", new BytesRef("docstream_" + i))));
@@ -950,7 +953,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
         MappedFieldType fieldType = new KeywordFieldMapper.KeywordFieldType("field");
         final CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("_name").field("field");
 
-        testAggregationHybridCollector(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregationHybridCollector(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             // High cardinality data to trigger memory threshold during collectRange
             for (int i = 0; i < 250; i++) {
                 iw.addDocument(singleton(new SortedSetDocValuesField("field", new BytesRef("range_switch_" + i))));
@@ -984,7 +987,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
                 AggregatorFactories factories = AggregatorFactories.builder()
                     .addAggregator(new CardinalityAggregationBuilder("test").field("value"))
                     .build(
-                        createSearchContext(searcher, createIndexSettings(), new MatchAllDocsQuery(), null, fieldType)
+                        createSearchContext(searcher, createIndexSettings(), MatchAllDocsQuery.INSTANCE, null, fieldType)
                             .getQueryShardContext(),
                         null
                     );

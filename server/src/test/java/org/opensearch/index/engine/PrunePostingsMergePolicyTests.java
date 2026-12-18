@@ -64,7 +64,7 @@ public class PrunePostingsMergePolicyTests extends OpenSearchTestCase {
             iwc.setSoftDeletesField("_soft_deletes");
             MergePolicy mp = new SoftDeletesRetentionMergePolicy(
                 "_soft_deletes",
-                MatchAllDocsQuery::new,
+                () -> MatchAllDocsQuery.INSTANCE,
                 new PrunePostingsMergePolicy(newLogMergePolicy(), "id")
             );
             iwc.setMergePolicy(new ShuffleForcedMergePolicy(mp));
