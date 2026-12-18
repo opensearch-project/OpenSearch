@@ -260,6 +260,7 @@ import org.opensearch.search.fetch.subphase.highlight.Highlighter;
 import org.opensearch.search.fetch.subphase.highlight.PlainHighlighter;
 import org.opensearch.search.fetch.subphase.highlight.UnifiedHighlighter;
 import org.opensearch.search.indexaware.IndexAwareSearchRequestProcessor;
+import org.opensearch.search.internal.VisibleSubsetQueryBuilder;
 import org.opensearch.search.query.QueryCollectorContextSpecRegistry;
 import org.opensearch.search.query.QueryPhase;
 import org.opensearch.search.query.QueryPhaseSearcher;
@@ -1112,6 +1113,8 @@ public class SearchModule {
     }
 
     private void registerQueryParsers(List<SearchPlugin> plugins) {
+        // Plugins can mark their filters on the transport wire. There is no REST parser for this marker.
+        namedWriteables.add(new Entry(QueryBuilder.class, VisibleSubsetQueryBuilder.NAME, VisibleSubsetQueryBuilder::new));
         registerQuery(new QuerySpec<>(MatchQueryBuilder.NAME, MatchQueryBuilder::new, MatchQueryBuilder::fromXContent));
         registerQuery(new QuerySpec<>(MatchPhraseQueryBuilder.NAME, MatchPhraseQueryBuilder::new, MatchPhraseQueryBuilder::fromXContent));
         registerQuery(

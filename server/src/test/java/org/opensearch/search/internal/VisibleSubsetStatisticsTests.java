@@ -23,26 +23,25 @@ import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
-import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.MultiTerms;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.index.Terms;
+import org.apache.lucene.search.CollectionStatistics;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.Query;
-import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.TermQuery;
-import org.apache.lucene.search.Weight;
+import org.apache.lucene.search.TermStatistics;
 import org.apache.lucene.store.Directory;
-import org.apache.lucene.util.BitSet;
 import org.apache.lucene.util.CharsRef;
 import org.apache.lucene.util.FixedBitSet;
-import org.apache.lucene.util.SmallFloat;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+
+import static org.mockito.Mockito.mock;
 
 public class VisibleSubsetStatisticsTests extends OpenSearchTestCase {
 
@@ -101,21 +100,10 @@ public class VisibleSubsetStatisticsTests extends OpenSearchTestCase {
         return DirectoryReader.open(dir);
     }
 
-    /** Sums each segment's contribution for {@code field} over the documents {@code filter} admits. */
     private static long[] scoped(DirectoryReader reader, Query filter, String field) throws IOException {
-        IndexSearcher searcher = new IndexSearcher(reader);
-        Weight weight = searcher.createWeight(searcher.rewrite(filter), ScoreMode.COMPLETE_NO_SCORES, 1f);
-        long[] total = new long[3];
-        for (LeafReaderContext ctx : reader.leaves()) {
-            BitSet visible = VisibleSubsetStatistics.computeVisibleBitSet(weight, ctx);
-            if (visible != null) {
-                long[] part = VisibleSubsetStatistics.computeFieldContribution(ctx, visible, field);
-                for (int i = 0; i < 3; i++) {
-                    total[i] += part[i];
-                }
-            }
-        }
-        return total;
+        VisibleSubsetStatistics stats = new VisibleSubsetStatistics(new IndexSearcher(reader), mock(SearchContext.class), filter, () -> {});
+        CollectionStatistics result = stats.collectionStatistics(field);
+        return new long[] { result.docCount(), result.sumTotalTermFreq(), result.sumDocFreq() };
     }
 
     private static long[] lucene(DirectoryReader reader, String field) throws IOException {
@@ -130,12 +118,7 @@ public class VisibleSubsetStatisticsTests extends OpenSearchTestCase {
         }
     }
 
-    /**
-     * Long documents: the document count is exact, and the summed length, read from norms at the middle of each
-     * bucket, is within 1 percent of Lucene's, both for every document and for a view against a physically
-     * filtered index.
-     */
-    public void testLongDocumentsAreWithinOnePercentOfLucene() throws IOException {
+    public void testLongDocumentsAndStackedTokensMatchPhysicalIndex() throws IOException {
         List<Document> docs = corpus();
         List<Document> visibleOnly = new ArrayList<>();
         for (Document doc : docs) {
@@ -149,25 +132,70 @@ public class VisibleSubsetStatisticsTests extends OpenSearchTestCase {
             Directory refDir = newDirectory();
             DirectoryReader reference = index(refDir, visibleOnly)
         ) {
-            assertWithinOnePercent(lucene(reader, "body"), scoped(reader, new MatchAllDocsQuery(), "body"));
-            assertWithinOnePercent(lucene(reference, "body"), scoped(reader, new TermQuery(new Term("dept", "visible")), "body"));
+            for (String field : FIELDS) {
+                assertArrayEquals(lucene(reference, field), scoped(reader, new TermQuery(new Term("dept", "visible")), field));
+            }
         }
     }
 
-    private static void assertWithinOnePercent(long[] expected, long[] actual) {
-        assertEquals("docCount", expected[0], actual[0]);
-        assertEquals("sumTotalTermFreq", expected[1], actual[1], expected[1] * 0.01);
-        assertEquals("sumDocFreq is reported as its lower bound", actual[0], actual[2]);
-    }
-
-    /** Norms leave out tokens that share a position, so a field with stacked synonyms reads shorter than Lucene's. */
-    public void testStackedTokensAreNotCounted() throws IOException {
-        try (Directory dir = newDirectory(); DirectoryReader reader = index(dir, corpus())) {
-            long[] expected = lucene(reader, "stacked");
-            long[] actual = scoped(reader, new MatchAllDocsQuery(), "stacked");
-            assertEquals(expected[0], actual[0]);
-            assertTrue("stacked tokens are left out", actual[1] < expected[1]);
-            assertEquals("the field without synonyms has the same length", scoped(reader, new MatchAllDocsQuery(), "body")[1], actual[1]);
+    /**
+     * The term and field counts walk the postings and the visible documents together. On random views of random data
+     * with stacked tokens, every count equals the count of an index that holds only the view's documents.
+     */
+    public void testIntersectedCountsMatchAPhysicallyFilteredIndexOnRandomViews() throws IOException {
+        for (int round = 0; round < 5; round++) {
+            List<Document> docs = new ArrayList<>();
+            List<Document> visibleOnly = new ArrayList<>();
+            int share = 1 + random().nextInt(9);
+            int count = 50 + random().nextInt(400);
+            for (int i = 0; i < count; i++) {
+                StringBuilder text = new StringBuilder();
+                int length = 1 + random().nextInt(60);
+                for (int t = 0; t < length; t++) {
+                    text.append(random().nextInt(6) == 0 ? "car" : "w" + random().nextInt(30)).append(' ');
+                }
+                boolean visible = random().nextInt(10) < share;
+                Document doc = new Document();
+                doc.add(new StringField("dept", visible ? "visible" : "hidden", Field.Store.NO));
+                doc.add(new TextField("body", text.toString(), Field.Store.NO));
+                doc.add(new TextField("stacked", text.toString(), Field.Store.NO));
+                doc.add(new Field("docs_only", text.toString(), DOCS_ONLY));
+                docs.add(doc);
+                if (visible) {
+                    visibleOnly.add(doc);
+                }
+            }
+            if (visibleOnly.isEmpty()) {
+                continue;
+            }
+            Query view = new TermQuery(new Term("dept", "visible"));
+            try (
+                Directory dir = newDirectory();
+                DirectoryReader reader = index(dir, docs);
+                Directory refDir = newDirectory();
+                DirectoryReader reference = index(refDir, visibleOnly)
+            ) {
+                VisibleSubsetStatistics stats = new VisibleSubsetStatistics(
+                    new IndexSearcher(reader),
+                    mock(SearchContext.class),
+                    view,
+                    () -> {}
+                );
+                for (String field : FIELDS) {
+                    assertArrayEquals(field, lucene(reference, field), scoped(reader, view, field));
+                    for (String word : new String[] { "car", "automobile", "w0", "w7", "w29" }) {
+                        Term term = new Term(field, word);
+                        TermStatistics actual = stats.termStatistics(term);
+                        int expectedDocFreq = reference.docFreq(term);
+                        if (expectedDocFreq == 0) {
+                            assertNull(field + ":" + word, actual);
+                        } else {
+                            assertEquals(field + ":" + word + " docFreq", expectedDocFreq, actual.docFreq());
+                            assertEquals(field + ":" + word + " totalTermFreq", reference.totalTermFreq(term), actual.totalTermFreq());
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -201,44 +229,18 @@ public class VisibleSubsetStatisticsTests extends OpenSearchTestCase {
         }
     }
 
-    public void testANormCountsAsTheMiddleOfItsBucket() {
-        for (int length = 1; length < 24; length++) {
-            assertEquals(2L * length, VisibleSubsetStatistics.normLengthTimesTwo(SmallFloat.intToByte4(length)));
-        }
-        for (int length = 24; length < 100_000; length++) {
-            byte norm = SmallFloat.intToByte4(length);
-            long low = SmallFloat.byte4ToInt(norm);
-            long doubled = VisibleSubsetStatistics.normLengthTimesTwo(norm);
-            assertTrue("the middle is not below the bucket", doubled >= 2 * low);
-            assertTrue(
-                "the middle is within the bucket",
-                length >= low && length <= SmallFloat.byte4ToInt((byte) (Byte.toUnsignedInt(norm) + 1)) - 1
-            );
-        }
-    }
-
     public void testNestedChildrenFollowTheirRootDocument() {
-        // Two blocks: children 0 and 1 with root 2, then child 3 with root 4.
         FixedBitSet parents = new FixedBitSet(5);
         parents.set(2);
         parents.set(4);
-        FixedBitSet firstRootAndASecondBlockChild = new FixedBitSet(5);
-        firstRootAndASecondBlockChild.set(2);
-        firstRootAndASecondBlockChild.set(3);
-        BitSet expanded = VisibleSubsetStatistics.withNestedChildren(firstRootAndASecondBlockChild, parents);
-        assertTrue(expanded.get(0) && expanded.get(1) && expanded.get(2));
-        assertFalse("a child is visible only through its root", expanded.get(3));
-        assertFalse(expanded.get(4));
-
-        FixedBitSet secondRoot = new FixedBitSet(5);
-        secondRoot.set(4);
-        BitSet second = VisibleSubsetStatistics.withNestedChildren(secondRoot, parents);
-        assertEquals(2, second.cardinality());
-        assertTrue(second.get(3) && second.get(4));
-
-        FixedBitSet onlyAChild = new FixedBitSet(5);
-        onlyAChild.set(0);
-        assertNull(VisibleSubsetStatistics.withNestedChildren(onlyAChild, parents));
+        FixedBitSet visible = new FixedBitSet(5);
+        VisibleSubsetStatistics.includeDocument(visible, parents, 3);
+        assertEquals(0, visible.cardinality());
+        VisibleSubsetStatistics.includeDocument(visible, parents, 2);
+        assertTrue(visible.get(0) && visible.get(1) && visible.get(2));
+        assertFalse(visible.get(3) || visible.get(4));
+        VisibleSubsetStatistics.includeDocument(visible, parents, 4);
+        assertEquals(5, visible.cardinality());
     }
 
     /** A field value with no tokens has a norm of 0, and Lucene does not count it in docCount, so neither must this. */

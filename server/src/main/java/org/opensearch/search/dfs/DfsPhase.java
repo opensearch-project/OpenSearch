@@ -39,6 +39,7 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.TermStatistics;
 import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.index.query.ParsedQuery;
+import org.opensearch.search.internal.AliasFilter;
 import org.opensearch.search.internal.ContextIndexSearcher;
 import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.rescore.RescoreContext;
@@ -59,10 +60,8 @@ public class DfsPhase {
         try {
             Map<String, CollectionStatistics> fieldStatistics = new HashMap<>();
             Map<Term, TermStatistics> stats = new HashMap<>();
-            // Ship visible-subset statistics when a restriction scopes them, so the coordinator aggregates those rather
-            // than whole-shard numbers. The searcher applies its filtered overrides while aggregatedDfs is still null.
-            final boolean filteredStatistics = context.useFilteredStatistics() && context.filteredStatisticsFilter() != null;
             final ContextIndexSearcher contextSearcher = context.searcher();
+            final boolean filteredStatistics = contextSearcher.hasVisibleSubset();
             IndexSearcher searcher = new IndexSearcher(context.searcher().getIndexReader()) {
                 @Override
                 public TermStatistics termStatistics(Term term, int docFreq, long totalTermFreq) throws IOException {
@@ -92,9 +91,8 @@ public class DfsPhase {
                         throw new TaskCancelledException("cancelled task with reason: " + context.getTask().getReasonCancelled());
                     }
                     // Delegate to the ContextIndexSearcher so filtered (visible-subset) stats are used during dfs.
-                    // visibleSubsetCollectionStatistics, not collectionStatistics: a shard whose visible subset has no
-                    // document with the field must contribute nothing, and the local-scoring override substitutes a
-                    // floor for that case.
+                    // visibleSubsetCollectionStatistics: a shard whose visible subset has no document with the field
+                    // must contribute nothing.
                     CollectionStatistics cs = filteredStatistics
                         ? contextSearcher.visibleSubsetCollectionStatistics(field)
                         : super.collectionStatistics(field);
@@ -102,7 +100,7 @@ public class DfsPhase {
                         fieldStatistics.put(field, cs);
                     } else if (filteredStatistics && getIndexReader().maxDoc() > 0) {
                         // As for terms: nothing for the coordinator, and non-null statistics for this weight.
-                        return new CollectionStatistics(field, getIndexReader().maxDoc(), 1, 1, 1);
+                        return new CollectionStatistics(field, 1, 1, 1, 1);
                     }
                     return cs;
                 }
@@ -115,10 +113,9 @@ public class DfsPhase {
                 }
             }
 
-            if (context.restrictsStatistics() && filteredStatistics == false) {
-                // This shard scores without corpus statistics (no_stats, or filtered_stats over its ceiling). Its
-                // whole-shard numbers must not reach the coordinator, where they would change the scores of other
-                // shards that do scope their statistics.
+            if (scoresWithoutStatistics(context)) {
+                // A no_stats alias scores without corpus statistics. Its whole-shard numbers must not reach the
+                // coordinator, where they would change the scores of shards that scope their statistics.
                 stats.clear();
                 fieldStatistics.clear();
             }
@@ -131,10 +128,14 @@ public class DfsPhase {
             context.dfsResult()
                 .termsStatistics(terms, termStatistics)
                 .fieldStatistics(fieldStatistics)
-                .maxDoc(context.searcher().getIndexReader().maxDoc());
+                .maxDoc(contextSearcher.statisticsMaxDoc());
         } catch (Exception e) {
             throw new DfsPhaseExecutionException(context.shardTarget(), "Exception during dfs phase", e);
         }
     }
 
+    private static boolean scoresWithoutStatistics(SearchContext context) {
+        AliasFilter aliasFilter = context.request() == null ? null : context.request().getAliasFilter();
+        return context.aliasFilter() != null && aliasFilter != null && aliasFilter.getScoringMode() == AliasFilter.ScoringMode.NO_STATS;
+    }
 }

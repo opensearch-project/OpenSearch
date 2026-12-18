@@ -71,6 +71,33 @@ import org.opensearch.search.builder.SearchSourceBuilder;
  * request alone unless all indices agree, or by producing one clause per group of indices, each limited
  * to its indices with a filter on {@code _index}.
  * <p>
+ * <b>Scoping a rewrite by {@code _index}.</b> Such a rewrite must also say what happens for an index it
+ * did not scope a clause to. The indices a processor is given are a snapshot, and the search resolves its
+ * own indices again from a later cluster state (see {@link IndexAwareContext}): an alias repointed or a
+ * wildcard whose matches changed in between leaves the search reaching an index this processor never saw.
+ * {@code _index} matches an index's <em>name</em>, not its UUID, so a clause limited to the names of the
+ * indices in the snapshot cannot match such an index. If every alternative in the rewrite is limited that
+ * way, that index satisfies none of them and answers with nothing at all -- a wrong answer rather than an
+ * error. End the rewrite with an alternative for any other index, usually the caller's own query:
+ * <pre>{@code
+ * bool
+ *   should: { filter: terms(_index, <the indices this clause is for>), must: <the rewrite> }
+ *   ...
+ *   should: { must_not: terms(_index, <every index in the snapshot>), must: <the caller's query> }
+ *   minimum_should_match: 1
+ * }</pre>
+ * That alternative is evaluated on the shard, against the index the search actually reached, so for an
+ * index whose <em>name</em> is not in the snapshot, it answers correctly however much the cluster state
+ * moved on the way there. It does not cover an index that kept its name: one deleted and recreated under
+ * the same name, or one whose mapping simply moved versions, still matches the snapshot's
+ * {@code terms(_index, ...)} filter and runs the clause built for that name, which may be stale (see
+ * {@link IndexAwareContext}'s own javadoc on this) -- closing that gap needs matching by the index's
+ * identity, not only its name, the way a point-in-time search already does.
+ * <p>
+ * A processor that wants to fail outright for an index it knows nothing about does so the normal way, by
+ * failing its listener (see Failures below); scoping that index to {@code match_none} only answers it
+ * with zero hits, it does not fail the search.
+ * <p>
  * <b>Failures.</b> A processor that throws, or fails its listener, fails the search with that exception,
  * and neither the remaining processors nor the search run. A processor can change what a query means, so
  * running the search without it would answer a different question than the one the index is configured

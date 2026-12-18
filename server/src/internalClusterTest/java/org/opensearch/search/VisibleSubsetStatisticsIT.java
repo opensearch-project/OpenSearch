@@ -1,0 +1,57 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * The OpenSearch Contributors require contributions made to
+ * this file be licensed under the Apache-2.0 license or a
+ * compatible open source license.
+ */
+
+package org.opensearch.search;
+
+import org.opensearch.action.search.SearchResponse;
+import org.opensearch.action.search.SearchType;
+import org.opensearch.common.settings.Settings;
+import org.opensearch.index.query.QueryBuilder;
+import org.opensearch.index.query.QueryBuilders;
+import org.opensearch.search.internal.VisibleSubsetQueryBuilder;
+import org.opensearch.test.OpenSearchIntegTestCase;
+
+import java.util.List;
+
+import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertAcked;
+import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertHitCount;
+import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertNoFailures;
+
+public class VisibleSubsetStatisticsIT extends OpenSearchIntegTestCase {
+    public void testScoresMatchPhysicalSubset() {
+        for (String index : List.of("docs", "reference")) {
+            assertAcked(
+                prepareCreate(index).setMapping("tenant", "type=keyword", "body", "type=text")
+                    .setSettings(Settings.builder().put("index.number_of_shards", 2).put("index.number_of_routing_shards", 2))
+            );
+            client().prepareIndex(index).setRouting("a").setSource("tenant", "one", "body", "blue").get();
+            client().prepareIndex(index).setRouting("a").setSource("tenant", "one", "body", "red").get();
+        }
+        // One hidden match shares the visible shard. The other shard has only hidden matches.
+        for (String routing : List.of("a", "b")) {
+            client().prepareIndex("docs").setRouting(routing).setSource("tenant", "two", "body", "blue").get();
+        }
+        refresh();
+        for (SearchType type : List.of(SearchType.QUERY_THEN_FETCH, SearchType.DFS_QUERY_THEN_FETCH)) {
+            QueryBuilder text = QueryBuilders.termQuery("body", "blue");
+            QueryBuilder tenant = QueryBuilders.termQuery("tenant", "one");
+            float reference = score("reference", type, text);
+            float ordinary = score("docs", type, QueryBuilders.boolQuery().must(text).filter(tenant));
+            float scoped = score("docs", type, QueryBuilders.boolQuery().must(text).filter(new VisibleSubsetQueryBuilder(tenant)));
+            assertNotEquals(reference, ordinary, 0.00001f);
+            assertEquals(reference, scoped, 0.00001f);
+        }
+    }
+
+    private float score(String index, SearchType type, QueryBuilder query) {
+        SearchResponse response = client().prepareSearch(index).setSearchType(type).setQuery(query).get();
+        assertNoFailures(response);
+        assertHitCount(response, 1);
+        return response.getHits().getAt(0).getScore();
+    }
+}

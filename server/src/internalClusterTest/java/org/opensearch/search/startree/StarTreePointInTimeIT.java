@@ -8,6 +8,9 @@
 
 package org.opensearch.search.startree;
 
+import org.opensearch.action.admin.indices.segments.IndicesSegmentResponse;
+import org.opensearch.action.admin.indices.segments.PitSegmentsAction;
+import org.opensearch.action.admin.indices.segments.PitSegmentsRequest;
 import org.opensearch.action.bulk.BulkRequestBuilder;
 import org.opensearch.action.search.CreatePitAction;
 import org.opensearch.action.search.CreatePitRequest;
@@ -19,6 +22,7 @@ import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.xcontent.XContentFactory;
+import org.opensearch.index.engine.Segment;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.metrics.Sum;
@@ -304,5 +308,53 @@ public class StarTreePointInTimeIT extends OpenSearchIntegTestCase {
         // The index has one shard
         assertThat(count, lessThanOrEqualTo((long) terminateAfter));
         assertThat(count, lessThan(countAndSum[0]));
+    }
+
+    private void assertStarTreeRequestOnPointInTime(String pitId, long count, long sum) {
+        // The point in time keeps the reader it was opened on, of every segment, while the shard merged them into one
+        assertEquals("segments of the point in time", SEGMENTS, searchableSegments(pointInTimeSegments(pitId)));
+        assertEquals("segments of the shard", 1, searchableSegments(client().admin().indices().prepareSegments(INDEX).get()));
+        long starTreeBefore = starTreeQueries();
+        // Two top-level aggregations turn on the per-segment node-id cache
+        SearchResponse response = client().prepareSearch()
+            .setPointInTime(new PointInTimeBuilder(pitId).setKeepAlive(TimeValue.timeValueMinutes(5)))
+            .setSize(0)
+            .setTrackTotalHits(false)
+            .setRequestCache(false)
+            .setQuery(QueryBuilders.termQuery("service", "A"))
+            .addAggregation(AggregationBuilders.sum("total").field("value"))
+            .addAggregation(AggregationBuilders.count("count").field("value"))
+            .get();
+        assertEquals("shard failures: " + Arrays.toString(response.getShardFailures()), 0, response.getFailedShards());
+        assertEquals(count, ((ValueCount) response.getAggregations().get("count")).getValue());
+        assertEquals(sum, (long) ((Sum) response.getAggregations().get("total")).getValue());
+        assertEquals("the star-tree must answer the request", starTreeBefore + 1, starTreeQueries());
+    }
+
+    /** The segments of the point in time's reader, as they were when it was opened. */
+    private IndicesSegmentResponse pointInTimeSegments(String pitId) {
+        // The constructor's arguments name indices; the point in time is set as the REST action sets it
+        PitSegmentsRequest request = new PitSegmentsRequest();
+        request.clearAndSetPitIds(List.of(pitId));
+        return client().execute(PitSegmentsAction.INSTANCE, request).actionGet();
+    }
+
+    /** The segments of the index's only shard that its searcher reads. */
+    private static long searchableSegments(IndicesSegmentResponse response) {
+        return response.getIndices().get(INDEX).getShards().get(0).getShards()[0].getSegments().stream().filter(Segment::isSearch).count();
+    }
+
+    public void testStarTreeRequestOnAPointInTimeAcrossAMerge() throws Exception {
+        long[] countAndSum = createIndexWithDocuments();
+        CreatePitRequest pitRequest = new CreatePitRequest(TimeValue.timeValueMinutes(5), false);
+        pitRequest.setIndices(new String[] { INDEX });
+        String pitId = client().execute(CreatePitAction.INSTANCE, pitRequest).get().getId();
+        try {
+            client().admin().indices().prepareForceMerge(INDEX).setMaxNumSegments(1).setFlush(true).get();
+            refresh(INDEX);
+            assertStarTreeRequestOnPointInTime(pitId, countAndSum[0], countAndSum[1]);
+        } finally {
+            client().execute(DeletePitAction.INSTANCE, new DeletePitRequest(pitId)).get();
+        }
     }
 }

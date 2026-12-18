@@ -373,57 +373,6 @@ public class FilterAwareAliasIT extends OpenSearchIntegTestCase {
         assertEquals("and must still match nothing", 0, dfs.getHits().getHits().length);
     }
 
-    /**
-     * Small-view guardrail: filtered statistics cost O(visible postings) to build, so above a configured
-     * visible-doc budget the request falls back to the default constant_score behavior instead of paying that
-     * cost. Asserts both sides of the switch on the same corpus and alias: with a generous budget the sample
-     * scores with real BM25 (not 1.0), and with a budget below the visible-subset size every hit scores exactly
-     * 1.0, still scoped to the alias, just unranked.
-     */
-    public void testFilteredStatisticsGuardrailFallsBackToConstantScore() throws Exception {
-        buildCorpus();
-        addAlias("fs_guard", "filtered_stats");
-
-        // Unlimited by default, so filtered_stats applies and the restricted-only term is scored with real
-        // visible-subset BM25 rather than flattened.
-        float rankedScore = sampleScore("fs_guard", RESTRICTED_TERM);
-        assertTrue("sample found with no ceiling configured", rankedScore > 0f);
-        assertNotEquals(
-            "with filtered_stats applied the score should be real BM25, not the constant_score 1.0",
-            1.0f,
-            rankedScore,
-            0.0001f
-        );
-
-        // A ceiling below the visible-subset size trips the guardrail, and the request falls back to
-        // constant_score, which scores every hit exactly 1.0.
-        setMaxVisibleDocs(1L);
-        float guardedScore = sampleScore("fs_guard", RESTRICTED_TERM);
-        assertEquals("guardrail should fall back to constant_score (flat 1.0)", 1.0f, guardedScore, 0.0001f);
-
-        // The fallback still does not expose the filtered-out documents: a term confined to them is
-        // indistinguishable from a term that exists nowhere.
-        assertEquals(
-            "fallback keeps scores independent of filtered-out documents",
-            sampleScore("fs_guard", ABSENT_TERM),
-            guardedScore,
-            0.0001f
-        );
-
-        // And removing the ceiling restores ranking, so the setting is live rather than read once at startup.
-        setMaxVisibleDocs(-1L);
-        assertNotEquals("clearing the ceiling should restore real BM25 scoring", 1.0f, sampleScore("fs_guard", RESTRICTED_TERM), 0.0001f);
-    }
-
-    private void setMaxVisibleDocs(long value) {
-        assertAcked(
-            client().admin()
-                .indices()
-                .prepareUpdateSettings(INDEX)
-                .setSettings(Settings.builder().put("index.filter_aware_alias.filtered_stats.max_visible_docs", value))
-        );
-    }
-
     /** Build a multi-shard corpus for the dfs test. Same shape as {@link #buildCorpus()} but spread
      *  across several shards so dfs_query_then_fetch must aggregate per-shard statistics. */
     private void buildMultiShardCorpus(String index, int shards) throws Exception {

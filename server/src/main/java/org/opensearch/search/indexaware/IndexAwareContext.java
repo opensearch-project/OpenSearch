@@ -32,6 +32,34 @@ import java.util.function.Function;
  * reason: a processor decides per index, and must resolve a source that is correct for every index in the
  * request, not only for the first one it looks at.
  * <p>
+ * <b>A snapshot, not a guarantee.</b> Everything here comes from the cluster state read when the
+ * processors were dispatched, and nothing holds it still for the rest of the search. It can differ from
+ * what the search runs against in three independent ways:
+ * <ul>
+ *   <li>the coordinating node resolves the request's indices again, from a later cluster state, once the
+ *       processors have run and the coordinator rewrite has finished -- except for a point-in-time
+ *       search, whose indices are resolved the same way here and at execution, from its own recorded
+ *       shards' {@code (name, UUID)} identity rather than by re-reading cluster state, so this one does
+ *       not diverge for it;</li>
+ *   <li>a data node parses and executes the query against its own {@code MapperService} for that index,
+ *       which follows the cluster state that node has applied, not the one read here;</li>
+ *   <li>two data nodes apply cluster state independently, so two shards of one search can be on two
+ *       mapping versions at once.</li>
+ * </ul>
+ * Only the first of those is on the coordinating node, so reading one cluster state for the whole search
+ * would not make a mapping-dependent rewrite exact; it would only make the coordinator agree with itself.
+ * A rewrite is a decision taken on a snapshot, and this extension point is eventually consistent by
+ * design. Some mapping parameters a rewrite would key on cannot change at all after the index is created,
+ * but most can, with no operator involved: indexing a document with a new field updates the mapping the
+ * same way, so even one index's own mapping version, not only its set of indices, can move during the
+ * window.
+ * <p>
+ * What a processor must do about it is bounded. Tolerate its view being a little stale, rather than
+ * assuming the index it inspected is the index its query reaches, and prefer a rewrite that degrades
+ * sensibly over one that is only correct for exactly the indices in this snapshot. A rewrite scoped by
+ * {@code _index} needs explicit care; see
+ * {@link IndexAwareSearchRequestProcessor} on scoping a rewrite by {@code _index}.
+ * <p>
  * An instance is built for a request and passed to each processor in turn. It is immutable and safe to use
  * from whichever thread a processor continues on.
  *
@@ -76,6 +104,10 @@ public final class IndexAwareContext {
      * against. Aliases, wildcards, date math and data streams are already resolved, with the request's own
      * indices options, so an index the request is allowed to skip (for example a missing index under
      * {@code ignore_unavailable}) is simply absent.
+     * <p>
+     * These are the indices the request resolved to when the processors were dispatched, which are not
+     * necessarily the ones the search goes on to execute against; see "A snapshot, not a guarantee" on
+     * this class.
      *
      * @return an unmodifiable map from index name to index metadata
      */

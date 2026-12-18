@@ -28,6 +28,8 @@ import org.opensearch.core.xcontent.XContentParser;
 import org.opensearch.index.mapper.MappedFieldType;
 import org.opensearch.index.mapper.TextFieldMapper;
 import org.opensearch.index.search.QueryParserHelper;
+import org.opensearch.search.internal.ContextIndexSearcher;
+import org.opensearch.search.internal.VisibleSubsetFieldsQuery;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -257,7 +259,9 @@ public class CombinedFieldsQueryBuilder extends AbstractQueryBuilder<CombinedFie
         List<MappedFieldType> fieldTypes = extractAndValidateMappedFieldTypes(context, mappedFields);
         Analyzer sharedAnalyzer = validateAndGetSharedAnalyzer(fieldTypes);
 
-        return buildQuery(mappedFields, sharedAnalyzer);
+        Query query = buildQuery(mappedFields, sharedAnalyzer);
+        // A visible subset can be declared later in the same request, so the wrapper decides when the query rewrites.
+        return context.searcher() instanceof ContextIndexSearcher ? new VisibleSubsetFieldsQuery(query, mappedFields.keySet()) : query;
     }
 
     // ========================
