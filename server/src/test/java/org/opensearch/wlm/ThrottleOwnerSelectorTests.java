@@ -88,6 +88,44 @@ public class ThrottleOwnerSelectorTests extends OpenSearchTestCase {
         }
     }
 
+    public void testOwnersSupportQueueingOnlyWhileEveryNodeThatCanOwnABucketIsOnTheQueueingVersion() {
+        Version beforeQueueing = VersionUtils.getPreviousVersion(WorkloadGroupQueueSettings.MIN_SUPPORTED_VERSION);
+        Version beforeThrottling = VersionUtils.getPreviousVersion(WorkloadGroupThrottleSettings.MIN_SUPPORTED_VERSION);
+        DiscoveryNode upgraded = dataNode("upgraded", Version.CURRENT);
+        assertTrue(
+            "an empty ring has no owner to ask",
+            ThrottleOwnerSelector.fromDiscoveryNodes(nodesOf(managerOnlyNode("m1"))).ownersSupportQueueing()
+        );
+        assertTrue(ThrottleOwnerSelector.fromDiscoveryNodes(nodesOf(upgraded)).ownersSupportQueueing());
+        assertFalse(
+            "a data node that can own a bucket but predates queueing",
+            ThrottleOwnerSelector.fromDiscoveryNodes(nodesOf(upgraded, dataNode("older", beforeQueueing))).ownersSupportQueueing()
+        );
+
+        // Nodes outside the ring never own a bucket, so their version does not count.
+        DiscoveryNode olderManager = new DiscoveryNode(
+            "name_older-manager",
+            "older-manager",
+            buildNewFakeTransportAddress(),
+            Collections.emptyMap(),
+            Set.of(DiscoveryNodeRole.CLUSTER_MANAGER_ROLE),
+            beforeQueueing
+        );
+        DiscoveryNode olderCoordinator = new DiscoveryNode(
+            "name_older-coordinator",
+            "older-coordinator",
+            buildNewFakeTransportAddress(),
+            Collections.emptyMap(),
+            Set.of(),
+            beforeQueueing
+        );
+        ThrottleOwnerSelector selector = ThrottleOwnerSelector.fromDiscoveryNodes(
+            nodesOf(upgraded, olderManager, olderCoordinator, dataNode("before-throttling", beforeThrottling))
+        );
+        assertEquals(Set.of(upgraded), selector.eligibleNodeSet());
+        assertTrue(selector.ownersSupportQueueing());
+    }
+
     public void testDeterministicForSameNodeSet() {
         DiscoveryNodes nodes = nodesOf(dataNode("a", Version.CURRENT), dataNode("b", Version.CURRENT), dataNode("c", Version.CURRENT));
         ThrottleOwnerSelector s1 = ThrottleOwnerSelector.fromDiscoveryNodes(nodes);

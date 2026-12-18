@@ -138,6 +138,20 @@ public class WorkloadGroupThrottleSettings {
     }
 
     /**
+     * The {@link #SHARED_LIMIT} of a workload group's {@code throttling}, or {@link #UNSET_LIMIT} if this node cannot
+     * interpret it. A group in the cluster state can hold a value this node considers invalid, since it is accepted
+     * leniently on deserialization, and such a value turns the shared tier off rather than throwing. A limit below 1 never
+     * admits through the shared tier either, so callers treat it like an unset one.
+     */
+    static int sharedLimitOrUnset(Settings throttling) {
+        try {
+            return SHARED_LIMIT.get(throttling);
+        } catch (IllegalArgumentException e) {
+            return UNSET_LIMIT;
+        }
+    }
+
+    /**
      * Returns the effective bucket dimension, defaulting to the implicit group scope. Unknown keys are rejected so a
      * schema this node does not understand is not silently applied as group throttling.
      */
