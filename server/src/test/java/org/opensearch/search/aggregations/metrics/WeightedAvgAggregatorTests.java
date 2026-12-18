@@ -51,6 +51,7 @@ import org.opensearch.search.aggregations.AggregationExecutionException;
 import org.opensearch.search.aggregations.AggregatorTestCase;
 import org.opensearch.search.aggregations.support.AggregationInspectionHelper;
 import org.opensearch.search.aggregations.support.MultiValuesSourceFieldConfig;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.time.ZoneOffset;
@@ -555,7 +556,7 @@ public class WeightedAvgAggregatorTests extends AggregatorTestCase {
             MappedFieldType fieldType2 = new NumberFieldMapper.NumberFieldType("weight_field", fieldNumberType);
             WeightedAvgAggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType, fieldType2);
             aggregator.preCollection();
-            indexSearcher.search(query, aggregator);
+            SequentialSearch.search(indexSearcher, query, aggregator);
             aggregator.postCollection();
             verify.accept((InternalWeightedAvg) aggregator.buildAggregation(0L));
         } finally {

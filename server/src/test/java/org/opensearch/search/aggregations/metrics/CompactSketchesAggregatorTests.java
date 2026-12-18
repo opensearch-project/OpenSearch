@@ -41,6 +41,7 @@ import org.opensearch.search.aggregations.MultiBucketConsumerService;
 import org.opensearch.search.aggregations.bucket.terms.Terms;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.search.internal.SearchContext;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -850,7 +851,7 @@ public class CompactSketchesAggregatorTests extends AggregatorTestCase {
                 ? aggregator.subAggregator("card")
                 : aggregator.subAggregator("groups").subAggregator("card");
             aggregator.preCollection();
-            searcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+            SequentialSearch.search(searcher, MatchAllDocsQuery.INSTANCE, aggregator);
             aggregator.postCollection();
             final Terms result = (Terms) aggregator.buildTopLevel();
             card.collectDebugInfo(cardDebug::put);

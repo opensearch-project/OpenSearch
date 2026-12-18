@@ -52,6 +52,7 @@ import org.opensearch.core.indices.breaker.NoneCircuitBreakerService;
 import org.opensearch.search.aggregations.AggregatorTestCase;
 import org.opensearch.search.aggregations.BucketCollector;
 import org.opensearch.search.aggregations.LeafBucketCollector;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.util.Collections;
@@ -89,7 +90,7 @@ public class BestDocsDeferringCollectorTests extends AggregatorTestCase {
         Set<Integer> deferredCollectedDocIds = new HashSet<>();
         collector.setDeferredCollector(Collections.singleton(testCollector(deferredCollectedDocIds)));
         collector.preCollection();
-        indexSearcher.search(termQuery, collector);
+        SequentialSearch.search(indexSearcher, termQuery, collector);
         collector.postCollection();
         collector.prepareSelectedBuckets(0);
 

@@ -62,6 +62,7 @@ import org.opensearch.search.aggregations.metrics.InternalStats;
 import org.opensearch.search.aggregations.metrics.InternalSum;
 import org.opensearch.search.aggregations.pipeline.PipelineAggregator;
 import org.opensearch.search.internal.SearchContext;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.time.Instant;
@@ -717,7 +718,7 @@ public class FilterRewriteSubAggTests extends AggregatorTestCase {
 
         // Execute aggregation
         countingAggregator.preCollection();
-        indexSearcher.search(query, countingAggregator);
+        SequentialSearch.search(indexSearcher, query, countingAggregator);
         countingAggregator.postCollection();
 
         // Reduce results

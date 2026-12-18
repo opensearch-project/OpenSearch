@@ -53,6 +53,7 @@ import org.opensearch.search.aggregations.support.CoreValuesSourceType;
 import org.opensearch.search.aggregations.support.ValuesSourceType;
 import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.sort.SortOrder;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -444,7 +445,7 @@ public class StringStatsAggregatorTests extends AggregatorTestCase {
                 final IndexSearcher searcher = newIndexSearcher(reader);
                 final StringStatsAggregator aggregator = createAggregator(stringStats(), searcher, KEYWORD);
                 aggregator.preCollection();
-                searcher.search(new MatchAllDocsQuery(), aggregator);
+                SequentialSearch.search(searcher, MatchAllDocsQuery.INSTANCE, aggregator);
                 aggregator.postCollection();
 
                 for (String metric : List.of("count", "min_length", "max_length", "avg_length", "entropy")) {
@@ -501,7 +502,7 @@ public class StringStatsAggregatorTests extends AggregatorTestCase {
                     searcher
                 );
                 aggregator.preCollection();
-                searcher.search(new MatchAllDocsQuery(), aggregator);
+                SequentialSearch.search(searcher, MatchAllDocsQuery.INSTANCE, aggregator);
                 aggregator.postCollection();
 
                 assertTrue(aggregator.hasMetric("entropy"));
@@ -739,7 +740,7 @@ public class StringStatsAggregatorTests extends AggregatorTestCase {
                 // a shard has to stop at the limit, with no results to reduce yet, as its memory is what the limit protects
                 final IllegalArgumentException e = expectThrows(
                     IllegalArgumentException.class,
-                    () -> searcher.search(new MatchAllDocsQuery(), aggregator)
+                    () -> SequentialSearch.search(searcher, MatchAllDocsQuery.INSTANCE, aggregator)
                 );
 
                 assertThat(
@@ -848,7 +849,7 @@ public class StringStatsAggregatorTests extends AggregatorTestCase {
         final StringStatsAggregator aggregator = createAggregator(stringStats(), context);
         try {
             aggregator.preCollection();
-            searcher.search(new MatchAllDocsQuery(), aggregator);
+            SequentialSearch.search(searcher, MatchAllDocsQuery.INSTANCE, aggregator);
             aggregator.postCollection();
             aggregator.buildTopLevel();
             return breaker.getUsed();
@@ -876,7 +877,7 @@ public class StringStatsAggregatorTests extends AggregatorTestCase {
         final Aggregator aggregator = createAggregator(terms, context);
         try {
             aggregator.preCollection();
-            searcher.search(new MatchAllDocsQuery(), aggregator);
+            SequentialSearch.search(searcher, MatchAllDocsQuery.INSTANCE, aggregator);
             aggregator.postCollection();
             aggregator.buildTopLevel();
             return breaker.getUsed();

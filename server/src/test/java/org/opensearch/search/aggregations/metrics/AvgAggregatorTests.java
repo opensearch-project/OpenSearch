@@ -70,6 +70,7 @@ import org.opensearch.search.aggregations.support.CoreValuesSourceType;
 import org.opensearch.search.aggregations.support.ValueType;
 import org.opensearch.search.aggregations.support.ValuesSourceType;
 import org.opensearch.search.lookup.LeafDocLookup;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -296,7 +297,7 @@ public class AvgAggregatorTests extends AggregatorTestCase {
 
         AvgAggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
         aggregator.preCollection();
-        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
         aggregator.postCollection();
 
         InternalAvg avg = (InternalAvg) aggregator.buildAggregation(0L);
@@ -557,7 +558,7 @@ public class AvgAggregatorTests extends AggregatorTestCase {
 
         TermsAggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
         aggregator.preCollection();
-        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
         aggregator.postCollection();
 
         Terms terms = (Terms) aggregator.buildTopLevel();
@@ -628,7 +629,7 @@ public class AvgAggregatorTests extends AggregatorTestCase {
 
         AvgAggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
         aggregator.preCollection();
-        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
         aggregator.postCollection();
 
         InternalAvg avg = (InternalAvg) aggregator.buildAggregation(0L);
@@ -673,7 +674,7 @@ public class AvgAggregatorTests extends AggregatorTestCase {
 
         AvgAggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
         aggregator.preCollection();
-        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
         aggregator.postCollection();
 
         InternalAvg avg = (InternalAvg) aggregator.buildAggregation(0L);
@@ -690,7 +691,7 @@ public class AvgAggregatorTests extends AggregatorTestCase {
 
         aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
         aggregator.preCollection();
-        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
         aggregator.postCollection();
 
         avg = (InternalAvg) aggregator.buildAggregation(0L);

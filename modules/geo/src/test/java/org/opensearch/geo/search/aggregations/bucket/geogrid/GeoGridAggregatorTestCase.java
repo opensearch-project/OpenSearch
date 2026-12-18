@@ -62,6 +62,7 @@ import org.opensearch.search.aggregations.AggregatorTestCase;
 import org.opensearch.search.aggregations.MultiBucketConsumerService;
 import org.opensearch.search.aggregations.bucket.terms.StringTerms;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -372,7 +373,7 @@ public abstract class GeoGridAggregatorTestCase<T extends BaseGeoGridBucket> ext
 
         Aggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
         aggregator.preCollection();
-        indexSearcher.search(query, aggregator);
+        SequentialSearch.search(indexSearcher, query, aggregator);
         aggregator.postCollection();
         verify.accept((BaseGeoGrid<T>) aggregator.buildTopLevel());
 
