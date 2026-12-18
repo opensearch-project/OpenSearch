@@ -888,25 +888,29 @@ public class RemoteFsTranslog extends Translog implements RemoteStoreFenceOwners
             return;
         }
 
+        // Since remote generation deletion is async, this ensures that only one generation deletion happens at a time.
+        // Remote generations involves 2 async operations - 1) Delete translog generation files 2) Delete metadata files
+        // We try to acquire 2 permits and if we can not, we return from here itself.
+        if (remoteGenerationDeletionPermits.tryAcquire(REMOTE_DELETION_PERMITS) == false) {
+            return;
+        }
+
         // Deleting remote generations mutates state shared with any other live copy of this shard, and is not on the
         // acknowledgement path the fence CAS gates, so it is gated on this copy still owning the fence. A superseded
         // copy collecting garbage can remove files a legitimate owner is still recovering from. See FenceSegmentFlow.tla.
         // Fails CLOSED, unlike the segment publish gate: a wrongly permitted delete is not recoverable, so an
         // unreadable fence skips the cleanup rather than proceeding with it.
+        // Checked after the permits, which are a local and free early return, so that a trim which would be skipped
+        // anyway does not pay for the remote listing behind this check. The permits are given back on these returns.
         try {
             if (isRemoteStoreFenceSuperseded()) {
                 logger.info("Skipping remote translog cleanup: a higher primary term has taken the remote store fence");
+                remoteGenerationDeletionPermits.release(REMOTE_DELETION_PERMITS);
                 return;
             }
         } catch (IOException e) {
             logger.warn("Could not determine remote store fence ownership; skipping remote translog cleanup", e);
-            return;
-        }
-
-        // Since remote generation deletion is async, this ensures that only one generation deletion happens at a time.
-        // Remote generations involves 2 async operations - 1) Delete translog generation files 2) Delete metadata files
-        // We try to acquire 2 permits and if we can not, we return from here itself.
-        if (remoteGenerationDeletionPermits.tryAcquire(REMOTE_DELETION_PERMITS) == false) {
+            remoteGenerationDeletionPermits.release(REMOTE_DELETION_PERMITS);
             return;
         }
 
