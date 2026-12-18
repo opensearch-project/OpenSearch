@@ -32,6 +32,14 @@
 package org.opensearch.node;
 
 import org.apache.lucene.tests.util.LuceneTestCase;
+import org.opensearch.action.ActionModule.DynamicActionRegistry;
+import org.opensearch.action.ActionRequest;
+import org.opensearch.action.ActionType;
+import org.opensearch.action.admin.cluster.health.ClusterHealthRequest;
+import org.opensearch.action.admin.cluster.health.ClusterHealthResponse;
+import org.opensearch.action.support.ActionFilters;
+import org.opensearch.action.support.HandledTransportAction;
+import org.opensearch.action.support.TransportAction;
 import org.opensearch.bootstrap.BootstrapCheck;
 import org.opensearch.bootstrap.BootstrapContext;
 import org.opensearch.cluster.ClusterName;
@@ -39,10 +47,13 @@ import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.node.DiscoveryNodeRole;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.SetOnce;
+import org.opensearch.common.inject.Inject;
 import org.opensearch.common.network.NetworkModule;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.settings.SettingsException;
 import org.opensearch.common.util.FeatureFlags;
+import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.action.ActionResponse;
 import org.opensearch.core.common.breaker.CircuitBreaker;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.common.transport.BoundTransportAddress;
@@ -59,6 +70,7 @@ import org.opensearch.indices.IndicesService;
 import org.opensearch.indices.breaker.BreakerSettings;
 import org.opensearch.monitor.fs.FsInfo;
 import org.opensearch.monitor.fs.FsProbe;
+import org.opensearch.plugins.ActionPlugin;
 import org.opensearch.plugins.CircuitBreakerPlugin;
 import org.opensearch.plugins.Plugin;
 import org.opensearch.plugins.TelemetryAwarePlugin;
@@ -66,6 +78,7 @@ import org.opensearch.plugins.TelemetryPlugin;
 import org.opensearch.repositories.RepositoriesService;
 import org.opensearch.script.ScriptService;
 import org.opensearch.storage.metrics.TierActionMetrics;
+import org.opensearch.tasks.Task;
 import org.opensearch.telemetry.Telemetry;
 import org.opensearch.telemetry.TelemetrySettings;
 import org.opensearch.telemetry.metrics.MetricsRegistry;
@@ -75,6 +88,7 @@ import org.opensearch.test.MockHttpTransport;
 import org.opensearch.test.NodeRoles;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
 import org.opensearch.watcher.ResourceWatcherService;
 
@@ -463,6 +477,128 @@ public class NodeTests extends OpenSearchTestCase {
         plugins.add(MockTelemetryPlugin.class);
         settings.put(TelemetrySettings.TRACER_FEATURE_ENABLED_SETTING.getKey(), true);
         assertThrows(IllegalStateException.class, () -> new MockNode(settings.build(), plugins));
+    }
+
+    private static final String LEGACY_ACTION_NAME = "cluster:monitor/test/old-health";
+    private static final ActionType<ClusterHealthResponse> ACTION_WITH_ALIAS = new ActionType<>(
+        "cluster:monitor/test/health",
+        ClusterHealthResponse::new,
+        Set.of(LEGACY_ACTION_NAME)
+    );
+
+    public void testNodeRejectsMissingActionAliases() {
+        List<Class<? extends Plugin>> plugins = basePlugins();
+        plugins.add(MissingActionAliasPlugin.class);
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> new MockNode(baseSettings().build(), plugins));
+        assertThat(e.getMessage(), containsString(ACTION_WITH_ALIAS.name()));
+        assertThat(e.getMessage(), containsString(LEGACY_ACTION_NAME));
+        assertThat(e.getMessage(), containsString("Pass the registered ActionType to the transport action constructor"));
+    }
+
+    public void testNodeRejectsUndeclaredActionAliases() {
+        List<Class<? extends Plugin>> plugins = basePlugins();
+        plugins.add(UndeclaredActionAliasPlugin.class);
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> new MockNode(baseSettings().build(), plugins));
+        assertThat(e.getMessage(), containsString("declares legacy names []"));
+        assertThat(e.getMessage(), containsString("with legacy names [" + LEGACY_ACTION_NAME + "]"));
+    }
+
+    public void testNodeRegistersConsistentActionAliases() throws IOException {
+        List<Class<? extends Plugin>> plugins = basePlugins();
+        plugins.add(ActionAliasPlugin.class);
+        try (Node node = new MockNode(baseSettings().build(), plugins)) {
+            DynamicActionRegistry registry = node.injector().getInstance(DynamicActionRegistry.class);
+            var action = registry.get(ACTION_WITH_ALIAS);
+            assertNotNull(action);
+            assertSame(action, registry.get(new ActionType<>(LEGACY_ACTION_NAME, ClusterHealthResponse::new)));
+            assertEquals(Set.of(LEGACY_ACTION_NAME), action.legacyActionNames());
+
+            TransportService transportService = node.injector().getInstance(TransportService.class);
+            var handler = transportService.getRequestHandler(ACTION_WITH_ALIAS.name());
+            assertNotNull(handler);
+            assertSame(handler, transportService.getRequestHandler(LEGACY_ACTION_NAME));
+        }
+    }
+
+    public void testNodeRegistersLocalOnlyActionAliases() throws IOException {
+        List<Class<? extends Plugin>> plugins = basePlugins();
+        plugins.add(LocalOnlyActionAliasPlugin.class);
+        try (Node node = new MockNode(baseSettings().build(), plugins)) {
+            DynamicActionRegistry registry = node.injector().getInstance(DynamicActionRegistry.class);
+            var action = registry.get(ACTION_WITH_ALIAS);
+            assertNotNull(action);
+            assertSame(action, registry.get(new ActionType<>(LEGACY_ACTION_NAME, ClusterHealthResponse::new)));
+
+            TransportService transportService = node.injector().getInstance(TransportService.class);
+            assertNull(transportService.getRequestHandler(ACTION_WITH_ALIAS.name()));
+            assertNull(transportService.getRequestHandler(LEGACY_ACTION_NAME));
+        }
+    }
+
+    public static class LocalOnlyActionAliasPlugin extends Plugin implements ActionPlugin {
+        @Override
+        public List<ActionHandler<? extends ActionRequest, ? extends ActionResponse>> getActions() {
+            return List.of(new ActionHandler<>(ACTION_WITH_ALIAS, LocalOnlyAliasedAction.class));
+        }
+    }
+
+    public static class LocalOnlyAliasedAction extends TransportAction<ClusterHealthRequest, ClusterHealthResponse> {
+        @Inject
+        public LocalOnlyAliasedAction(TransportService transportService, ActionFilters actionFilters) {
+            super(ACTION_WITH_ALIAS, actionFilters, transportService.getTaskManager());
+        }
+
+        @Override
+        protected void doExecute(Task task, ClusterHealthRequest request, ActionListener<ClusterHealthResponse> listener) {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    public static class ActionAliasPlugin extends Plugin implements ActionPlugin {
+        @Override
+        public List<ActionHandler<? extends ActionRequest, ? extends ActionResponse>> getActions() {
+            return List.of(new ActionHandler<>(ACTION_WITH_ALIAS, AliasedTransportAction.class));
+        }
+    }
+
+    public static class UndeclaredActionAliasPlugin extends Plugin implements ActionPlugin {
+        @Override
+        public List<ActionHandler<? extends ActionRequest, ? extends ActionResponse>> getActions() {
+            return List.of(
+                new ActionHandler<>(new ActionType<>(ACTION_WITH_ALIAS.name(), ClusterHealthResponse::new), AliasedTransportAction.class)
+            );
+        }
+    }
+
+    public static class MissingActionAliasPlugin extends Plugin implements ActionPlugin {
+        @Override
+        public List<ActionHandler<? extends ActionRequest, ? extends ActionResponse>> getActions() {
+            return List.of(new ActionHandler<>(ACTION_WITH_ALIAS, MissingAliasTransportAction.class));
+        }
+    }
+
+    public static class AliasedTransportAction extends HandledTransportAction<ClusterHealthRequest, ClusterHealthResponse> {
+        @Inject
+        public AliasedTransportAction(TransportService transportService, ActionFilters actionFilters) {
+            super(ACTION_WITH_ALIAS, transportService, actionFilters, ClusterHealthRequest::new);
+        }
+
+        @Override
+        protected void doExecute(Task task, ClusterHealthRequest request, ActionListener<ClusterHealthResponse> listener) {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    public static class MissingAliasTransportAction extends HandledTransportAction<ClusterHealthRequest, ClusterHealthResponse> {
+        @Inject
+        public MissingAliasTransportAction(TransportService transportService, ActionFilters actionFilters) {
+            super(ACTION_WITH_ALIAS.name(), transportService, actionFilters, ClusterHealthRequest::new);
+        }
+
+        @Override
+        protected void doExecute(Task task, ClusterHealthRequest request, ActionListener<ClusterHealthResponse> listener) {
+            throw new UnsupportedOperationException();
+        }
     }
 
     private static class MockTelemetryAwareComponent {

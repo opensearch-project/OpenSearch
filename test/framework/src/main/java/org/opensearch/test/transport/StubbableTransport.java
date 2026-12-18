@@ -96,7 +96,8 @@ public class StubbableTransport implements Transport {
         if (realRegistry == null) {
             throw new IllegalStateException("Cannot find registered action for: " + actionName);
         }
-        replacedRequestRegistries.put(actionName, realRegistry);
+        // Canonical and legacy names share a handler. Save the original once before adding any stubs.
+        replacedRequestRegistries.putIfAbsent(realRegistry.getAction(), realRegistry);
         final TransportRequestHandler<Request> realHandler = realRegistry.getHandler();
         final RequestHandlerRegistry<Request> newRegistry = RequestHandlerRegistry.replaceHandler(
             realRegistry,
