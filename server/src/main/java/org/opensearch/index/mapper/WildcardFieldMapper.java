@@ -667,7 +667,7 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
             final boolean caseInsensitive = matchFlags == RegExp.ASCII_CASE_INSENSITIVE;
 
             RegExp regExp = new RegExp(finalValue, syntaxFlags, matchFlags);
-            Automaton automaton = Operations.determinize(regExp.toAutomaton(), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT);
+            Automaton automaton = Operations.determinize(regExp.toAutomaton(), maxDeterminizedStates);
             CompiledAutomaton compiledAutomaton = new CompiledAutomaton(automaton);
 
             Predicate<String> regexpPredicate;

@@ -34,6 +34,7 @@ import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.RegExp;
+import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 import org.opensearch.Version;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.lucene.search.AutomatonQueries;
@@ -477,6 +478,19 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             Query other = mapperService.fieldType(FIELD_NAME).regexpQuery("ab\\-125", RegExp.ALL, 0, 10_000, null, context);
             assertEquals(0, searcher.count(other));
         });
+    }
+
+    public void testRegexpHonoursMaxDeterminizedStates() throws IOException {
+        MapperService mapperService = createMapperService(fieldMapping(this::minimalMapping));
+        QueryShardContext context = createQueryShardContext(mapperService);
+        MappedFieldType fieldType = mapperService.fieldType(FIELD_NAME);
+        TooComplexToDeterminizeException e = expectThrows(
+            TooComplexToDeterminizeException.class,
+            () -> fieldType.regexpQuery("(a|b)*a(a|b|c){18}", RegExp.ALL, 0, 100, null, context)
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("more than 100 effort"));
+        // A small pattern stays within the same limit
+        assertNotNull(fieldType.regexpQuery("ab-12[0-9]", RegExp.ALL, 0, 100, null, context));
     }
 
     public void testPrefixMatchesWildcardCharactersLiterally() throws IOException {
