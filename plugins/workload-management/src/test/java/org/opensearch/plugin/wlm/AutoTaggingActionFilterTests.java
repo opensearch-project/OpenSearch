@@ -353,6 +353,28 @@ public class AutoTaggingActionFilterTests extends OpenSearchTestCase {
         }
     }
 
+    public void testApplyForScrollRequestWithoutOriginalIndices() {
+        // Without indices the scroll still gets an empty index extractor, so rules that set index_pattern don't match
+        SearchScrollRequest request = mock(SearchScrollRequest.class);
+        ActionFilterChain<ActionRequest, ActionResponse> chain = mock(TestActionFilterChain.class);
+        when(request.originalIndicesOrEmpty()).thenReturn(new String[0]);
+
+        try (ThreadContext.StoredContext ctx = threadPool.getThreadContext().stashContext()) {
+            doAnswer(inv -> {
+                @SuppressWarnings("unchecked")
+                List<AttributeExtractor<String>> extractors = inv.getArgument(0);
+                assertEquals(1, extractors.size());
+                assertEquals(RuleAttribute.INDEX_PATTERN, extractors.get(0).getAttribute());
+                assertFalse(extractors.get(0).extract().iterator().hasNext());
+                return Optional.empty();
+            }).when(ruleProcessingService).evaluateLabel(any());
+
+            autoTaggingActionFilter.apply(mock(Task.class), "Test", request, ActionRequestMetadata.empty(), null, chain);
+
+            verify(ruleProcessingService, times(1)).evaluateLabel(anyList());
+        }
+    }
+
     public enum WLMFeatureType implements FeatureType {
         WLM;
 
