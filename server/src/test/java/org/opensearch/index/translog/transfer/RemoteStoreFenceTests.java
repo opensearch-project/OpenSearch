@@ -10,6 +10,7 @@ package org.opensearch.index.translog.transfer;
 
 import org.opensearch.common.blobstore.BlobContainer;
 import org.opensearch.common.blobstore.BlobPath;
+import org.opensearch.common.blobstore.BlobVersionConflictException;
 import org.opensearch.common.blobstore.VersionedBlob;
 import org.opensearch.common.blobstore.fs.FsBlobContainer;
 import org.opensearch.common.blobstore.fs.FsBlobStore;
@@ -743,6 +744,71 @@ public class RemoteStoreFenceTests extends OpenSearchTestCase {
             RemoteStoreFence.FenceState.parse(blobContainer.readBlobWithVersion(RemoteStoreFence.fenceBlobName(1)).content()).allocationId
         );
         source.validateAndAdvance(1);
+    }
+
+    /**
+     * The retried revert is a conditional write like any other: it can land with its response lost. Whether the store
+     * client then re-sends it and is refused (a conflict), or reports the transport failure, the object records this
+     * copy at the retried seq, written from this node. That is this copy's own revert, so the source must resume
+     * rather than stand down or keep a stale token.
+     */
+    public void testRetriedRevertThatLandedWithALostResponseDoesNotStandTheSourceDown() throws IOException {
+        for (boolean clientRetriedAndWasRefused : new boolean[] { true, false }) {
+            final Path path = createTempDir();
+            final FsBlobStore store = new FsBlobStore(randomIntBetween(1, 8) * 1024, path, false);
+            final AtomicInteger swallowWrites = new AtomicInteger();
+            final AtomicInteger failReads = new AtomicInteger();
+            final AtomicInteger loseTheNextLandedWrite = new AtomicInteger();
+            final FsBlobContainer flaky = new FsBlobContainer(store, BlobPath.cleanPath(), path) {
+                @Override
+                public String writeBlobConditionally(String blobName, java.io.InputStream in, long size, String expectedToken)
+                    throws IOException {
+                    final String token = super.writeBlobConditionally(blobName, in, size, expectedToken);
+                    if (swallowWrites.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+                        throw new IOException("connection reset before the response was read");
+                    }
+                    if (loseTheNextLandedWrite.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+                        if (clientRetriedAndWasRefused) {
+                            // the client re-sent the identical request; the store now holds the token the first
+                            // attempt produced, so the retry's precondition fails
+                            throw new BlobVersionConflictException("precondition failed on the client's own retry", null);
+                        }
+                        throw new IOException("connection reset before the response was read");
+                    }
+                    return token;
+                }
+
+                @Override
+                public VersionedBlob readBlobWithVersion(String blobName) throws IOException {
+                    if (failReads.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+                        throw new IOException("read-back failed too");
+                    }
+                    return super.readBlobWithVersion(blobName);
+                }
+            };
+            final RemoteStoreFence source = new RemoteStoreFence(flaky, allocationIdOf("node-source"), "node-source", shardId, true);
+            source.validateAndAdvance(1);
+
+            // Transfer lands unobserved, as in the test above.
+            swallowWrites.set(1);
+            failReads.set(1);
+            expectThrows(IOException.class, () -> source.transferOwnershipTo(1, allocationIdOf("node-target")));
+
+            // The handoff aborts. The first revert loses against the landed transfer; the retried revert lands and its
+            // response is lost.
+            loseTheNextLandedWrite.set(1);
+            assertTrue(
+                "the retried revert landed (client retried and was refused: " + clientRetriedAndWasRefused + "), so the source must resume",
+                source.revertOwnership(1)
+            );
+            assertEquals(
+                allocationIdOf("node-source"),
+                RemoteStoreFence.FenceState.parse(flaky.readBlobWithVersion(RemoteStoreFence.fenceBlobName(1)).content()).allocationId
+            );
+            // and it resumes on a current token
+            source.validateAndAdvance(1);
+            store.close();
+        }
     }
 
     /** The negative: same unobserved transfer, but the target DID adopt before the abort - the source stands down. */

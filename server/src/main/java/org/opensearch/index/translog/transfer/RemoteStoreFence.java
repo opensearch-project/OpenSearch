@@ -605,11 +605,23 @@ public class RemoteStoreFence {
             // not written since - it never took over. Adopt that token and retry the revert once against it; a
             // conflict on that retry is then genuine evidence the target wrote.
             if (pendingTransferTarget != null && adoptOwnWriteIfItLanded(primaryTerm, pendingTransferSeq, pendingTransferTarget)) {
+                final long retriedSeq = seq + 1;
                 try {
-                    cas(primaryTerm, versionToken, seq + 1, ownerAllocationId);
+                    cas(primaryTerm, versionToken, retriedSeq, ownerAllocationId);
                     logger.info("Fence ownership reclaimed at term [{}] after an aborted relocation handoff", primaryTerm);
                     return true;
-                } catch (BlobVersionConflictException retryConflict) {
+                } catch (IOException retryFailure) {
+                    // The retried revert is ambiguous in the same two ways as any other fence write: it may have
+                    // landed with its response lost, which surfaces either as a transport error or - when the store
+                    // client re-sent it on its own - as a conflict. An object recording this copy at exactly the
+                    // retried seq, written from this node, is that revert.
+                    if (adoptOwnWriteIfItLanded(primaryTerm, retriedSeq, ownerAllocationId)) {
+                        logger.info("Fence ownership reclaimed at term [{}] after an aborted relocation handoff", primaryTerm);
+                        return true;
+                    }
+                    if (retryFailure instanceof BlobVersionConflictException == false) {
+                        throw retryFailure;
+                    }
                     // fall through: the target did write after our transfer
                 }
             }
