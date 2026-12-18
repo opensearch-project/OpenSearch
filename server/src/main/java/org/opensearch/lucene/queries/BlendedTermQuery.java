@@ -41,17 +41,14 @@ import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanClause.Occur;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BoostQuery;
-import org.apache.lucene.search.CollectionStatistics;
 import org.apache.lucene.search.DisjunctionMaxQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.TermQuery;
-import org.apache.lucene.search.TermStatistics;
 import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.IOSupplier;
 import org.apache.lucene.util.InPlaceMergeSorter;
-import org.opensearch.search.internal.ContextIndexSearcher;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -110,46 +107,10 @@ public abstract class BlendedTermQuery extends Query {
             ctx[i] = TermStates.build(searcher, terms[i], true);
             docFreqs[i] = ctx[i].docFreq();
         }
-        if (searcher instanceof ContextIndexSearcher contextSearcher && contextSearcher.hasVisibleSubset()) {
-            return visibleSubsetQuery(contextSearcher, ctx);
-        }
 
         final int maxDoc = reader.maxDoc();
         blend(ctx, maxDoc, reader);
         return topLevelQuery(terms, ctx, docFreqs, maxDoc);
-    }
-
-    /**
-     * Blends the statistics of the visible subset as {@link #blend} blends those of the index, and scores each term
-     * with them, so the query scores as on an index that holds only the visible documents.
-     */
-    private Query visibleSubsetQuery(ContextIndexSearcher searcher, TermStates[] ctx) throws IOException {
-        int[] docFreqs = new int[terms.length];
-        long[] totalTermFreqs = new long[terms.length];
-        long[] sumTotalTermFreqs = new long[terms.length];
-        int[] docCounts = new int[terms.length];
-        for (int i = 0; i < terms.length; i++) {
-            TermStatistics term = searcher.visibleSubsetTermStatistics(terms[i], ctx[i].docFreq(), ctx[i].totalTermFreq());
-            if (term != null) {
-                CollectionStatistics field = searcher.visibleSubsetCollectionStatistics(terms[i].field());
-                docFreqs[i] = Math.toIntExact(term.docFreq());
-                totalTermFreqs[i] = term.totalTermFreq();
-                sumTotalTermFreqs[i] = field.sumTotalTermFreq();
-                docCounts[i] = Math.toIntExact(field.docCount());
-            }
-        }
-        int maxDoc = searcher.statisticsMaxDoc();
-        int[] blendedDocFreqs = docFreqs.clone();
-        blend(blendedDocFreqs, totalTermFreqs, sumTotalTermFreqs, docCounts, maxDoc);
-        Term[] scored = terms.clone();
-        for (int i = 0; i < terms.length; i++) {
-            // A term that no visible document holds keeps the searcher's placeholder statistics. The searcher serves
-            // the blend for the copy, so ctx keeps the shard statistics.
-            if (docFreqs[i] > 0) {
-                scored[i] = searcher.withVisibleSubsetStatistics(terms[i], blendedDocFreqs[i], totalTermFreqs[i]);
-            }
-        }
-        return topLevelQuery(scored, ctx, docFreqs, maxDoc);
     }
 
     protected abstract Query topLevelQuery(Term[] terms, TermStates[] ctx, int[] docFreqs, int maxDoc);
@@ -158,65 +119,33 @@ public abstract class BlendedTermQuery extends Query {
         if (contexts.length <= 1) {
             return;
         }
-        int[] docFreqs = new int[contexts.length];
-        long[] totalTermFreqs = new long[contexts.length];
-        long[] sumTotalTermFreqs = new long[contexts.length];
-        int[] docCounts = new int[contexts.length];
-        for (int i = 0; i < contexts.length; i++) {
-            docFreqs[i] = contexts[i].docFreq();
-            totalTermFreqs[i] = contexts[i].totalTermFreq();
-            if (totalTermFreqs[i] > 0) {
-                sumTotalTermFreqs[i] = reader.getSumTotalTermFreq(terms[i].field());
-                docCounts[i] = reader.getDocCount(terms[i].field());
-            }
-        }
-        if (blend(docFreqs, totalTermFreqs, sumTotalTermFreqs, docCounts, maxDoc)) {
-            for (int i = 0; i < contexts.length; i++) {
-                if (contexts[i].docFreq() > 0) {
-                    contexts[i] = withStatistics(reader.getContext(), contexts[i], docFreqs[i], totalTermFreqs[i]);
-                }
-            }
-        }
-    }
-
-    /**
-     * Blends the statistics of the terms in place: each term that occurs gets about the largest document frequency,
-     * capped by the documents that have its field, and the summed total term frequency.
-     *
-     * @param docFreqs the document frequency of each term, replaced by the blended value
-     * @param totalTermFreqs the total term frequency of each term, replaced by the blended value
-     * @param sumTotalTermFreqs the sum of total term frequencies of each term's field, read when the term occurs
-     * @param docCounts the number of documents that have each term's field, read when the term occurs
-     * @param maxDoc the number of documents
-     * @return whether the statistics changed
-     */
-    static boolean blend(int[] docFreqs, long[] totalTermFreqs, long[] sumTotalTermFreqs, int[] docCounts, int maxDoc) {
-        if (docFreqs.length <= 1) {
-            return false;
-        }
         int max = 0;
         long minSumTTF = Long.MAX_VALUE;
-        for (int i = 0; i < docFreqs.length; i++) {
+        int[] docCounts = new int[contexts.length];
+        for (int i = 0; i < contexts.length; i++) {
+            TermStates ctx = contexts[i];
+            int df = ctx.docFreq();
             // we use the max here since it's the only "true" estimation we can make here
             // at least max(df) documents have that term. Sum or Averages don't seem
             // to have a significant meaning here.
             // TODO: Maybe it could also make sense to assume independent distributions of documents and eg. have:
             // df = df1 + df2 - (df1 * df2 / maxDoc)?
-            max = Math.max(docFreqs[i], max);
-            if (totalTermFreqs[i] > 0) {
+            max = Math.max(df, max);
+            if (ctx.totalTermFreq() > 0) {
                 // we need to find out the minimum sumTTF to adjust the statistics
                 // otherwise the statistics don't match
-                minSumTTF = Math.min(minSumTTF, sumTotalTermFreqs[i]);
+                minSumTTF = Math.min(minSumTTF, reader.getSumTotalTermFreq(terms[i].field()));
+                docCounts[i] = reader.getDocCount(terms[i].field());
             }
         }
         if (maxDoc > minSumTTF) {
             maxDoc = (int) minSumTTF;
         }
         if (max == 0) {
-            return false; // we are done that term doesn't exist at all
+            return; // we are done that term doesn't exist at all
         }
         long sumTTF = 0;
-        final int[] tieBreak = new int[docFreqs.length];
+        final int[] tieBreak = new int[contexts.length];
         for (int i = 0; i < tieBreak.length; ++i) {
             tieBreak[i] = i;
         }
@@ -230,10 +159,10 @@ public abstract class BlendedTermQuery extends Query {
 
             @Override
             protected int compare(int i, int j) {
-                return Integer.compare(docFreqs[tieBreak[j]], docFreqs[tieBreak[i]]);
+                return Integer.compare(contexts[tieBreak[j]].docFreq(), contexts[tieBreak[i]].docFreq());
             }
         }.sort(0, tieBreak.length);
-        int prev = docFreqs[tieBreak[0]];
+        int prev = contexts[tieBreak[0]].docFreq();
         int actualDf = Math.min(maxDoc, max);
         assert actualDf >= 0 : "DF must be >= 0";
 
@@ -241,10 +170,11 @@ public abstract class BlendedTermQuery extends Query {
         // the more popular (more frequent) fields
         // that acts as a tie breaker
         for (int i : tieBreak) {
-            final int current = docFreqs[i];
-            if (current == 0) {
+            TermStates ctx = contexts[i];
+            if (ctx.docFreq() == 0) {
                 break;
             }
+            final int current = ctx.docFreq();
             if (prev > current) {
                 actualDf++;
             }
@@ -252,27 +182,62 @@ public abstract class BlendedTermQuery extends Query {
             // That is, in the IDF formula (log(1 + (N - n + 0.5) / (n + 0.5))), we need to make sure that n (the
             // adjusted df) is never bigger than N (the number of docs with the field).
             int fieldMaxDoc = Math.min(maxDoc, docCounts[i]);
-            docFreqs[i] = Math.min(fieldMaxDoc, actualDf);
-            // Use a value of ttf that is consistent with the doc freq (ie. gte)
-            sumTTF += Math.max(totalTermFreqs[i], docFreqs[i]);
+            contexts[i] = ctx = adjustDF(reader.getContext(), ctx, Math.min(fieldMaxDoc, actualDf));
             prev = current;
+            sumTTF += ctx.totalTermFreq();
         }
         sumTTF = Math.min(sumTTF, minSumTTF);
-        for (int i = 0; i < docFreqs.length; i++) {
-            if (docFreqs[i] > 0) {
-                totalTermFreqs[i] = sumTTF;
+        for (int i = 0; i < contexts.length; i++) {
+            int df = contexts[i].docFreq();
+            if (df == 0) {
+                continue;
             }
+            contexts[i] = adjustTTF(reader.getContext(), contexts[i], sumTTF);
         }
-        return true;
     }
 
-    /** Returns term states with the same per-segment states as {@code ctx} and the given statistics. */
-    private static TermStates withStatistics(IndexReaderContext readerContext, TermStates ctx, int docFreq, long totalTermFreq)
-        throws IOException {
-        assert ctx.wasBuiltFor(readerContext);
+    private TermStates adjustTTF(IndexReaderContext readerContext, TermStates termContext, long sumTTF) throws IOException {
+        assert termContext.wasBuiltFor(readerContext);
+        TermStates newTermContext = new TermStates(readerContext);
         List<LeafReaderContext> leaves = readerContext.leaves();
+        final int len;
+        if (leaves == null) {
+            len = 1;
+        } else {
+            len = leaves.size();
+        }
+        int df = termContext.docFreq();
+        long ttf = sumTTF;
+        for (int i = 0; i < len; i++) {
+            final IOSupplier<TermState> termStateSupplier = termContext.get(leaves.get(i));
+            if (termStateSupplier == null) {
+                continue;
+            }
+
+            final TermState termState = termStateSupplier.get();
+            if (termState == null) {
+                continue;
+            }
+            newTermContext.register(termState, i, df, ttf);
+            df = 0;
+            ttf = 0;
+        }
+        return newTermContext;
+    }
+
+    private static TermStates adjustDF(IndexReaderContext readerContext, TermStates ctx, int newDocFreq) throws IOException {
+        assert ctx.wasBuiltFor(readerContext);
+        // Use a value of ttf that is consistent with the doc freq (ie. gte)
+        long newTTF = Math.max(ctx.totalTermFreq(), newDocFreq);
+        List<LeafReaderContext> leaves = readerContext.leaves();
+        final int len;
+        if (leaves == null) {
+            len = 1;
+        } else {
+            len = leaves.size();
+        }
         TermStates newCtx = new TermStates(readerContext);
-        for (int i = 0; i < leaves.size(); ++i) {
+        for (int i = 0; i < len; ++i) {
             final IOSupplier<TermState> termStateSupplier = ctx.get(leaves.get(i));
             if (termStateSupplier == null) {
                 continue;
@@ -283,9 +248,9 @@ public abstract class BlendedTermQuery extends Query {
                 continue;
             }
 
-            newCtx.register(termState, i, docFreq, totalTermFreq);
-            docFreq = 0;
-            totalTermFreq = 0;
+            newCtx.register(termState, i, newDocFreq, newTTF);
+            newDocFreq = 0;
+            newTTF = 0;
         }
         return newCtx;
     }
