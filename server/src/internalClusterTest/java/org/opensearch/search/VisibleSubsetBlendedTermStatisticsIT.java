@@ -121,6 +121,36 @@ public class VisibleSubsetBlendedTermStatisticsIT extends OpenSearchIntegTestCas
     }
 
     /**
+     * Documents current behaviour, which differs from a physically filtered index. The fuzzy and top terms rewrites
+     * choose their max_expansions candidates from the whole term dictionary of the shard, so a term that only documents
+     * outside the subset hold can take an expansion slot. Here "quik" takes the only slot, and no document in the
+     * subset matches it. On the filtered index, "quik" does not exist and "quick" takes the slot. When the rewrite
+     * reads a term dictionary scoped to the subset, the scoped search must return the same documents as the reference.
+     */
+    public void testFuzzyExpansionSlotCanGoToATermOutsideTheSubset() {
+        Settings settings = Settings.builder().put("index.number_of_shards", 1).build();
+        String mapping = "{\"properties\":{\"tenant\":{\"type\":\"keyword\"},\"body\":{\"type\":\"text\"}}}";
+        for (String index : List.of("expansion-docs", "expansion-reference")) {
+            assertAcked(prepareCreate(index).setSettings(settings).setMapping(mapping));
+            for (int i = 0; i < 3; i++) {
+                client().prepareIndex(index).setSource("tenant", VISIBLE, "body", "quick fox").get();
+            }
+        }
+        client().prepareIndex("expansion-docs").setSource("tenant", "two", "body", "quik").get();
+        refresh("expansion-docs", "expansion-reference");
+
+        QueryBuilder fuzzy = QueryBuilders.matchQuery("body", "quik").fuzziness(Fuzziness.ONE).maxExpansions(1);
+        for (SearchType type : List.of(SearchType.QUERY_THEN_FETCH, SearchType.DFS_QUERY_THEN_FETCH)) {
+            assertEquals(type + " filtered index", 3, scores("expansion-reference", type, fuzzy).size());
+            assertEquals(
+                type + " subset: the term outside the subset takes the expansion slot",
+                0,
+                scores("expansion-docs", type, scoped(fuzzy, QueryBuilders.termQuery("tenant", VISIBLE))).size()
+            );
+        }
+    }
+
+    /**
      * On the shard of routing a, title:wolf and body:lunx occur only in hidden documents, in more documents than any
      * visible document holds a term of the same blend. On the shard of routing b, visible documents hold both terms.
      */
