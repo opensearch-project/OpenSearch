@@ -127,10 +127,12 @@ public final class FilteredStatsCache extends AbstractIndexComponent implements 
     private BitSet computeVisibleBitSetFor(LeafReaderContext ctx, Query filter) throws IOException {
         final IndexSearcher searcher = new IndexSearcher(ctx.parent);
         searcher.setQueryCache(null);
-        return VisibleSubsetStatistics.computeVisibleDocs(
+        return VisibleSubsetStatistics.segmentVisibleDocs(
             searcher.createWeight(searcher.rewrite(filter), ScoreMode.COMPLETE_NO_SCORES, 1f),
             ctx,
-            nestedParents.get()
+            nestedParents.get(),
+            () -> {},
+            () -> {}
         );
     }
 
@@ -180,12 +182,12 @@ public final class FilteredStatsCache extends AbstractIndexComponent implements 
                 final FilteredSegmentStats segment = segment(
                     ctx,
                     filter,
-                    () -> VisibleSubsetStatistics.computeVisibleDocs(weight, ctx, nestedParents.get())
+                    () -> VisibleSubsetStatistics.segmentVisibleDocs(weight, ctx, nestedParents.get(), () -> {}, () -> {})
                 );
                 final BitSet visible = segment.visibleDocs();
                 if (visible != null) {
                     for (String field : entry.getValue()) {
-                        segment.field(field, () -> VisibleSubsetStatistics.computeFieldContribution(ctx, visible, field));
+                        segment.field(field, () -> VisibleSubsetStatistics.segmentFieldStatistics(ctx, visible, field, null, () -> {}));
                     }
                 }
                 warmed++;

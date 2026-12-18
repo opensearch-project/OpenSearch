@@ -69,6 +69,7 @@ import org.opensearch.index.mapper.IdFieldMapper;
 import org.opensearch.index.mapper.KeywordFieldMapper.KeywordFieldType;
 import org.opensearch.index.mapper.MappedFieldType;
 import org.opensearch.index.mapper.TextFieldMapper.TextFieldType;
+import org.opensearch.index.search.QueryParserHelper;
 import org.opensearch.transport.client.Client;
 
 import java.io.IOException;
@@ -386,10 +387,10 @@ public class MoreLikeThisQueryBuilder extends AbstractQueryBuilder<MoreLikeThisQ
                         item.mediaType = MediaTypeRegistry.JSON;
                     } else if (FIELDS.match(currentFieldName, parser.getDeprecationHandler())) {
                         if (token == XContentParser.Token.START_ARRAY) {
-                            List<String> fields = new ArrayList<>();
-                            while (parser.nextToken() != XContentParser.Token.END_ARRAY) {
-                                fields.add(parser.text());
-                            }
+                            List<String> fields = QueryParserHelper.parseNonNullStringArray(
+                                parser,
+                                "[" + NAME + "] field name in [" + currentFieldName + "] cannot be null"
+                            );
                             item.fields(fields.toArray(new String[0]));
                         } else {
                             throw new OpenSearchParseException("failed to parse More Like This item. field [fields] must be an array");
@@ -861,10 +862,10 @@ public class MoreLikeThisQueryBuilder extends AbstractQueryBuilder<MoreLikeThisQ
                 }
             } else if (token == XContentParser.Token.START_ARRAY) {
                 if (FIELDS.match(currentFieldName, parser.getDeprecationHandler())) {
-                    fields = new ArrayList<>();
-                    while ((token = parser.nextToken()) != XContentParser.Token.END_ARRAY) {
-                        fields.add(parser.text());
-                    }
+                    fields = QueryParserHelper.parseNonNullStringArray(
+                        parser,
+                        "[" + NAME + "] field name in [" + currentFieldName + "] cannot be null"
+                    );
                 } else if (LIKE.match(currentFieldName, parser.getDeprecationHandler())) {
                     while ((token = parser.nextToken()) != XContentParser.Token.END_ARRAY) {
                         parseLikeField(parser, likeTexts, likeItems);
@@ -874,10 +875,10 @@ public class MoreLikeThisQueryBuilder extends AbstractQueryBuilder<MoreLikeThisQ
                         parseLikeField(parser, unlikeTexts, unlikeItems);
                     }
                 } else if (STOP_WORDS.match(currentFieldName, parser.getDeprecationHandler())) {
-                    stopWords = new ArrayList<>();
-                    while ((token = parser.nextToken()) != XContentParser.Token.END_ARRAY) {
-                        stopWords.add(parser.text());
-                    }
+                    stopWords = QueryParserHelper.parseNonNullStringArray(
+                        parser,
+                        "[" + NAME + "] stop word in [" + currentFieldName + "] cannot be null"
+                    );
                 } else {
                     throw new ParsingException(parser.getTokenLocation(), "[mlt] query does not support [" + currentFieldName + "]");
                 }
