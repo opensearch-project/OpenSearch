@@ -117,6 +117,26 @@ public class NRTReplicationEngineTests extends EngineTestCase {
         }
     }
 
+    public void testSegmentCountsAfterUpdate() throws IOException {
+        engine.getCurrentIndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE);
+        engine.index(indexForDoc(createParsedDoc("1", null)));
+        engine.index(indexForDoc(createParsedDoc("2", null)));
+        engine.refresh("initial documents");
+        // Updating one document leaves its previous version soft-deleted in the first segment.
+        engine.index(indexForDoc(createParsedDoc("1", null)));
+        engine.refresh("updated document");
+
+        try (
+            Store replicaStore = createStore(INDEX_SETTINGS, newDirectory());
+            NRTReplicationEngine replica = buildNrtReplicaEngine(new AtomicLong(NO_OPS_PERFORMED), replicaStore, INDEX_SETTINGS)
+        ) {
+            cleanAndCopySegmentsFromPrimary(replica);
+            List<Segment> segments = replica.segments(false);
+            assertEquals(2, segments.stream().mapToInt(Segment::getNumDocs).sum());
+            assertEquals(1, segments.stream().mapToInt(Segment::getDeletedDocs).sum());
+        }
+    }
+
     public void testCreateEngine() throws IOException {
         final AtomicLong globalCheckpoint = new AtomicLong(SequenceNumbers.NO_OPS_PERFORMED);
         try (

@@ -290,6 +290,15 @@ public class Netty4Http3ServerTransport extends AbstractHttpServerTransport {
     }
 
     @Override
+    protected int[] eventLoopPendingTasks() {
+        SharedGroupFactory.SharedGroup group = sharedGroup;
+        if (group == null) {
+            return null;
+        }
+        return Netty4Utils.collectPendingTasks(group.getLowLevelGroup());
+    }
+
+    @Override
     public void onException(HttpChannel channel, Exception cause0) {
         Throwable cause = cause0;
 

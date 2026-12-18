@@ -37,7 +37,7 @@ import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.indices.TermsLookup;
-import org.opensearch.plugin.wlm.WlmNodeThrottlingIT.ScriptedBlockPlugin;
+import org.opensearch.plugin.wlm.WlmThrottlingIntegTestCase.ScriptedBlockPlugin;
 import org.opensearch.plugin.wlm.rule.WorkloadGroupFeatureType;
 import org.opensearch.plugin.wlm.rule.sync.RefreshBasedSyncMechanism;
 import org.opensearch.plugins.Plugin;
@@ -50,6 +50,7 @@ import org.opensearch.rule.RuleRoutingServiceRegistry;
 import org.opensearch.rule.action.CreateRuleAction;
 import org.opensearch.rule.action.CreateRuleRequest;
 import org.opensearch.rule.autotagging.AutoTaggingRegistry;
+import org.opensearch.rule.autotagging.AutoTaggingRegistryTestUtils;
 import org.opensearch.rule.autotagging.FeatureType;
 import org.opensearch.rule.autotagging.Rule;
 import org.opensearch.script.Script;
@@ -127,9 +128,8 @@ public class WlmSearchSettingsIT extends OpenSearchIntegTestCase {
     @Before
     public void registerFeatureTypeIfMissingOnAllNodes() {
         // The registry is JVM-static but each test gets a new cluster, so re-register this cluster's feature type.
-        AutoTaggingRegistry.featureTypesRegistryMap.remove(WorkloadGroupFeatureType.NAME);
         FeatureType featureType = WlmAutoTaggingIT.TestWorkloadManagementPlugin.featureType;
-        AutoTaggingRegistry.registerFeatureType(featureType);
+        AutoTaggingRegistryTestUtils.replaceFeatureType(featureType);
 
         for (String node : internalCluster().getNodeNames()) {
             RulePersistenceServiceRegistry persistenceRegistry = internalCluster().getInstance(RulePersistenceServiceRegistry.class, node);

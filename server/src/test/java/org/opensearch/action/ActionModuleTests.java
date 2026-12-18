@@ -61,11 +61,14 @@ import org.opensearch.tasks.TaskManager;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.TestThreadPool;
 import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.node.NodeClient;
 import org.opensearch.usage.UsageService;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -73,6 +76,8 @@ import java.util.function.Supplier;
 
 import static java.util.Collections.emptyList;
 import static java.util.Collections.singletonList;
+import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasEntry;
 import static org.hamcrest.Matchers.startsWith;
 import static org.mockito.Mockito.mock;
@@ -85,6 +90,16 @@ public class ActionModuleTests extends OpenSearchTestCase {
 
         @Override
         protected void doExecute(Task task, ActionRequest request, ActionListener<ActionResponse> listener) {}
+    }
+
+    public void testBuiltInActionNamesUseBuiltInPrefixes() {
+        List<String> invalidActionNames = ActionModule.setupActions(List.of())
+            .keySet()
+            .stream()
+            .filter(actionName -> TransportService.isValidActionName(actionName) == false)
+            .sorted()
+            .toList();
+        assertThat("Built-in action names with an unrecognized prefix", invalidActionNames, empty());
     }
 
     public void testSetupActionsContainsKnownBuiltin() {
@@ -312,5 +327,83 @@ public class ActionModuleTests extends OpenSearchTestCase {
         } finally {
             threadPool.shutdown();
         }
+    }
+
+    public void testGetPluginActionPrefixesIncludesExplicitDeclarationsWithoutActions() {
+        ActionPlugin plugin = new ActionPlugin() {
+            @Override
+            public Set<String> getTransportActionNamespaces() {
+                return Set.of("report_definition", "report_instance");
+            }
+        };
+        ActionPlugin anotherPlugin = new ActionPlugin() {
+            @Override
+            public Set<String> getTransportActionNamespaces() {
+                return Set.of("monitor", "report_instance");
+            }
+        };
+        assertThat(
+            ActionModule.collectPluginActionPrefixes(List.of(plugin, anotherPlugin)),
+            containsInAnyOrder("monitor:", "report_definition:", "report_instance:")
+        );
+    }
+
+    public void testGetPluginActionPrefixesDoesNotInferFromActionNames() {
+        class FakeRequest extends ActionRequest {
+            @Override
+            public ActionRequestValidationException validate() {
+                return null;
+            }
+        }
+        class FakeTransportAction extends TransportAction<FakeRequest, ActionResponse> {
+            protected FakeTransportAction(String actionName, ActionFilters actionFilters, TaskManager taskManager) {
+                super(actionName, actionFilters, taskManager);
+            }
+
+            @Override
+            protected void doExecute(Task task, FakeRequest request, ActionListener<ActionResponse> listener) {}
+        }
+        ActionPlugin plugin = new ActionPlugin() {
+            @Override
+            public List<ActionHandler<? extends ActionRequest, ? extends ActionResponse>> getActions() {
+                return singletonList(new ActionHandler<>(new ActionType<>("report_instance:get", null), FakeTransportAction.class));
+            }
+        };
+        assertThat(ActionModule.collectPluginActionPrefixes(List.of(plugin)), empty());
+    }
+
+    public void testInvalidTransportActionNamespacesAreSkipped() {
+        String longestNamespace = "a".repeat(28);
+        ActionPlugin plugin = new ActionPlugin() {
+            @Override
+            public Set<String> getTransportActionNamespaces() {
+                return new HashSet<>(
+                    Arrays.asList(
+                        "report_instance",
+                        longestNamespace,
+                        "a".repeat(29),
+                        "",
+                        "cluster",
+                        "indices",
+                        "internal",
+                        "views",
+                        "two words",
+                        "bad:",
+                        null
+                    )
+                );
+            }
+        };
+
+        ActionPlugin pluginWithNullNamespaces = new ActionPlugin() {
+            @Override
+            public Set<String> getTransportActionNamespaces() {
+                return null;
+            }
+        };
+        assertThat(
+            ActionModule.collectPluginActionPrefixes(List.of(plugin, pluginWithNullNamespaces)),
+            containsInAnyOrder("report_instance:", longestNamespace + ":")
+        );
     }
 }

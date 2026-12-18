@@ -8,9 +8,7 @@
 
 package org.opensearch.action.admin.indices.scale.searchonly;
 
-import org.opensearch.action.support.clustermanager.AcknowledgedResponse;
 import org.opensearch.cluster.metadata.IndexMetadata;
-import org.opensearch.core.action.ActionListener;
 import org.opensearch.indices.replication.common.ReplicationType;
 
 /**
@@ -20,66 +18,71 @@ import org.opensearch.indices.replication.common.ReplicationType;
  * necessary conditions for a safe scaling operation. It checks for required settings,
  * index state compatibility, and configuration prerequisites such as remote store
  * and segment replication settings.
+ * <p>
+ * The validator only validates: it reports a failed check by throwing, and leaves it
+ * to the caller to notify whoever is waiting for the result of the operation.
  */
 class ScaleIndexOperationValidator {
 
     /**
-     * Validates that the given index meets the prerequisites for the scale operation.
+     * Validates that the given index can be scaled down to search-only mode.
      * <p>
-     * For scale-down operations, this method verifies:
+     * This method verifies:
      * <ul>
      *   <li>The index exists</li>
      *   <li>The index is not already in search-only mode</li>
-     *   <li>The index has at least one search-only replica configured</li>
      *   <li>Remote store is enabled for the index</li>
      *   <li>Segment replication is enabled for the index</li>
      * </ul>
+     *
+     * @param indexMetadata the metadata of the index to validate, or null if the index does not exist
+     * @param index         the name of the index being validated
+     * @throws IllegalArgumentException if the index does not exist or lacks a required setting
+     * @throws IllegalStateException    if the index is already in search-only mode
+     */
+    void validateScaleDown(IndexMetadata indexMetadata, String index) {
+        validateIndexExists(indexMetadata, index);
+        if (isSearchOnly(indexMetadata)) {
+            throw new IllegalStateException("Index [" + index + "] is already in search-only mode");
+        }
+        if (indexMetadata.getSettings().getAsBoolean(IndexMetadata.SETTING_REMOTE_STORE_ENABLED, false) == false) {
+            throw new IllegalArgumentException(
+                "To scale to zero, " + IndexMetadata.SETTING_REMOTE_STORE_ENABLED + " must be enabled for index: " + index
+            );
+        }
+        if (ReplicationType.SEGMENT.toString().equals(indexMetadata.getSettings().get(IndexMetadata.SETTING_REPLICATION_TYPE)) == false) {
+            throw new IllegalArgumentException("To scale to zero, segment replication must be enabled for index: " + index);
+        }
+    }
+
+    /**
+     * Validates that the given index can be scaled up from search-only mode.
      * <p>
-     * For scale-up operations, this method verifies:
+     * This method verifies:
      * <ul>
      *   <li>The index exists</li>
      *   <li>The index is currently in search-only mode</li>
      * </ul>
      *
-     * @param indexMetadata the metadata of the index to validate
+     * @param indexMetadata the metadata of the index to validate, or null if the index does not exist
      * @param index         the name of the index being validated
-     * @param listener      the action listener to notify in case of validation failure
-     * @param isScaleDown   true if validating for scale-down, false for scale-up
-     * @return true if validation succeeds, false if validation fails (and listener is notified)
+     * @throws IllegalArgumentException if the index does not exist
+     * @throws IllegalStateException    if the index is not in search-only mode
      */
-    boolean validateScalePrerequisites(
-        IndexMetadata indexMetadata,
-        String index,
-        ActionListener<AcknowledgedResponse> listener,
-        boolean isScaleDown
-    ) {
-        try {
-            if (indexMetadata == null) {
-                throw new IllegalArgumentException("Index [" + index + "] not found");
-            }
-            if (isScaleDown) {
-                if (indexMetadata.getSettings().getAsBoolean(IndexMetadata.INDEX_BLOCKS_SEARCH_ONLY_SETTING.getKey(), false)) {
-                    throw new IllegalStateException("Index [" + index + "] is already in search-only mode");
-                }
-
-                if (indexMetadata.getSettings().getAsBoolean(IndexMetadata.SETTING_REMOTE_STORE_ENABLED, false) == false) {
-                    throw new IllegalArgumentException(
-                        "To scale to zero, " + IndexMetadata.SETTING_REMOTE_STORE_ENABLED + " must be enabled for index: " + index
-                    );
-                }
-                if (ReplicationType.SEGMENT.toString()
-                    .equals(indexMetadata.getSettings().get(IndexMetadata.SETTING_REPLICATION_TYPE)) == false) {
-                    throw new IllegalArgumentException("To scale to zero, segment replication must be enabled for index: " + index);
-                }
-            } else {
-                if (indexMetadata.getSettings().getAsBoolean(IndexMetadata.INDEX_BLOCKS_SEARCH_ONLY_SETTING.getKey(), false) == false) {
-                    throw new IllegalStateException("Index [" + index + "] is not in search-only mode");
-                }
-            }
-            return true;
-        } catch (Exception e) {
-            listener.onFailure(e);
-            return false;
+    void validateScaleUp(IndexMetadata indexMetadata, String index) {
+        validateIndexExists(indexMetadata, index);
+        if (isSearchOnly(indexMetadata) == false) {
+            throw new IllegalStateException("Index [" + index + "] is not in search-only mode");
         }
+    }
+
+    private static void validateIndexExists(IndexMetadata indexMetadata, String index) {
+        if (indexMetadata == null) {
+            throw new IllegalArgumentException("Index [" + index + "] not found");
+        }
+    }
+
+    private static boolean isSearchOnly(IndexMetadata indexMetadata) {
+        return indexMetadata.getSettings().getAsBoolean(IndexMetadata.INDEX_BLOCKS_SEARCH_ONLY_SETTING.getKey(), false);
     }
 }

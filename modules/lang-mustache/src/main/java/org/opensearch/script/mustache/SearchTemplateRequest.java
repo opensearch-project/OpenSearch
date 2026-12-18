@@ -301,6 +301,14 @@ public class SearchTemplateRequest extends ActionRequest implements IndicesReque
         return request.indicesOptions();
     }
 
+    /**
+     * True, as for the search request that the template renders.
+     */
+    @Override
+    public boolean supportsRemoteIndices() {
+        return true;
+    }
+
     @Override
     public IndicesRequest indices(String... indices) {
         if (request == null) {
