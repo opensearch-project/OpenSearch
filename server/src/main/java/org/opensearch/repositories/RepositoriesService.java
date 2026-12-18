@@ -231,14 +231,23 @@ public class RepositoriesService extends AbstractLifecycleComponent implements C
                 updatedSettings,
                 newRepositoryMetadata.cryptoMetadata()
             );
-        } else {
-            // Trying to create the new repository on cluster-manager to make sure it works
-            try {
-                closeRepository(createRepository(newRepositoryMetadata, typesRegistry));
-            } catch (Exception e) {
-                registrationListener.onFailure(e);
-                return;
+        }
+
+        try {
+            if (isReloadableSettings) {
+                currentRepository.validateMetadata(newRepositoryMetadata);
+            } else {
+                // Trying to create the new repository on cluster-manager to make sure it works
+                Repository newRepository = createRepository(newRepositoryMetadata, typesRegistry);
+                try {
+                    newRepository.validateMetadata(newRepositoryMetadata);
+                } finally {
+                    closeRepository(newRepository);
+                }
             }
+        } catch (Exception e) {
+            registrationListener.onFailure(e);
+            return;
         }
 
         final RepositoryMetadata finalRepositoryMetadata = newRepositoryMetadata;
