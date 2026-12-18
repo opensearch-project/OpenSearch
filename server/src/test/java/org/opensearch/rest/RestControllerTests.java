@@ -259,7 +259,10 @@ public class RestControllerTests extends OpenSearchTestCase {
 
         controller.registerAsDeprecatedHandler(method, path, handler, deprecationMessage);
 
-        verify(controller).registerHandler(eq(method), eq(path), any(DeprecationRestHandler.class));
+        verify(controller).registerHandler(
+            eq(new RestHandler.DeprecatedRoute(method, path, deprecationMessage)),
+            any(DeprecationRestHandler.class)
+        );
     }
 
     public void testRegisterWithDeprecatedHandler() {
@@ -286,8 +289,11 @@ public class RestControllerTests extends OpenSearchTestCase {
 
         controller.registerWithDeprecatedHandler(method, path, handler, deprecatedMethod, deprecatedPath);
 
-        verify(controller).registerHandler(method, path, handler);
-        verify(controller).registerAsDeprecatedHandler(deprecatedMethod, deprecatedPath, handler, deprecationMessage);
+        verify(controller).registerHandler(eq(new RestHandler.ReplacedRoute(method, path, deprecatedMethod, deprecatedPath)), eq(handler));
+        verify(controller).registerHandler(
+            eq(new RestHandler.DeprecatedRoute(deprecatedMethod, deprecatedPath, deprecationMessage)),
+            any(DeprecationRestHandler.class)
+        );
     }
 
     public void testRegisterSecondMethodWithDifferentNamedWildcard() {
@@ -327,6 +333,44 @@ public class RestControllerTests extends OpenSearchTestCase {
         httpServerTransport.start();
         assertTrue(wrapperCalled.get());
         assertFalse(handlerCalled.get());
+    }
+
+    public void testWrapperReceivesSelectedRouteWithEncodedParameters() {
+        var selected = new AtomicReference<RestHandler.Route>();
+        var controller = new RestController(Collections.emptySet(), handler -> (request, channel, client) -> {
+            selected.set(request.matchedRoute());
+            handler.handleRequest(request, channel, client);
+        }, client, circuitBreakerService, usageService);
+        var item = new NamedRoute.Builder().method(RestRequest.Method.GET).path("/items/{id}").uniqueName("cluster:items/get").build();
+        var summary = new RestHandler.Route(RestRequest.Method.GET, "/items/summary");
+        controller.registerHandler(new RestHandler() {
+            @Override
+            public List<Route> routes() {
+                return List.of(item, summary);
+            }
+
+            @Override
+            public void handleRequest(RestRequest request, RestChannel channel, NodeClient client) throws IOException {
+                assertSame(selected.get(), request.matchedRoute());
+                assertEquals("a/b", request.param("view"));
+                if (request.matchedRoute() == item) {
+                    assertEquals("red/blue", request.param("id"));
+                }
+                channel.sendResponse(new BytesRestResponse(RestStatus.OK, BytesRestResponse.TEXT_CONTENT_TYPE, BytesArray.EMPTY));
+            }
+        });
+        for (String path : List.of("red%2Fblue", "summary")) {
+            String uri = "/items/" + path + "?view=a%2Fb&id=query";
+            var http = new FakeRestRequest.Builder(xContentRegistry()).withPath(uri).build();
+            RestRequest request = RestRequest.request(xContentRegistry(), http.getHttpRequest(), http.getHttpChannel());
+            assertNull(request.matchedRoute());
+            ThreadContext context = client.threadPool().getThreadContext();
+            try (ThreadContext.StoredContext ignored = context.stashContext()) {
+                controller.dispatchRequest(request, new AssertingChannel(request, true, RestStatus.OK), context);
+            }
+            assertSame(path.equals("summary") ? summary : item, selected.get());
+            assertTrue(request.consumedParams().contains("view"));
+        }
     }
 
     public void testDispatchRequestAddsAndFreesBytesOnSuccess() {

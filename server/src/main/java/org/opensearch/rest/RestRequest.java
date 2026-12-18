@@ -38,6 +38,7 @@ import org.opensearch.common.Booleans;
 import org.opensearch.common.CheckedConsumer;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.SetOnce;
+import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.common.collect.Tuple;
 import org.opensearch.common.unit.TimeValue;
@@ -89,18 +90,33 @@ public class RestRequest implements ToXContent.Params {
     private final Map<String, String> params;
     private final Map<String, List<String>> headers;
     private final String rawPath;
-    private final Set<String> consumedParams = new HashSet<>();
+    private final Consumption consumption;
     private final SetOnce<MediaType> mediaType = new SetOnce<>();
     private final HttpChannel httpChannel;
 
     private HttpRequest httpRequest;
+    private final RestHandler.Route matchedRoute;
 
-    private boolean contentConsumed = false;
+    /**
+     * Returns the route selected by the REST controller, or null before dispatch.
+     * Handler wrappers can inspect the route without interpreting decoded request parameters.
+     */
+    @ExperimentalApi
+    @Nullable
+    public final RestHandler.Route matchedRoute() {
+        return matchedRoute;
+    }
+
+    // The channel and routed handler consume different parts of the same HTTP request.
+    private static final class Consumption {
+        final Set<String> params = new HashSet<>();
+        boolean content;
+    }
 
     private final long requestId;
 
     public boolean isContentConsumed() {
-        return contentConsumed;
+        return consumption.content;
     }
 
     protected RestRequest(
@@ -139,18 +155,26 @@ public class RestRequest implements ToXContent.Params {
         this.rawPath = path;
         this.headers = Collections.unmodifiableMap(headers);
         this.requestId = requestId;
+        this.matchedRoute = null;
+        this.consumption = new Consumption();
     }
 
     protected RestRequest(RestRequest restRequest) {
-        this(
-            restRequest.getXContentRegistry(),
-            restRequest.params(),
-            restRequest.path(),
-            restRequest.getHeaders(),
-            restRequest.getHttpRequest(),
-            restRequest.getHttpChannel(),
-            restRequest.getRequestId()
-        );
+        this(restRequest, restRequest.matchedRoute);
+    }
+
+    // Only routed views share consumption with the channel. Standalone copies start with fresh tracking.
+    RestRequest(RestRequest request, RestHandler.Route route) {
+        this.xContentRegistry = request.getXContentRegistry();
+        this.params = request.params();
+        this.rawPath = request.rawPath();
+        this.headers = request.getHeaders();
+        this.httpRequest = request.getHttpRequest();
+        this.httpChannel = request.getHttpChannel();
+        this.requestId = request.getRequestId();
+        this.mediaType.set(request.getMediaType());
+        this.matchedRoute = route;
+        this.consumption = route == null ? new Consumption() : request.consumption;
     }
 
     /**
@@ -292,7 +316,7 @@ public class RestRequest implements ToXContent.Params {
     }
 
     protected BytesReference content(final boolean contentConsumed) {
-        this.contentConsumed = this.contentConsumed | contentConsumed;
+        consumption.content |= contentConsumed;
         return httpRequest.content();
     }
 
@@ -365,13 +389,13 @@ public class RestRequest implements ToXContent.Params {
 
     @Override
     public final String param(String key) {
-        consumedParams.add(key);
+        consumption.params.add(key);
         return params.get(key);
     }
 
     @Override
     public final String param(String key, String defaultValue) {
-        consumedParams.add(key);
+        consumption.params.add(key);
         String value = params.get(key);
         if (value == null) {
             return defaultValue;
@@ -390,7 +414,7 @@ public class RestRequest implements ToXContent.Params {
      * @return the list of currently consumed parameters.
      */
     public List<String> consumedParams() {
-        return new ArrayList<>(consumedParams);
+        return new ArrayList<>(consumption.params);
     }
 
     /**
@@ -400,7 +424,7 @@ public class RestRequest implements ToXContent.Params {
      * @return the list of currently unconsumed parameters.
      */
     List<String> unconsumedParams() {
-        return params.keySet().stream().filter(p -> !consumedParams.contains(p)).collect(Collectors.toList());
+        return params.keySet().stream().filter(p -> !consumption.params.contains(p)).collect(Collectors.toList());
     }
 
     public float paramAsFloat(String key, float defaultValue) {
