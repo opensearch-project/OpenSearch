@@ -435,6 +435,14 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
             super.exceptionCaught(ctx, cause);
         }
 
+        private HttpContentCompressor createContentCompressor() {
+            return new HttpContentCompressor(
+                0,
+                transport.pipelineMaxDepth,
+                defaultCompressionOptions(handlingSettings.getCompressionLevel())
+            );
+        }
+
         protected void configurePipeline(Channel ch) {
             final UpgradeCodecFactory upgradeCodecFactory = new UpgradeCodecFactory() {
                 @Override
@@ -480,15 +488,7 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
                     pipeline.addAfter("header_verifier", "decoder_compress", transport.createDecompressor());
                     pipeline.addAfter("decoder_compress", "aggregator", aggregator);
                     if (handlingSettings.isCompression()) {
-                        pipeline.addAfter(
-                            "aggregator",
-                            "encoder_compress",
-                            new HttpContentCompressor(
-                                0,
-                                transport.pipelineMaxDepth,
-                                defaultCompressionOptions(handlingSettings.getCompressionLevel())
-                            )
-                        );
+                        pipeline.addAfter("aggregator", "encoder_compress", createContentCompressor());
                     }
                     pipeline.addBefore("handler", "request_creator", requestCreator);
                     pipeline.addBefore("handler", "response_creator", responseCreator);
@@ -514,14 +514,7 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
             aggregator.setMaxCumulationBufferComponents(transport.maxCompositeBufferComponents);
             pipeline.addLast("aggregator", aggregator);
             if (handlingSettings.isCompression()) {
-                pipeline.addLast(
-                    "encoder_compress",
-                    new HttpContentCompressor(
-                        0,
-                        transport.pipelineMaxDepth,
-                        defaultCompressionOptions(handlingSettings.getCompressionLevel())
-                    )
-                );
+                pipeline.addLast("encoder_compress", createContentCompressor());
             }
             pipeline.addLast("request_creator", requestCreator);
             pipeline.addLast("response_creator", responseCreator);
@@ -574,15 +567,7 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
                         .addLast("decoder_decompress", transport.createDecompressor());
 
                     if (handlingSettings.isCompression()) {
-                        childChannel.pipeline()
-                            .addLast(
-                                "encoder_compress",
-                                new HttpContentCompressor(
-                                    0,
-                                    transport.pipelineMaxDepth,
-                                    defaultCompressionOptions(handlingSettings.getCompressionLevel())
-                                )
-                            );
+                        childChannel.pipeline().addLast("encoder_compress", createContentCompressor());
                     }
 
                     childChannel.pipeline()
