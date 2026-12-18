@@ -1626,8 +1626,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                 staleFilesToDeleteInBatch.size()
             );
 
-            // Start as many workers as fit into the snapshot_deletion pool at once at the most
-            final int workers = Math.min(threadPool.info(ThreadPool.Names.SNAPSHOT_DELETION).getMax(), staleFilesToDeleteInBatch.size());
+            final int workers = Math.min(maxWorkers(ThreadPool.Names.SNAPSHOT_DELETION), staleFilesToDeleteInBatch.size());
             for (int i = 0; i < workers; ++i) {
                 executeStaleShardDelete(staleFilesToDeleteInBatch, remoteStoreLockManagerFactory, groupedListener);
             }
@@ -2203,11 +2202,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                 }
             }
 
-            // Start as many workers as fit into the snapshot pool at once at the most
-            final int workers = Math.min(
-                threadPool.info(ThreadPool.Names.SNAPSHOT_DELETION).getMax(),
-                foundIndices.size() - survivingIndexIds.size()
-            );
+            final int workers = Math.min(maxWorkers(ThreadPool.Names.SNAPSHOT_DELETION), foundIndices.size() - survivingIndexIds.size());
             for (int i = 0; i < workers; ++i) {
                 executeOneStaleIndexDelete(
                     deletedSnapshots,
@@ -3037,8 +3032,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                 listener.onResponse(newRepositoryData);
             }), staleFilesToDeleteInBatch.size());
 
-            // Start as many workers as fit into the snapshot pool at once at the most
-            final int workers = Math.min(threadPool.info(ThreadPool.Names.SNAPSHOT_DELETION).getMax(), staleFilesToDeleteInBatch.size());
+            final int workers = Math.min(maxWorkers(ThreadPool.Names.SNAPSHOT_DELETION), staleFilesToDeleteInBatch.size());
             for (int i = 0; i < workers; ++i) {
                 executeOldShardGensCleanup(staleFilesToDeleteInBatch, groupedListener);
             }
@@ -4398,11 +4392,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
             final CryptoMetadata cryptoMetadata = resolveCryptoMetadata(indexMetadata);
 
             final Executor executor = threadPool.executor(ThreadPool.Names.SNAPSHOT);
-            // The snapshot pool can be resized at runtime.
-            final int maxWorkers = executor instanceof ThreadPoolExecutor pool
-                ? pool.getMaximumPoolSize()
-                : threadPool.info(ThreadPool.Names.SNAPSHOT).getMax();
-            final int workers = Math.min(maxWorkers, indexIncrementalFileCount);
+            final int workers = Math.min(maxWorkers(ThreadPool.Names.SNAPSHOT), indexIncrementalFileCount);
             final ActionListener<Void> filesListener = fileQueueListener(filesToSnapshot, workers, allFilesUploadedListener);
             for (int i = 0; i < workers; ++i) {
                 executeOneFileSnapshot(
@@ -4503,7 +4493,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                     if (filesToRecover.isEmpty()) {
                         listener.onResponse(null);
                     } else {
-                        final int workers = Math.min(threadPool.info(poolName).getMax(), filesToRecover.size());
+                        final int workers = Math.min(maxWorkers(poolName), filesToRecover.size());
                         final BlockingQueue<BlobStoreIndexShardSnapshot.FileInfo> files = new LinkedBlockingQueue<>(filesToRecover);
                         final ActionListener<Void> allFilesListener = fileQueueListener(
                             files,
@@ -4600,6 +4590,13 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
 
             }.restore(snapshotFiles, store, l);
         }));
+    }
+
+    private int maxWorkers(String poolName) {
+        // Scaling executors can be resized after the thread pool info is created.
+        return threadPool.executor(poolName) instanceof ThreadPoolExecutor pool
+            ? pool.getMaximumPoolSize()
+            : threadPool.info(poolName).getMax();
     }
 
     private static ActionListener<Void> fileQueueListener(
