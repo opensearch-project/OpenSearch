@@ -45,11 +45,6 @@ public class IndexIngestionIT extends OpenSearchIntegTestCase {
     private static final int SHARDS = 2;
 
     @Override
-    protected Settings nodeSettings(int nodeOrdinal) {
-        return Settings.builder().put(super.nodeSettings(nodeOrdinal)).putList(IndexPlugin.ALLOWED_SOURCE_INDICES.getKey(), SRC).build();
-    }
-
-    @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
         return Collections.singleton(IndexPlugin.class);
     }
@@ -64,7 +59,12 @@ public class IndexIngestionIT extends OpenSearchIntegTestCase {
             client().admin()
                 .indices()
                 .prepareCreate(SRC)
-                .setSettings(Settings.builder().put("index.number_of_shards", SHARDS).put("index.number_of_replicas", replicas))
+                .setSettings(
+                    Settings.builder()
+                        .put("index.number_of_shards", SHARDS)
+                        .put("index.number_of_replicas", replicas)
+                        .put(IndexPlugin.ALLOW_AS_SOURCE.getKey(), true)
+                )
                 .setMapping("{\"enabled\":false}")
         );
         // a target poller whose source primary is not active yet fails its initialization (counted as a consumer error)
@@ -172,6 +172,7 @@ public class IndexIngestionIT extends OpenSearchIntegTestCase {
                         .put("index.number_of_shards", SHARDS)
                         .put("index.number_of_replicas", 1)
                         .put("index.refresh_interval", "-1")
+                        .put(IndexPlugin.ALLOW_AS_SOURCE.getKey(), true)
                 )
                 .setMapping("{\"enabled\":false}")
         );
@@ -205,7 +206,7 @@ public class IndexIngestionIT extends OpenSearchIntegTestCase {
         // subject of this test; only the failures caused by the revocation are counted
         long errorsBeforeRevocation = consumerErrorsOfPrimaries();
 
-        setAllowedSources();
+        setSourceAllowed(false);
         // every primary notices the revocation at its next read, which fails and pauses its poller
         assertBusy(() -> {
             assertPrimariesPaused();
@@ -220,18 +221,18 @@ public class IndexIngestionIT extends OpenSearchIntegTestCase {
         assertEquals(20, client().prepareSearch(DST).setSize(0).setTrackTotalHits(true).get().getHits().getTotalHits().value());
 
         // control: allowing the source again and resuming ingests exactly the documents that were held back
-        setAllowedSources(SRC);
+        setSourceAllowed(true);
         client().admin().indices().resumeIngestion(Requests.resumeIngestionRequest(DST)).get();
         awaitTargetCount(40);
         assertSourcesServedFromTheSourceIndex(40);
     }
 
-    private void setAllowedSources(String... patterns) {
+    private void setSourceAllowed(boolean allowed) {
         assertAcked(
             client().admin()
-                .cluster()
-                .prepareUpdateSettings()
-                .setPersistentSettings(Settings.builder().putList(IndexPlugin.ALLOWED_SOURCE_INDICES.getKey(), patterns))
+                .indices()
+                .prepareUpdateSettings(SRC)
+                .setSettings(Settings.builder().put(IndexPlugin.ALLOW_AS_SOURCE.getKey(), allowed))
         );
     }
 

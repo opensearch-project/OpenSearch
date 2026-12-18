@@ -15,7 +15,6 @@ import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IngestionSource;
 import org.opensearch.cluster.metadata.MappingMetadata;
 import org.opensearch.common.Booleans;
-import org.opensearch.common.regex.Regex;
 import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.index.IngestionConsumerFactory;
@@ -23,15 +22,16 @@ import org.opensearch.index.IngestionShardConsumer;
 import org.opensearch.index.mapper.SourceFieldMapper;
 import org.opensearch.transport.client.Client;
 
-import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
+
+import static org.opensearch.plugin.ingestion.index.IndexPlugin.ALLOW_AS_SOURCE;
 
 /**
  * Factory for creating consumers that read from a source index.
  * <p>
  * The consumer runs without the identity of the user who created the target index, so the source is gated here: it must
- * match {@link IndexPlugin#ALLOWED_SOURCE_INDICES} and must not be a hidden or system index.
+ * have {@link IndexPlugin#ALLOW_AS_SOURCE} enabled and must not be a hidden or system index.
  * <p>
  * Configuration errors (a missing or mistyped source, a different shard count, an alias, a source that does not store
  * {@code _source}) yield an {@link IndexConfigErrorConsumer}, so the shard pauses and a settings update reinitializes it.
@@ -42,22 +42,15 @@ public class IndexConsumerFactory implements IngestionConsumerFactory<IngestionS
 
     private final Supplier<Client> clientSupplier;
     private final Supplier<ClusterState> stateSupplier;
-    private final Supplier<List<String>> allowedSourcesSupplier;
 
     /**
      * Constructor.
      * @param clientSupplier supplies the node client, which is only available once the node has started
      * @param stateSupplier supplies the current cluster state
-     * @param allowedSourcesSupplier supplies the patterns of the source indices that may be read
      */
-    public IndexConsumerFactory(
-        Supplier<Client> clientSupplier,
-        Supplier<ClusterState> stateSupplier,
-        Supplier<List<String>> allowedSourcesSupplier
-    ) {
+    public IndexConsumerFactory(Supplier<Client> clientSupplier, Supplier<ClusterState> stateSupplier) {
         this.clientSupplier = clientSupplier;
         this.stateSupplier = stateSupplier;
-        this.allowedSourcesSupplier = allowedSourcesSupplier;
     }
 
     @Override
@@ -77,16 +70,6 @@ public class IndexConsumerFactory implements IngestionConsumerFactory<IngestionS
             return new IndexConfigErrorConsumer(shardId, e);
         }
         String sourceName = config.getSourceIndex();
-        // not a configuration error: the setting is dynamic and the retry picks up a change of it
-        if (Regex.simpleMatch(allowedSourcesSupplier.get(), sourceName) == false) {
-            throw new IllegalArgumentException(
-                "source index ["
-                    + sourceName
-                    + "] is not allowed; add it to the ["
-                    + IndexPlugin.ALLOWED_SOURCE_INDICES.getKey()
-                    + "] cluster setting"
-            );
-        }
         final IndexMetadata source;
         try {
             source = validateSource(sourceName, indexMetadata);
@@ -96,6 +79,12 @@ public class IndexConsumerFactory implements IngestionConsumerFactory<IngestionS
         } catch (IllegalArgumentException | IndexNotFoundException | OpenSearchParseException e) {
             return new IndexConfigErrorConsumer(shardId, e);
         }
+        // not a configuration error: the setting is dynamic and the retry picks up a change of it
+        if (ALLOW_AS_SOURCE.get(source.getSettings()) == false) {
+            throw new IllegalArgumentException(
+                "source index [" + sourceName + "] is not allowed; set [" + ALLOW_AS_SOURCE.getKey() + "] to true on it"
+            );
+        }
         Client client = clientSupplier.get();
         if (client == null) {
             throw new IllegalStateException("the node client is not available yet");
@@ -104,12 +93,19 @@ public class IndexConsumerFactory implements IngestionConsumerFactory<IngestionS
             client,
             config,
             shardId,
-            allowedSourcesSupplier,
+            () -> isAllowed(sourceName),
             source.getIndexUUID()
         );
         // fail here, so that the poller retries the initialization, rather than at the first read
         consumer.verifyAvailable();
         return consumer;
+    }
+
+    // read from the current cluster state, so that revoking access takes effect on shards that are already running
+    private boolean isAllowed(String sourceName) {
+        ClusterState state = stateSupplier.get();
+        IndexMetadata source = state == null ? null : state.metadata().index(sourceName);
+        return source != null && ALLOW_AS_SOURCE.get(source.getSettings());
     }
 
     private IndexMetadata validateSource(String sourceName, IndexMetadata target) {

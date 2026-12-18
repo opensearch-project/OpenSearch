@@ -116,11 +116,11 @@ public class IndexPartitionConsumerTests extends OpenSearchSingleNodeTestCase {
     public void testReadFailsOnceTheSourceIsNoLongerAllowed() throws Exception {
         createSource();
         indexDoc("a", "{\"n\":1}");
-        java.util.concurrent.atomic.AtomicReference<List<String>> allowed = new java.util.concurrent.atomic.AtomicReference<>(List.of(SRC));
+        java.util.concurrent.atomic.AtomicBoolean allowed = new java.util.concurrent.atomic.AtomicBoolean(true);
         IndexSourceConfig config = new IndexSourceConfig(100, Map.of("source_index", SRC, "idle_poll_interval", "0ms"));
         try (IndexPartitionConsumer consumer = new IndexPartitionConsumer(client(), config, 0, allowed::get)) {
             assertEquals(1, consumer.readNext(new IndexOffset(0), true, 10, 10_000).size());
-            allowed.set(List.of());
+            allowed.set(false);
             expectThrows(IllegalStateException.class, () -> consumer.readNext(new IndexOffset(0), true, 10, 10_000));
             expectThrows(IllegalStateException.class, () -> consumer.readNext(10, 10_000));
         }
@@ -602,7 +602,7 @@ public class IndexPartitionConsumerTests extends OpenSearchSingleNodeTestCase {
     public void testRecreatedSourceIsDetected() throws Exception {
         createSource();
         indexDoc("a", "{\"n\":1}");
-        try (IndexPartitionConsumer consumer = new IndexPartitionConsumer(client(), config(), 0, () -> List.of("*"), "old-uuid")) {
+        try (IndexPartitionConsumer consumer = new IndexPartitionConsumer(client(), config(), 0, () -> true, "old-uuid")) {
             IllegalStateException e = expectThrows(
                 IllegalStateException.class,
                 () -> consumer.readNext(new IndexOffset(0), true, 10, 10_000)
@@ -612,7 +612,7 @@ public class IndexPartitionConsumerTests extends OpenSearchSingleNodeTestCase {
             assertEquals(-1, consumer.getPointerBasedLag(new IndexOffset(0)));
         }
         String uuid = client().admin().indices().prepareGetSettings(SRC).get().getSetting(SRC, "index.uuid");
-        try (IndexPartitionConsumer consumer = new IndexPartitionConsumer(client(), config(), 0, () -> List.of("*"), uuid)) {
+        try (IndexPartitionConsumer consumer = new IndexPartitionConsumer(client(), config(), 0, () -> true, uuid)) {
             assertEquals(1, consumer.readNext(new IndexOffset(0), true, 10, 10_000).size());
         }
     }

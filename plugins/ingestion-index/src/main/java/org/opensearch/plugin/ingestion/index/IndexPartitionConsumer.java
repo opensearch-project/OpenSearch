@@ -21,7 +21,6 @@ import org.opensearch.action.search.SearchResponse;
 import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.document.DocumentField;
-import org.opensearch.common.regex.Regex;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.core.action.support.DefaultShardOperationFailedException;
@@ -44,7 +43,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeoutException;
-import java.util.function.Supplier;
+import java.util.function.BooleanSupplier;
 
 /**
  * Reads the documents of one shard of the source index in {@code _seq_no} order. Target shard {@code n} reads source
@@ -67,7 +66,7 @@ public class IndexPartitionConsumer implements IngestionShardConsumer<IndexOffse
     private final Client client;
     private final IndexSourceConfig config;
     private final int shardId;
-    private final Supplier<List<String>> allowedSourcesSupplier;
+    private final BooleanSupplier sourceAllowedSupplier;
     // the UUID of the source index the consumer was created for; null if not checked
     @Nullable
     private final String expectedSourceUuid;
@@ -85,7 +84,7 @@ public class IndexPartitionConsumer implements IngestionShardConsumer<IndexOffse
      * @param shardId the source shard to read, equal to the target shard id
      */
     public IndexPartitionConsumer(Client client, IndexSourceConfig config, int shardId) {
-        this(client, config, shardId, () -> List.of("*"));
+        this(client, config, shardId, () -> true);
     }
 
     /**
@@ -93,11 +92,11 @@ public class IndexPartitionConsumer implements IngestionShardConsumer<IndexOffse
      * @param client the node client
      * @param config the source config
      * @param shardId the source shard to read, equal to the target shard id
-     * @param allowedSourcesSupplier supplies the current patterns of the source indices that may be read; checked on every read
-     *                               so that revoking access takes effect on shards that are already running
+     * @param sourceAllowedSupplier supplies whether the source index may currently be read; checked on every read
+     *                              so that revoking access takes effect on shards that are already running
      */
-    public IndexPartitionConsumer(Client client, IndexSourceConfig config, int shardId, Supplier<List<String>> allowedSourcesSupplier) {
-        this(client, config, shardId, allowedSourcesSupplier, null);
+    public IndexPartitionConsumer(Client client, IndexSourceConfig config, int shardId, BooleanSupplier sourceAllowedSupplier) {
+        this(client, config, shardId, sourceAllowedSupplier, null);
     }
 
     /**
@@ -105,8 +104,8 @@ public class IndexPartitionConsumer implements IngestionShardConsumer<IndexOffse
      * @param client the node client
      * @param config the source config
      * @param shardId the source shard to read, equal to the target shard id
-     * @param allowedSourcesSupplier supplies the current patterns of the source indices that may be read; checked on every read
-     *                               so that revoking access takes effect on shards that are already running
+     * @param sourceAllowedSupplier supplies whether the source index may currently be read; checked on every read
+     *                              so that revoking access takes effect on shards that are already running
      * @param expectedSourceUuid the UUID of the source index; a source deleted and recreated under the same name restarts
      *                           its {@code _seq_no} values, so reading it is refused. {@code null} disables the check
      */
@@ -114,13 +113,13 @@ public class IndexPartitionConsumer implements IngestionShardConsumer<IndexOffse
         Client client,
         IndexSourceConfig config,
         int shardId,
-        Supplier<List<String>> allowedSourcesSupplier,
+        BooleanSupplier sourceAllowedSupplier,
         @Nullable String expectedSourceUuid
     ) {
         this.client = client;
         this.config = config;
         this.shardId = shardId;
-        this.allowedSourcesSupplier = allowedSourcesSupplier;
+        this.sourceAllowedSupplier = sourceAllowedSupplier;
         this.expectedSourceUuid = expectedSourceUuid;
         this.pageSize = config.getMaxBatchSize();
     }
@@ -158,15 +157,15 @@ public class IndexPartitionConsumer implements IngestionShardConsumer<IndexOffse
     }
 
     private List<ReadResult<IndexOffset, IndexMessage>> read(long from, long maxMessages, int timeoutMillis) {
-        // the allowlist is dynamic and this consumer reads with the node's identity: re-check it so that revoking access
+        // the setting is dynamic and this consumer reads with the node's identity: re-check it so that revoking access
         // stops shards that are already running; the failure pauses the shard until it is resumed
-        if (Regex.simpleMatch(allowedSourcesSupplier.get(), config.getSourceIndex()) == false) {
+        if (sourceAllowedSupplier.getAsBoolean() == false) {
             throw new IllegalStateException(
                 "source index ["
                     + config.getSourceIndex()
-                    + "] is no longer allowed; it does not match the ["
-                    + IndexPlugin.ALLOWED_SOURCE_INDICES.getKey()
-                    + "] cluster setting"
+                    + "] is no longer allowed; ["
+                    + IndexPlugin.ALLOW_AS_SOURCE.getKey()
+                    + "] is not true on it"
             );
         }
         long idleUntil = idleUntilNanos;

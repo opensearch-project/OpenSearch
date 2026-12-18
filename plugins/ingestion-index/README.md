@@ -79,14 +79,14 @@ because the same `_id` is indexed again.
 | `source_index` | required | Concrete index to read (no alias, wildcard or data stream). Must not be the target, must have the same number of shards, and must not be hidden or a system index. |
 | `idle_poll_interval` | `1s` | How long to leave the source alone after a read found it fully consumed. `0` reads on every poll. |
 
-### Cluster setting
+### Source index setting
 
 | Setting | Default | Description |
 |---|---|---|
-| `plugins.ingestion_index.allowed_source_indices` | `[]` | Names or simple patterns of the indices an `INDEX` ingestion may read. **Empty by default: nothing can be read until it is set.** Dynamic. |
+| `index.ingestion_index.allow_as_source` | `false` | Set on the **source** index: whether an `INDEX` ingestion may read it. **`false` by default: an index cannot be read until its owner sets this to `true`.** Dynamic. |
 
 The poller runs without the identity of the user who created the target, so this setting is what stops a user from
-copying an index they cannot read. If the source is not allowed yet or its primary is not available, initialization is
+copying an index they cannot read. Setting it back to `false` pauses the ingestions that already read the index. If the source is not allowed yet or its primary is not available, initialization is
 retried every 10 seconds. If it does not exist, is not a concrete index, has a different shard count or does not store
 `_source`, the shard pauses; updating the ingestion source params reinitializes it.
 

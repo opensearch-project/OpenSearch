@@ -36,11 +36,6 @@ public class IndexIngestionSingleNodeTests extends OpenSearchSingleNodeTestCase 
     private static final String PIPELINE = "source-from-src";
 
     @Override
-    protected Settings nodeSettings() {
-        return Settings.builder().put(super.nodeSettings()).putList(IndexPlugin.ALLOWED_SOURCE_INDICES.getKey(), SRC).build();
-    }
-
-    @Override
     protected Collection<Class<? extends Plugin>> getPlugins() {
         return Collections.singleton(IndexPlugin.class);
     }
@@ -62,7 +57,11 @@ public class IndexIngestionSingleNodeTests extends OpenSearchSingleNodeTestCase 
         // source: nothing is mapped or indexed, documents are only stored
         createIndexWithMappingSource(
             SRC,
-            Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1).put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0).build(),
+            Settings.builder()
+                .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+                .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                .put(IndexPlugin.ALLOW_AS_SOURCE.getKey(), true)
+                .build(),
             "{\"enabled\":false}"
         );
     }
@@ -210,7 +209,11 @@ public class IndexIngestionSingleNodeTests extends OpenSearchSingleNodeTestCase 
             .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 3)
             .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
             .build();
-        createIndexWithMappingSource(SRC, shards, "{\"enabled\":false}");
+        createIndexWithMappingSource(
+            SRC,
+            Settings.builder().put(shards).put(IndexPlugin.ALLOW_AS_SOURCE.getKey(), true).build(),
+            "{\"enabled\":false}"
+        );
         createIndexWithMappingSource(
             DST,
             Settings.builder()

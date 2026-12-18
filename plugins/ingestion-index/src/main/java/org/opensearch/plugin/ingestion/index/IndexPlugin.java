@@ -50,14 +50,13 @@ public class IndexPlugin extends Plugin implements IngestionConsumerPlugin, Sear
     public static final String TYPE = "INDEX";
 
     /**
-     * The source indices that an {@code INDEX} ingestion may read, as names or simple patterns. Empty by default, so no
-     * index can be read until an administrator allows it. Hidden and system indices are never allowed.
+     * Index setting on a source index: whether an {@code INDEX} ingestion may read it. {@code false} by default, so an
+     * index can only be read once its owner allows it. Hidden and system indices are never allowed.
      */
-    public static final Setting<List<String>> ALLOWED_SOURCE_INDICES = Setting.listSetting(
-        "plugins.ingestion_index.allowed_source_indices",
-        Collections.emptyList(),
-        s -> s,
-        Setting.Property.NodeScope,
+    public static final Setting<Boolean> ALLOW_AS_SOURCE = Setting.boolSetting(
+        "index.ingestion_index.allow_as_source",
+        false,
+        Setting.Property.IndexScope,
         Setting.Property.Dynamic
     );
 
@@ -95,16 +94,12 @@ public class IndexPlugin extends Plugin implements IngestionConsumerPlugin, Sear
         return Map.of(TYPE, new IndexConsumerFactory(clientHolder::get, () -> {
             ClusterService clusterService = clusterServiceHolder.get();
             return clusterService == null ? null : clusterService.state();
-        }, () -> {
-            // nothing is allowed until the node has started and the setting can be read
-            ClusterService clusterService = clusterServiceHolder.get();
-            return clusterService == null ? List.of() : clusterService.getClusterSettings().get(ALLOWED_SOURCE_INDICES);
         }));
     }
 
     @Override
     public List<Setting<?>> getSettings() {
-        return List.of(ALLOWED_SOURCE_INDICES);
+        return List.of(ALLOW_AS_SOURCE);
     }
 
     @Override
