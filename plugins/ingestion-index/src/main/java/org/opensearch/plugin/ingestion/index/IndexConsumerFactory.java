@@ -25,13 +25,13 @@ import org.opensearch.transport.client.Client;
 import java.util.Map;
 import java.util.function.Supplier;
 
-import static org.opensearch.plugin.ingestion.index.IndexPlugin.ALLOW_AS_SOURCE;
+import static org.opensearch.plugin.ingestion.index.IndexIngestionPlugin.ALLOW_AS_SOURCE;
 
 /**
  * Factory for creating consumers that read from a source index.
  * <p>
  * The consumer runs without the identity of the user who created the target index, so the source is gated here: it must
- * have {@link IndexPlugin#ALLOW_AS_SOURCE} enabled and must not be a hidden or system index.
+ * have {@link IndexIngestionPlugin#ALLOW_AS_SOURCE} enabled and must not be a hidden or system index.
  * <p>
  * Configuration errors (a missing or mistyped source, a different shard count, an alias, a source that does not store
  * {@code _source}) yield an {@link IndexConfigErrorConsumer}, so the shard pauses and a settings update reinitializes it.

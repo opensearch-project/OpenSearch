@@ -62,7 +62,7 @@ public class IndexPartitionConsumerTests extends OpenSearchSingleNodeTestCase {
 
     @Override
     protected Collection<Class<? extends Plugin>> getPlugins() {
-        return Collections.singleton(IndexPlugin.class);
+        return Collections.singleton(IndexIngestionPlugin.class);
     }
 
     private void createSource() {

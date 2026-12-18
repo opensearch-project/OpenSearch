@@ -164,7 +164,7 @@ public class IndexPartitionConsumer implements IngestionShardConsumer<IndexOffse
                 "source index ["
                     + config.getSourceIndex()
                     + "] is no longer allowed; ["
-                    + IndexPlugin.ALLOW_AS_SOURCE.getKey()
+                    + IndexIngestionPlugin.ALLOW_AS_SOURCE.getKey()
                     + "] is not true on it"
             );
         }

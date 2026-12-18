@@ -99,10 +99,11 @@ Standard pull-based settings apply (`pointer.init.reset` as `earliest`, `latest`
 |---|---|---|
 | `source_index` | required | Where to fetch the original documents. |
 | `ignore_missing` | `true` | Keep the stored `_source` when a document is missing; when `false`, fail the search. |
+| `target_index` | none | Fill only the hits of this index. Set it when the pipeline is the target's `index.search.default_pipeline`, so that a search over the target and other indices leaves the other hits alone. |
 
 `source_index` must be a single concrete index name. Requests that do not return `_source` (`_source: false`,
 `stored_fields` that do not name `_source`, only `script_fields`) and hits of remote clusters are left untouched.
-| `target_index` | none | Fill only the hits of this index. Set it when the pipeline is the target's `index.search.default_pipeline`, so that a search over the target and other indices leaves the other hits alone. |
+
 
 ## Example
 
@@ -148,11 +149,13 @@ PUT /events
 
 ## Testing
 
-Unit tests and integration tests will cover the implementation.
+Tests cover following areas:
+- Core pieces: Offset/pointer and config parsing (IndexOffsetTests, IndexSourceConfigTests, IndexMessageTests), plus consumer-factory validation of the source index ( e.g. missing, hidden, alias, wrong shard count, no _source).
+- Partition consumer : Paging and ordering, deletes and overwrites, idle polling, lag and pointers, source revocation and recreation, and retry or non-advance behaviour for timeouts, rejections, and failed refreshes.
+- Search response processor and end-to-end:  Processor tests cover multi-get enrichment, missing docs, routing, cross-cluster hits, and factory validation.  Single-node tests check the full pipeline with a search pipeline, batching, and custom routing.
+- Integration (IndexIngestionIT):  Multi-node tests cover replicas, never-refreshed sources, source revocation and resume, pointer survival across full restarts, node restarts, and overwrites. Few of them use timing-based waits and a tolerant replay check.
 
-## Compatibility
 
-New plugin only; no changes to `server` or to existing plugins, and no API  changes. Requires a version with the pull-based ingestion SPI (`IngestionConsumerPlugin`) and search pipelines.
 
 ## Future work
 
@@ -160,13 +163,6 @@ New plugin only; no changes to `server` or to existing plugins, and no API  chan
 - A remote cluster can index from a source index.
 - A writer will be included which can take envelop of ops_type and message so that delete can be propagated.
 
-### Related component
-
-Indexing:Performance
-
-### Describe alternatives you've considered
-
-There are alternatives exist but not applicable where external infrastructure is not available.
 
 ### Additional context
 

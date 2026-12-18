@@ -37,7 +37,7 @@ public class IndexIngestionSingleNodeTests extends OpenSearchSingleNodeTestCase 
 
     @Override
     protected Collection<Class<? extends Plugin>> getPlugins() {
-        return Collections.singleton(IndexPlugin.class);
+        return Collections.singleton(IndexIngestionPlugin.class);
     }
 
     private void indexSource(String id, String json) {
@@ -60,7 +60,7 @@ public class IndexIngestionSingleNodeTests extends OpenSearchSingleNodeTestCase 
             Settings.builder()
                 .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
                 .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
-                .put(IndexPlugin.ALLOW_AS_SOURCE.getKey(), true)
+                .put(IndexIngestionPlugin.ALLOW_AS_SOURCE.getKey(), true)
                 .build(),
             "{\"enabled\":false}"
         );
@@ -211,7 +211,7 @@ public class IndexIngestionSingleNodeTests extends OpenSearchSingleNodeTestCase 
             .build();
         createIndexWithMappingSource(
             SRC,
-            Settings.builder().put(shards).put(IndexPlugin.ALLOW_AS_SOURCE.getKey(), true).build(),
+            Settings.builder().put(shards).put(IndexIngestionPlugin.ALLOW_AS_SOURCE.getKey(), true).build(),
             "{\"enabled\":false}"
         );
         createIndexWithMappingSource(

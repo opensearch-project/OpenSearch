@@ -46,7 +46,7 @@ public class IndexIngestionIT extends OpenSearchIntegTestCase {
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
-        return Collections.singleton(IndexPlugin.class);
+        return Collections.singleton(IndexIngestionPlugin.class);
     }
 
     private void createIndices(int replicas) throws Exception {
@@ -63,7 +63,7 @@ public class IndexIngestionIT extends OpenSearchIntegTestCase {
                     Settings.builder()
                         .put("index.number_of_shards", SHARDS)
                         .put("index.number_of_replicas", replicas)
-                        .put(IndexPlugin.ALLOW_AS_SOURCE.getKey(), true)
+                        .put(IndexIngestionPlugin.ALLOW_AS_SOURCE.getKey(), true)
                 )
                 .setMapping("{\"enabled\":false}")
         );
@@ -172,7 +172,7 @@ public class IndexIngestionIT extends OpenSearchIntegTestCase {
                         .put("index.number_of_shards", SHARDS)
                         .put("index.number_of_replicas", 1)
                         .put("index.refresh_interval", "-1")
-                        .put(IndexPlugin.ALLOW_AS_SOURCE.getKey(), true)
+                        .put(IndexIngestionPlugin.ALLOW_AS_SOURCE.getKey(), true)
                 )
                 .setMapping("{\"enabled\":false}")
         );
@@ -232,7 +232,7 @@ public class IndexIngestionIT extends OpenSearchIntegTestCase {
             client().admin()
                 .indices()
                 .prepareUpdateSettings(SRC)
-                .setSettings(Settings.builder().put(IndexPlugin.ALLOW_AS_SOURCE.getKey(), allowed))
+                .setSettings(Settings.builder().put(IndexIngestionPlugin.ALLOW_AS_SOURCE.getKey(), allowed))
         );
     }
 

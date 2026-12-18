@@ -42,7 +42,7 @@ import java.util.function.Supplier;
  * deleted or expired. Deletes are not supported. The plugin also provides the {@code source_from_index} search response
  * processor, which fills each hit's {@code _source} from the source index so the target index does not need to store it.
  */
-public class IndexPlugin extends Plugin implements IngestionConsumerPlugin, SearchPipelinePlugin {
+public class IndexIngestionPlugin extends Plugin implements IngestionConsumerPlugin, SearchPipelinePlugin {
 
     /**
      * The type of the ingestion source.
@@ -67,7 +67,7 @@ public class IndexPlugin extends Plugin implements IngestionConsumerPlugin, Sear
     /**
      * Constructor.
      */
-    public IndexPlugin() {}
+    public IndexIngestionPlugin() {}
 
     @Override
     public Collection<Object> createComponents(

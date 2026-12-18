@@ -48,7 +48,7 @@ public class IndexConsumerFactoryTests extends OpenSearchTestCase {
                     .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, shards)
                     .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
                     .put(IndexMetadata.SETTING_INDEX_HIDDEN, hidden)
-                    .put(IndexPlugin.ALLOW_AS_SOURCE.getKey(), allowed)
+                    .put(IndexIngestionPlugin.ALLOW_AS_SOURCE.getKey(), allowed)
             )
             .system(system)
             .build();
@@ -96,7 +96,7 @@ public class IndexConsumerFactoryTests extends OpenSearchTestCase {
     public void testSourceMustAllowBeingRead() {
         IllegalArgumentException e = rejected(factory(source("src", 1, false, false, false)), "dst", "src");
         assertTrue(e.getMessage().contains("not allowed"));
-        assertTrue(e.getMessage().contains(IndexPlugin.ALLOW_AS_SOURCE.getKey()));
+        assertTrue(e.getMessage().contains(IndexIngestionPlugin.ALLOW_AS_SOURCE.getKey()));
     }
 
     public void testNothingIsAllowedByDefault() {
