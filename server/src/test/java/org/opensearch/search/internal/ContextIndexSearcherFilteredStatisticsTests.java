@@ -20,12 +20,16 @@ import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.queries.spans.SpanNearQuery;
+import org.apache.lucene.queries.spans.SpanQuery;
+import org.apache.lucene.queries.spans.SpanTermQuery;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.CollectionStatistics;
 import org.apache.lucene.search.CombinedFieldQuery;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.PhraseQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.SynonymQuery;
 import org.apache.lucene.search.TermQuery;
@@ -45,6 +49,8 @@ import org.opensearch.index.shard.IndexShard;
 import org.opensearch.index.shard.SearchOperationListener;
 import org.opensearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.opensearch.search.dfs.AggregatedDfs;
+import org.opensearch.search.dfs.DfsPhase;
+import org.opensearch.search.dfs.DfsSearchResult;
 import org.opensearch.search.profile.query.QueryProfiler;
 import org.opensearch.test.OpenSearchTestCase;
 
@@ -390,6 +396,47 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
             expected.docFreq(),
             searcher.termStatistics(term, scopedReader.docFreq(term), scopedReader.totalTermFreq(term)).docFreq()
         );
+    }
+
+    public void testDfsCollectsTheStatisticsOfAPhysicallyFilteredIndex() throws IOException {
+        // "only_hidden" and "epsilon" occur only in documents outside the subset.
+        Query hiddenPhrase = new PhraseQuery("body", "only_hidden", "epsilon");
+        List<Query> queries = List.of(
+            hiddenPhrase,
+            new SpanNearQuery(
+                new SpanQuery[] { new SpanTermQuery(new Term("body", "only_hidden")), new SpanTermQuery(new Term("body", "epsilon")) },
+                0,
+                true
+            ),
+            new CombinedFieldQuery.Builder("only_hidden").addField("body").build(),
+            new PhraseQuery("body", "alpha", "only_hidden"),
+            new TermQuery(new Term("body", "only_hidden")),
+            new BooleanQuery.Builder().add(VISIBLE, BooleanClause.Occur.SHOULD).add(hiddenPhrase, BooleanClause.Occur.SHOULD).build(),
+            new BooleanQuery.Builder().add(hiddenPhrase, BooleanClause.Occur.SHOULD).add(VISIBLE, BooleanClause.Occur.SHOULD).build()
+        );
+        for (Query query : queries) {
+            DfsSearchResult expected = dfs(searcher(referenceReader, baseContext()), query);
+            DfsSearchResult actual = dfs(scopedSearcher(VISIBLE), query);
+            assertEquals(query + " fields", expected.fieldStatistics().keySet(), actual.fieldStatistics().keySet());
+            for (Map.Entry<String, CollectionStatistics> field : expected.fieldStatistics().entrySet()) {
+                CollectionStatistics stats = actual.fieldStatistics().get(field.getKey());
+                assertEquals(query + " docCount", field.getValue().docCount(), stats.docCount());
+                assertEquals(query + " sumTotalTermFreq", field.getValue().sumTotalTermFreq(), stats.sumTotalTermFreq());
+                assertEquals(query + " sumDocFreq", field.getValue().sumDocFreq(), stats.sumDocFreq());
+            }
+            assertEquals(query + " terms", Set.of(expected.terms()), Set.of(actual.terms()));
+        }
+    }
+
+    private static DfsSearchResult dfs(ContextIndexSearcher searcher, Query query) {
+        SearchContext context = baseContext();
+        DfsSearchResult result = new DfsSearchResult(null, null, null);
+        when(context.searcher()).thenReturn(searcher);
+        when(context.query()).thenReturn(query);
+        when(context.rescore()).thenReturn(List.of());
+        when(context.dfsResult()).thenReturn(result);
+        new DfsPhase().execute(context);
+        return result;
     }
 
     public void testABuildRefusedOnALaterSegmentReleasesTheEarlierOnes() {

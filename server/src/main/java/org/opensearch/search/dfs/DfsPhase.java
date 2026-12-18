@@ -35,8 +35,10 @@ package org.opensearch.search.dfs;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.CollectionStatistics;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.TermStatistics;
+import org.apache.lucene.search.Weight;
 import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.index.query.ParsedQuery;
 import org.opensearch.search.internal.ContextIndexSearcher;
@@ -62,6 +64,29 @@ public class DfsPhase {
             final ContextIndexSearcher contextSearcher = context.searcher();
             final boolean filteredStatistics = contextSearcher.hasVisibleSubset();
             IndexSearcher searcher = new IndexSearcher(context.searcher().getIndexReader()) {
+                // Over a visible subset: whether the weight that is being created asked for term statistics, and
+                // whether the subset holds one of those terms. Each weight that the searcher creates, such as each
+                // clause of a boolean query, starts with neither.
+                private boolean askedForTerms;
+                private boolean subsetHoldsATerm;
+
+                @Override
+                public Weight createWeight(Query query, ScoreMode scoreMode, float boost) throws IOException {
+                    if (filteredStatistics == false) {
+                        return super.createWeight(query, scoreMode, boost);
+                    }
+                    boolean outerAskedForTerms = askedForTerms;
+                    boolean outerSubsetHoldsATerm = subsetHoldsATerm;
+                    askedForTerms = false;
+                    subsetHoldsATerm = false;
+                    try {
+                        return super.createWeight(query, scoreMode, boost);
+                    } finally {
+                        askedForTerms = outerAskedForTerms;
+                        subsetHoldsATerm = outerSubsetHoldsATerm;
+                    }
+                }
+
                 @Override
                 public TermStatistics termStatistics(Term term, int docFreq, long totalTermFreq) throws IOException {
                     if (context.isCancelled()) {
@@ -74,6 +99,10 @@ public class DfsPhase {
                     TermStatistics ts = filteredStatistics
                         ? contextSearcher.visibleSubsetTermStatistics(term, docFreq, totalTermFreq)
                         : super.termStatistics(term, docFreq, totalTermFreq);
+                    if (filteredStatistics) {
+                        askedForTerms = true;
+                        subsetHoldsATerm |= ts != null;
+                    }
                     if (ts != null) {
                         stats.put(term, ts);
                     } else if (filteredStatistics) {
@@ -96,7 +125,13 @@ public class DfsPhase {
                         ? contextSearcher.visibleSubsetCollectionStatistics(field)
                         : super.collectionStatistics(field);
                     if (cs != null) {
-                        fieldStatistics.put(field, cs);
+                        // Phrase, span and combined_fields weights ask for field statistics after term statistics,
+                        // and only when the shard holds one of their terms. Term and synonym weights ask first, in
+                        // any case. A physically filtered shard does not hold a term that occurs here only outside
+                        // the subset, so the field gets no statistics from such a weight.
+                        if (filteredStatistics == false || askedForTerms == false || subsetHoldsATerm) {
+                            fieldStatistics.put(field, cs);
+                        }
                     } else if (filteredStatistics && getIndexReader().maxDoc() > 0) {
                         // As for terms: nothing for the coordinator, and non-null statistics for this weight.
                         return new CollectionStatistics(field, 1, 1, 1, 1);
