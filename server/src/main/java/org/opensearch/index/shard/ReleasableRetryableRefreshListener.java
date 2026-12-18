@@ -64,7 +64,7 @@ public abstract class ReleasableRetryableRefreshListener implements ReferenceMan
             return;
         }
         runAfterRefreshExactlyOnce(didRefresh);
-        runAfterRefreshWithPermit(didRefresh, () -> {});
+        runAfterRefreshWithPermit(didRefresh, false, () -> {});
     }
 
     /**
@@ -124,7 +124,7 @@ public abstract class ReleasableRetryableRefreshListener implements ReferenceMan
         boolean scheduled = false;
         try {
             this.threadPool.schedule(
-                () -> runAfterRefreshWithPermit(didRefresh, () -> retryScheduled.set(false)),
+                () -> runAfterRefreshWithPermit(didRefresh, true, () -> retryScheduled.set(false)),
                 interval,
                 retryThreadPoolName
             );
@@ -157,14 +157,14 @@ public abstract class ReleasableRetryableRefreshListener implements ReferenceMan
      * The synchronised block ensures that if there is a retry or afterRefresh waiting, then it waits until the previous
      * execution finishes.
      */
-    private synchronized void runAfterRefreshWithPermit(boolean didRefresh, Runnable runFinally) {
+    private synchronized void runAfterRefreshWithPermit(boolean didRefresh, boolean isRetry, Runnable runFinally) {
         if (closed.get()) {
             return;
         }
         boolean successful;
         boolean permitAcquired = semaphore.tryAcquire();
         try {
-            successful = permitAcquired && performAfterRefreshWithPermit(didRefresh);
+            successful = permitAcquired && performAfterRefreshWithPermit(didRefresh, isRetry);
         } finally {
             if (permitAcquired) {
                 semaphore.release();
@@ -193,6 +193,18 @@ public abstract class ReleasableRetryableRefreshListener implements ReferenceMan
      * @return true if a retry is needed else false.
      */
     protected abstract boolean performAfterRefreshWithPermit(boolean didRefresh);
+
+    /**
+     * Invoked under permit on both direct {@link #afterRefresh(boolean)} calls ({@code isRetry == false})
+     * and scheduled retries ({@code isRetry == true}).
+     *
+     * @param didRefresh true if the refresh opened a new reference
+     * @param isRetry    true if invoked from the retry scheduler rather than directly inside {@code afterRefresh}
+     * @return true if the operation succeeded and no further retry is needed
+     */
+    protected boolean performAfterRefreshWithPermit(boolean didRefresh, boolean isRetry) {
+        return performAfterRefreshWithPermit(didRefresh);
+    }
 
     public final Releasable drainRefreshes() {
         try {
