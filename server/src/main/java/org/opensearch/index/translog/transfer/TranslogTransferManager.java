@@ -932,7 +932,19 @@ public class TranslogTransferManager {
     }
 
     public void deleteTranslogFiles() throws IOException {
-        transferService.delete(remoteMetadataTransferPath);
+        // The fence objects live in the metadata container alongside the metadata__* files, and the caller has just
+        // sealed the fence (IndexShard#hydrateFromRemoteStore seals before this delete). Deleting the whole container
+        // would remove that seal and leave the shard with no fence object until its first upload. Delete only what
+        // this method is for: the translog lineage.
+        final List<String> toDelete = new ArrayList<>();
+        for (String blob : transferService.listAll(remoteMetadataTransferPath)) {
+            if (blob.startsWith(RemoteStoreFence.FENCE_BLOB_PREFIX) == false) {
+                toDelete.add(blob);
+            }
+        }
+        if (toDelete.isEmpty() == false) {
+            transferService.deleteBlobs(remoteMetadataTransferPath, toDelete);
+        }
         transferService.delete(remoteDataTransferPath);
     }
 
