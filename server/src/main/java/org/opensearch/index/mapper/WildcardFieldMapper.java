@@ -439,7 +439,8 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
 
         @Override
         public Query prefixQuery(String value, MultiTermQuery.RewriteMethod method, boolean caseInsensitive, QueryShardContext context) {
-            return wildcardQuery(value + "*", method, caseInsensitive, context);
+            // Escape the user's * ? \ so they match as normal characters
+            return wildcardQuery(quoteWildcard(value) + "*", method, caseInsensitive, context);
         }
 
         @Override
@@ -666,7 +667,7 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
             final boolean caseInsensitive = matchFlags == RegExp.ASCII_CASE_INSENSITIVE;
 
             RegExp regExp = new RegExp(finalValue, syntaxFlags, matchFlags);
-            Automaton automaton = Operations.determinize(regExp.toAutomaton(), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT);
+            Automaton automaton = Operations.determinize(regExp.toAutomaton(), maxDeterminizedStates);
             CompiledAutomaton compiledAutomaton = new CompiledAutomaton(automaton);
 
             Predicate<String> regexpPredicate;
@@ -676,11 +677,13 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
                 return new MatchNoDocsQuery("Regular expression matches nothing");
             } else if (compiledAutomaton.type == CompiledAutomaton.AUTOMATON_TYPE.SINGLE) {
                 // when type equals SINGLE, #compiledAutomaton.runAutomaton is null
+                // Compare with the one value the regexp matches, not with the pattern text
+                final String singleValue = compiledAutomaton.term.utf8ToString();
                 regexpPredicate = s -> {
                     if (caseInsensitive) {
                         s = s.toLowerCase(Locale.ROOT);
                     }
-                    return s.equals(performEscape(finalValue, true));
+                    return s.equals(singleValue);
                 };
             } else {
                 regexpPredicate = s -> {
