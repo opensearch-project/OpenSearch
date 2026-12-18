@@ -12,11 +12,15 @@ import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.FilterDirectoryReader;
+import org.apache.lucene.index.FilterLeafReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.index.Terms;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermQuery;
@@ -161,6 +165,66 @@ public class FilteredStatsWarmerTests extends OpenSearchTestCase {
                 assertNotNull(cache.getOrComputeVisibleBitSet(leaf, FILTER, () -> { throw new AssertionError("segment should be warm"); }));
             }
         }
+    }
+
+    public void testWarmedSegmentsAreNotServedToAReaderThatHidesTheFilterField() throws Exception {
+        final FilteredStatsCache cache = newCache();
+        recordInUse(cache);
+        final IndexSettings on = IndexSettingsModule.newIndexSettings(
+            "idx",
+            Settings.builder().put(FilteredStatsWarmer.INDEX_WARM_FILTERED_STATS_SETTING.getKey(), true).build()
+        );
+        final IndexShard shard = mock(IndexShard.class);
+        when(shard.indexSettings()).thenReturn(on);
+        try (
+            Directory dir = writeTwoSegments();
+            OpenSearchDirectoryReader reader = OpenSearchDirectoryReader.wrap(DirectoryReader.open(dir), new ShardId("idx", "_na_", 0))
+        ) {
+            new FilteredStatsWarmer(threadPool, cache).warmReader(shard, reader).awaitTermination();
+            final AtomicInteger builds = new AtomicInteger();
+            for (LeafReaderContext leaf : hidingDept(reader).leaves()) {
+                assertNull("the reader computes its own visible documents", cache.getOrComputeVisibleBitSet(leaf, FILTER, () -> {
+                    builds.incrementAndGet();
+                    return null;
+                }));
+            }
+            assertEquals(2, builds.get());
+        }
+    }
+
+    /** Wraps a reader so it shows no terms of the filter's field, while it keeps the segment's cache helpers. */
+    private static DirectoryReader hidingDept(DirectoryReader reader) throws IOException {
+        return new FilterDirectoryReader(reader, new FilterDirectoryReader.SubReaderWrapper() {
+            @Override
+            public LeafReader wrap(LeafReader leaf) {
+                return new FilterLeafReader(leaf) {
+                    @Override
+                    public Terms terms(String field) throws IOException {
+                        return "dept".equals(field) ? null : in.terms(field);
+                    }
+
+                    @Override
+                    public CacheHelper getCoreCacheHelper() {
+                        return in.getCoreCacheHelper();
+                    }
+
+                    @Override
+                    public CacheHelper getReaderCacheHelper() {
+                        return in.getReaderCacheHelper();
+                    }
+                };
+            }
+        }) {
+            @Override
+            protected DirectoryReader doWrapDirectoryReader(DirectoryReader in) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public CacheHelper getReaderCacheHelper() {
+                return in.getReaderCacheHelper();
+            }
+        };
     }
 
     public void testAFilterThatCannotBeWarmedIsCounted() throws Exception {
