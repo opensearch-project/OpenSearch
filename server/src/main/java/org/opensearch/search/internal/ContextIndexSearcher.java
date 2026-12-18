@@ -50,6 +50,7 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.Explanation;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.LeafCollector;
+import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryCache;
 import org.apache.lucene.search.QueryCachingPolicy;
@@ -108,6 +109,9 @@ import java.util.concurrent.Executor;
 public class ContextIndexSearcher extends IndexSearcher implements Releasable {
 
     private static final Logger logger = LogManager.getLogger(ContextIndexSearcher.class);
+
+    /** Stands in for a query whose deadline passed before scoring, the way {@code BooleanQuery#rewrite} returns a match-none query. */
+    private static final Query TIMED_OUT_DURING_SETUP = new MatchNoDocsQuery("search timed out before scoring");
     /**
      * The interval at which we check for search cancellation when we cannot use
      * a {@link CancellableBulkScorer}. See {@link #intersectScorerAndBitSet}.
@@ -218,6 +222,9 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
 
         try {
             return super.rewrite(original);
+        } catch (QueryPhase.TimeExceededException e) {
+            searchContext.setSearchTimedOut(true);
+            return TIMED_OUT_DURING_SETUP;
         } finally {
             if (profiler != null) {
                 profiler.stopAndAddRewriteTime();
@@ -227,6 +234,15 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
 
     @Override
     public Weight createWeight(Query query, ScoreMode scoreMode, float boost) throws IOException {
+        try {
+            return doCreateWeight(query, scoreMode, boost);
+        } catch (QueryPhase.TimeExceededException e) {
+            searchContext.setSearchTimedOut(true);
+            return doCreateWeight(TIMED_OUT_DURING_SETUP, scoreMode, boost);
+        }
+    }
+
+    private Weight doCreateWeight(Query query, ScoreMode scoreMode, float boost) throws IOException {
         if (profiler != null) {
             // createWeight() is called for each query in the tree, so we tell the queryProfiler
             // each invocation so that it can build an internal representation of the query
@@ -368,23 +384,23 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
         Bits liveDocs = ctx.reader().getLiveDocs();
         BitSet liveDocsBitSet = getSparseBitSetOrNull(liveDocs);
         if (liveDocsBitSet == null) {
-            BulkScorer bulkScorer = weight.bulkScorer(ctx);
-            if (bulkScorer != null) {
-                try {
+            try {
+                BulkScorer bulkScorer = weight.bulkScorer(ctx);
+                if (bulkScorer != null) {
                     bulkScorer.score(leafCollector, liveDocs, minDocId, maxDocId);
-                } catch (CollectionTerminatedException e) {
-                    // collection was terminated prematurely
-                    // continue with the following leaf
-                } catch (QueryPhase.TimeExceededException e) {
-                    searchContext.setSearchTimedOut(true);
-                    return;
                 }
+            } catch (CollectionTerminatedException e) {
+                // collection was terminated prematurely
+                // continue with the following leaf
+            } catch (QueryPhase.TimeExceededException e) {
+                searchContext.setSearchTimedOut(true);
+                return;
             }
         } else {
             // if the role query result set is sparse then we should use the SparseFixedBitSet for advancing:
-            Scorer scorer = weight.scorer(ctx);
-            if (scorer != null) {
-                try {
+            try {
+                Scorer scorer = weight.scorer(ctx);
+                if (scorer != null) {
                     intersectScorerAndBitSet(
                         scorer,
                         liveDocsBitSet,
@@ -393,13 +409,13 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
                         maxDocId,
                         this.cancellable.isEnabled() ? cancellable::checkCancelled : () -> {}
                     );
-                } catch (CollectionTerminatedException e) {
-                    // collection was terminated prematurely
-                    // continue with the following leaf
-                } catch (QueryPhase.TimeExceededException e) {
-                    searchContext.setSearchTimedOut(true);
-                    return;
                 }
+            } catch (CollectionTerminatedException e) {
+                // collection was terminated prematurely
+                // continue with the following leaf
+            } catch (QueryPhase.TimeExceededException e) {
+                searchContext.setSearchTimedOut(true);
+                return;
             }
         }
 
