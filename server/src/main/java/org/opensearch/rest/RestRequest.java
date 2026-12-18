@@ -38,6 +38,7 @@ import org.opensearch.common.Booleans;
 import org.opensearch.common.CheckedConsumer;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.SetOnce;
+import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.common.collect.Tuple;
 import org.opensearch.common.unit.TimeValue;
@@ -61,6 +62,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
@@ -94,6 +96,7 @@ public class RestRequest implements ToXContent.Params {
     private final HttpChannel httpChannel;
 
     private HttpRequest httpRequest;
+    private RestHandler.Route matchedRoute;
 
     private boolean contentConsumed = false;
 
@@ -151,6 +154,25 @@ public class RestRequest implements ToXContent.Params {
             restRequest.getHttpChannel(),
             restRequest.getRequestId()
         );
+        this.matchedRoute = restRequest.matchedRoute;
+    }
+
+    /**
+     * Returns the route selected by the REST controller, or null before a route is selected.
+     * Handler wrappers can inspect the route without interpreting decoded request parameters.
+     */
+    @ExperimentalApi
+    @Nullable
+    public final RestHandler.Route matchedRoute() {
+        return matchedRoute;
+    }
+
+    // The controller binds the route before handing the request to any wrapper or handler.
+    final void setMatchedRoute(RestHandler.Route route) {
+        if (matchedRoute != null && matchedRoute != route) {
+            throw new IllegalStateException("Cannot change the matched REST route");
+        }
+        matchedRoute = Objects.requireNonNull(route);
     }
 
     /**

@@ -44,28 +44,26 @@ import java.util.Set;
 final class RestMethodHandlers implements MethodHandlers {
 
     private final String path;
-    private final Map<RestRequest.Method, RestHandler> methodHandlers;
+    private final Map<RestRequest.Method, RegisteredRoute> methodHandlers;
 
-    RestMethodHandlers(String path, RestHandler handler, RestRequest.Method... methods) {
-        this.path = path;
-        this.methodHandlers = new HashMap<>(methods.length);
-        for (RestRequest.Method method : methods) {
-            methodHandlers.put(method, handler);
-        }
+    RestMethodHandlers(RestHandler.Route route, RestHandler handler) {
+        this.path = route.getPath();
+        this.methodHandlers = new HashMap<>();
+        addRoute(route, handler);
     }
 
-    /**
-     * Add a handler for an additional array of methods. Note that {@code MethodHandlers}
-     * does not allow replacing the handler for an already existing method.
-     */
-    public RestMethodHandlers addMethods(RestHandler handler, RestRequest.Method... methods) {
-        for (RestRequest.Method method : methods) {
-            RestHandler existing = methodHandlers.putIfAbsent(method, handler);
-            if (existing != null) {
-                throw new IllegalArgumentException("Cannot replace existing handler for [" + path + "] for method: " + method);
-            }
+    RestMethodHandlers addRoute(RestHandler.Route route, RestHandler handler) {
+        if (methodHandlers.putIfAbsent(route.getMethod(), new RegisteredRoute(route, handler)) != null) {
+            throw new IllegalArgumentException("Cannot replace existing handler for [" + path + "] for method: " + route.getMethod());
         }
         return this;
+    }
+
+    RegisteredRoute getRegisteredRoute(RestRequest.Method method) {
+        return methodHandlers.get(method);
+    }
+
+    record RegisteredRoute(RestHandler.Route route, RestHandler handler) {
     }
 
     /**
@@ -73,7 +71,8 @@ final class RestMethodHandlers implements MethodHandlers {
      */
     @Nullable
     public RestHandler getHandler(RestRequest.Method method) {
-        return methodHandlers.get(method);
+        RegisteredRoute registered = methodHandlers.get(method);
+        return registered == null ? null : registered.handler();
     }
 
     /**

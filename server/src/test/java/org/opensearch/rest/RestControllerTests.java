@@ -95,7 +95,6 @@ import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
 
 public class RestControllerTests extends OpenSearchTestCase {
 
@@ -185,22 +184,6 @@ public class RestControllerTests extends OpenSearchTestCase {
         restHeaders.put("header.2", Collections.singletonList("true"));
         restHeaders.put("header.3", Collections.singletonList("false"));
         RestRequest fakeRequest = new FakeRestRequest.Builder(xContentRegistry()).withHeaders(restHeaders).build();
-        final RestController spyRestController = spy(restController);
-        when(spyRestController.getAllRestMethodHandlers(null, fakeRequest.rawPath())).thenReturn(new Iterator<RestMethodHandlers>() {
-            @Override
-            public boolean hasNext() {
-                return false;
-            }
-
-            @Override
-            public RestMethodHandlers next() {
-                return new RestMethodHandlers("/", (RestRequest request, RestChannel channel, NodeClient client) -> {
-                    assertEquals("true", threadContext.getHeader("header.1"));
-                    assertEquals("true", threadContext.getHeader("header.2"));
-                    assertNull(threadContext.getHeader("header.3"));
-                }, RestRequest.Method.GET);
-            }
-        });
         AssertingChannel channel = new AssertingChannel(fakeRequest, false, RestStatus.BAD_REQUEST);
         restController.dispatchRequest(fakeRequest, channel, threadContext);
         // the rest controller relies on the caller to stash the context, so we should expect these values here as we didn't stash the
@@ -259,7 +242,10 @@ public class RestControllerTests extends OpenSearchTestCase {
 
         controller.registerAsDeprecatedHandler(method, path, handler, deprecationMessage);
 
-        verify(controller).registerHandler(eq(method), eq(path), any(DeprecationRestHandler.class));
+        verify(controller).registerHandler(
+            eq(new RestHandler.DeprecatedRoute(method, path, deprecationMessage)),
+            any(DeprecationRestHandler.class)
+        );
     }
 
     public void testRegisterWithDeprecatedHandler() {
@@ -286,8 +272,11 @@ public class RestControllerTests extends OpenSearchTestCase {
 
         controller.registerWithDeprecatedHandler(method, path, handler, deprecatedMethod, deprecatedPath);
 
-        verify(controller).registerHandler(method, path, handler);
-        verify(controller).registerAsDeprecatedHandler(deprecatedMethod, deprecatedPath, handler, deprecationMessage);
+        verify(controller).registerHandler(eq(new RestHandler.ReplacedRoute(method, path, deprecatedMethod, deprecatedPath)), eq(handler));
+        verify(controller).registerHandler(
+            eq(new RestHandler.DeprecatedRoute(deprecatedMethod, deprecatedPath, deprecationMessage)),
+            any(DeprecationRestHandler.class)
+        );
     }
 
     public void testRegisterSecondMethodWithDifferentNamedWildcard() {
@@ -327,6 +316,130 @@ public class RestControllerTests extends OpenSearchTestCase {
         httpServerTransport.start();
         assertTrue(wrapperCalled.get());
         assertFalse(handlerCalled.get());
+    }
+
+    public void testWrapperReceivesSelectedRouteWithEncodedParameters() {
+        var selected = new AtomicReference<RestHandler.Route>();
+        var controller = new RestController(Collections.emptySet(), handler -> (request, channel, client) -> {
+            assertSame(channel.request(), request);
+            selected.set(request.matchedRoute());
+            handler.handleRequest(request, channel, client);
+        }, client, circuitBreakerService, usageService);
+        var item = new NamedRoute.Builder().method(RestRequest.Method.GET).path("/items/{id}").uniqueName("cluster:items/get").build();
+        var summary = new RestHandler.Route(RestRequest.Method.GET, "/items/summary");
+        controller.registerHandler(new RestHandler() {
+            @Override
+            public List<Route> routes() {
+                return List.of(item, summary);
+            }
+
+            @Override
+            public void handleRequest(RestRequest request, RestChannel channel, NodeClient client) throws IOException {
+                assertSame(channel.request(), request);
+                assertSame(selected.get(), request.matchedRoute());
+                assertEquals("a/b", request.param("view"));
+                if (request.matchedRoute() == item) {
+                    assertEquals("red/blue", request.param("id"));
+                }
+                channel.sendResponse(new BytesRestResponse(RestStatus.OK, BytesRestResponse.TEXT_CONTENT_TYPE, BytesArray.EMPTY));
+            }
+        });
+        for (String path : List.of("red%2Fblue", "summary")) {
+            String uri = "/items/" + path + "?view=a%2Fb&id=query";
+            var http = new FakeRestRequest.Builder(xContentRegistry()).withPath(uri).build();
+            RestRequest request = RestRequest.request(xContentRegistry(), http.getHttpRequest(), http.getHttpChannel());
+            assertNull(request.matchedRoute());
+            ThreadContext context = client.threadPool().getThreadContext();
+            try (ThreadContext.StoredContext ignored = context.stashContext()) {
+                controller.dispatchRequest(request, new AssertingChannel(request, true, RestStatus.OK), context);
+            }
+            assertSame(path.equals("summary") ? summary : item, selected.get());
+            assertSame(selected.get(), request.matchedRoute());
+            assertTrue(request.consumedParams().contains("view"));
+        }
+    }
+
+    public void testMatchedRouteDependsOnMethod() {
+        var get = new NamedRoute.Builder().method(RestRequest.Method.GET).path("/items").uniqueName("cluster:items/get").build();
+        var post = new RestHandler.Route(RestRequest.Method.POST, "/items", RestHandler.Route.Property.ADMINISTRATIVE);
+        RestHandler handler = new RestHandler() {
+            @Override
+            public List<Route> routes() {
+                return List.of(get, post);
+            }
+
+            @Override
+            public void handleRequest(RestRequest request, RestChannel channel, NodeClient client) throws Exception {
+                channel.sendResponse(new BytesRestResponse(RestStatus.OK, BytesRestResponse.TEXT_CONTENT_TYPE, BytesArray.EMPTY));
+            }
+        };
+        restController.registerHandler(get.getMethod(), get.getPath(), handler);
+        restController.registerHandler(post.getMethod(), post.getPath(), handler);
+        assertSame(get, dispatchRoute(RestRequest.Method.GET, "/items", RestStatus.OK));
+        assertSame(post, dispatchRoute(RestRequest.Method.POST, "/items", RestStatus.OK));
+        assertNull(dispatchRoute(RestRequest.Method.DELETE, "/items", RestStatus.METHOD_NOT_ALLOWED));
+    }
+
+    public void testMatchedDeprecatedRoute() {
+        var deprecated = new RestHandler.DeprecatedRoute(RestRequest.Method.GET, "/old", "Old endpoint");
+        restController.registerHandler(new RestHandler() {
+            @Override
+            public List<DeprecatedRoute> deprecatedRoutes() {
+                return List.of(deprecated);
+            }
+
+            @Override
+            public void handleRequest(RestRequest request, RestChannel channel, NodeClient client) throws Exception {
+                channel.sendResponse(new BytesRestResponse(RestStatus.OK, BytesRestResponse.TEXT_CONTENT_TYPE, BytesArray.EMPTY));
+            }
+        });
+        assertSame(deprecated, dispatchRoute(RestRequest.Method.GET, "/old", RestStatus.OK));
+        assertWarnings(deprecated.getDeprecationMessage());
+    }
+
+    public void testMatchedReplacedRoute() {
+        var replacement = new RestHandler.ReplacedRoute(RestRequest.Method.GET, "/current", "/previous");
+        restController.registerHandler(new RestHandler() {
+            @Override
+            public List<ReplacedRoute> replacedRoutes() {
+                return List.of(replacement);
+            }
+
+            @Override
+            public void handleRequest(RestRequest request, RestChannel channel, NodeClient client) throws Exception {
+                channel.sendResponse(new BytesRestResponse(RestStatus.OK, BytesRestResponse.TEXT_CONTENT_TYPE, BytesArray.EMPTY));
+            }
+        });
+        assertSame(replacement, dispatchRoute(RestRequest.Method.GET, "/current", RestStatus.OK));
+        var previous = dispatchRoute(RestRequest.Method.GET, "/previous", RestStatus.OK);
+        assertTrue(previous instanceof RestHandler.DeprecatedRoute);
+        assertEquals("/previous", previous.getPath());
+        assertWarnings("[GET /previous] is deprecated! Use [GET /current] instead.");
+    }
+
+    private RestHandler.Route dispatchRoute(RestRequest.Method method, String path, RestStatus status) {
+        var request = new FakeRestRequest.Builder(xContentRegistry()).withMethod(method).withPath(path).build();
+        ThreadContext context = client.threadPool().getThreadContext();
+        try (ThreadContext.StoredContext ignored = context.stashContext()) {
+            var channel = new AssertingChannel(request, true, status);
+            restController.dispatchRequest(request, channel, context);
+            assertTrue(channel.getSendResponseCalled());
+            return request.matchedRoute();
+        }
+    }
+
+    public void testMatchedRouteSurvivesCopyAndCannotBeReplaced() {
+        RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withPath("/items").build();
+        var route = new RestHandler.Route(RestRequest.Method.GET, "/items");
+        request.setMatchedRoute(route);
+        request.setMatchedRoute(route);
+        request.param("view");
+        RestRequest copy = new RestRequest(request);
+        assertSame(route, copy.matchedRoute());
+        assertTrue(copy.consumedParams().isEmpty());
+        var other = new RestHandler.Route(RestRequest.Method.GET, "/items");
+        expectThrows(IllegalStateException.class, () -> request.setMatchedRoute(other));
+        assertSame(route, request.matchedRoute());
     }
 
     public void testDispatchRequestAddsAndFreesBytesOnSuccess() {
