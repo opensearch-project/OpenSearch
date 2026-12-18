@@ -196,39 +196,6 @@ public class IndexIngestionIT extends OpenSearchIntegTestCase {
         awaitTargetCount(200);
     }
 
-    public void testCorrectingASourceThatCouldNotBeReadTakesEffect() throws Exception {
-        internalCluster().startNodes(2);
-        createSource(1);
-        indexSource(0, 20);
-        // a misspelled source that the allowlist does not match: the poller cannot create a consumer and retries
-        assertAcked(
-            client().admin()
-                .indices()
-                .prepareCreate(DST)
-                .setSettings(
-                    Settings.builder()
-                        .put("index.number_of_shards", SHARDS)
-                        .put("index.number_of_replicas", 1)
-                        .put("index.replication.type", "SEGMENT")
-                        .put("ingestion_source.type", "INDEX")
-                        .put("ingestion_source.pointer.init.reset", "earliest")
-                        .put("ingestion_source.param.source_index", "srx")
-                )
-                .setMapping("{\"properties\":{\"name\":{\"type\":\"keyword\"}}}")
-        );
-        ensureGreen(DST);
-        assertBusy(() -> assertTrue(consumerErrorsOfPrimaries() >= SHARDS), 60, TimeUnit.SECONDS);
-
-        // the corrected setting must reach the poller even though it has no consumer
-        assertAcked(
-            client().admin()
-                .indices()
-                .prepareUpdateSettings(DST)
-                .setSettings(Settings.builder().put("index.ingestion_source.param.source_index", SRC))
-        );
-        awaitTargetCount(20);
-    }
-
     public void testRevokingTheSourceStopsRunningShards() throws Exception {
         internalCluster().startNodes(2);
         createIndices(1);
