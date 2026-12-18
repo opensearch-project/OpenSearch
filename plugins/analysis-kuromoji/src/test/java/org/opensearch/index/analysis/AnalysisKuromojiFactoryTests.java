@@ -60,6 +60,8 @@ public class AnalysisKuromojiFactoryTests extends AnalysisFactoryTestCase {
         filters.put("japanesekatakanastem", KuromojiKatakanaStemmerFactory.class);
         filters.put("japanesenumber", KuromojiNumberFilterFactory.class);
         filters.put("japanesecompletion", KuromojiCompletionFilterFactory.class);
+        filters.put("japanesehiraganauppercase", KuromojiHiraganaUppercaseFilterFactory.class);
+        filters.put("japanesekatakanauppercase", KuromojiKatakanaUppercaseFilterFactory.class);
         return filters;
     }
 
