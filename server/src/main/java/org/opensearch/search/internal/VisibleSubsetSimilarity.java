@@ -48,6 +48,11 @@ final class VisibleSubsetSimilarity extends Similarity {
 
     @Override
     public SimScorer scorer(float boost, CollectionStatistics collectionStats, TermStatistics... termStats) {
+        if (collectionStats == null) {
+            // No visible document has the field. A synonym query still passes its own statistics for terms that
+            // occur here outside the subset.
+            return NO_VISIBLE_TERM;
+        }
         TermStatistics[] visible = Arrays.stream(termStats).filter(placeholder.negate()).toArray(TermStatistics[]::new);
         if (visible.length == termStats.length) {
             return delegate.scorer(boost, collectionStats, termStats);

@@ -14,6 +14,7 @@ import org.apache.lucene.document.Field;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.document.TextField;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReaderContext;
@@ -21,9 +22,12 @@ import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.CollectionStatistics;
+import org.apache.lucene.search.CombinedFieldQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.SynonymQuery;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TermStatistics;
 import org.apache.lucene.search.TopDocs;
@@ -49,6 +53,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -153,6 +158,40 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
         TopDocs top = searcher.search(query, 10);
         assertEquals(0, top.totalHits.value());
         assertNull("the dfs phase must contribute nothing for the field", searcher.visibleSubsetCollectionStatistics("body"));
+    }
+
+    public void testAFieldOnlyInExcludedDocumentsHasNoStatisticsAndScoresNothing() throws IOException {
+        try (Directory dir = newDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()))) {
+                writer.addDocument(doc("visible", "alpha", "v"));
+                Document hidden = doc("hidden", "alpha", "h");
+                hidden.add(new TextField("note", "only_hidden other", Field.Store.NO));
+                writer.addDocument(hidden);
+            }
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                ContextIndexSearcher searcher = searcher(reader, baseContext());
+                searcher.visibleSubsetFilter(VISIBLE);
+                assertNull("as on an index without the field", searcher.collectionStatistics("note"));
+                List<Query> queries = List.of(
+                    new TermQuery(new Term("note", "only_hidden")),
+                    new SynonymQuery.Builder("note").addTerm(new Term("note", "only_hidden")).addTerm(new Term("note", "other")).build(),
+                    // Boost creates the combined_fields weight without the searcher, so the wrapper decides in rewrite.
+                    new BoostQuery(
+                        new VisibleSubsetFieldsQuery(
+                            new CombinedFieldQuery.Builder("only_hidden").addField("note").build(),
+                            Set.of("note")
+                        ),
+                        2f
+                    )
+                );
+                for (Query text : queries) {
+                    Query query = new BooleanQuery.Builder().add(text, BooleanClause.Occur.MUST)
+                        .add(VISIBLE, BooleanClause.Occur.FILTER)
+                        .build();
+                    assertEquals(text.toString(), 0, searcher.search(query, 10).totalHits.value());
+                }
+            }
+        }
     }
 
     public void testUnscopedContextReadsWholeIndexStatistics() throws IOException {
@@ -296,8 +335,12 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
     }
 
     private ContextIndexSearcher searcher(SearchContext context) throws IOException {
+        return searcher(scopedReader, context);
+    }
+
+    private static ContextIndexSearcher searcher(IndexReader reader, SearchContext context) throws IOException {
         return new ContextIndexSearcher(
-            scopedReader,
+            reader,
             IndexSearcher.getDefaultSimilarity(),
             IndexSearcher.getDefaultQueryCache(),
             IndexSearcher.getDefaultQueryCachingPolicy(),
