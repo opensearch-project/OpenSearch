@@ -332,8 +332,7 @@ public class RestController implements HttpServerTransport.Dispatcher {
         }
     }
 
-    private void dispatchRequest(RestRequest request, RestChannel channel, RestMethodHandlers.RegisteredRoute match) throws Exception {
-        RestHandler handler = match.handler();
+    private void dispatchRequest(RestRequest request, RestChannel channel, RestHandler handler) throws Exception {
         final int contentLength = request.content().length();
         final MediaType mediaType = request.getMediaType();
         if (contentLength > 0) {
@@ -395,8 +394,7 @@ public class RestController implements HttpServerTransport.Dispatcher {
                 client.threadPool().getThreadContext().putHeader(SYSTEM_INDEX_ACCESS_CONTROL_HEADER_KEY, Boolean.FALSE.toString());
             }
 
-            RestRequest routed = new RestRequest(request, match.route());
-            handler.handleRequest(routed, responseChannel, client);
+            handler.handleRequest(request, responseChannel, client);
         } catch (Exception e) {
             responseChannel.sendResponse(new BytesRestResponse(responseChannel, e));
         }
@@ -481,7 +479,8 @@ public class RestController implements HttpServerTransport.Dispatcher {
                         return;
                     }
                 } else {
-                    dispatchRequest(request, channel, match);
+                    request.setMatchedRoute(match.route());
+                    dispatchRequest(request, channel, match.handler());
                     return;
                 }
             }

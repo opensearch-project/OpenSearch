@@ -338,6 +338,7 @@ public class RestControllerTests extends OpenSearchTestCase {
     public void testWrapperReceivesSelectedRouteWithEncodedParameters() {
         var selected = new AtomicReference<RestHandler.Route>();
         var controller = new RestController(Collections.emptySet(), handler -> (request, channel, client) -> {
+            assertSame(channel.request(), request);
             selected.set(request.matchedRoute());
             handler.handleRequest(request, channel, client);
         }, client, circuitBreakerService, usageService);
@@ -351,6 +352,7 @@ public class RestControllerTests extends OpenSearchTestCase {
 
             @Override
             public void handleRequest(RestRequest request, RestChannel channel, NodeClient client) throws IOException {
+                assertSame(channel.request(), request);
                 assertSame(selected.get(), request.matchedRoute());
                 assertEquals("a/b", request.param("view"));
                 if (request.matchedRoute() == item) {
@@ -369,8 +371,22 @@ public class RestControllerTests extends OpenSearchTestCase {
                 controller.dispatchRequest(request, new AssertingChannel(request, true, RestStatus.OK), context);
             }
             assertSame(path.equals("summary") ? summary : item, selected.get());
+            assertSame(selected.get(), request.matchedRoute());
             assertTrue(request.consumedParams().contains("view"));
         }
+    }
+
+    public void testMatchedRouteSurvivesCopyAndCannotBeReplaced() {
+        RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withPath("/items").build();
+        var route = new RestHandler.Route(RestRequest.Method.GET, "/items");
+        request.setMatchedRoute(route);
+        request.param("view");
+        RestRequest copy = new RestRequest(request);
+        assertSame(route, copy.matchedRoute());
+        assertTrue(copy.consumedParams().isEmpty());
+        var other = new RestHandler.Route(RestRequest.Method.GET, "/items");
+        expectThrows(IllegalStateException.class, () -> request.setMatchedRoute(other));
+        assertSame(route, request.matchedRoute());
     }
 
     public void testDispatchRequestAddsAndFreesBytesOnSuccess() {
