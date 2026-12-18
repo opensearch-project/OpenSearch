@@ -9,16 +9,29 @@
 package org.opensearch.analytics.backend;
 
 import org.apache.arrow.memory.BufferAllocator;
+import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.search.QueryCache;
 import org.apache.lucene.search.QueryCachingPolicy;
 import org.opensearch.analytics.spi.CommonExecutionContext;
 import org.opensearch.analytics.spi.ShuffleBufferRegistry;
+import org.opensearch.common.CheckedFunction;
+import org.opensearch.common.util.io.IOUtils;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.index.engine.exec.IndexReaderProvider.Reader;
+import org.opensearch.index.engine.exec.SearchableDirectoryReaderProvider;
 import org.opensearch.index.mapper.MapperService;
 import org.opensearch.tasks.Task;
+
+import java.io.Closeable;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.function.BiFunction;
 
 /**
  * Execution context carrying reader and plan state through
@@ -26,7 +39,7 @@ import org.opensearch.tasks.Task;
  *
  * @opensearch.internal
  */
-public class ShardScanExecutionContext implements CommonExecutionContext {
+public class ShardScanExecutionContext implements CommonExecutionContext, Closeable {
 
     private final String tableName;
     private final Reader reader;
@@ -42,6 +55,10 @@ public class ShardScanExecutionContext implements CommonExecutionContext {
     private QueryCachingPolicy queryCachingPolicy;
     private ShardId shardId;
     private boolean hasPartialAggregate;
+    private CheckedFunction<DirectoryReader, DirectoryReader, IOException> directoryReaderWrapper = reader -> reader;
+    private boolean queryCacheAllowed;
+    private final Map<SearchableDirectoryReaderProvider, SearchableDirectoryReaderProvider> requestReaders = new IdentityHashMap<>();
+    private final List<DirectoryReader> wrappedDirectoryReaders = new ArrayList<>();
 
     /**
      * Constructs an execution context.
@@ -188,6 +205,70 @@ public class ShardScanExecutionContext implements CommonExecutionContext {
 
     public void setShardId(ShardId shardId) {
         this.shardId = shardId;
+    }
+
+    /**
+     * Sets the index reader wrapper of the shard, for example the one of a security plugin, which applies read-access
+     * restrictions to Lucene readers of the shard. See {@code IndexShard#wrapReader(DirectoryReader)}.
+     */
+    public void setDirectoryReaderWrapper(CheckedFunction<DirectoryReader, DirectoryReader, IOException> directoryReaderWrapper) {
+        this.directoryReaderWrapper = Objects.requireNonNull(directoryReaderWrapper, "directoryReaderWrapper must not be null");
+    }
+
+    /**
+     * Whether the searches of this request may use the query cache of the shard. False by default.
+     *
+     * <p>Security-critical: must be false if the request is subject to read-access restrictions. The entries of the
+     * shared query cache only depend on the query and the segment, so a match cached for another user could reveal what
+     * the restrictions hide.
+     */
+    public boolean isQueryCacheAllowed() {
+        return queryCacheAllowed;
+    }
+
+    public void setQueryCacheAllowed(boolean queryCacheAllowed) {
+        this.queryCacheAllowed = queryCacheAllowed;
+    }
+
+    /**
+     * Returns the reader to search for this request instead of {@code reader}, a reader of the shard: {@code readerFactory}
+     * creates it from {@code reader} and the {@link DirectoryReader} of {@code reader} wrapped with the index reader
+     * wrapper of the shard, which applies read-access restrictions.
+     *
+     * <p>Backends that search Lucene readers of the shard must use this method. All operators of this context get the
+     * same reader for the same {@code reader}, so that they can share one searcher. The reader is specific to this
+     * context, as the restrictions can depend on the user of the request. Closing this context closes the wrapped
+     * {@link DirectoryReader}s, which does not close the readers of the shard.
+     */
+    // The value of each entry is created by readerFactory from its key, so it has the type of the key.
+    @SuppressWarnings("unchecked")
+    public synchronized <R extends SearchableDirectoryReaderProvider> R readerForRequest(
+        R reader,
+        BiFunction<R, DirectoryReader, R> readerFactory
+    ) throws IOException {
+        R requestReader = (R) requestReaders.get(reader);
+        if (requestReader == null) {
+            DirectoryReader wrappedDirectoryReader = directoryReaderWrapper.apply(reader.directoryReader());
+            // Without a wrapper, or if the wrapper does not change it, this is the reader of the shard, which must not be
+            // closed with this context.
+            if (wrappedDirectoryReader != reader.directoryReader()) {
+                wrappedDirectoryReaders.add(wrappedDirectoryReader);
+            }
+            requestReader = readerFactory.apply(reader, wrappedDirectoryReader);
+            requestReaders.put(reader, requestReader);
+        }
+        return requestReader;
+    }
+
+    /** Closes the readers wrapped by {@link #readerForRequest}. */
+    @Override
+    public synchronized void close() throws IOException {
+        try {
+            IOUtils.close(wrappedDirectoryReaders);
+        } finally {
+            wrappedDirectoryReaders.clear();
+            requestReaders.clear();
+        }
     }
 
     /** Whether the fragment contains a PARTIAL aggregate instruction. */

@@ -59,6 +59,7 @@ import org.opensearch.index.engine.dataformat.stub.MockSearchBackEndPlugin;
 import org.opensearch.index.engine.dataformat.stub.MockWriter;
 import org.opensearch.index.engine.exec.EngineReaderManager;
 import org.opensearch.index.engine.exec.IndexReaderProvider;
+import org.opensearch.index.engine.exec.PolicyAwareGet;
 import org.opensearch.index.engine.exec.SearchableDirectoryReaderProvider;
 import org.opensearch.index.engine.exec.Segment;
 import org.opensearch.index.engine.exec.WriterFileSet;
@@ -72,6 +73,7 @@ import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.mapper.ParsedDocument;
 import org.opensearch.index.mapper.SeqNoFieldMapper;
 import org.opensearch.index.mapper.Uid;
+import org.opensearch.index.security.IndexReadAccessPolicy;
 import org.opensearch.index.seqno.RetentionLeases;
 import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.index.shard.ShardPath;
@@ -133,7 +135,9 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -4985,10 +4989,13 @@ public class DataFormatAwareEngineTests extends OpenSearchTestCase {
         }
     }
 
-    /** Calls the new getById(Engine.Get, searcherFactory) and unwraps the pre-materialized lookup.
-     *  DFA engines ignore the searcher factory, so a no-op factory is supplied. */
+    /** Calls getById(PolicyAwareGet, searcherFactory) without read-access restrictions and unwraps the
+     *  pre-materialized lookup. DFA engines ignore the searcher factory, so a no-op factory is supplied. */
     private static DocumentLookupResult getByIdLookup(DataFormatAwareEngine engine, Engine.Get get) throws IOException {
-        Engine.GetResult result = engine.getById(get, (source, scope) -> null);
+        Engine.GetResult result = engine.getById(
+            PolicyAwareGet.of(get, IndexReadAccessPolicy.Combined.unrestricted()),
+            (source, scope) -> null
+        );
         return result.exists() ? ((DocumentLookupResult.PreMaterialized) result).lookup() : DocumentLookupResult.notFound(get.id());
     }
 
@@ -5010,7 +5017,7 @@ public class DataFormatAwareEngineTests extends OpenSearchTestCase {
 
             Engine.Get stale = new Engine.Get(true, true, "1", new Term(IdFieldMapper.NAME, Uid.encodeId("1"))).setIfSeqNo(3L)
                 .setIfPrimaryTerm(1L);
-            expectThrows(VersionConflictEngineException.class, () -> engine.getById(stale, (source, scope) -> null));
+            expectThrows(VersionConflictEngineException.class, () -> getByIdLookup(engine, stale));
         }
     }
 
@@ -5063,11 +5070,11 @@ public class DataFormatAwareEngineTests extends OpenSearchTestCase {
             engine.refresh("test");
 
             Engine.Get stale = new Engine.Get(true, true, "1", new Term(IdFieldMapper.NAME, Uid.encodeId("1"))).version(1L);
-            expectThrows(VersionConflictEngineException.class, () -> engine.getById(stale, (source, scope) -> null));
+            expectThrows(VersionConflictEngineException.class, () -> getByIdLookup(engine, stale));
 
             // A version ahead of the stored one must conflict as well, not be silently served.
             Engine.Get future = new Engine.Get(true, true, "1", new Term(IdFieldMapper.NAME, Uid.encodeId("1"))).version(99L);
-            expectThrows(VersionConflictEngineException.class, () -> engine.getById(future, (source, scope) -> null));
+            expectThrows(VersionConflictEngineException.class, () -> getByIdLookup(engine, future));
         }
     }
 
@@ -5111,6 +5118,55 @@ public class DataFormatAwareEngineTests extends OpenSearchTestCase {
             DocumentLookupResult result = getByIdLookup(engine, get);
             assertTrue("doc should be found from translog", result.exists());
             assertThat(result.seqNo(), equalTo(0L));
+        }
+    }
+
+    public void testFieldLevelRestrictedGetFiltersTranslogSource() throws IOException {
+        DocumentLookupProvider provider = mockLookupProvider();
+        IndexReadAccessPolicy.FieldLevel fieldLevelPolicy = mock(IndexReadAccessPolicy.FieldLevel.class);
+        when(fieldLevelPolicy.hasRestrictions()).thenReturn(true);
+        when(fieldLevelPolicy.ruleForIndex(any())).thenReturn(
+            IndexReadAccessPolicy.FieldLevel.Rule.of(field -> "value".equals(field) == false)
+        );
+        PolicyAwareGet get = PolicyAwareGet.of(
+            realtimeGet("1"),
+            IndexReadAccessPolicy.Combined.of(
+                IndexReadAccessPolicy.DocumentLevel.unrestricted(),
+                fieldLevelPolicy,
+                IndexReadAccessPolicy.FieldValueTransformations.unrestricted()
+            )
+        );
+        try (DataFormatAwareEngine engine = createDFAEngineWithLookupProvider(store, createTempDir(), provider)) {
+            engine.index(indexOp(createParsedDocWithInput("1", null)));
+
+            Engine.GetResult result = engine.getById(get, (source, scope) -> null);
+
+            assertTrue("the translog hit must be served", result.exists());
+            assertEquals("{}", ((DocumentLookupResult.PreMaterialized) result).lookup().source().utf8ToString());
+            verify(provider, never()).getById(any(), any(), any(), any());
+        }
+    }
+
+    public void testDocumentLevelRestrictedGetFromTranslogIsRejected() throws IOException {
+        DocumentLookupProvider provider = mockLookupProvider();
+        IndexReadAccessPolicy.DocumentLevel documentLevelPolicy = mock(IndexReadAccessPolicy.DocumentLevel.class);
+        when(documentLevelPolicy.hasRestrictions()).thenReturn(true);
+        PolicyAwareGet get = PolicyAwareGet.of(
+            realtimeGet("1"),
+            IndexReadAccessPolicy.Combined.of(
+                documentLevelPolicy,
+                IndexReadAccessPolicy.FieldLevel.unrestricted(),
+                IndexReadAccessPolicy.FieldValueTransformations.unrestricted()
+            )
+        );
+        try (DataFormatAwareEngine engine = createDFAEngineWithLookupProvider(store, createTempDir(), provider)) {
+            engine.index(indexOp(createParsedDocWithInput("1", null)));
+
+            OpenSearchStatusException exception = expectThrows(
+                OpenSearchStatusException.class,
+                () -> engine.getById(get, (source, scope) -> null)
+            );
+            assertEquals(RestStatus.FORBIDDEN, exception.status());
         }
     }
 

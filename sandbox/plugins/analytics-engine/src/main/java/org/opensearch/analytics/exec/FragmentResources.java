@@ -179,6 +179,9 @@ public final class FragmentResources implements AutoCloseable {
                 else first.addSuppressed(e);
             }
         }
+        // Closes the readers the backends wrapped for this fragment, after the engine and the delegation bindings that
+        // use them.
+        first = closeQuietly(executionContext, first);
         // partitionedSink is closed by the routing flow in AnalyticsSearchService BEFORE this
         // close() runs, so the sink's isLast markers are guaranteed to ship before the engine /
         // reader are torn down. We don't double-close here — close() is idempotent on the sink
