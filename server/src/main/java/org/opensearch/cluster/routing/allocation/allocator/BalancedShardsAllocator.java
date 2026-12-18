@@ -67,6 +67,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import static org.opensearch.cluster.routing.allocation.ConstraintTypes.CLUSTER_PRIMARY_SHARD_BALANCE_CONSTRAINT_ID;
 import static org.opensearch.cluster.routing.allocation.ConstraintTypes.CLUSTER_PRIMARY_SHARD_REBALANCE_CONSTRAINT_ID;
@@ -249,6 +250,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
     private volatile float indexBalanceFactor;
     private volatile float shardBalanceFactor;
     private volatile WeightFunction weightFunction;
+    private volatile WeightFunction searchWeightFunction;
     private volatile float threshold;
     private volatile long primaryConstraintThreshold;
 
@@ -362,6 +364,20 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             this.preferPrimaryShardBalance,
             this.preferPrimaryShardRebalance
         );
+        // Search nodes hold no primaries, so their weight function never limits primaries.
+        searchWeightFunction = new WeightFunction(
+            this.indexBalanceFactor,
+            this.shardBalanceFactor,
+            this.preferPrimaryShardRebalanceBuffer,
+            this.primaryConstraintThreshold,
+            false,
+            false
+        );
+    }
+
+    // package-private for testing
+    WeightFunction weightFunction(LocalShardsBalancer.NodeGroup group) {
+        return group == LocalShardsBalancer.NodeGroup.SEARCH ? searchWeightFunction : weightFunction;
     }
 
     /**
@@ -417,22 +433,20 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             failAllocationOfNewPrimaries(allocation);
             return;
         }
-        final ShardsBalancer localShardsBalancer = new LocalShardsBalancer(
-            logger,
-            allocation,
-            shardMovementStrategy,
-            weightFunction,
-            threshold,
-            preferPrimaryShardBalance,
-            preferPrimaryShardRebalance,
-            clusterAllocationFilterAwareBalanceEnabled,
-            ignoreThrottleInRestore,
-            this::allocatorTimedOut
-        );
+        // Data nodes and search nodes never hold each other's shard copies, so each group gets a balancer of its own.
+        final ShardsBalancer[] localShardsBalancers = {
+            newLocalShardsBalancer(allocation, LocalShardsBalancer.NodeGroup.DATA, this::allocatorTimedOut),
+            newLocalShardsBalancer(allocation, LocalShardsBalancer.NodeGroup.SEARCH, this::allocatorTimedOut) };
         this.startTime = System.nanoTime();
-        localShardsBalancer.allocateUnassigned();
-        localShardsBalancer.moveShards();
-        localShardsBalancer.balance();
+        for (ShardsBalancer localShardsBalancer : localShardsBalancers) {
+            localShardsBalancer.allocateUnassigned();
+        }
+        for (ShardsBalancer localShardsBalancer : localShardsBalancers) {
+            localShardsBalancer.moveShards();
+        }
+        for (ShardsBalancer localShardsBalancer : localShardsBalancers) {
+            localShardsBalancer.balance();
+        }
         scheduleRerouteIfAllocatorTimedOut();
 
         final ShardsBalancer remoteShardsBalancer = new RemoteShardsBalancer(logger, allocation);
@@ -444,16 +458,9 @@ public class BalancedShardsAllocator implements ShardsAllocator {
 
     @Override
     public ShardAllocationDecision decideShardAllocation(final ShardRouting shard, final RoutingAllocation allocation) {
-        ShardsBalancer localShardsBalancer = new LocalShardsBalancer(
-            logger,
+        ShardsBalancer localShardsBalancer = newLocalShardsBalancer(
             allocation,
-            shardMovementStrategy,
-            weightFunction,
-            threshold,
-            preferPrimaryShardBalance,
-            preferPrimaryShardRebalance,
-            clusterAllocationFilterAwareBalanceEnabled,
-            ignoreThrottleInRestore,
+            LocalShardsBalancer.NodeGroup.of(shard),
             () -> false // as we don't need to check if timed out or not while just understanding ShardAllocationDecision
         );
         AllocateUnassignedDecision allocateUnassignedDecision = AllocateUnassignedDecision.NOT_TAKEN;
@@ -468,6 +475,26 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             }
         }
         return new ShardAllocationDecision(allocateUnassignedDecision, moveDecision);
+    }
+
+    private ShardsBalancer newLocalShardsBalancer(
+        RoutingAllocation allocation,
+        LocalShardsBalancer.NodeGroup group,
+        Supplier<Boolean> timedOutFunc
+    ) {
+        return new LocalShardsBalancer(
+            logger,
+            allocation,
+            shardMovementStrategy,
+            weightFunction(group),
+            threshold,
+            preferPrimaryShardBalance,
+            preferPrimaryShardRebalance,
+            clusterAllocationFilterAwareBalanceEnabled,
+            ignoreThrottleInRestore,
+            timedOutFunc,
+            group
+        );
     }
 
     private void failAllocationOfNewPrimaries(RoutingAllocation allocation) {
