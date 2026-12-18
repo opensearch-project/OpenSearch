@@ -752,10 +752,16 @@ public class DefaultStreamPoller implements StreamPoller {
      * Initializes the consumer using the provided consumerFactory. If an error is encountered during initialization,
      * the poller thread sleeps for the provided duration before retrying/proceeding with the polling loop.
      */
-    private synchronized void initializeConsumer() {
-        try {
+    private void initializeConsumer() {
+        // Only snapshot state under the lock. Consumer creation and the retry sleep can block for a long time and must not
+        // hold the monitor, otherwise requestConsumerReinitialization (called on the cluster state applier thread) would block.
+        final IndexMetadata metadataToUse;
+        synchronized (this) {
             reinitializeConsumer = false;
-            this.consumer = consumerFactory.createShardConsumer(consumerClientId, shardId, currentIndexMetadata);
+            metadataToUse = currentIndexMetadata;
+        }
+        try {
+            this.consumer = consumerFactory.createShardConsumer(consumerClientId, shardId, metadataToUse);
             logger.info("Successfully initialized consumer for shard {}", shardId);
         } catch (Exception e) {
             logger.warn("Failed to create consumer for shard {}: {}", shardId, e.getMessage());
