@@ -134,8 +134,9 @@ final class Netty4HttpRejectionHandler extends ChannelDuplexHandler {
                     && transportRunning.getAsBoolean()
                     && ctx.channel().isActive()
                     && ctx.channel() instanceof DuplexChannel channel) {
-                    ctx.flush();
+                    // Flushing can complete the write inline and invoke a listener that calls close again.
                     closeAfter(channel, earlyResponse);
+                    ctx.flush();
                 }
                 if (context == null) {
                     ctx.close(promise);
@@ -155,9 +156,14 @@ final class Netty4HttpRejectionHandler extends ChannelDuplexHandler {
     /** Installs close protection for a response that is being, or has been, written. Its promise bounds the delivery lifecycle. */
     void closeAfter(DuplexChannel channel, ChannelPromise response) {
         assert channel.eventLoop().inEventLoop();
+        assert context == null;
         // First, in front of TLS: every close() requested behind this handler reaches it before the socket, and the input
         // it discards is neither decrypted nor decoded. The response itself is written through the whole pipeline.
         channel.pipeline().addFirst(NAME, this);
+        if (closed) {
+            // Resuming reads in handlerAdded can let the transport close the channel before addFirst returns.
+            return;
+        }
         deadline = channel.eventLoop().schedule(() -> {
             logger.debug("closing {} at the deadline for its early response, during {}", channel, operation);
             closeNow();
@@ -211,8 +217,14 @@ final class Netty4HttpRejectionHandler extends ChannelDuplexHandler {
         if (((DuplexChannel) context.channel()).isInputShutdown()) {
             closeNow();
         } else {
-            // Observe raw input before this handler discards it, and let Netty close on inactivity.
-            context.pipeline().addBefore(NAME, null, new ReadTimeoutHandler(DRAIN_IDLE_NANOS, TimeUnit.NANOSECONDS));
+            // Observe raw input before this handler discards it.
+            context.pipeline().addBefore(NAME, null, new ReadTimeoutHandler(DRAIN_IDLE_NANOS, TimeUnit.NANOSECONDS) {
+                @Override
+                protected void readTimedOut(ChannelHandlerContext ctx) {
+                    logger.debug("closing {} after its early response drain became idle", ctx.channel());
+                    closeNow();
+                }
+            });
         }
     }
 
@@ -227,8 +239,10 @@ final class Netty4HttpRejectionHandler extends ChannelDuplexHandler {
     }
 
     private void finish() {
-        closed = true;
-        FutureUtils.cancel(deadline);
+        if (closed == false) {
+            closed = true;
+            FutureUtils.cancel(deadline);
+        }
     }
 
     @Override
@@ -251,17 +265,18 @@ final class Netty4HttpRejectionHandler extends ChannelDuplexHandler {
     @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
         ExceptionsHelper.maybeDieOnAnotherThread(cause);
-        // Socket errors and the drain's idle timeout arrive here; the HTTP guards handle decoding errors.
+        // The HTTP guards handle decoding errors before they reach this handler.
         logger.debug("closing {} after an exception during the early response's {}", ctx.channel(), operation, cause);
         closeNow();
     }
 
     @Override
     public void close(ChannelHandlerContext ctx, ChannelPromise promise) {
-        if (transportRunning.getAsBoolean()) {
-            // must not overtake the response; the deadline still bounds how long the connection stays open
+        if (closed || transportRunning.getAsBoolean()) {
+            // Complete each caller's promise when the staged or already-started close finishes.
             ctx.channel().closeFuture().addListener(f -> promise.trySuccess());
-        } else {
+        } else if (promise.setUncancellable()) {
+            finish();
             ctx.close(promise);
         }
     }

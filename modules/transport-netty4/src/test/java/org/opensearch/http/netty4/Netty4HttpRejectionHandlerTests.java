@@ -13,6 +13,7 @@ import org.junit.After;
 
 import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -94,6 +95,15 @@ public class Netty4HttpRejectionHandlerTests extends OpenSearchTestCase {
 
     private void assertDrainDeadline(int deadlineSeconds, int reads) {
         reject(null);
+        final AtomicInteger closeCalls = new AtomicInteger();
+        channel.pipeline().addFirst(new ChannelOutboundHandlerAdapter() {
+            @Override
+            public void close(ChannelHandlerContext ctx, ChannelPromise promise) {
+                closeCalls.incrementAndGet();
+                // Keep the pipeline installed until all close requests from the timeout have passed through it.
+                ctx.executor().schedule(() -> ctx.close(promise), 0, NANOSECONDS);
+            }
+        });
         response.setSuccess();
         assertTrue(channel.isOutputShutdown());
         for (int i = 0; i < reads; i++) {
@@ -110,6 +120,7 @@ public class Netty4HttpRejectionHandlerTests extends OpenSearchTestCase {
             assertTrue("The earlier idle deadline must observe the last read", channel.isOpen());
         }
         assertClosesAfter(SECONDS.toNanos(deadlineSeconds - elapsed), "Drain deadline with " + reads + " reads");
+        assertEquals(1, closeCalls.get());
     }
 
     public void testCloseWaitsForResponseAndDrain() {
@@ -151,6 +162,46 @@ public class Netty4HttpRejectionHandlerTests extends OpenSearchTestCase {
         transportRunning = false;
         assertTrue(channel.pipeline().close().isSuccess());
         assertFalse(channel.isOpen());
+    }
+
+    public void testReentrantCloseDuringTransportStop() {
+        startRequest();
+        channel.pipeline().write(response(HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE, false));
+        final AtomicInteger closeCalls = new AtomicInteger();
+        final ChannelPromise reentrantClose = channel.newPromise();
+        channel.pipeline().addFirst(new ChannelOutboundHandlerAdapter() {
+            @Override
+            public void close(ChannelHandlerContext ctx, ChannelPromise promise) {
+                if (closeCalls.incrementAndGet() == 1) {
+                    channel.pipeline().close(reentrantClose);
+                }
+                ctx.close(promise);
+            }
+        });
+        transportRunning = false;
+        assertTrue(channel.pipeline().close().isSuccess());
+        assertEquals(1, closeCalls.get());
+        assertEquals(0, channel.outputShutdowns);
+        assertFalse(channel.isOpen());
+        assertTrue(reentrantClose.isSuccess());
+    }
+
+    public void testTransportStopWhileResumingReads() {
+        startRequest();
+        channel.config().setAutoRead(false);
+        channel.pipeline().addLast(new ChannelOutboundHandlerAdapter() {
+            @Override
+            public void read(ChannelHandlerContext ctx) {
+                transportRunning = false;
+                ctx.pipeline().close();
+            }
+        });
+        channel.pipeline().write(response(HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE, true));
+
+        assertTrue(channel.pipeline().close().isSuccess());
+        assertFalse(channel.isOpen());
+        assertEquals(0, channel.outputShutdowns);
+        assertEquals(-1, channel.runScheduledPendingTasks());
     }
 
     public void testSocketFailureClosesImmediately() {
@@ -243,6 +294,25 @@ public class Netty4HttpRejectionHandlerTests extends OpenSearchTestCase {
         final ChannelFuture close = channel.pipeline().close();
         assertFalse("A close that does follow must still be staged", close.isDone());
         assertTrue(channel.isOutputShutdown());
+    }
+
+    public void testReentrantCloseDuringFlush() {
+        startRequest();
+        final ChannelFuture write = channel.pipeline().write(response(HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE, true));
+        final ChannelPromise reentrantClose = channel.newPromise();
+        write.addListener(f -> channel.pipeline().close(reentrantClose));
+        assertFalse(write.isDone());
+        assertNull(channel.pipeline().get(Netty4HttpRejectionHandler.class));
+
+        final ChannelFuture close = channel.pipeline().close();
+
+        assertTrue(write.isSuccess());
+        assertFalse("The outer close must wait for draining: " + close.cause(), close.isDone());
+        assertFalse("The reentrant close must wait for draining", reentrantClose.isDone());
+        assertEquals(1, channel.outputShutdowns);
+        assertClosesAfter(SECONDS.toNanos(5), "A reentrant close must wait for the bounded drain");
+        assertTrue(close.isSuccess());
+        assertTrue(reentrantClose.isSuccess());
     }
 
     public void testCloseDuringStagedCloseBypassesHandlersInBetween() {
