@@ -64,6 +64,7 @@ import org.opensearch.script.Script;
 import org.opensearch.script.ScriptType;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
+import org.opensearch.search.internal.SearchContext;
 import org.opensearch.test.InternalSettingsPlugin;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.ParameterizedDynamicSettingsOpenSearchIntegTestCase;
@@ -92,6 +93,7 @@ import java.util.function.Supplier;
 import static org.opensearch.common.xcontent.XContentFactory.jsonBuilder;
 import static org.opensearch.index.query.QueryBuilders.functionScoreQuery;
 import static org.opensearch.index.query.QueryBuilders.matchAllQuery;
+import static org.opensearch.index.query.QueryBuilders.termQuery;
 import static org.opensearch.index.query.functionscore.ScoreFunctionBuilders.fieldValueFactorFunction;
 import static org.opensearch.script.MockScriptPlugin.NAME;
 import static org.opensearch.search.SearchService.CLUSTER_CONCURRENT_SEGMENT_SEARCH_SETTING;
@@ -2674,6 +2676,150 @@ public class FieldSortIT extends ParameterizedDynamicSettingsOpenSearchIntegTest
         } else {
             for (int i = 1; i < 20; i++) {
                 assertThat(Arrays.toString(sortValues), sortValues[i - 1], greaterThanOrEqualTo(sortValues[i]));
+            }
+        }
+    }
+
+    /**
+     * An unsigned_long sort on a field that is missing from some of the matching documents must not fail the shard once the
+     * number of matching documents passes the track_total_hits threshold, and must return the same page as an exact count.
+     */
+    public void testUnsignedLongSortOnSparseFieldMatchingMoreDocsThanTotalHitsThreshold() throws Exception {
+        assertUnsignedLongSortReturnsExactPage("sparse_unsigned_long", UNSIGNED_LONG_POINTS, false, true, 3000, 3000, 3000, 3000);
+    }
+
+    /**
+     * Same as above for a field that holds two values in some of the documents, which sorts through the multi-valued doc values
+     * wrapper (min of the values for an ascending sort, max for a descending one).
+     */
+    public void testUnsignedLongSortOnSparseMultiValuedFieldMatchingMoreDocsThanTotalHitsThreshold() throws Exception {
+        assertUnsignedLongSortReturnsExactPage(
+            "sparse_multi_valued_unsigned_long",
+            UNSIGNED_LONG_POINTS,
+            true,
+            true,
+            3000,
+            3000,
+            3000,
+            3000
+        );
+    }
+
+    /**
+     * The values in these tests are about 2^63 apart from zero and 7 apart from each other, so a double cannot tell
+     * neighbouring values apart. The skipping logic must compare exact values: otherwise, once the bottom of the queue
+     * reaches the last segment's values, it skips the documents whose value is greater than the bottom but rounds to the
+     * same double, and the page is wrong although no shard fails. A small last segment reaches that state, so these
+     * layouts are pinned (no background refresh, no merges).
+     */
+    public void testUnsignedLongSortOnValuesCloserThanDoublePrecision() throws Exception {
+        final int[][] layouts = { { 3000, 3000, 3000, 1500, 1500 }, { 11000, 1000 } };
+        for (int l = 0; l < layouts.length; l++) {
+            assertUnsignedLongSortReturnsExactPage("dense_unsigned_long_" + l, UNSIGNED_LONG_POINTS, false, false, layouts[l]);
+            assertUnsignedLongSortReturnsExactPage("sparse_unsigned_long_" + l, UNSIGNED_LONG_POINTS, false, true, layouts[l]);
+        }
+        assertUnsignedLongSortReturnsExactPage("sparse_multi_valued_unsigned_long_0", UNSIGNED_LONG_POINTS, true, true, layouts[0]);
+    }
+
+    /**
+     * An unindexed field with a doc values skip list has no points, so Lucene would skip with the doc values skipper, which
+     * compares the stored 64-bit patterns. Their signed order differs from the unsigned order of the values, so the sort must
+     * not skip there.
+     */
+    public void testUnsignedLongSortOnUnindexedFieldWithSkipList() throws Exception {
+        final String mapping = "type=unsigned_long,index=false,skip_list=true";
+        assertUnsignedLongSortReturnsExactPage("dense_skip_list_unsigned_long", mapping, false, false, 3000, 3000, 3000, 1500, 1500);
+        assertUnsignedLongSortReturnsExactPage("sparse_skip_list_unsigned_long", mapping, false, true, 3000, 3000, 3000, 1500, 1500);
+    }
+
+    /**
+     * Indexes one segment per entry of {@code segmentSizes}, then checks the first page of an unsigned_long sort in both
+     * orders and for every track_total_hits mode against the page computed from the indexed values.
+     */
+    private static final String UNSIGNED_LONG_POINTS = "type=unsigned_long";
+
+    private void assertUnsignedLongSortReturnsExactPage(
+        String index,
+        String fieldMapping,
+        boolean multiValued,
+        boolean sparse,
+        int... segmentSizes
+    ) throws Exception {
+        assertAcked(
+            prepareCreate(index).setSettings(
+                Settings.builder()
+                    .put("index.number_of_shards", 1)
+                    .put("index.number_of_replicas", 0)
+                    .put("index.refresh_interval", -1)
+                    .put("index.merge.enabled", false)
+            ).setMapping("create_time", fieldMapping, "inst_type", "type=keyword")
+        );
+        ensureGreen(index);
+
+        // Document i has no create_time when sparse and i % 10 == 0, otherwise the value base + 7 * i. With multiValued it also
+        // has base + 7 * i + 50 when i % 3 == 0, so the min of its values is 7 * i and the max is 7 * i + 50.
+        final BigInteger base = BigInteger.valueOf(Long.MAX_VALUE).add(BigInteger.valueOf(1_000_000));
+        final List<Integer> idsWithValue = new ArrayList<>();
+        int i = 0;
+        for (int segmentSize : segmentSizes) {
+            BulkRequestBuilder bulk = client().prepareBulk();
+            for (int end = i + segmentSize; i < end; i++) {
+                XContentBuilder source = jsonBuilder().startObject().field("inst_type", "1");
+                if (sparse == false || i % 10 != 0) {
+                    BigInteger value = base.add(BigInteger.valueOf(i * 7L));
+                    if (multiValued && i % 3 == 0) {
+                        source.field("create_time", List.of(value, value.add(BigInteger.valueOf(50))));
+                    } else {
+                        source.field("create_time", value);
+                    }
+                    idsWithValue.add(i);
+                }
+                bulk.add(client().prepareIndex(index).setId(Integer.toString(i)).setSource(source.endObject()));
+            }
+            assertFalse(bulk.get().hasFailures());
+            // one segment per batch, so the comparator builds a competitive iterator per segment
+            refresh(index);
+        }
+        assertThat(
+            client().admin().indices().prepareStats(index).setSegments(true).get().getPrimaries().getSegments().getCount(),
+            equalTo((long) segmentSizes.length)
+        );
+
+        // 7 * i + 50 never equals 7 * j, so there are no ties between the sort keys
+        final java.util.function.IntUnaryOperator maxKey = id -> 7 * id + (multiValued && id % 3 == 0 ? 50 : 0);
+        final java.util.function.IntUnaryOperator minKey = id -> 7 * id;
+        final List<Integer> idsAsc = new ArrayList<>(idsWithValue);
+        idsAsc.sort(java.util.Comparator.comparingInt(minKey::applyAsInt));
+        final List<Integer> idsDesc = new ArrayList<>(idsWithValue);
+        idsDesc.sort(java.util.Comparator.comparingInt(maxKey::applyAsInt).reversed());
+
+        final int size = 10;
+        for (SortOrder order : SortOrder.values()) {
+            for (int trackTotalHitsUpTo : new int[] {
+                SearchContext.DEFAULT_TRACK_TOTAL_HITS_UP_TO,
+                SearchContext.TRACK_TOTAL_HITS_ACCURATE,
+                SearchContext.TRACK_TOTAL_HITS_DISABLED }) {
+                SearchResponse response = client().prepareSearch(index)
+                    .setQuery(termQuery("inst_type", "1"))
+                    .setSize(size)
+                    .setTrackTotalHitsUpTo(trackTotalHitsUpTo)
+                    .addSort("create_time", order)
+                    .get();
+                assertNoFailures(response);
+                assertThat(response.getHits().getHits().length, equalTo(size));
+                for (int pos = 0; pos < size; pos++) {
+                    int expectedId = (order == SortOrder.ASC ? idsAsc : idsDesc).get(pos);
+                    int expectedKey = order == SortOrder.ASC ? minKey.applyAsInt(expectedId) : maxKey.applyAsInt(expectedId);
+                    assertThat(
+                        "index=" + index + " order=" + order + " trackTotalHitsUpTo=" + trackTotalHitsUpTo + " position=" + pos,
+                        response.getHits().getAt(pos).getId(),
+                        equalTo(Integer.toString(expectedId))
+                    );
+                    assertThat(
+                        ((Number) response.getHits().getAt(pos).getSortValues()[0]),
+                        equalTo(base.add(BigInteger.valueOf(expectedKey)))
+                    );
+                }
             }
         }
     }
