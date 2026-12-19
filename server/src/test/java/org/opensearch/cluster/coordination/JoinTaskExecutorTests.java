@@ -318,6 +318,63 @@ public class JoinTaskExecutorTests extends OpenSearchTestCase {
         assertFalse(result.resultingState.getNodes().nodeExists(disconnectedNode));
     }
 
+    public void testRejectsJoinRefusedByValidatorDuringElection() throws Exception {
+        // A candidate accepts joins without running the join validators, so the election batch must run them
+        final DiscoveryNode localNode = new DiscoveryNode(UUIDs.base64UUID(), buildNewFakeTransportAddress(), Version.CURRENT);
+        final DiscoveryNode acceptedNode = new DiscoveryNode(UUIDs.base64UUID(), buildNewFakeTransportAddress(), Version.CURRENT);
+        final DiscoveryNode refusedNode = new DiscoveryNode(UUIDs.base64UUID(), buildNewFakeTransportAddress(), Version.CURRENT);
+        // a plain RuntimeException, which must fail only the refused node's task and not the whole election
+        final RuntimeException refusal = new RuntimeException("refused");
+        final List<ClusterState> validatedStates = new ArrayList<>();
+        final RemoteStoreNodeService remoteStoreNodeService = mock(RemoteStoreNodeService.class);
+        when(remoteStoreNodeService.updateRepositoriesMetadata(any(), any())).thenReturn(new RepositoriesMetadata(Collections.emptyList()));
+        final JoinTaskExecutor joinTaskExecutor = new JoinTaskExecutor(
+            Settings.EMPTY,
+            OpenSearchAllocationTestCase.createAllocationService(Settings.EMPTY),
+            logger,
+            (reason, priority, listener) -> listener.onResponse(null),
+            remoteStoreNodeService,
+            node -> true
+        ) {
+            @Override
+            protected void validateJoiningNode(DiscoveryNode node, ClusterState state) {
+                validatedStates.add(state);
+                if (node.equals(refusedNode)) {
+                    throw refusal;
+                }
+            }
+        };
+
+        final ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(DiscoveryNodes.builder().add(localNode).localNodeId(localNode.getId()))
+            .build();
+
+        final JoinTaskExecutor.Task acceptedTask = new JoinTaskExecutor.Task(acceptedNode, "elect leader");
+        final JoinTaskExecutor.Task refusedTask = new JoinTaskExecutor.Task(refusedNode, "elect leader");
+        final JoinTaskExecutor.Task becomeClusterManagerTask = JoinTaskExecutor.newBecomeClusterManagerTask();
+        final JoinTaskExecutor.Task finishElectionTask = JoinTaskExecutor.newFinishElectionTask();
+        final ClusterStateTaskExecutor.ClusterTasksResult<JoinTaskExecutor.Task> result = joinTaskExecutor.execute(
+            clusterState,
+            List.of(acceptedTask, refusedTask, becomeClusterManagerTask, finishElectionTask)
+        );
+
+        assertThat(result.executionResults.entrySet(), hasSize(4));
+        assertTrue(result.executionResults.get(acceptedTask).isSuccess());
+        assertTrue(result.executionResults.get(becomeClusterManagerTask).isSuccess());
+        assertTrue(result.executionResults.get(finishElectionTask).isSuccess());
+        assertSame(refusal, result.executionResults.get(refusedTask).getFailure());
+
+        assertEquals(localNode.getId(), result.resultingState.nodes().getClusterManagerNodeId());
+        assertTrue(result.resultingState.nodes().nodeExists(acceptedNode));
+        assertFalse(result.resultingState.nodes().nodeExists(refusedNode));
+
+        // the validators get a state with the local node as the elected cluster-manager, as they do outside elections
+        assertThat(validatedStates, hasSize(2));
+        for (ClusterState validatedState : validatedStates) {
+            assertEquals(localNode.getId(), validatedState.nodes().getClusterManagerNodeId());
+        }
+    }
+
     @SuppressWarnings("removal")
     public void testDropsViewMetadataOnceAllNodesAreUpgraded() throws Exception {
         final DiscoveryNode clusterManagerNode = new DiscoveryNode(UUIDs.base64UUID(), buildNewFakeTransportAddress(), Version.V_3_10_0);
