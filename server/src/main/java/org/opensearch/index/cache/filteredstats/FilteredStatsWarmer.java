@@ -12,6 +12,7 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.IndexSearcher;
 import org.opensearch.common.lucene.index.OpenSearchDirectoryReader;
 import org.opensearch.common.settings.Setting;
+import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.index.IndexWarmer;
 import org.opensearch.index.shard.IndexShard;
 import org.opensearch.threadpool.ThreadPool;
@@ -64,7 +65,10 @@ public final class FilteredStatsWarmer implements IndexWarmer.Listener {
 
     @Override
     public IndexWarmer.TerminationHandle warmReader(IndexShard indexShard, OpenSearchDirectoryReader reader) {
-        if (cache == null || indexShard.indexSettings().getValue(INDEX_WARM_FILTERED_STATS_SETTING) == false) {
+        // Without the visible subset feature flag no search reads these statistics, so there is nothing to warm.
+        if (cache == null
+            || FeatureFlags.isEnabled(FeatureFlags.VISIBLE_SUBSET_STATISTICS_SETTING) == false
+            || indexShard.indexSettings().getValue(INDEX_WARM_FILTERED_STATS_SETTING) == false) {
             return IndexWarmer.TerminationHandle.NO_WAIT;
         }
         // A plain searcher over this reader: we only need it to rewrite the filter and create weights, and we must not

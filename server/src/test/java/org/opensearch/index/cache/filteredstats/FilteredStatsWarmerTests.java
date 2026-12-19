@@ -28,6 +28,7 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.FixedBitSet;
 import org.opensearch.common.lucene.index.OpenSearchDirectoryReader;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.core.common.breaker.CircuitBreaker;
 import org.opensearch.core.common.breaker.NoopCircuitBreaker;
 import org.opensearch.core.index.shard.ShardId;
@@ -147,6 +148,24 @@ public class FilteredStatsWarmerTests extends OpenSearchTestCase {
         }
     }
 
+    public void testWarmReaderDoesNothingWithoutTheFeatureFlag() throws Exception {
+        final FilteredStatsCache cache = newCache();
+        recordInUse(cache);
+        final IndexSettings on = IndexSettingsModule.newIndexSettings(
+            "idx",
+            Settings.builder().put(FilteredStatsWarmer.INDEX_WARM_FILTERED_STATS_SETTING.getKey(), true).build()
+        );
+        final IndexShard shard = mock(IndexShard.class);
+        when(shard.indexSettings()).thenReturn(on);
+        try (
+            Directory dir = writeTwoSegments();
+            OpenSearchDirectoryReader reader = OpenSearchDirectoryReader.wrap(DirectoryReader.open(dir), new ShardId("idx", "_na_", 0))
+        ) {
+            assertSame(IndexWarmer.TerminationHandle.NO_WAIT, new FilteredStatsWarmer(threadPool, cache).warmReader(shard, reader));
+        }
+    }
+
+    @LockFeatureFlag(FeatureFlags.VISIBLE_SUBSET_STATISTICS)
     public void testWarmReaderWarmsEverySegmentWhenTheSettingIsOn() throws Exception {
         final FilteredStatsCache cache = newCache();
         recordInUse(cache);
@@ -167,6 +186,7 @@ public class FilteredStatsWarmerTests extends OpenSearchTestCase {
         }
     }
 
+    @LockFeatureFlag(FeatureFlags.VISIBLE_SUBSET_STATISTICS)
     public void testWarmedSegmentsAreNotServedToAReaderThatHidesTheFilterField() throws Exception {
         final FilteredStatsCache cache = newCache();
         recordInUse(cache);
