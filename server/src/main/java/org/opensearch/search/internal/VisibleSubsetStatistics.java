@@ -8,7 +8,10 @@
 
 package org.opensearch.search.internal;
 
+import org.apache.lucene.index.FieldInfo;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.index.PostingsEnum;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.index.Terms;
@@ -27,6 +30,7 @@ import org.apache.lucene.util.BitSet;
 import org.apache.lucene.util.BitSetIterator;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.FixedBitSet;
+import org.apache.lucene.util.IOBooleanSupplier;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.opensearch.common.lucene.search.Queries;
 import org.opensearch.common.util.BigArrays;
@@ -49,8 +53,10 @@ final class VisibleSubsetStatistics {
     private final Runnable checkCancelled;
     private final CircuitBreaker breaker;
     private final Map<String, CollectionStatistics> fields = new HashMap<>();
+    private final Map<String, Boolean> fieldsHeld = new HashMap<>();
     private final List<LeafReaderContext> leaves;
     private BitSet[] visible;
+    private int[] visibleCounts;
     private int maxDoc;
 
     VisibleSubsetStatistics(IndexSearcher searcher, SearchContext context, Query filter, Runnable checkCancelled) {
@@ -95,6 +101,7 @@ final class VisibleSubsetStatistics {
             ? context.bitsetFilterCache().getBitSetProducer(Queries.newNonNestedFilter())
             : null;
         BitSet[] segments = new BitSet[leaves.size()];
+        int[] counts = new int[leaves.size()];
         int count = 0;
         for (LeafReaderContext leaf : leaves) {
             checkCancellation();
@@ -127,10 +134,12 @@ final class VisibleSubsetStatistics {
             int cardinality = docs.cardinality();
             if (cardinality > 0) {
                 segments[leaf.ord] = docs;
+                counts[leaf.ord] = cardinality;
                 count += cardinality;
             }
         }
         maxDoc = count;
+        visibleCounts = counts;
         visible = segments;
         return visible;
     }
@@ -187,6 +196,76 @@ final class VisibleSubsetStatistics {
             : new CollectionStatistics(field, maxDoc, docCount, counts.totalTermFreq, counts.docFreq);
         fields.put(field, result);
         return result;
+    }
+
+    /**
+     * Whether any visible document holds a term of the field, which is when {@link #collectionStatistics} is not null.
+     * This stops at the first such document and reads, per segment, the cheapest source that answers it exactly.
+     */
+    synchronized boolean hasVisibleDocumentWithField(String field) throws IOException {
+        if (fields.containsKey(field)) {
+            return fields.get(field) != null;
+        }
+        Boolean held = fieldsHeld.get(field);
+        if (held == null) {
+            BitSet[] docs = visibleDocs();
+            held = false;
+            for (LeafReaderContext leaf : leaves) {
+                if (docs[leaf.ord] != null && holdsField(leaf.reader(), field, docs[leaf.ord], visibleCounts[leaf.ord])) {
+                    held = true;
+                    break;
+                }
+            }
+            fieldsHeld.put(field, held);
+        }
+        return held;
+    }
+
+    private boolean holdsField(LeafReader reader, String field, BitSet docs, int visibleCount) throws IOException {
+        Terms terms = reader.terms(field);
+        if (terms == null) {
+            return false;
+        }
+        // The documents with the field and the visible documents must overlap when together they outnumber the segment.
+        // getDocCount also counts deleted documents, but every visible document is live, so the overlap is live.
+        if ((long) terms.getDocCount() + visibleCount > reader.maxDoc()) {
+            return true;
+        }
+        checkCancellation();
+        FieldInfo info = reader.getFieldInfos().fieldInfo(field);
+        if (info != null && info.hasNorms()) {
+            // Lucene writes a norm of 0 only for a document whose field has no tokens, and a nonzero norm otherwise.
+            NumericDocValues norms = reader.getNormValues(field);
+            return norms != null && anyMatch(docs, norms, () -> norms.longValue() != 0);
+        }
+        // Without norms, as for match_only_text or norms disabled, the postings are the only source. Text fields have no
+        // doc values. The walk stops at the first visible document.
+        TermsEnum iterator = terms.iterator();
+        PostingsEnum postings = null;
+        while (iterator.next() != null) {
+            checkCancellation();
+            postings = iterator.postings(postings, PostingsEnum.NONE);
+            if (anyMatch(docs, postings, () -> true)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean anyMatch(BitSet docs, DocIdSetIterator candidates, IOBooleanSupplier accept) throws IOException {
+        DocIdSetIterator both = ConjunctionUtils.intersectIterators(
+            Arrays.asList(new BitSetIterator(docs, docs.approximateCardinality()), candidates)
+        );
+        int visited = 0;
+        for (int doc = both.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = both.nextDoc()) {
+            if (accept.get()) {
+                return true;
+            }
+            if ((++visited % CANCELLATION_INTERVAL) == 0) {
+                checkCancellation();
+            }
+        }
+        return false;
     }
 
     TermStatistics termStatistics(Term term) throws IOException {
