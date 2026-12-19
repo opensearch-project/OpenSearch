@@ -104,6 +104,17 @@ public final class FilteredSegmentStats {
     }
 
     /**
+     * Returns the kept {@code [docCount, sumTotalTermFreq, sumDocFreq]} of a field without computing it, and without
+     * counting a hit or a miss.
+     *
+     * @param field the field
+     * @return the kept contribution, or {@code null} when none is kept
+     */
+    public long[] cachedField(String field) {
+        return fields.get(field);
+    }
+
+    /**
      * Returns the visible-subset {@code [docFreq, totalTermFreq]} of a term, or {@code null} when no visible doc
      * contains it.
      *

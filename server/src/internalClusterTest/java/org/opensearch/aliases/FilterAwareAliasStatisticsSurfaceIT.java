@@ -13,6 +13,7 @@ import org.opensearch.action.explain.ExplainResponse;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.termvectors.TermVectorsResponse;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.search.aggregations.AggregationBuilders;
 import org.opensearch.search.aggregations.bucket.terms.SignificantTerms;
@@ -42,6 +43,11 @@ import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertAcked;
  * reported statistic includes documents outside the alias.
  */
 public class FilterAwareAliasStatisticsSurfaceIT extends OpenSearchIntegTestCase {
+
+    @Override
+    protected Settings featureFlagSettings() {
+        return Settings.builder().put(super.featureFlagSettings()).put(FeatureFlags.VISIBLE_SUBSET_STATISTICS, true).build();
+    }
 
     private static final String INDEX = "surfaces";
     private static final String REF = "surfaces_ref";

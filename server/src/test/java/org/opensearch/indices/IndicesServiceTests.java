@@ -60,6 +60,7 @@ import org.opensearch.common.lucene.index.OpenSearchDirectoryReader.DelegatingCa
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.common.util.io.IOUtils;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.Strings;
@@ -1024,6 +1025,7 @@ public class IndicesServiceTests extends OpenSearchSingleNodeTestCase {
         assertNotSame(first.cache().filteredStatsCache(), second.cache().filteredStatsCache());
     }
 
+    @LockFeatureFlag(FeatureFlags.VISIBLE_SUBSET_STATISTICS)
     public void testAliasFilterTakesTheStrongestScoringModeOfItsAliases() {
         createIndex("scoring_mode_idx");
         client().admin()
@@ -1062,4 +1064,28 @@ public class IndicesServiceTests extends OpenSearchSingleNodeTestCase {
         }
     }
 
+    /** Without the feature flag, an alias that holds filtered_stats from a time the flag was enabled scores as no_stats. */
+    public void testFilteredStatsScoresAsNoStatsWithoutTheFeatureFlag() throws Exception {
+        createIndex("scoring_mode_off_idx");
+        FeatureFlags.TestUtils.with(
+            FeatureFlags.VISIBLE_SUBSET_STATISTICS,
+            () -> client().admin()
+                .indices()
+                .prepareAliases()
+                .addAliasAction(
+                    AliasActions.add()
+                        .index("scoring_mode_off_idx")
+                        .alias("stats")
+                        .filter(QueryBuilders.termQuery("f", "c"))
+                        .scoringMode("filtered_stats")
+                )
+                .get()
+        );
+        ClusterState state = client().admin().cluster().prepareState().get().getState();
+        assertEquals("filtered_stats", state.metadata().index("scoring_mode_off_idx").getAliases().get("stats").scoringMode());
+        assertSame(
+            AliasFilter.ScoringMode.NO_STATS,
+            getIndicesService().buildAliasFilter(state, "scoring_mode_off_idx", Set.of("stats")).getScoringMode()
+        );
+    }
 }
