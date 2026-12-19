@@ -11,10 +11,13 @@ package org.opensearch.search;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.search.SearchType;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.index.query.CombinedFieldsQueryBuilder;
 import org.opensearch.index.query.Operator;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
+import org.opensearch.search.aggregations.AggregationBuilders;
+import org.opensearch.search.aggregations.bucket.terms.Terms;
 import org.opensearch.search.internal.VisibleSubsetQueryBuilder;
 import org.opensearch.test.OpenSearchIntegTestCase;
 
@@ -33,6 +36,11 @@ import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertNoFailures
  * index, and a subset of every document must score like no subset.
  */
 public class VisibleSubsetCombinedFieldsIT extends OpenSearchIntegTestCase {
+
+    @Override
+    protected Settings featureFlagSettings() {
+        return Settings.builder().put(super.featureFlagSettings()).put(FeatureFlags.VISIBLE_SUBSET_STATISTICS, true).build();
+    }
 
     private static final String VISIBLE = "one";
 
@@ -123,6 +131,46 @@ public class VisibleSubsetCombinedFieldsIT extends OpenSearchIntegTestCase {
                 );
             }
         }
+    }
+
+    /** Uses that do not score match the same documents as on the filtered index: a filter, a count and aggregations. */
+    public void testUsesWithoutScores() {
+        for (QueryBuilder text : List.of(QueryBuilders.combinedFieldsQuery("zebra", "extra"), combinedFields("quick fox"))) {
+            QueryBuilder filter = QueryBuilders.boolQuery().filter(text);
+            for (SearchType type : List.of(SearchType.QUERY_THEN_FETCH, SearchType.DFS_QUERY_THEN_FETCH)) {
+                assertEquals(
+                    type + " filter: " + text,
+                    scores("reference", type, filter).keySet(),
+                    scores("docs", type, scoped(filter, QueryBuilders.termQuery("tenant", VISIBLE))).keySet()
+                );
+                long expected = count("reference", type, filter);
+                assertEquals(
+                    type + " count: " + text,
+                    expected,
+                    count("docs", type, scoped(filter, QueryBuilders.termQuery("tenant", VISIBLE)))
+                );
+                assertEquals(
+                    type + " count of a scoring query: " + text,
+                    count("reference", type, text),
+                    count("docs", type, scoped(text, QueryBuilders.termQuery("tenant", VISIBLE)))
+                );
+            }
+        }
+    }
+
+    /** Hits of a search with no documents returned and an aggregation, as a dashboard runs it. */
+    private long count(String index, SearchType type, QueryBuilder query) {
+        SearchResponse response = client().prepareSearch(index)
+            .setSearchType(type)
+            .setQuery(query)
+            .setSize(0)
+            .addAggregation(AggregationBuilders.terms("tenants").field("tenant"))
+            .get();
+        assertNoFailures(response);
+        Terms tenants = response.getAggregations().get("tenants");
+        long inBuckets = tenants.getBuckets().stream().mapToLong(Terms.Bucket::getDocCount).sum();
+        assertEquals(response.getHits().getTotalHits().value(), inBuckets);
+        return inBuckets;
     }
 
     private static CombinedFieldsQueryBuilder combinedFields(String text) {

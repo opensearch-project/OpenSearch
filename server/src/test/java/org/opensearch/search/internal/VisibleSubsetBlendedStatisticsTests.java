@@ -37,8 +37,11 @@ import org.apache.lucene.search.similarities.Similarity;
 import org.apache.lucene.store.Directory;
 import org.opensearch.common.lucene.search.function.FunctionScoreQuery;
 import org.opensearch.common.lucene.search.function.WeightFactorFunction;
+import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.lucene.queries.BlendedTermQuery;
 import org.opensearch.test.OpenSearchTestCase;
+import org.junit.After;
+import org.junit.Before;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -54,6 +57,18 @@ import java.util.stream.Stream;
  * second index that holds only the visible documents, and a subset of every document must score like no subset.
  */
 public class VisibleSubsetBlendedStatisticsTests extends OpenSearchTestCase {
+
+    private FeatureFlags.TestUtils.FlagWriteLock visibleSubsetFlag;
+
+    @Before
+    public void enableVisibleSubsetStatistics() {
+        visibleSubsetFlag = new FeatureFlags.TestUtils.FlagWriteLock(FeatureFlags.VISIBLE_SUBSET_STATISTICS);
+    }
+
+    @After
+    public void restoreVisibleSubsetStatistics() {
+        visibleSubsetFlag.close();
+    }
 
     private static final Query VISIBLE = new TermQuery(new Term("dept", "visible"));
 
@@ -167,13 +182,23 @@ public class VisibleSubsetBlendedStatisticsTests extends OpenSearchTestCase {
         assertDfsCollectsTheBlend(new FuzzyQuery(new Term("body", "quick"), 1));
     }
 
-    public void testBlendedTotalTermFreqScoresAsOnAFilteredIndex() throws IOException {
-        // BM25 does not read the totalTermFreq of a term; LMDirichlet does, so a wrong or unsummed blend changes scores.
-        Similarity similarity = new LMDirichletSimilarity();
-        IndexSearcher reference = new IndexSearcher(referenceReader);
-        reference.setSimilarity(similarity);
+    public void testBlendedTotalTermFreqMatchesAFilteredIndex() throws IOException {
+        // BM25 does not read the totalTermFreq of a term, so compare the blended statistics, not the scores.
         for (Query query : List.of(crossFields("quick", "fox"), new FuzzyQuery(new Term("body", "quick"), 1))) {
-            assertScores(scores(reference, query), scores(searcher(VISIBLE, similarity), scoped(query, VISIBLE)));
+            Map<Term, TermStatistics> expected = blendedStatistics(new IndexSearcher(referenceReader), query);
+            assertEquals(query.toString(), expected, blendedStatistics(searcher(VISIBLE), query));
+            assertBlendChangesStatistics(referenceReader, expected);
+        }
+    }
+
+    /** Statistics are scoped only for BM25 fields, so a blend over a field with another similarity is Lucene's blend. */
+    public void testABlendOverAFieldWithoutBm25KeepsWholeShardStatistics() throws IOException {
+        Similarity similarity = new LMDirichletSimilarity();
+        for (Query query : List.of(crossFields("quick", "fox"), new FuzzyQuery(new Term("body", "quick"), 1))) {
+            assertScores(
+                scores(searcher(null, similarity), scoped(query, VISIBLE)),
+                scores(searcher(VISIBLE, similarity), scoped(query, VISIBLE))
+            );
         }
     }
 

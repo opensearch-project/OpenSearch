@@ -110,13 +110,23 @@ public abstract class BlendedTermQuery extends Query {
             ctx[i] = TermStates.build(searcher, terms[i], true);
             docFreqs[i] = ctx[i].docFreq();
         }
-        if (searcher instanceof ContextIndexSearcher contextSearcher && contextSearcher.hasVisibleSubset()) {
+        if (searcher instanceof ContextIndexSearcher contextSearcher && scopesEveryTerm(contextSearcher)) {
             return visibleSubsetQuery(contextSearcher, ctx);
         }
 
         final int maxDoc = reader.maxDoc();
         blend(ctx, maxDoc, reader);
         return topLevelQuery(terms, ctx, docFreqs, maxDoc);
+    }
+
+    // A blend that reaches a field that is not scoped, because it does not score with BM25, keeps the whole-shard blend.
+    private boolean scopesEveryTerm(ContextIndexSearcher searcher) {
+        for (Term term : terms) {
+            if (searcher.scopesStatistics(term.field()) == false) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
