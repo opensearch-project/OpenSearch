@@ -36,6 +36,7 @@ import org.opensearch.Version;
 import org.opensearch.action.ActionRequestValidationException;
 import org.opensearch.action.admin.indices.alias.IndicesAliasesRequest.AliasActions;
 import org.opensearch.common.io.stream.BytesStreamOutput;
+import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.common.xcontent.XContentType;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.common.bytes.BytesReference;
@@ -50,6 +51,7 @@ import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.VersionUtils;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -345,6 +347,7 @@ public class AliasActionsTests extends OpenSearchTestCase {
         }
     }
 
+    @LockFeatureFlag(FeatureFlags.VISIBLE_SUBSET_STATISTICS)
     public void testParseScoringMode() throws IOException {
         String scoringMode = randomFrom("unfiltered_stats", "no_stats", "filtered_stats");
         XContentBuilder b = XContentBuilder.builder(randomFrom(XContentType.values()).xContent());
@@ -397,6 +400,18 @@ public class AliasActionsTests extends OpenSearchTestCase {
         assertNull(filtered.validate());
     }
 
+    public void testFilteredStatsRequiresTheFeatureFlag() {
+        for (Runnable set : List.<Runnable>of(
+            () -> AliasActions.add().index("i").alias("a").scoringMode("filtered_stats"),
+            () -> new Alias("a").scoringMode("filtered_stats")
+        )) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, set::run);
+            assertThat(e.getMessage(), containsString(FeatureFlags.VISIBLE_SUBSET_STATISTICS));
+        }
+        assertEquals("no_stats", AliasActions.add().index("i").alias("a").scoringMode("no_stats").scoringMode());
+    }
+
+    @LockFeatureFlag(FeatureFlags.VISIBLE_SUBSET_STATISTICS)
     public void testScoringModeRoundTripsAndIsRejectedForAnOlderNode() throws IOException {
         AliasActions action = AliasActions.add().index("i").alias("a").scoringMode("filtered_stats");
         try (BytesStreamOutput out = new BytesStreamOutput()) {

@@ -38,6 +38,7 @@ import org.opensearch.common.Nullable;
 import org.opensearch.common.geo.GeoShapeType;
 import org.opensearch.common.geo.ShapesAvailability;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.common.xcontent.ParseFieldRegistry;
 import org.opensearch.core.ParseField;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
@@ -1113,8 +1114,10 @@ public class SearchModule {
     }
 
     private void registerQueryParsers(List<SearchPlugin> plugins) {
-        // Plugins can mark their filters on the transport wire. There is no REST parser for this marker.
-        namedWriteables.add(new Entry(QueryBuilder.class, VisibleSubsetQueryBuilder.NAME, VisibleSubsetQueryBuilder::new));
+        if (FeatureFlags.isEnabled(FeatureFlags.VISIBLE_SUBSET_STATISTICS_SETTING)) {
+            // Plugins can mark their filters on the transport wire. There is no REST parser for this marker.
+            namedWriteables.add(new Entry(QueryBuilder.class, VisibleSubsetQueryBuilder.NAME, VisibleSubsetQueryBuilder::new));
+        }
         registerQuery(new QuerySpec<>(MatchQueryBuilder.NAME, MatchQueryBuilder::new, MatchQueryBuilder::fromXContent));
         registerQuery(new QuerySpec<>(MatchPhraseQueryBuilder.NAME, MatchPhraseQueryBuilder::new, MatchPhraseQueryBuilder::fromXContent));
         registerQuery(
