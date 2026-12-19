@@ -61,6 +61,8 @@ import org.apache.lucene.search.TermStatistics;
 import org.apache.lucene.search.TopFieldDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.search.Weight;
+import org.apache.lucene.search.similarities.BM25Similarity;
+import org.apache.lucene.search.similarities.PerFieldSimilarityWrapper;
 import org.apache.lucene.search.similarities.Similarity;
 import org.apache.lucene.util.BitSet;
 import org.apache.lucene.util.BitSetIterator;
@@ -73,6 +75,7 @@ import org.opensearch.common.lucene.Lucene;
 import org.opensearch.common.lucene.search.TopDocsAndMaxScore;
 import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.core.tasks.TaskCancelledException;
+import org.opensearch.lucene.similarity.LegacyBM25Similarity;
 import org.opensearch.lucene.util.CombinedBitSet;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchHits;
@@ -605,7 +608,7 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
      * leave its SimScorer null and still build a scorer supplier from the term's real postings. The value is the
      * smallest TermStatistics permits, and {@link #getSimilarity()} drops it by identity, so it never reaches a
      * score. A query that combines terms into one statistic before scoring, as SynonymQuery adds totalTermFreq, still
-     * sees one extra occurrence; BM25 does not read totalTermFreq for terms. The dfs
+     * sees one extra occurrence. BM25 does not read totalTermFreq for terms, and only BM25 fields are scoped. The dfs
      * phase calls {@link #visibleSubsetTermStatistics} instead and never takes a placeholder.
      */
     private TermStatistics placeholder(Term term) {
@@ -614,9 +617,27 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
         return stats;
     }
 
-    /** Whether statistics of the field are computed over the visible subset. */
+    /**
+     * Whether statistics of the field are computed over the visible subset. Only BM25 fields are: the placeholder
+     * statistics rely on BM25 ignoring the totalTermFreq of a term, which other similarities read. A field with another
+     * similarity keeps whole-shard statistics; the filter still restricts its documents.
+     */
     private boolean scopes(String field) {
-        return subset != null;
+        return subset != null && scoresWithBm25(super.getSimilarity(), field);
+    }
+
+    /**
+     * Whether the field scores with BM25 under the given searcher similarity.
+     *
+     * @param similarity the similarity of the searcher, which can give each field its own
+     * @param field the field
+     * @return true for {@link BM25Similarity} and {@link LegacyBM25Similarity}
+     */
+    static boolean scoresWithBm25(Similarity similarity, String field) {
+        if (similarity instanceof PerFieldSimilarityWrapper perField) {
+            similarity = perField.get(field);
+        }
+        return similarity instanceof BM25Similarity || similarity instanceof LegacyBM25Similarity;
     }
 
     /**

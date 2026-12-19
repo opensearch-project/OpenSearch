@@ -33,6 +33,9 @@ import java.util.Objects;
  * must resolve to equal Lucene queries. Distinct restrictions must be combined by the caller.
  * The marker survives transport and rewriting until the shard builds the Lucene query.
  * <p>
+ * Statistics are scoped only for fields that score with BM25. A field with another similarity keeps whole-shard
+ * statistics, and the filter still restricts the documents that match.
+ * <p>
  * Requires the experimental feature flag {@link FeatureFlags#VISIBLE_SUBSET_STATISTICS}. Without it, core does not
  * register this query, so a request that carries it fails to deserialize, and a shard rejects it when it builds the query.
  */
