@@ -133,6 +133,8 @@ public class TaskManager implements ClusterStateApplier {
     private volatile boolean taskResourceConsumersEnabled;
     private final Set<Consumer<Task>> taskResourceConsumer;
     private final List<TaskEventListeners> taskEventListeners = new ArrayList<>();
+    // Carries the outcome from unregister(Task, TaskOutcome) into the overridable unregister(Task) on the same thread.
+    private final ThreadLocal<TaskOutcome> pendingUnregisterOutcome = new ThreadLocal<>();
 
     public static TaskManager createTaskManagerWithClusterSettings(
         Settings settings,
@@ -322,19 +324,31 @@ public class TaskManager implements ClusterStateApplier {
     }
 
     /**
-     * Unregister the task
+     * Unregister the task, carrying its {@link TaskOutcome} to the completion listeners. {@code outcome}
+     * is {@code null} when the caller does not know it (every caller other than the top-level transport
+     * action path). Delegates to {@link #unregister(Task)} rather than the other way round, so a subclass
+     * that overrides {@code unregister(Task)} (e.g. the test MockTaskManager) still runs for this path.
      */
-    public Task unregister(Task task) {
-        return unregister(task, null);
+    public Task unregister(Task task, @Nullable TaskOutcome outcome) {
+        final TaskOutcome previous = pendingUnregisterOutcome.get();
+        pendingUnregisterOutcome.set(outcome);
+        try {
+            return unregister(task);
+        } finally {
+            if (previous == null) {
+                pendingUnregisterOutcome.remove();
+            } else {
+                pendingUnregisterOutcome.set(previous);
+            }
+        }
     }
 
     /**
-     * Unregister the task, carrying its {@link TaskOutcome} to the completion listeners. {@code outcome}
-     * is {@code null} when the caller does not know it (every caller other than the top-level transport
-     * action path).
+     * Unregister the task
      */
-    public Task unregister(Task task, @Nullable TaskOutcome outcome) {
+    public Task unregister(Task task) {
         logger.trace("unregister task for id: {}", task.getId());
+        final TaskOutcome outcome = pendingUnregisterOutcome.get();
         List<Exception> exceptions = new ArrayList<>();
         for (TaskEventListeners taskEventListener : taskEventListeners) {
             try {

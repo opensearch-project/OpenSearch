@@ -111,10 +111,13 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
                 @Override
                 public void onResponse(Response response) {
                     try {
-                        Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, new TaskOutcome(true, null)));
+                        Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, TaskOutcome.SUCCESS));
                     } finally {
-                        listener.onResponse(response);
-                        taskManager.onTaskResponseDelivered(task);
+                        try {
+                            listener.onResponse(response);
+                        } finally {
+                            taskManager.onTaskResponseDelivered(task);
+                        }
                     }
                 }
 
@@ -123,8 +126,11 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
                     try {
                         Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, new TaskOutcome(false, e)));
                     } finally {
-                        listener.onFailure(e);
-                        taskManager.onTaskResponseDelivered(task);
+                        try {
+                            listener.onFailure(e);
+                        } finally {
+                            taskManager.onTaskResponseDelivered(task);
+                        }
                     }
                 }
             });
@@ -154,10 +160,13 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
                 @Override
                 public void onResponse(Response response) {
                     try {
-                        Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, new TaskOutcome(true, null)));
+                        Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, TaskOutcome.SUCCESS));
                     } finally {
-                        listener.onResponse(task, response);
-                        taskManager.onTaskResponseDelivered(task);
+                        try {
+                            listener.onResponse(task, response);
+                        } finally {
+                            taskManager.onTaskResponseDelivered(task);
+                        }
                     }
                 }
 
@@ -166,8 +175,11 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
                     try {
                         Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, new TaskOutcome(false, e)));
                     } finally {
-                        listener.onFailure(task, e);
-                        taskManager.onTaskResponseDelivered(task);
+                        try {
+                            listener.onFailure(task, e);
+                        } finally {
+                            taskManager.onTaskResponseDelivered(task);
+                        }
                     }
                 }
             });

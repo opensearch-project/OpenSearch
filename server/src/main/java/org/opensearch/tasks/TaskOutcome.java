@@ -21,6 +21,9 @@ import org.opensearch.common.annotation.ExperimentalApi;
 @ExperimentalApi
 public final class TaskOutcome {
 
+    /** Shared instance for a successful completion, so the common path allocates nothing. */
+    public static final TaskOutcome SUCCESS = new TaskOutcome(true, null);
+
     private final boolean success;
     @Nullable
     private final Exception failure;

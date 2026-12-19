@@ -1,0 +1,174 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * The OpenSearch Contributors require contributions made to
+ * this file be licensed under the Apache-2.0 license or a
+ * compatible open source license.
+ */
+
+package org.opensearch.action.support;
+
+import org.opensearch.action.ActionRequest;
+import org.opensearch.action.ActionRequestValidationException;
+import org.opensearch.common.settings.Settings;
+import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.action.ActionResponse;
+import org.opensearch.core.common.io.stream.StreamOutput;
+import org.opensearch.node.Node;
+import org.opensearch.tasks.Task;
+import org.opensearch.tasks.TaskManager;
+import org.opensearch.tasks.TaskOutcome;
+import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.threadpool.ThreadPool;
+import org.junit.After;
+import org.junit.Before;
+
+import java.io.IOException;
+import java.util.Collections;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Tests the task-event wiring {@link TransportAction#execute} adds: the outcome passed to
+ * {@code unregister} and {@code onTaskResponseDelivered} fired after the delegate listener, including
+ * on the path where the delegate throws.
+ */
+public class TransportActionTests extends OpenSearchTestCase {
+
+    private ThreadPool threadPool;
+
+    @Before
+    public void setUp() throws Exception {
+        super.setUp();
+        threadPool = new ThreadPool(Settings.builder().put(Node.NODE_NAME_SETTING.getKey(), "TransportActionTests").build());
+    }
+
+    @After
+    public void tearDown() throws Exception {
+        terminate(threadPool);
+        super.tearDown();
+    }
+
+    static class TestRequest extends ActionRequest {
+        @Override
+        public ActionRequestValidationException validate() {
+            return null;
+        }
+    }
+
+    static class TestResponse extends ActionResponse {
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {}
+    }
+
+    private TransportAction<TestRequest, TestResponse> action(TaskManager taskManager, boolean fail) {
+        return new TransportAction<TestRequest, TestResponse>("internal:test", new ActionFilters(Collections.emptySet()), taskManager) {
+            @Override
+            protected void doExecute(Task task, TestRequest request, ActionListener<TestResponse> listener) {
+                if (fail) {
+                    listener.onFailure(new IllegalStateException("boom"));
+                } else {
+                    listener.onResponse(new TestResponse());
+                }
+            }
+        };
+    }
+
+    public void testResponseDeliveredFiresOnceAfterDelegateCarryingSuccessOutcome() {
+        TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
+        AtomicReference<TaskOutcome> outcome = new AtomicReference<>();
+        AtomicInteger delivered = new AtomicInteger();
+        AtomicBoolean delegateRanBeforeEvent = new AtomicBoolean(false);
+        AtomicBoolean delegateRan = new AtomicBoolean(false);
+        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+            @Override
+            public void onTaskCompleted(Task task, TaskOutcome o) {
+                outcome.set(o);
+            }
+
+            @Override
+            public void onTaskResponseDelivered(Task task) {
+                delivered.incrementAndGet();
+                delegateRanBeforeEvent.set(delegateRan.get());
+            }
+        });
+
+        action(taskManager, false).execute(new TestRequest(), new ActionListener<>() {
+            @Override
+            public void onResponse(TestResponse response) {
+                delegateRan.set(true);
+            }
+
+            @Override
+            public void onFailure(Exception e) {}
+        });
+
+        assertEquals("response-delivered fires exactly once", 1, delivered.get());
+        assertTrue("response-delivered fires after the delegate listener", delegateRanBeforeEvent.get());
+        assertNotNull(outcome.get());
+        assertTrue("success outcome is carried to completion", outcome.get().isSuccess());
+    }
+
+    public void testResponseDeliveredCarriesFailureOutcome() {
+        TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
+        AtomicReference<TaskOutcome> outcome = new AtomicReference<>();
+        AtomicInteger delivered = new AtomicInteger();
+        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+            @Override
+            public void onTaskCompleted(Task task, TaskOutcome o) {
+                outcome.set(o);
+            }
+
+            @Override
+            public void onTaskResponseDelivered(Task task) {
+                delivered.incrementAndGet();
+            }
+        });
+
+        action(taskManager, true).execute(new TestRequest(), new ActionListener<>() {
+            @Override
+            public void onResponse(TestResponse response) {}
+
+            @Override
+            public void onFailure(Exception e) {}
+        });
+
+        assertEquals(1, delivered.get());
+        assertNotNull(outcome.get());
+        assertFalse(outcome.get().isSuccess());
+        assertTrue(outcome.get().getFailure() instanceof IllegalStateException);
+    }
+
+    public void testResponseDeliveredFiresEvenWhenDelegateThrows() {
+        TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
+        AtomicInteger delivered = new AtomicInteger();
+        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+            @Override
+            public void onTaskResponseDelivered(Task task) {
+                delivered.incrementAndGet();
+            }
+        });
+
+        // Throw on both delegate paths: the response-delivered event must still fire, which only holds
+        // because it runs in its own finally (the M1 fix). Without it, both the onResponse and the
+        // filter-chain onFailure fallback would skip the event.
+        try {
+            action(taskManager, false).execute(new TestRequest(), new ActionListener<>() {
+                @Override
+                public void onResponse(TestResponse response) {
+                    throw new RuntimeException("delegate onResponse failed");
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    throw new RuntimeException("delegate onFailure failed");
+                }
+            });
+        } catch (RuntimeException expected) {
+            // the delegate's onFailure throw propagates out; the event still fired below
+        }
+
+        assertTrue("response-delivered fires even when the delegate throws", delivered.get() >= 1);
+    }
+}
