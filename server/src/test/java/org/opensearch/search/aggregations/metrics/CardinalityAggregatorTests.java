@@ -46,6 +46,7 @@ import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.NoMergePolicy;
+import org.apache.lucene.index.SortedSetDocValues;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.FieldExistsQuery;
 import org.apache.lucene.search.IndexSearcher;
@@ -57,6 +58,7 @@ import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.NumericUtils;
+import org.opensearch.common.CheckedBiConsumer;
 import org.opensearch.common.CheckedConsumer;
 import org.opensearch.common.geo.GeoPoint;
 import org.opensearch.common.hash.MurmurHash3;
@@ -65,6 +67,7 @@ import org.opensearch.common.util.BigArrays;
 import org.opensearch.common.util.BitMixer;
 import org.opensearch.core.common.breaker.CircuitBreaker;
 import org.opensearch.core.indices.breaker.NoneCircuitBreakerService;
+import org.opensearch.index.fielddata.FieldData;
 import org.opensearch.index.mapper.KeywordFieldMapper;
 import org.opensearch.index.mapper.MappedFieldType;
 import org.opensearch.index.mapper.NumberFieldMapper;
@@ -80,6 +83,7 @@ import org.opensearch.search.aggregations.metrics.CardinalityAggregator.HybridCo
 import org.opensearch.search.aggregations.metrics.CardinalityAggregator.OrdinalsCollector;
 import org.opensearch.search.aggregations.pipeline.PipelineAggregator;
 import org.opensearch.search.aggregations.support.AggregationInspectionHelper;
+import org.opensearch.search.aggregations.support.ValuesSource;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -96,6 +100,7 @@ import static java.util.Arrays.asList;
 import static java.util.Collections.singleton;
 import static org.opensearch.test.InternalAggregationTestCase.DEFAULT_MAX_BUCKETS;
 import static org.opensearch.test.InternalAggregationTestCase.emptyReduceContextBuilder;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 public class CardinalityAggregatorTests extends AggregatorTestCase {
@@ -844,6 +849,99 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
             assertEquals(2.0, card.getValue(), 0.1);
             assertTrue(AggregationInspectionHelper.hasValue(card));
         }, collector -> { assertTrue(collector instanceof OrdinalsCollector); }, fieldType, false, 1024L * 1024L);
+    }
+
+    public void testHybridCollectorWithTooManyOrdinals() throws IOException {
+        assertDirectCollectorWithTooManyOrdinals(true);
+    }
+
+    public void testNonHybridCollectorWithTooManyOrdinals() throws IOException {
+        assertDirectCollectorWithTooManyOrdinals(false);
+    }
+
+    public void testHybridCollectorAtMaximumSupportedOrdinalCount() throws IOException {
+        testCollectorWithOrdinalCount(Integer.MAX_VALUE, true, null, (aggregator, collector) -> {
+            assertTrue(collector instanceof HybridCollector);
+            assertTrue(((HybridCollector) collector).getActiveCollector() instanceof OrdinalsCollector);
+            assertEquals(1, aggregator.hybridCollectorsUsed);
+            assertEquals(0, aggregator.stringHashingCollectorsUsed);
+            // Only check selection: collecting would allocate a bit array for billions of ordinals.
+        });
+    }
+
+    public void testOrdinalsExecutionHintWithTooManyOrdinals() {
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> testCollectorWithOrdinalCount(
+                (long) Integer.MAX_VALUE + 1,
+                true,
+                "ordinals",
+                (aggregator, collector) -> fail("The explicit ordinals hint must not silently switch collectors")
+            )
+        );
+    }
+
+    private void assertDirectCollectorWithTooManyOrdinals(boolean hybridCollectorEnabled) throws IOException {
+        testCollectorWithOrdinalCount((long) Integer.MAX_VALUE + 1, hybridCollectorEnabled, null, (aggregator, collector) -> {
+            assertTrue(collector instanceof CardinalityAggregator.DirectCollector);
+            collector.collect(0, 0);
+            collector.postCollect();
+            assertEquals(1.0, aggregator.metric(0), 0.0);
+            assertEquals(1, aggregator.stringHashingCollectorsUsed);
+            assertEquals(0, aggregator.hybridCollectorsUsed);
+            assertEquals(0, aggregator.ordinalsCollectorsUsed);
+            assertEquals(0, aggregator.roaringOrdinalsCollectorsUsed);
+            assertEquals(0, aggregator.hybridCollectorsSwitchedToDirect);
+        });
+    }
+
+    private void testCollectorWithOrdinalCount(
+        long valueCount,
+        boolean hybridCollectorEnabled,
+        String executionHint,
+        CheckedBiConsumer<CardinalityAggregator, CardinalityAggregator.Collector, IOException> verify
+    ) throws IOException {
+        MappedFieldType fieldType = new KeywordFieldMapper.KeywordFieldType("field");
+        CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("_name").field("field");
+        if (executionHint != null) {
+            aggregationBuilder.executionHint(executionHint);
+        }
+        try (Directory directory = newDirectory(); RandomIndexWriter writer = new RandomIndexWriter(random(), directory)) {
+            writer.addDocument(singleton(new SortedSetDocValuesField("field", new BytesRef("a"))));
+            try (IndexReader reader = writer.getReader()) {
+                CardinalityAggregator aggregator = createAggregatorWithCustomizableSearchContext(
+                    new MatchAllDocsQuery(),
+                    aggregationBuilder,
+                    newSearcher(reader, true, true),
+                    createIndexSettings(),
+                    new MultiBucketConsumerService.MultiBucketConsumer(
+                        DEFAULT_MAX_BUCKETS,
+                        new NoneCircuitBreakerService().getBreaker(CircuitBreaker.REQUEST)
+                    ),
+                    searchContext -> when(searchContext.cardinalityAggregationContext()).thenReturn(
+                        new CardinalityAggregationContext(hybridCollectorEnabled, 1024L * 1024L)
+                    ),
+                    fieldType
+                );
+                aggregator.preCollection();
+
+                // Simulate the segment's ordinal count without indexing billions of distinct values.
+                SortedSetDocValues ordinalValues = mock(SortedSetDocValues.class);
+                when(ordinalValues.getValueCount()).thenReturn(valueCount);
+                when(ordinalValues.advanceExact(0)).thenReturn(true);
+                when(ordinalValues.docValueCount()).thenReturn(1);
+                when(ordinalValues.nextOrd()).thenReturn(valueCount - 1);
+                when(ordinalValues.lookupOrd(valueCount - 1)).thenReturn(new BytesRef("a"));
+                ValuesSource.Bytes.WithOrdinals source = mock(ValuesSource.Bytes.WithOrdinals.class);
+                when(source.bytesValues(reader.leaves().get(0))).thenReturn(FieldData.toString(ordinalValues));
+
+                try (
+                    CardinalityAggregator.Collector collector = aggregator.ordinalsCollector(source, ordinalValues, reader.leaves().get(0))
+                ) {
+                    verify.accept(aggregator, collector);
+                }
+            }
+        }
     }
 
     public void testHybridCollectorMemoryThresholdExceeded() throws IOException {
