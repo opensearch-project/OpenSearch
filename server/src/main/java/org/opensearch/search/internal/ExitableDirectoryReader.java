@@ -57,6 +57,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IntsRef;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
+import org.opensearch.common.lucene.index.ContentPreservingWrapper;
 import org.opensearch.common.lucene.index.SequentialStoredFieldsLeafReader;
 import org.opensearch.core.common.Strings;
 
@@ -111,13 +112,19 @@ class ExitableDirectoryReader extends FilterDirectoryReader {
     /**
      * Wraps a {@link FilterLeafReader} with a {@link QueryCancellation}.
      */
-    static class ExitableLeafReader extends SequentialStoredFieldsLeafReader {
+    static class ExitableLeafReader extends SequentialStoredFieldsLeafReader implements ContentPreservingWrapper {
 
         private final QueryCancellation queryCancellation;
 
         private ExitableLeafReader(LeafReader leafReader, QueryCancellation queryCancellation) {
             super(leafReader);
             this.queryCancellation = queryCancellation;
+        }
+
+        /** Adds cancellation checks only. */
+        @Override
+        public boolean preservesDelegateContent() {
+            return true;
         }
 
         @Override
