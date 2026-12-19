@@ -104,6 +104,7 @@ import org.opensearch.search.internal.ScrollContext;
 import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.internal.ShardSearchContextId;
 import org.opensearch.search.internal.ShardSearchRequest;
+import org.opensearch.search.internal.VisibleSubsetQueryBuilder;
 import org.opensearch.search.profile.Profilers;
 import org.opensearch.search.query.QueryPhaseExecutionException;
 import org.opensearch.search.query.QuerySearchResult;
@@ -444,7 +445,14 @@ final class DefaultSearchContext extends SearchContext {
         // initialize the filtering alias based on the provided filters
         try {
             final QueryBuilder queryBuilder = request.getAliasFilter().getQueryBuilder();
-            aliasFilter = queryBuilder == null ? null : queryBuilder.toQuery(queryShardContext);
+            if (queryBuilder == null) {
+                aliasFilter = null;
+            } else if (request.getAliasFilter().getScoringMode() == AliasFilter.ScoringMode.FILTERED_STATS) {
+                // Declares the alias filter as the population of this request's statistics, and enforces it as a filter.
+                aliasFilter = new VisibleSubsetQueryBuilder(queryBuilder).toQuery(queryShardContext);
+            } else {
+                aliasFilter = queryBuilder.toQuery(queryShardContext);
+            }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
