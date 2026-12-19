@@ -34,6 +34,7 @@ package org.opensearch.action.admin.cluster.reroute;
 
 import org.opensearch.action.support.clustermanager.AcknowledgedResponse;
 import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.routing.allocation.RoutingExplanations;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.core.common.io.stream.StreamInput;
@@ -57,13 +58,13 @@ public class ClusterRerouteResponse extends AcknowledgedResponse implements ToXC
 
     ClusterRerouteResponse(StreamInput in) throws IOException {
         super(in);
-        state = ClusterState.readFrom(in, null);
+        state = ClusterState.readFrom(in, null).filterIndexCustomDataForContext(Metadata.XContentContext.API);
         explanations = RoutingExplanations.readFrom(in);
     }
 
     ClusterRerouteResponse(boolean acknowledged, ClusterState state, RoutingExplanations explanations) {
         super(acknowledged);
-        this.state = state;
+        this.state = state.filterIndexCustomDataForContext(Metadata.XContentContext.API);
         this.explanations = explanations;
     }
 
