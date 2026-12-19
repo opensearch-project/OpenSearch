@@ -11,13 +11,10 @@ package org.opensearch.search.internal;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.TestSearchContext;
 
-/** A {@link SearchContext} that does not support scoped statistics has no cache and scopes nothing. */
+/** A {@link SearchContext} that does not override the cache has none. */
 public class SearchContextFilteredStatisticsDefaultsTests extends OpenSearchTestCase {
 
-    public void testDefaultsScopeNothing() {
-        SearchContext context = new TestSearchContext(null);
-        assertNull(context.filteredStatsCache());
-        assertFalse(context.useFilteredStatistics());
-        assertSame(context.aliasFilter(), context.filteredStatisticsFilter());
+    public void testDefaultHasNoCache() {
+        assertNull(new TestSearchContext(null).filteredStatsCache());
     }
 }

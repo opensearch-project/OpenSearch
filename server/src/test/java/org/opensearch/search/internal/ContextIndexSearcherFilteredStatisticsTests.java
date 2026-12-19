@@ -14,29 +14,43 @@ import org.apache.lucene.document.Field;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.document.TextField;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.FieldInfo;
+import org.apache.lucene.index.FieldInfos;
+import org.apache.lucene.index.FilterDirectoryReader;
+import org.apache.lucene.index.FilterLeafReader;
+import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NoMergePolicy;
+import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.index.Terms;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.CollectionStatistics;
+import org.apache.lucene.search.CombinedFieldQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.SynonymQuery;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TermStatistics;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.store.Directory;
 import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.lease.Releasables;
+import org.opensearch.common.lucene.index.OpenSearchDirectoryReader;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.BigArrays;
 import org.opensearch.core.common.breaker.CircuitBreaker;
 import org.opensearch.core.common.breaker.CircuitBreakingException;
 import org.opensearch.core.common.breaker.NoopCircuitBreaker;
+import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.indices.breaker.CircuitBreakerService;
+import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.index.cache.filteredstats.FilteredStatsCache;
 import org.opensearch.index.cache.filteredstats.IndicesFilteredStatsCache;
 import org.opensearch.index.shard.IndexShard;
@@ -53,6 +67,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -60,7 +75,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * Statistics computed by {@link ContextIndexSearcher} when its {@link SearchContext} scopes them to a filter.
+ * Statistics computed by {@link ContextIndexSearcher} over a mandatory filter.
  * <p>
  * The oracle is a second index that physically contains only the documents the filter admits: every scoped statistic
  * that BM25 reads must equal what that index reports.
@@ -123,22 +138,72 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
         super.tearDown();
     }
 
+    public void testARequestWithoutATaskComputesScopedStatistics() throws IOException {
+        SearchContext context = baseContext();
+        when(context.getTask()).thenReturn(null);
+        // DefaultSearchContext reads its task here, so a request without one, such as _explain, must not get there.
+        when(context.isCancelled()).thenThrow(new NullPointerException("no task"));
+        ContextIndexSearcher searcher = scopedSearcher(context);
+        assertMatchesReference(searcher);
+    }
+
     public void testScopedStatisticsMatchAPhysicallyFilteredIndex() throws IOException {
-        assertMatchesReference(searcher(contextScopedTo(VISIBLE, null)));
+        assertMatchesReference(scopedSearcher(VISIBLE));
     }
 
     public void testScopedStatisticsMatchThroughTheCache() throws IOException {
-        FilteredStatsCache cache = new FilteredStatsCache(
-            IndexSettingsModule.newIndexSettings("idx", Settings.EMPTY),
-            new IndicesFilteredStatsCache(Settings.EMPTY, new NoopCircuitBreaker(CircuitBreaker.FIELDDATA))
-        );
+        FilteredStatsCache cache = newCache(newNodeCache());
         // The second searcher reads what the first one stored, so both the fill and the hit are checked.
-        assertMatchesReference(searcher(contextScopedTo(VISIBLE, cache)));
-        assertMatchesReference(searcher(contextScopedTo(VISIBLE, cache)));
+        assertMatchesReference(scopedSearcher(scopedReader, cache));
+        assertMatchesReference(scopedSearcher(scopedReader, cache));
+    }
+
+    public void testAReaderThatHidesTheFilterFieldLeavesOtherReadersStatisticsUnchanged() throws IOException {
+        IndicesFilteredStatsCache nodeCache = newNodeCache();
+        FilteredStatsCache cache = newCache(nodeCache);
+        // Field level security can hide the field a filter reads, so the filter admits nothing through that reader.
+        ContextIndexSearcher hiding = scopedSearcher(uncachedQueries(hidingField(scopedReader, "dept", true), cacheContext(cache)));
+        assertNull("no document is visible through the hiding reader", hiding.visibleSubsetCollectionStatistics("body"));
+
+        assertMatchesReference(scopedSearcher(uncachedQueries(scopedReader, cacheContext(cache))));
+        assertEquals("only the unwrapped reader fills the cache", scopedReader.leaves().size(), nodeCache.stats().getEntries());
+    }
+
+    public void testAReaderThatHidesTheFilterFieldReadsNoStatisticsOfOtherReaders() throws IOException {
+        FilteredStatsCache cache = newCache(newNodeCache());
+        assertMatchesReference(scopedSearcher(uncachedQueries(scopedReader, cacheContext(cache))));
+
+        ContextIndexSearcher hiding = scopedSearcher(uncachedQueries(hidingField(scopedReader, "dept", true), cacheContext(cache)));
+        assertNull("no document is visible through the hiding reader", hiding.visibleSubsetCollectionStatistics("body"));
+        assertNull(hiding.visibleSubsetTermStatistics(new Term("body", "alpha"), 1, 1));
+    }
+
+    public void testAReaderThatHidesOnlyTheTermsOfAFieldIsNotServedFromTheCache() throws IOException {
+        FilteredStatsCache cache = newCache(newNodeCache());
+        assertMatchesReference(scopedSearcher(uncachedQueries(scopedReader, cacheContext(cache))));
+
+        // Field masking keeps the field in the field infos and hides its terms and norms.
+        ContextIndexSearcher masking = scopedSearcher(uncachedQueries(hidingField(scopedReader, "body", false), cacheContext(cache)));
+        assertNull("no visible document has the field through the masking reader", masking.visibleSubsetCollectionStatistics("body"));
+    }
+
+    public void testTheShardAndCancellationWrappersShareTheCache() throws IOException {
+        IndicesFilteredStatsCache nodeCache = newNodeCache();
+        FilteredStatsCache cache = newCache(nodeCache);
+        DirectoryReader shardReader = OpenSearchDirectoryReader.wrap(scopedReader, new ShardId("idx", "_na_", 0));
+
+        assertMatchesReference(scopedSearcher(shardReader, cache));
+        long entries = nodeCache.stats().getEntries();
+        assertTrue("the first search fills the cache", entries > 0);
+        long misses = nodeCache.stats().getMissCount();
+
+        assertMatchesReference(scopedSearcher(shardReader, cache));
+        assertEquals("the second search computes nothing", misses, nodeCache.stats().getMissCount());
+        assertEquals(entries, nodeCache.stats().getEntries());
     }
 
     public void testATermOnlyInExcludedDocumentsGetsTheFloorLocallyAndNothingForDfs() throws IOException {
-        ContextIndexSearcher searcher = searcher(contextScopedTo(VISIBLE, null));
+        ContextIndexSearcher searcher = scopedSearcher(VISIBLE);
         Term term = new Term("body", "only_hidden");
 
         TermStatistics local = searcher.termStatistics(term, 2, 2);
@@ -150,13 +215,11 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
 
     public void testAFilterThatAdmitsNoDocumentScoresNothingAndDoesNotFail() throws IOException {
         Query nothing = new TermQuery(new Term("dept", "nobody"));
-        FilteredStatsCache cache = new FilteredStatsCache(
-            IndexSettingsModule.newIndexSettings("idx", Settings.EMPTY),
-            new IndicesFilteredStatsCache(Settings.EMPTY, new NoopCircuitBreaker(CircuitBreaker.FIELDDATA))
-        );
+        FilteredStatsCache cache = newCache(newNodeCache());
         // Without the cache, then twice through it, so the fill and the hit are both checked.
         for (FilteredStatsCache c : Arrays.asList(null, cache, cache)) {
-            ContextIndexSearcher searcher = searcher(contextScopedTo(nothing, c));
+            ContextIndexSearcher searcher = searcher(cacheContext(c));
+            searcher.visibleSubsetFilter(nothing);
             Query query = new BooleanQuery.Builder().add(new TermQuery(new Term("body", "alpha")), BooleanClause.Occur.MUST)
                 .add(nothing, BooleanClause.Occur.FILTER)
                 .build();
@@ -167,10 +230,42 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
         }
     }
 
+    public void testAFieldOnlyInExcludedDocumentsHasNoStatisticsAndScoresNothing() throws IOException {
+        try (Directory dir = newDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()))) {
+                writer.addDocument(doc("visible", "alpha", "v"));
+                Document hidden = doc("hidden", "alpha", "h");
+                hidden.add(new TextField("note", "only_hidden other", Field.Store.NO));
+                writer.addDocument(hidden);
+            }
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                ContextIndexSearcher searcher = searcher(reader, baseContext());
+                searcher.visibleSubsetFilter(VISIBLE);
+                assertNull("as on an index without the field", searcher.collectionStatistics("note"));
+                List<Query> queries = List.of(
+                    new TermQuery(new Term("note", "only_hidden")),
+                    new SynonymQuery.Builder("note").addTerm(new Term("note", "only_hidden")).addTerm(new Term("note", "other")).build(),
+                    // Boost creates the combined_fields weight without the searcher, so the wrapper decides in rewrite.
+                    new BoostQuery(
+                        new VisibleSubsetFieldsQuery(
+                            new CombinedFieldQuery.Builder("only_hidden").addField("note").build(),
+                            Set.of("note")
+                        ),
+                        2f
+                    )
+                );
+                for (Query text : queries) {
+                    Query query = new BooleanQuery.Builder().add(text, BooleanClause.Occur.MUST)
+                        .add(VISIBLE, BooleanClause.Occur.FILTER)
+                        .build();
+                    assertEquals(text.toString(), 0, searcher.search(query, 10).totalHits.value());
+                }
+            }
+        }
+    }
+
     public void testUnscopedContextReadsWholeIndexStatistics() throws IOException {
         SearchContext context = baseContext();
-        when(context.useFilteredStatistics()).thenReturn(false);
-        when(context.filteredStatisticsFilter()).thenReturn(VISIBLE);
         ContextIndexSearcher searcher = searcher(context);
         IndexSearcher whole = new IndexSearcher(scopedReader);
 
@@ -182,20 +277,41 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
         assertEquals(docFreq, searcher.visibleSubsetTermStatistics(alpha, docFreq, ttf).docFreq());
     }
 
-    public void testScopedContextWithoutAFilterReadsWholeIndexStatistics() throws IOException {
-        SearchContext context = baseContext();
-        when(context.useFilteredStatistics()).thenReturn(true);
-        when(context.filteredStatisticsFilter()).thenReturn(null);
-        ContextIndexSearcher searcher = searcher(context);
+    public void testRejectLateDeclaration() throws IOException {
+        ContextIndexSearcher searcher = searcher(baseContext());
+        searcher.collectionStatistics("body");
+        expectThrows(IllegalStateException.class, () -> searcher.visibleSubsetFilter(VISIBLE));
+    }
 
-        assertEquals(
-            new IndexSearcher(scopedReader).collectionStatistics("body").docCount(),
-            searcher.collectionStatistics("body").docCount()
-        );
+    public void testOnlyEquivalentDeclarationsCanRepeat() throws IOException {
+        ContextIndexSearcher searcher = scopedSearcher(VISIBLE);
+        searcher.visibleSubsetFilter(new TermQuery(new Term("dept", "visible")));
+        expectThrows(IllegalStateException.class, () -> searcher.visibleSubsetFilter(new TermQuery(new Term("dept", "hidden"))));
+        assertEquals(referenceReader.maxDoc(), searcher.statisticsMaxDoc());
+        searcher.visibleSubsetFilter(VISIBLE);
+        assertMatchesReference(searcher);
+    }
+
+    public void testCancellationReleasesTemporaryFieldBitSet() throws IOException {
+        CircuitBreakerService breakers = breakerService(Settings.EMPTY);
+        List<Releasable> releasables = new ArrayList<>();
+        ContextIndexSearcher searcher = scopedSearcher(chargedContext(breakers, releasables));
+        CircuitBreaker request = breakers.getBreaker(CircuitBreaker.REQUEST);
+        searcher.statisticsMaxDoc();
+        long retained = request.getUsed();
+        searcher.addQueryCancellation(() -> {
+            if (request.getUsed() > retained) {
+                throw new TaskCancelledException("cancel during field scan");
+            }
+        });
+        expectThrows(TaskCancelledException.class, () -> searcher.collectionStatistics("body"));
+        assertEquals(retained, request.getUsed());
+        Releasables.close(releasables);
+        assertEquals(0L, request.getUsed());
     }
 
     public void testQueryPhaseOfDfsReadsTheAggregatedStatistics() throws IOException {
-        ContextIndexSearcher searcher = searcher(contextScopedTo(VISIBLE, null));
+        ContextIndexSearcher searcher = scopedSearcher(VISIBLE);
         Term alpha = new Term("body", "alpha");
         TermStatistics aggregatedTerm = new TermStatistics(alpha.bytes(), 7, 9);
         CollectionStatistics aggregatedField = new CollectionStatistics("body", 40, 30, 90, 60);
@@ -204,16 +320,16 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
         // The coordinator already aggregated scoped statistics, so the shard must not recompute them.
         assertSame(aggregatedTerm, searcher.termStatistics(alpha, 1, 1));
         assertSame(aggregatedField, searcher.collectionStatistics("body"));
-        // The dfs entry point delegates to the shard's own statistics in this phase.
+        // The shard contribution stays scoped even when the coordinator's aggregate is available.
         int docFreq = scopedReader.docFreq(alpha);
         long ttf = scopedReader.totalTermFreq(alpha);
-        assertEquals(docFreq, searcher.visibleSubsetTermStatistics(alpha, docFreq, ttf).docFreq());
+        assertEquals(referenceReader.docFreq(alpha), searcher.visibleSubsetTermStatistics(alpha, docFreq, ttf).docFreq());
     }
 
     public void testVisibleDocsAreChargedToTheRequestBreakerUntilTheContextCloses() throws IOException {
         final CircuitBreakerService breakers = breakerService(Settings.EMPTY);
         final List<Releasable> releasables = new ArrayList<>();
-        final ContextIndexSearcher searcher = searcher(chargedContext(breakers, releasables));
+        final ContextIndexSearcher searcher = scopedSearcher(chargedContext(breakers, releasables));
         final CircuitBreaker request = breakers.getBreaker(CircuitBreaker.REQUEST);
 
         searcher.collectionStatistics("body");
@@ -226,7 +342,7 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
         // The bitsets are kept for the request, so later statistics do not charge again.
         searcher.termStatistics(new Term("body", "alpha"), 1, 1);
         assertEquals(expected, request.getUsed());
-        assertEquals("one releasable returns the whole charge", 1, releasables.size());
+        assertEquals(scopedReader.leaves().size(), releasables.size());
 
         Releasables.close(releasables);
         assertEquals(0L, request.getUsed());
@@ -238,7 +354,7 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
         );
         final List<Releasable> releasables = new ArrayList<>();
         final SearchContext context = chargedContext(breakers, releasables);
-        expectThrows(CircuitBreakingException.class, () -> searcher(context).collectionStatistics("body"));
+        expectThrows(CircuitBreakingException.class, () -> scopedSearcher(context).collectionStatistics("body"));
         Releasables.close(releasables);
         assertEquals("a refused build leaves nothing charged", 0L, breakers.getBreaker(CircuitBreaker.REQUEST).getUsed());
     }
@@ -253,7 +369,7 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
 
     /** A scoped context whose request breaker is the given service's, collecting the releasables it is handed. */
     private static SearchContext chargedContext(CircuitBreakerService breakers, List<Releasable> releasables) {
-        final SearchContext context = contextScopedTo(VISIBLE, null);
+        final SearchContext context = baseContext();
         when(context.bigArrays()).thenReturn(new BigArrays(null, breakers, CircuitBreaker.REQUEST));
         doAnswer(invocation -> releasables.add(invocation.getArgument(0))).when(context).addReleasable(any());
         return context;
@@ -264,6 +380,8 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
 
         CollectionStatistics expectedField = reference.collectionStatistics("body");
         CollectionStatistics actualField = searcher.collectionStatistics("body");
+        assertEquals(expectedField.maxDoc(), actualField.maxDoc());
+        assertEquals(expectedField.sumDocFreq(), actualField.sumDocFreq());
         assertEquals("docCount", expectedField.docCount(), actualField.docCount());
         assertEquals("sumTotalTermFreq", expectedField.sumTotalTermFreq(), actualField.sumTotalTermFreq());
 
@@ -285,8 +403,12 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
     }
 
     private ContextIndexSearcher searcher(SearchContext context) throws IOException {
+        return searcher(scopedReader, context);
+    }
+
+    private static ContextIndexSearcher searcher(IndexReader reader, SearchContext context) throws IOException {
         return new ContextIndexSearcher(
-            scopedReader,
+            reader,
             IndexSearcher.getDefaultSimilarity(),
             IndexSearcher.getDefaultQueryCache(),
             IndexSearcher.getDefaultQueryCachingPolicy(),
@@ -296,12 +418,112 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
         );
     }
 
-    private static SearchContext contextScopedTo(Query filter, FilteredStatsCache cache) {
+    /**
+     * A searcher without the Lucene query cache, which also keys on the segment core and which field level security turns
+     * off for the readers it wraps, so only the filtered statistics cache can carry values between readers.
+     */
+    private static ContextIndexSearcher uncachedQueries(DirectoryReader reader, SearchContext context) throws IOException {
+        return new ContextIndexSearcher(
+            reader,
+            IndexSearcher.getDefaultSimilarity(),
+            null,
+            IndexSearcher.getDefaultQueryCachingPolicy(),
+            true,
+            null,
+            context
+        );
+    }
+
+    private static ContextIndexSearcher scopedSearcher(DirectoryReader reader, FilteredStatsCache cache) throws IOException {
+        return scopedSearcher(searcher(reader, cacheContext(cache)));
+    }
+
+    private static ContextIndexSearcher scopedSearcher(ContextIndexSearcher searcher) {
+        searcher.visibleSubsetFilter(VISIBLE);
+        return searcher;
+    }
+
+    private static SearchContext cacheContext(FilteredStatsCache cache) {
         SearchContext context = baseContext();
-        when(context.useFilteredStatistics()).thenReturn(true);
-        when(context.filteredStatisticsFilter()).thenReturn(filter);
         when(context.filteredStatsCache()).thenReturn(cache);
         return context;
+    }
+
+    private static IndicesFilteredStatsCache newNodeCache() {
+        return new IndicesFilteredStatsCache(Settings.EMPTY, new NoopCircuitBreaker(CircuitBreaker.FIELDDATA));
+    }
+
+    private static FilteredStatsCache newCache(IndicesFilteredStatsCache nodeCache) {
+        return new FilteredStatsCache(IndexSettingsModule.newIndexSettings("idx", Settings.EMPTY), nodeCache);
+    }
+
+    /**
+     * Wraps a reader so it shows no terms or norms of one field, and optionally drops the field from the field infos,
+     * while it keeps the segment's cache helpers.
+     */
+    private static DirectoryReader hidingField(DirectoryReader reader, String hidden, boolean dropFieldInfo) throws IOException {
+        return new FilterDirectoryReader(reader, new FilterDirectoryReader.SubReaderWrapper() {
+            @Override
+            public LeafReader wrap(LeafReader leaf) {
+                return new FilterLeafReader(leaf) {
+                    @Override
+                    public Terms terms(String field) throws IOException {
+                        return hidden.equals(field) ? null : in.terms(field);
+                    }
+
+                    @Override
+                    public NumericDocValues getNormValues(String field) throws IOException {
+                        return hidden.equals(field) ? null : in.getNormValues(field);
+                    }
+
+                    @Override
+                    public FieldInfos getFieldInfos() {
+                        if (dropFieldInfo == false) {
+                            return in.getFieldInfos();
+                        }
+                        List<FieldInfo> shown = new ArrayList<>();
+                        for (FieldInfo info : in.getFieldInfos()) {
+                            if (hidden.equals(info.name) == false) {
+                                shown.add(info);
+                            }
+                        }
+                        return new FieldInfos(shown.toArray(new FieldInfo[0]));
+                    }
+
+                    @Override
+                    public CacheHelper getCoreCacheHelper() {
+                        return in.getCoreCacheHelper();
+                    }
+
+                    @Override
+                    public CacheHelper getReaderCacheHelper() {
+                        return in.getReaderCacheHelper();
+                    }
+                };
+            }
+        }) {
+            @Override
+            protected DirectoryReader doWrapDirectoryReader(DirectoryReader in) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public CacheHelper getReaderCacheHelper() {
+                return in.getReaderCacheHelper();
+            }
+        };
+    }
+
+    private ContextIndexSearcher scopedSearcher(Query filter) throws IOException {
+        ContextIndexSearcher searcher = searcher(baseContext());
+        searcher.visibleSubsetFilter(filter);
+        return searcher;
+    }
+
+    private ContextIndexSearcher scopedSearcher(SearchContext context) throws IOException {
+        ContextIndexSearcher searcher = searcher(context);
+        searcher.visibleSubsetFilter(VISIBLE);
+        return searcher;
     }
 
     private static SearchContext baseContext() {
@@ -323,7 +545,7 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
     }
 
     public void testAStatisticMissingFromTheDfsIsScopedNotWholeShard() throws IOException {
-        ContextIndexSearcher searcher = searcher(contextScopedTo(VISIBLE, null));
+        ContextIndexSearcher searcher = scopedSearcher(VISIBLE);
         // A query phase whose dfs collected nothing, as for a must_not clause the dfs phase cannot extract.
         searcher.setAggregatedDfs(new AggregatedDfs(Map.of(), Map.of(), scopedReader.maxDoc()));
         IndexSearcher reference = new IndexSearcher(referenceReader);
@@ -345,7 +567,7 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
         );
         final List<Releasable> releasables = new ArrayList<>();
         final SearchContext context = chargedContext(breakers, releasables);
-        expectThrows(CircuitBreakingException.class, () -> searcher(context).collectionStatistics("body"));
+        expectThrows(CircuitBreakingException.class, () -> scopedSearcher(context).collectionStatistics("body"));
         assertEquals(
             "the first segment was charged before the refusal",
             firstSegment,
@@ -357,7 +579,7 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
 
     /** Building the visible documents rewrites and weighs the filter outside the profiler, so a profile shows neither. */
     public void testScopingTheStatisticsRecordsNothingOnTheProfiler() throws IOException {
-        ContextIndexSearcher searcher = searcher(contextScopedTo(VISIBLE, null));
+        ContextIndexSearcher searcher = scopedSearcher(VISIBLE);
         QueryProfiler profiler = new QueryProfiler();
         searcher.setProfiler(profiler);
         searcher.collectionStatistics("body");

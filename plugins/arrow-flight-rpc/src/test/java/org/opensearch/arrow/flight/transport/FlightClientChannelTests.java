@@ -769,7 +769,7 @@ public class FlightClientChannelTests extends FlightTransportTestBase {
         );
     }
 
-    public void testStreamResponseProcessingWithValidHandler() throws InterruptedException, IOException {
+    public void testStreamResponseProcessingWithValidHandler() throws Exception {
 
         channel = createChannel(mockFlightClient);
 
@@ -860,7 +860,9 @@ public class FlightClientChannelTests extends FlightTransportTestBase {
         assertTrue(handlerLatch.await(TIMEOUT_SEC, TimeUnit.SECONDS));
         assertEquals(3, responseCount.get());
         assertNull(handlerException.get());
-        assertEquals(4, messageSentCount.get()); // completeStream is counted too
+        // The listener runs on the flight executor after the stream is completed, so the client can finish first.
+        // completeStream is counted too.
+        assertBusy(() -> assertEquals(4, messageSentCount.get()));
     }
 
     public void testStreamResponseProcessingWithHandlerException() throws InterruptedException {

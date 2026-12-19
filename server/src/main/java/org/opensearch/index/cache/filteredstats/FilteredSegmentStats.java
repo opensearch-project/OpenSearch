@@ -36,6 +36,7 @@ public final class FilteredSegmentStats {
     private static final long ITEM_OVERHEAD_BYTES = 64;
 
     private final BitSet visibleDocs;
+    private final int visibleCount;
     // Null for statistics that are computed on every call and never kept.
     private final IndicesFilteredStatsCache nodeCache;
     final FilteredStatsCache owner;
@@ -52,6 +53,7 @@ public final class FilteredSegmentStats {
 
     FilteredSegmentStats(BitSet visibleDocs, IndicesFilteredStatsCache nodeCache, FilteredStatsCache owner) {
         this.visibleDocs = visibleDocs;
+        this.visibleCount = visibleDocs == null ? 0 : visibleDocs.cardinality();
         this.nodeCache = nodeCache;
         this.owner = owner;
     }
@@ -69,6 +71,11 @@ public final class FilteredSegmentStats {
     /** Returns the visible docs of the segment, or {@code null} when no doc is visible. */
     public BitSet visibleDocs() {
         return visibleDocs;
+    }
+
+    /** Returns the number of visible docs in the segment. */
+    public int visibleCount() {
+        return visibleCount;
     }
 
     /**

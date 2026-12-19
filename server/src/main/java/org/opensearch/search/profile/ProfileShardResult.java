@@ -62,7 +62,9 @@ public class ProfileShardResult implements Writeable {
 
     private NetworkTime networkTime;
 
-    private final long queueWaitNanos;
+    private final long queryQueueWaitNanos;
+
+    private final long fetchQueueWaitNanos;
 
     public ProfileShardResult(
         List<QueryProfileShardResult> queryProfileResults,
@@ -70,7 +72,7 @@ public class ProfileShardResult implements Writeable {
         FetchProfileShardResult fetchProfileResult,
         NetworkTime networkTime
     ) {
-        this(queryProfileResults, aggProfileShardResult, fetchProfileResult, networkTime, -1L);
+        this(queryProfileResults, aggProfileShardResult, fetchProfileResult, networkTime, -1L, -1L);
     }
 
     public ProfileShardResult(
@@ -78,13 +80,15 @@ public class ProfileShardResult implements Writeable {
         AggregationProfileShardResult aggProfileShardResult,
         FetchProfileShardResult fetchProfileResult,
         NetworkTime networkTime,
-        long queueWaitNanos
+        long queryQueueWaitNanos,
+        long fetchQueueWaitNanos
     ) {
         this.aggProfileShardResult = aggProfileShardResult;
         this.fetchProfileResult = fetchProfileResult;
         this.queryProfileResults = Collections.unmodifiableList(queryProfileResults);
         this.networkTime = networkTime;
-        this.queueWaitNanos = queueWaitNanos;
+        this.queryQueueWaitNanos = queryQueueWaitNanos;
+        this.fetchQueueWaitNanos = fetchQueueWaitNanos;
     }
 
     /**
@@ -115,7 +119,13 @@ public class ProfileShardResult implements Writeable {
             this.fetchProfileResult = new FetchProfileShardResult(Collections.emptyList());
         }
         this.networkTime = new NetworkTime(in);
-        this.queueWaitNanos = in.getVersion().onOrAfter(Version.V_3_11_0) ? in.readZLong() : -1L;
+        if (in.getVersion().onOrAfter(Version.V_3_11_0)) {
+            this.queryQueueWaitNanos = in.readZLong();
+            this.fetchQueueWaitNanos = in.readZLong();
+        } else {
+            this.queryQueueWaitNanos = -1L;
+            this.fetchQueueWaitNanos = -1L;
+        }
     }
 
     @Override
@@ -130,7 +140,8 @@ public class ProfileShardResult implements Writeable {
         }
         networkTime.writeTo(out);
         if (out.getVersion().onOrAfter(Version.V_3_11_0)) {
-            out.writeZLong(queueWaitNanos);
+            out.writeZLong(queryQueueWaitNanos);
+            out.writeZLong(fetchQueueWaitNanos);
         }
     }
 
@@ -147,11 +158,19 @@ public class ProfileShardResult implements Writeable {
     }
 
     /**
-     * Time this shard's search task spent queued on the search thread pool before execution began, or -1 when the
-     * task never went through a queueing executor or the result came from a node that predates this field.
+     * Time the query phase spent queued on the search thread pool before execution began, or -1 when the task never
+     * went through a queueing executor or the result came from a node that predates this field.
      */
-    public long getQueueWaitNanos() {
-        return queueWaitNanos;
+    public long getQueryQueueWaitNanos() {
+        return queryQueueWaitNanos;
+    }
+
+    /**
+     * Time the fetch phase spent queued on the search thread pool, or -1 if it did not queue separately or the node
+     * did not report it. A single-shard search fetches inline, so its only wait is {@link #getQueryQueueWaitNanos()}.
+     */
+    public long getFetchQueueWaitNanos() {
+        return fetchQueueWaitNanos;
     }
 
     public NetworkTime getNetworkTime() {

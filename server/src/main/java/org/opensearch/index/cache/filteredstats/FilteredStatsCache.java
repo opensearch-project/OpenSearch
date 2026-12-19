@@ -35,7 +35,10 @@ import java.util.function.Supplier;
  * <p>
  * Scoped statistics are computed over only the documents a filter admits: a per-segment bitset of those documents,
  * then per-field and per-term counts over it. Segments are immutable and a view's filter is stable, so the result is
- * the same for every query on the same (segment, filter) pair, and it is cached after the first.
+ * the same for every query on the same (segment, filter) pair, and it is cached after the first. That holds only for
+ * readers that show the segment's content unchanged, so a search through a reader that hides fields, documents or
+ * values computes its own statistics and does not keep them; see
+ * {@link org.opensearch.common.lucene.index.ContentPreservingWrapper}.
  * <p>
  * Entries live in the node-level {@link IndicesFilteredStatsCache}, which bounds them in bytes across all indices and
  * drops a segment's entries when the segment closes. This class tracks what one index holds there, and which filters
@@ -124,10 +127,12 @@ public final class FilteredStatsCache extends AbstractIndexComponent implements 
     private BitSet computeVisibleBitSetFor(LeafReaderContext ctx, Query filter) throws IOException {
         final IndexSearcher searcher = new IndexSearcher(ctx.parent);
         searcher.setQueryCache(null);
-        return VisibleSubsetStatistics.computeVisibleDocs(
+        return VisibleSubsetStatistics.segmentVisibleDocs(
             searcher.createWeight(searcher.rewrite(filter), ScoreMode.COMPLETE_NO_SCORES, 1f),
             ctx,
-            nestedParents.get()
+            nestedParents.get(),
+            () -> {},
+            () -> {}
         );
     }
 
@@ -171,14 +176,14 @@ public final class FilteredStatsCache extends AbstractIndexComponent implements 
                 final FilteredSegmentStats segment = segment(
                     ctx,
                     filter,
-                    () -> VisibleSubsetStatistics.computeVisibleDocs(weight, ctx, nestedParents.get())
+                    () -> VisibleSubsetStatistics.segmentVisibleDocs(weight, ctx, nestedParents.get(), () -> {}, () -> {})
                 );
                 final BitSet visible = segment.visibleDocs();
                 if (visible == null) {
                     continue;
                 }
                 for (String field : entry.getValue()) {
-                    segment.field(field, () -> VisibleSubsetStatistics.computeFieldContribution(ctx, visible, field));
+                    segment.field(field, () -> VisibleSubsetStatistics.segmentFieldStatistics(ctx, visible, field, null, () -> {}));
                 }
             } catch (IOException | RuntimeException e) {
                 logger.debug(() -> "failed to warm filtered statistics for filter [" + filter + "]", e);

@@ -662,10 +662,10 @@ public class MultiMatchQueryBuilder extends AbstractQueryBuilder<MultiMatchQuery
             } else if (FIELDS_FIELD.match(currentFieldName, parser.getDeprecationHandler())) {
                 if (token == XContentParser.Token.START_ARRAY) {
                     while ((token = parser.nextToken()) != XContentParser.Token.END_ARRAY) {
-                        parseFieldAndBoost(parser, fieldsBoosts);
+                        parseFieldAndBoost(parser, currentFieldName, fieldsBoosts);
                     }
                 } else if (token.isValue()) {
-                    parseFieldAndBoost(parser, fieldsBoosts);
+                    parseFieldAndBoost(parser, currentFieldName, fieldsBoosts);
                 } else {
                     throw new ParsingException(
                         parser.getTokenLocation(),
@@ -781,7 +781,12 @@ public class MultiMatchQueryBuilder extends AbstractQueryBuilder<MultiMatchQuery
         return builder;
     }
 
-    private static void parseFieldAndBoost(XContentParser parser, Map<String, Float> fieldsBoosts) throws IOException {
+    private static void parseFieldAndBoost(XContentParser parser, String currentFieldName, Map<String, Float> fieldsBoosts)
+        throws IOException {
+        QueryParserHelper.rejectNullValue(
+            parser,
+            "[" + MultiMatchQueryBuilder.NAME + "] field name in [" + currentFieldName + "] cannot be null"
+        );
         String fField = null;
         Float fBoost = AbstractQueryBuilder.DEFAULT_BOOST;
         char[] fieldText = parser.textCharacters();

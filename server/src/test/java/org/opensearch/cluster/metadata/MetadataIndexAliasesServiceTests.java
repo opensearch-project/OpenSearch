@@ -96,7 +96,7 @@ public class MetadataIndexAliasesServiceTests extends OpenSearchTestCase {
     public void testAddRejectsScoringModeWithoutAFilter() {
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> AliasAction.Add.builder(randomAlphaOfLength(5), "scoped").scoringMode("filtered_stats").build()
+            () -> AliasAction.Add.builder(randomAlphaOfLength(5), "scoped").scoringMode("no_stats").build()
         );
         assertThat(e.getMessage(), containsString("[scoring_mode] requires a [filter] on alias [scoped]"));
     }

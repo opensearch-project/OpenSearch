@@ -83,10 +83,18 @@ public class SearchProfileShardResultsTests extends OpenSearchTestCase {
             }
             FetchProfileShardResult fetchProfileShardResult = new FetchProfileShardResult(fetchResults);
             NetworkTime networkTime = new NetworkTime(inboundTime, outboundTime);
-            long queueWaitNanos = randomBoolean() ? -1L : randomNonNegativeLong();
+            long queryQueueWaitNanos = randomBoolean() ? -1L : randomNonNegativeLong();
+            long fetchQueueWaitNanos = randomBoolean() ? -1L : randomNonNegativeLong();
             searchProfileResults.put(
                 randomAlphaOfLengthBetween(5, 10),
-                new ProfileShardResult(queryProfileResults, aggProfileShardResult, fetchProfileShardResult, networkTime, queueWaitNanos)
+                new ProfileShardResult(
+                    queryProfileResults,
+                    aggProfileShardResult,
+                    fetchProfileShardResult,
+                    networkTime,
+                    queryQueueWaitNanos,
+                    fetchQueueWaitNanos
+                )
             );
         }
         return new SearchProfileShardResults(searchProfileResults);
@@ -169,11 +177,12 @@ public class SearchProfileShardResultsTests extends OpenSearchTestCase {
         assertNotNull(shardResult);
         assertTrue(shardResult.getFetchProfileResult().getFetchProfileResults().isEmpty());
         // a response from a node that does not report queue wait parses as unknown rather than zero
-        assertEquals(-1L, shardResult.getQueueWaitNanos());
+        assertEquals(-1L, shardResult.getQueryQueueWaitNanos());
+        assertEquals(-1L, shardResult.getFetchQueueWaitNanos());
     }
 
     public void testQueueWaitSurvivesXContentRoundTrip() throws IOException {
-        SearchProfileShardResults results = new SearchProfileShardResults(Map.of("shard1", profileShardResult(123456789L)));
+        SearchProfileShardResults results = new SearchProfileShardResults(Map.of("shard1", profileShardResult(123456789L, 987654321L)));
 
         XContentType xContentType = randomFrom(XContentType.values());
         BytesReference bytes = toShuffledXContent(results, xContentType, ToXContent.EMPTY_PARAMS, randomBoolean());
@@ -186,28 +195,32 @@ public class SearchProfileShardResultsTests extends OpenSearchTestCase {
             parsed = SearchProfileShardResults.fromXContent(parser);
         }
 
-        assertEquals(123456789L, parsed.getShardResults().get("shard1").getQueueWaitNanos());
+        assertEquals(123456789L, parsed.getShardResults().get("shard1").getQueryQueueWaitNanos());
+        assertEquals(987654321L, parsed.getShardResults().get("shard1").getFetchQueueWaitNanos());
     }
 
     public void testQueueWaitSurvivesWireRoundTrip() throws IOException {
-        long queueWaitNanos = randomBoolean() ? -1L : randomNonNegativeLong();
-        assertEquals(queueWaitNanos, copyWithVersion(profileShardResult(queueWaitNanos), Version.CURRENT).getQueueWaitNanos());
+        ProfileShardResult copied = copyWithVersion(profileShardResult(500L, 700L), Version.CURRENT);
+        assertEquals(500L, copied.getQueryQueueWaitNanos());
+        assertEquals(700L, copied.getFetchQueueWaitNanos());
     }
 
     public void testQueueWaitIsOmittedForPreviousVersions() throws IOException {
-        // writing the field to a node that does not consume it would desync the rest of the stream
-        assertEquals(-1L, copyWithVersion(profileShardResult(500L), Version.V_3_10_0).getQueueWaitNanos());
-        assertEquals(-1L, copyWithVersion(profileShardResult(500L), Version.V_3_9_0).getQueueWaitNanos());
-        assertEquals(-1L, copyWithVersion(profileShardResult(500L), Version.V_3_8_0).getQueueWaitNanos());
+        for (Version version : List.of(Version.V_3_10_1, Version.V_3_10_0, Version.V_3_9_0)) {
+            ProfileShardResult copy = copyWithVersion(profileShardResult(500L, 700L), version);
+            assertEquals(-1L, copy.getQueryQueueWaitNanos());
+            assertEquals(-1L, copy.getFetchQueueWaitNanos());
+        }
     }
 
-    private static ProfileShardResult profileShardResult(long queueWaitNanos) {
+    private static ProfileShardResult profileShardResult(long queryQueueWaitNanos, long fetchQueueWaitNanos) {
         return new ProfileShardResult(
             new ArrayList<>(),
             new AggregationProfileShardResult(new ArrayList<>()),
             new FetchProfileShardResult(new ArrayList<>()),
             new NetworkTime(0, 0),
-            queueWaitNanos
+            queryQueueWaitNanos,
+            fetchQueueWaitNanos
         );
     }
 
