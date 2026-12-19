@@ -22,7 +22,7 @@ import java.io.IOException;
  *
  * @opensearch.internal
  */
-public class DerivedSourceLeafReader extends SequentialStoredFieldsLeafReader {
+public class DerivedSourceLeafReader extends SequentialStoredFieldsLeafReader implements ContentPreservingWrapper {
 
     private final CheckedFunction<Integer, BytesReference, IOException> sourceProvider;
 
@@ -34,6 +34,12 @@ public class DerivedSourceLeafReader extends SequentialStoredFieldsLeafReader {
     @Override
     protected StoredFieldsReader doGetSequentialStoredFieldsReader(StoredFieldsReader reader) {
         return reader;
+    }
+
+    /** Derives only the source, which is a stored field. */
+    @Override
+    public boolean preservesDelegateContent() {
+        return true;
     }
 
     @Override
