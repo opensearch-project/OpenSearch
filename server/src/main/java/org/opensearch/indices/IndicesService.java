@@ -2365,8 +2365,14 @@ public class IndicesService extends AbstractLifecycleComponent
                     continue;
                 }
                 if (AliasFilter.ScoringMode.FILTERED_STATS.value().equals(aliasMetadata.scoringMode())) {
-                    scoringMode = AliasFilter.ScoringMode.FILTERED_STATS;
-                    break;
+                    if (FeatureFlags.isEnabled(FeatureFlags.VISIBLE_SUBSET_STATISTICS_SETTING)) {
+                        scoringMode = AliasFilter.ScoringMode.FILTERED_STATS;
+                        break;
+                    }
+                    // An alias created while the feature flag was enabled scores as no_stats, which reads no statistics of
+                    // the documents it excludes.
+                    scoringMode = AliasFilter.ScoringMode.NO_STATS;
+                    continue;
                 }
                 if (AliasFilter.ScoringMode.NO_STATS.value().equals(aliasMetadata.scoringMode())) {
                     scoringMode = AliasFilter.ScoringMode.NO_STATS;

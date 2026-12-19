@@ -13,6 +13,7 @@ import org.opensearch.action.bulk.BulkRequestBuilder;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.search.SearchType;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.rescore.QueryRescorerBuilder;
@@ -27,6 +28,11 @@ import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertAcked;
  * A {@code dfs_query_then_fetch} search across a {@code filtered_stats} view and a {@code no_stats} view.
  */
 public class FilteredStatisticsDfsMixedShardsIT extends OpenSearchIntegTestCase {
+
+    @Override
+    protected Settings featureFlagSettings() {
+        return Settings.builder().put(super.featureFlagSettings()).put(FeatureFlags.VISIBLE_SUBSET_STATISTICS, true).build();
+    }
 
     public void testNoStatsShardDoesNotChangeFilteredStatsScores() throws Exception {
         buildIndex("scoped", 10, "visible", "beta");

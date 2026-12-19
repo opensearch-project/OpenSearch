@@ -17,6 +17,7 @@ import org.opensearch.action.search.SearchType;
 import org.opensearch.action.support.WriteRequest.RefreshPolicy;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.search.profile.ProfileResult;
@@ -45,6 +46,11 @@ import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertHitCount;
  * physically filtered index.
  */
 public class FilterAwareAliasIT extends OpenSearchIntegTestCase {
+
+    @Override
+    protected Settings featureFlagSettings() {
+        return Settings.builder().put(super.featureFlagSettings()).put(FeatureFlags.VISIBLE_SUBSET_STATISTICS, true).build();
+    }
 
     private static final String INDEX = "patients";
     private static final String VISIBLE_DEPT = "cardiology";

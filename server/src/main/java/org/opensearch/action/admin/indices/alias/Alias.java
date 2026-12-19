@@ -248,7 +248,7 @@ public class Alias implements Writeable, ToXContentFragment {
      */
     public Alias scoringMode(@Nullable String scoringMode) {
         if (scoringMode != null) {
-            AliasFilter.ScoringMode.fromString(scoringMode);
+            AliasFilter.ScoringMode.ensureAvailable(scoringMode);
         }
         this.scoringMode = scoringMode;
         return this;
