@@ -1,0 +1,182 @@
+setup:
+  - skip:
+      version: " - 3.10.99"
+      reason: "*_as_string values on boolean and unsigned_long fields are strings and significant_terms renders unsigned_long keys since 3.11.0"
+
+  - do:
+      indices.create:
+        index: test_1
+        body:
+          settings:
+            number_of_replicas: 0
+          mappings:
+            properties:
+              b:
+                type: boolean
+              u:
+                type: unsigned_long
+              t:
+                type: keyword
+
+  - do:
+      bulk:
+        refresh: true
+        index: test_1
+        body:
+          - '{"index": {}}'
+          - '{"b": true, "u": 3}'
+          - '{"index": {}}'
+          - '{"b": false, "u": 7}'
+          - '{"index": {}}'
+          - '{"b": true, "u": 12}'
+
+---
+"range as_string on boolean and unsigned_long":
+  - do:
+      search:
+        rest_total_hits_as_int: true
+        body:
+          size: 0
+          aggs:
+            on_b:
+              range:
+                field: b
+                ranges: [{ from: 1 }]
+            on_u:
+              range:
+                field: u
+                ranges: [{ from: 5 }]
+
+  - match: { aggregations.on_b.buckets.0.from_as_string: "true" }
+  - match: { aggregations.on_u.buckets.0.from_as_string: "5.0" }
+
+---
+"stats as_string on boolean":
+  - do:
+      search:
+        rest_total_hits_as_int: true
+        body:
+          size: 0
+          aggs:
+            s:
+              stats:
+                field: b
+
+  - match: { aggregations.s.min_as_string: "false" }
+  - match: { aggregations.s.max_as_string: "true" }
+  - match: { aggregations.s.avg_as_string: "true" }
+  - match: { aggregations.s.sum_as_string: "true" }
+
+---
+"extended_stats as_string on unsigned_long":
+  - do:
+      search:
+        rest_total_hits_as_int: true
+        body:
+          size: 0
+          aggs:
+            s:
+              extended_stats:
+                field: u
+
+  - match: { aggregations.s.sum_of_squares_as_string: "202.0" }
+  - match: { aggregations.s.variance_as_string: "13.555555555555552" }
+  - match: { aggregations.s.variance_population_as_string: "13.555555555555552" }
+  - match: { aggregations.s.variance_sampling_as_string: "20.33333333333333" }
+
+---
+"weighted_avg value_as_string with unsigned_long value_type":
+  - do:
+      search:
+        rest_total_hits_as_int: true
+        body:
+          size: 0
+          aggs:
+            w:
+              weighted_avg:
+                value:
+                  field: u
+                weight:
+                  field: u
+                value_type: unsigned_long
+
+  - match: { aggregations.w.value_as_string: "9.181818181818182" }
+
+---
+"significant_terms key_as_string on boolean":
+  - do:
+      search:
+        rest_total_hits_as_int: true
+        body:
+          size: 0
+          query:
+            term:
+              b: true
+          aggs:
+            sig:
+              significant_terms:
+                field: b
+                min_doc_count: 1
+
+  - match: { aggregations.sig.buckets.0.key_as_string: "true" }
+
+---
+"variable_width_histogram as_string on unsigned_long":
+  - do:
+      search:
+        rest_total_hits_as_int: true
+        body:
+          size: 0
+          aggs:
+            h:
+              variable_width_histogram:
+                field: u
+                buckets: 2
+
+  - match: { aggregations.h.buckets.0.min_as_string: "3.0" }
+  - match: { aggregations.h.buckets.1.max_as_string: "12.0" }
+
+---
+"significant_terms keys on unsigned_long are unsigned":
+  - do:
+      bulk:
+        refresh: true
+        index: test_1
+        body:
+          - '{"index": {}}'
+          - '{"u": 9223372036854775807, "t": "a"}'
+          - '{"index": {}}'
+          - '{"u": 9223372036854775808, "t": "b"}'
+          - '{"index": {}}'
+          - '{"u": 18446744073709551615, "t": "c"}'
+
+  - do:
+      search:
+        rest_total_hits_as_int: true
+        body:
+          size: 0
+          query: { term: { t: a } }
+          aggs:
+            sig: { significant_terms: { field: u, min_doc_count: 1 } }
+  - match: { aggregations.sig.buckets.0.key: 9223372036854775807 }
+
+  - do:
+      search:
+        rest_total_hits_as_int: true
+        body:
+          size: 0
+          query: { term: { t: b } }
+          aggs:
+            sig: { significant_terms: { field: u, min_doc_count: 1 } }
+  - match: { aggregations.sig.buckets.0.key: 9223372036854775808 }
+
+  - do:
+      search:
+        rest_total_hits_as_int: true
+        body:
+          size: 0
+          query: { term: { t: c } }
+          aggs:
+            sig: { significant_terms: { field: u, min_doc_count: 1 } }
+  - match: { aggregations.sig.buckets.0.key: 18446744073709551615 }
+  - is_false: aggregations.sig.buckets.0.key_as_string
