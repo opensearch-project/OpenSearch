@@ -14,9 +14,12 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.IndexSettings;
+import org.opensearch.index.LogByteSizeMergePolicyProvider;
 import org.opensearch.index.MergeSchedulerConfig;
+import org.opensearch.index.TieredMergePolicyProvider;
 import org.opensearch.index.engine.dataformat.MergeResult;
 import org.opensearch.index.engine.dataformat.Merger;
+import org.opensearch.index.engine.dataformat.stub.MockCatalogSnapshot;
 import org.opensearch.index.engine.dataformat.stub.MockDataFormat;
 import org.opensearch.index.engine.exec.Segment;
 import org.opensearch.index.engine.exec.WriterFileSet;
@@ -39,11 +42,14 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
 import static org.opensearch.index.IndexSettingsTests.newIndexMeta;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -728,5 +734,202 @@ public class MergeTests extends OpenSearchTestCase {
 
         assertNull("forceMerge should complete without error", forceMergeError.get());
         assertNull("triggerMerges should complete without error", triggerError.get());
+    }
+
+    // ---- MergeScheduler: force merge rounds ----
+
+    /**
+     * A force merge reaches {@code maxNumSegments} in rounds: the log byte size policy merges at most 10 segments at once
+     * and leaves exactly {@code maxNumSegments}; the tiered policy leaves at most that many.
+     */
+    public void testForceMergeMergesInRoundsDownToMaxNumSegments() throws Exception {
+        int[][] cases = { { 20, 5 }, { 25, 1 }, { 25, 8 }, { 40, 5 }, { 100, 1 }, { 1000, 3 }, { 19, 10 }, { 3, 5 }, { 1, 1 } };
+        for (String policy : List.of("log_byte_size", "tiered")) {
+            for (int[] testCase : cases) {
+                assertForceMerge(policy, testCase[0], testCase[1]);
+            }
+            assertForceMerge(policy, randomIntBetween(1, 300), randomIntBetween(1, 30));
+        }
+    }
+
+    private void assertForceMerge(String policy, int segmentCount, int maxNumSegments) throws Exception {
+        Shard shard = new Shard(segmentCount);
+        MergeScheduler scheduler = shard.scheduler(mergePolicy(policy, false), shard::apply);
+        onForceMergeThread(() -> scheduler.forceMerge(maxNumSegments));
+        String forceMerge = policy + ": " + segmentCount + " segments to " + maxNumSegments;
+        if (policy.equals("log_byte_size")) {
+            assertEquals(forceMerge, Math.min(segmentCount, maxNumSegments), shard.segments().size());
+        } else {
+            assertThat(forceMerge, shard.segments().size(), lessThanOrEqualTo(maxNumSegments));
+        }
+        assertEquals(forceMerge, Shard.ROWS * segmentCount, shard.rows());
+    }
+
+    /** Segments of writers created after the first merge are left alone, and the force merge still ends. */
+    public void testForceMergeLeavesSegmentsRefreshedMeanwhile() throws Exception {
+        Shard shard = new Shard(25);
+        List<Segment> refreshed = new ArrayList<>();
+        MergeScheduler scheduler = shard.scheduler(mergePolicy("log_byte_size", false), (result, merge) -> {
+            shard.apply(result, merge);
+            refreshed.add(shard.refresh());
+        });
+        onForceMergeThread(() -> scheduler.forceMerge(1));
+        List<Segment> segments = shard.segments();
+        assertEquals("the refreshed segments are left as they are", refreshed, segments.subList(1, segments.size()));
+        assertEquals("the force merge merged its 25 segments into one", Shard.ROWS * 25, Shard.rows(segments.subList(0, 1)));
+    }
+
+    /** The segment of a writer already open when the force merge started is merged, though refreshed during it. */
+    public void testForceMergeMergesTheSegmentOfAWriterOpenWhenItStarted() throws Exception {
+        Shard shard = new Shard(25);
+        long openWriter = shard.openWriter();
+        AtomicBoolean flushed = new AtomicBoolean();
+        MergeScheduler scheduler = shard.scheduler(mergePolicy("log_byte_size", false), (result, merge) -> {
+            shard.apply(result, merge);
+            if (flushed.compareAndSet(false, true)) {
+                shard.refresh(openWriter);
+            }
+        });
+        onForceMergeThread(() -> scheduler.forceMerge(1));
+        assertEquals("the writer's segment is merged too", 1, shard.segments().size());
+        assertEquals(Shard.ROWS * 26, shard.rows());
+    }
+
+    /** A freeze lets the running round finish and starts no other. */
+    public void testForceMergeStartsNoRoundOnceFrozen() throws Exception {
+        Shard shard = new Shard(25);
+        List<Integer> merges = new ArrayList<>();
+        AtomicReference<MergeScheduler> scheduler = new AtomicReference<>();
+        scheduler.set(shard.scheduler(mergePolicy("log_byte_size", false), (result, merge) -> {
+            shard.apply(result, merge);
+            merges.add(merge.getSegmentsToMerge().size());
+            scheduler.get().freeze();
+        }));
+        onForceMergeThread(() -> scheduler.get().forceMerge(1));
+        assertEquals("the first round's two merges, no second round", List.of(10, 10), merges);
+        assertEquals(7, shard.segments().size());
+    }
+
+    /** A failed merge gives back the segments of its round's later merges, so the next force merge merges them. */
+    public void testForceMergeGivesBackTheMergesAFailureKeptFromRunning() throws Exception {
+        Shard shard = new Shard(35);
+        AtomicInteger merges = new AtomicInteger();
+        Merger failsTheSecondMerge = input -> {
+            if (merges.incrementAndGet() == 2) {
+                throw new IOException("simulated failure of the round's second merge");
+            }
+            return shard.merger().merge(input);
+        };
+        MergeScheduler scheduler = shard.scheduler(mergePolicy("log_byte_size", false), failsTheSecondMerge, shard::apply);
+        // first round: three merges of 10; the second fails
+        expectThrows(IOException.class, () -> onForceMergeThread(() -> scheduler.forceMerge(1)));
+        assertEquals("only the first merge ran", 26, shard.segments().size());
+        onForceMergeThread(() -> scheduler.forceMerge(1));
+        assertEquals("the segments of the merge that did not run are merged", 1, shard.segments().size());
+        assertEquals(Shard.ROWS * 35, shard.rows());
+    }
+
+    /** A round of only single-segment rewrites ends it: with {@code no_cfs_ratio} 1 the policy rewrites a lone segment. */
+    public void testForceMergeEndsOnARoundThatOnlyRewritesSingleSegments() throws Exception {
+        Shard shard = new Shard(25);
+        List<OneMerge> merges = new ArrayList<>();
+        MergeScheduler scheduler = shard.scheduler(mergePolicy("log_byte_size", true), (result, merge) -> {
+            shard.apply(result, merge);
+            merges.add(merge);
+        });
+        onForceMergeThread(() -> scheduler.forceMerge(1));
+        assertEquals(1, shard.segments().size());
+        // 10, 10, then the 7 left, then one rewrite
+        assertEquals(List.of(10, 10, 7, 1), merges.stream().map(merge -> merge.getSegmentsToMerge().size()).toList());
+    }
+
+    /** The {@code log_byte_size} or {@code tiered} merge policy; {@code compoundFiles} sets the no-compound-file ratio to 1. */
+    private static DataFormatAwareMergePolicy mergePolicy(String policy, boolean compoundFiles) {
+        String noCfsRatio = policy.equals("tiered")
+            ? TieredMergePolicyProvider.INDEX_COMPOUND_FORMAT_SETTING.getKey()
+            : LogByteSizeMergePolicyProvider.INDEX_LBS_NO_CFS_RATIO_SETTING.getKey();
+        Settings settings = Settings.builder()
+            .put(IndexSettings.INDEX_MERGE_POLICY.getKey(), policy)
+            .put(noCfsRatio, Boolean.toString(compoundFiles))
+            .build();
+        IndexSettings indexSettings = new IndexSettings(newIndexMeta("test", settings), Settings.EMPTY);
+        return new DataFormatAwareMergePolicy(indexSettings.getMergePolicy(true), SHARD_ID);
+    }
+
+    /**
+     * A shard's catalog: a merged segment takes the place of its first segment, refreshed segments come last, and
+     * segments and merges take generations from one counter.
+     */
+    private final class Shard {
+        static final long ROWS = 10;
+
+        private final MockDataFormat format = new MockDataFormat();
+        private final AtomicLong generations = new AtomicLong();
+        private final List<Segment> segments = new ArrayList<>();
+
+        Shard(int segmentCount) {
+            for (int i = 0; i < segmentCount; i++) {
+                refresh();
+            }
+        }
+
+        synchronized Segment refresh() {
+            return refresh(generations.incrementAndGet());
+        }
+
+        /** The generation of a writer opened now, refreshed later with {@link #refresh(long)}. */
+        long openWriter() {
+            return generations.incrementAndGet();
+        }
+
+        synchronized Segment refresh(long writerGeneration) {
+            Segment segment = segment(writerGeneration, ROWS);
+            segments.add(segment);
+            return segment;
+        }
+
+        synchronized void apply(MergeResult result, OneMerge merge) {
+            WriterFileSet files = result.getMergedWriterFileSet().get(format);
+            int first = merge.getSegmentsToMerge().stream().mapToInt(segments::indexOf).min().orElseThrow();
+            segments.removeAll(merge.getSegmentsToMerge());
+            segments.add(first, segment(files.writerGeneration(), files.numRows()));
+        }
+
+        synchronized List<Segment> segments() {
+            return List.copyOf(segments);
+        }
+
+        long rows() {
+            return rows(segments());
+        }
+
+        static long rows(List<Segment> segments) {
+            return segments.stream().flatMap(s -> s.dfGroupedSearchableFiles().values().stream()).mapToLong(WriterFileSet::numRows).sum();
+        }
+
+        Merger merger() {
+            return input -> new MergeResult(Map.of(format, files(input.newWriterGeneration(), rows(input.segments()))));
+        }
+
+        MergeScheduler scheduler(DataFormatAwareMergePolicy policy, BiConsumer<MergeResult, OneMerge> applyMergeChanges) {
+            return scheduler(policy, merger(), applyMergeChanges);
+        }
+
+        MergeScheduler scheduler(DataFormatAwareMergePolicy policy, Merger merger, BiConsumer<MergeResult, OneMerge> applyMergeChanges) {
+            Supplier<GatedCloseable<CatalogSnapshot>> snapshots = () -> new GatedCloseable<>(
+                new MockCatalogSnapshot(1L, segments(), format),
+                () -> {}
+            );
+            MergeHandler handler = new MergeHandler(snapshots, merger, SHARD_ID, policy, policy, generations::incrementAndGet);
+            return new MergeScheduler(handler, applyMergeChanges, () -> {}, SHARD_ID, mergeSchedulerSettings(), mockThreadPool());
+        }
+
+        private Segment segment(long generation, long rows) {
+            return Segment.builder(generation).addSearchableFiles(format, files(generation, rows)).build();
+        }
+
+        private WriterFileSet files(long generation, long rows) {
+            return new WriterFileSet("shard", generation, Set.of(), rows, 0L);
+        }
     }
 }
