@@ -11,6 +11,7 @@ package org.opensearch.search.internal;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
+import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.document.TextField;
 import org.apache.lucene.index.DirectoryReader;
@@ -19,6 +20,7 @@ import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NoMergePolicy;
+import org.apache.lucene.index.StoredFields;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
@@ -26,34 +28,65 @@ import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.CollectionStatistics;
 import org.apache.lucene.search.CombinedFieldQuery;
 import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.SynonymQuery;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TermStatistics;
 import org.apache.lucene.search.TopDocs;
+import org.apache.lucene.search.TotalHitCountCollectorManager;
+import org.apache.lucene.search.join.BitSetProducer;
+import org.apache.lucene.search.join.QueryBitSetProducer;
+import org.apache.lucene.search.join.ToParentBlockJoinQuery;
+import org.apache.lucene.search.similarities.LMDirichletSimilarity;
+import org.apache.lucene.search.similarities.PerFieldSimilarityWrapper;
+import org.apache.lucene.search.similarities.Similarity;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.util.Accountable;
+import org.opensearch.Version;
 import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.lease.Releasables;
+import org.opensearch.common.lucene.index.OpenSearchDirectoryReader;
+import org.opensearch.common.lucene.search.Queries;
+import org.opensearch.common.lucene.search.function.FunctionScoreQuery;
+import org.opensearch.common.lucene.search.function.ScriptScoreQuery;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.BigArrays;
+import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.core.common.breaker.CircuitBreaker;
 import org.opensearch.core.common.breaker.CircuitBreakingException;
+import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.indices.breaker.CircuitBreakerService;
 import org.opensearch.core.tasks.TaskCancelledException;
+import org.opensearch.index.IndexSettings;
+import org.opensearch.index.cache.bitset.BitsetFilterCache;
+import org.opensearch.index.mapper.MapperService;
+import org.opensearch.index.mapper.SeqNoFieldMapper;
 import org.opensearch.index.shard.IndexShard;
 import org.opensearch.index.shard.SearchOperationListener;
+import org.opensearch.indices.IndicesBitsetFilterCache;
 import org.opensearch.indices.breaker.HierarchyCircuitBreakerService;
+import org.opensearch.script.ScoreScript;
+import org.opensearch.script.Script;
 import org.opensearch.search.dfs.AggregatedDfs;
+import org.opensearch.search.lookup.LeafSearchLookup;
+import org.opensearch.search.lookup.SearchLookup;
 import org.opensearch.search.profile.query.QueryProfiler;
+import org.opensearch.test.IndexSettingsModule;
 import org.opensearch.test.OpenSearchTestCase;
+import org.junit.After;
+import org.junit.Before;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -67,6 +100,18 @@ import static org.mockito.Mockito.when;
  * that BM25 reads must equal what that index reports.
  */
 public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestCase {
+
+    private FeatureFlags.TestUtils.FlagWriteLock visibleSubsetFlag;
+
+    @Before
+    public void enableVisibleSubsetStatistics() {
+        visibleSubsetFlag = new FeatureFlags.TestUtils.FlagWriteLock(FeatureFlags.VISIBLE_SUBSET_STATISTICS);
+    }
+
+    @After
+    public void restoreVisibleSubsetStatistics() {
+        visibleSubsetFlag.close();
+    }
 
     private static final Query VISIBLE = new TermQuery(new Term("dept", "visible"));
 
@@ -375,7 +420,7 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
     private static Document doc(String dept, String body, String id) {
         Document doc = new Document();
         doc.add(new StringField("dept", dept, Field.Store.NO));
-        doc.add(new StringField("id", id, Field.Store.NO));
+        doc.add(new StringField("id", id, Field.Store.YES));
         doc.add(new TextField("body", body, Field.Store.NO));
         return doc;
     }
@@ -423,5 +468,311 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
         searcher.termStatistics(term, scopedReader.docFreq(term), scopedReader.totalTermFreq(term));
         assertEquals("no rewrite was profiled", 0L, profiler.getRewriteTime());
         assertTrue("no weight was profiled", profiler.getTree().isEmpty());
+    }
+
+    /** A searcher that counts the field and term statistics that weights read. */
+    private static final class CountingSearcher extends ContextIndexSearcher {
+        int fieldStatistics;
+        int termStatistics;
+
+        CountingSearcher(IndexReader reader, Similarity similarity, SearchContext context) throws IOException {
+            super(
+                reader,
+                similarity,
+                IndexSearcher.getDefaultQueryCache(),
+                IndexSearcher.getDefaultQueryCachingPolicy(),
+                true,
+                null,
+                context
+            );
+        }
+
+        @Override
+        public CollectionStatistics collectionStatistics(String field) throws IOException {
+            fieldStatistics++;
+            return super.collectionStatistics(field);
+        }
+
+        @Override
+        public TermStatistics termStatistics(Term term, int docFreq, long totalTermFreq) throws IOException {
+            termStatistics++;
+            return super.termStatistics(term, docFreq, totalTermFreq);
+        }
+    }
+
+    /** A combined_fields query for a term that only documents outside the subset hold. */
+    private static Query combinedFieldsOutsideTheSubset() {
+        return new VisibleSubsetFieldsQuery(new CombinedFieldQuery.Builder("only_hidden").addField("body").build(), Set.of("body"));
+    }
+
+    public void testRewriteAndNonScoringUsesReadNoStatistics() throws IOException {
+        CountingSearcher searcher = new CountingSearcher(scopedReader, IndexSearcher.getDefaultSimilarity(), baseContext());
+        searcher.visibleSubsetFilter(VISIBLE);
+        Query combined = combinedFieldsOutsideTheSubset();
+        Query filtered = new BooleanQuery.Builder().add(combined, BooleanClause.Occur.FILTER)
+            .add(VISIBLE, BooleanClause.Occur.FILTER)
+            .build();
+
+        Query rewritten = searcher.rewrite(filtered);
+        assertEquals("rewrite reads no field statistics", 0, searcher.fieldStatistics);
+        // Filter context.
+        assertEquals(0, searcher.search(rewritten, 10).totalHits.value());
+        // A count, as for size 0 or the _count API.
+        assertEquals(0, searcher.count(filtered));
+        // A collector that does not score, as for a search with only aggregations.
+        assertEquals(0, (int) searcher.search(filtered, new TotalHitCountCollectorManager(searcher.getSlices())));
+        // A scoring query that holds the combined_fields query in a filter clause.
+        Query mixed = new BooleanQuery.Builder().add(new MatchAllDocsQuery(), BooleanClause.Occur.MUST)
+            .add(combined, BooleanClause.Occur.FILTER)
+            .add(VISIBLE, BooleanClause.Occur.FILTER)
+            .build();
+        assertEquals(0, searcher.search(mixed, 10).totalHits.value());
+        assertEquals("no use that does not score reads field statistics", 0, searcher.fieldStatistics);
+        assertEquals(0, searcher.termStatistics);
+
+        // Only a scoring use reads the field statistics, once, to score with.
+        Query scoring = new BooleanQuery.Builder().add(combined, BooleanClause.Occur.MUST).add(VISIBLE, BooleanClause.Occur.FILTER).build();
+        assertEquals(0, searcher.search(scoring, 10).totalHits.value());
+        assertEquals(1, searcher.fieldStatistics);
+    }
+
+    public void testCombinedFieldsScoresAreUnchangedByTheDecision() throws IOException {
+        ContextIndexSearcher searcher = scopedSearcher(VISIBLE);
+        Query plain = new CombinedFieldQuery.Builder("alpha").addField("body").build();
+        Query wrapped = new VisibleSubsetFieldsQuery(plain, Set.of("body"));
+        IndexSearcher reference = new IndexSearcher(referenceReader);
+        TopDocs expected = reference.search(plain, 10);
+        TopDocs actual = searcher.search(
+            new BooleanQuery.Builder().add(wrapped, BooleanClause.Occur.MUST).add(VISIBLE, BooleanClause.Occur.FILTER).build(),
+            10
+        );
+        assertEquals(expected.totalHits.value(), actual.totalHits.value());
+        for (int i = 0; i < expected.scoreDocs.length; i++) {
+            assertEquals(expected.scoreDocs[i].score, actual.scoreDocs[i].score, 1e-5f);
+        }
+    }
+
+    /**
+     * Boost, function_score, script_score and nested queries create the weight of the combined_fields query
+     * themselves. Each must still match nothing, without an error, when no visible document holds the fields, and score
+     * as the unwrapped query when one does.
+     */
+    public void testWrappersOfCombinedFieldsReachTheDecision() throws IOException {
+        try (Directory dir = newDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()))) {
+                writer.addDocuments(block("visible", "v", "note", "alpha beta"));
+                writer.addDocuments(block("visible", "v2", "note", "alpha"));
+                writer.addDocuments(block("hidden", "h", "hidden_note", "zebra alpha"));
+            }
+            try (DirectoryReader reader = OpenSearchDirectoryReader.wrap(DirectoryReader.open(dir), new ShardId("test", "_na_", 0))) {
+                ContextIndexSearcher searcher = searcher(reader, nestedContext());
+                searcher.visibleSubsetFilter(VISIBLE);
+                ContextIndexSearcher unscoped = searcher(reader, nestedContext());
+                BitSetProducer parents = new QueryBitSetProducer(Queries.newNonNestedFilter());
+                for (String field : List.of("note", "hidden_note")) {
+                    Query plain = new CombinedFieldQuery.Builder("alpha").addField(field).build();
+                    Query wrapped = new VisibleSubsetFieldsQuery(plain, Set.of(field));
+                    List<Function<Query, Query>> wrappers = List.of(
+                        q -> new BoostQuery(q, 3f),
+                        q -> new FunctionScoreQuery(q, null, 2f),
+                        q -> new ScriptScoreQuery(q, SCORE_TWICE, scoreTwice(), null, "index", 0, Version.CURRENT),
+                        q -> new ToParentBlockJoinQuery(q, parents, org.apache.lucene.search.join.ScoreMode.Max)
+                    );
+                    for (Function<Query, Query> wrapper : wrappers) {
+                        Query query = new BooleanQuery.Builder().add(wrapper.apply(wrapped), BooleanClause.Occur.MUST)
+                            .add(VISIBLE, BooleanClause.Occur.FILTER)
+                            .build();
+                        TopDocs actual = searcher.search(query, 10);
+                        if (field.equals("hidden_note")) {
+                            assertEquals(wrapper.apply(wrapped).toString(), 0, actual.totalHits.value());
+                            continue;
+                        }
+                        // Every document with the field is visible, so the scores equal those of the unwrapped query.
+                        Query reference = new BooleanQuery.Builder().add(wrapper.apply(plain), BooleanClause.Occur.MUST)
+                            .add(VISIBLE, BooleanClause.Occur.FILTER)
+                            .build();
+                        TopDocs expected = unscoped.search(reference, 10);
+                        assertEquals(wrapper.apply(wrapped).toString(), expected.totalHits.value(), actual.totalHits.value());
+                        for (int i = 0; i < expected.scoreDocs.length; i++) {
+                            assertEquals(expected.scoreDocs[i].doc, actual.scoreDocs[i].doc);
+                            assertEquals(expected.scoreDocs[i].score, actual.scoreDocs[i].score, 1e-5f);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static final Script SCORE_TWICE = new Script("twice the score");
+
+    private static ScoreScript.LeafFactory scoreTwice() {
+        SearchLookup lookup = mock(SearchLookup.class);
+        when(lookup.getLeafSearchLookup(any())).thenReturn(mock(LeafSearchLookup.class));
+        return new ScoreScript.LeafFactory() {
+            @Override
+            public boolean needs_score() {
+                return true;
+            }
+
+            @Override
+            public ScoreScript newInstance(LeafReaderContext ctx) {
+                return new ScoreScript(Map.of(), lookup, mock(IndexSearcher.class), ctx) {
+                    @Override
+                    public double execute(ExplanationHolder explanation) {
+                        return 2 * get_score();
+                    }
+                };
+            }
+        };
+    }
+
+    /** A nested child that holds the field, then its root document in the given department. */
+    private static List<Document> block(String dept, String id, String field, String text) {
+        Document child = new Document();
+        child.add(new TextField(field, text, Field.Store.NO));
+        Document root = doc(dept, "root", id);
+        root.add(new NumericDocValuesField(SeqNoFieldMapper.PRIMARY_TERM_NAME, 1));
+        return List.of(child, root);
+    }
+
+    /** A context whose mapping has nested fields, so nested children follow their root document. */
+    private static SearchContext nestedContext() {
+        SearchContext context = baseContext();
+        MapperService mapperService = mock(MapperService.class);
+        when(mapperService.hasNested()).thenReturn(true);
+        when(context.mapperService()).thenReturn(mapperService);
+        when(context.bitsetFilterCache()).thenReturn(bitsetFilterCache());
+        return context;
+    }
+
+    /** A cache for the root-document bitsets of nested documents. Readers it reads must carry a shard id. */
+    static BitsetFilterCache bitsetFilterCache() {
+        IndexSettings settings = IndexSettingsModule.newIndexSettings("test", Settings.EMPTY);
+        return new BitsetFilterCache(settings, new IndicesBitsetFilterCache(Settings.EMPTY), new BitsetFilterCache.Listener() {
+            @Override
+            public void onCache(ShardId shardId, Accountable accountable) {}
+
+            @Override
+            public void onRemoval(ShardId shardId, Accountable accountable) {}
+        });
+    }
+
+    public void testOnlyBm25FieldsGetScopedStatistics() throws IOException {
+        Similarity lmDirichlet = new LMDirichletSimilarity();
+        Similarity perField = new PerFieldSimilarityWrapper() {
+            @Override
+            public Similarity get(String name) {
+                return name.equals("lm") ? lmDirichlet : IndexSearcher.getDefaultSimilarity();
+            }
+        };
+        try (Directory scopedDir = newDirectory(); Directory referenceDir = newDirectory()) {
+            try (
+                IndexWriter scoped = new IndexWriter(scopedDir, new IndexWriterConfig(new StandardAnalyzer()).setSimilarity(perField));
+                IndexWriter reference = new IndexWriter(referenceDir, new IndexWriterConfig(new StandardAnalyzer()).setSimilarity(perField))
+            ) {
+                String[][] rows = {
+                    { "visible", "alpha beta", "red green" },
+                    { "visible", "alpha", "red red blue" },
+                    { "hidden", "alpha alpha gamma", "red green green blue" },
+                    { "hidden", "beta", "green only_hidden" } };
+                for (int i = 0; i < rows.length; i++) {
+                    Document doc = doc(rows[i][0], rows[i][1], "d" + i);
+                    doc.add(new TextField("lm", rows[i][2], Field.Store.NO));
+                    scoped.addDocument(doc);
+                    if (rows[i][0].equals("visible")) {
+                        reference.addDocument(doc);
+                    }
+                }
+            }
+            try (
+                DirectoryReader scopedReader = DirectoryReader.open(scopedDir);
+                DirectoryReader referenceReader = DirectoryReader.open(referenceDir)
+            ) {
+                ContextIndexSearcher searcher = new ContextIndexSearcher(
+                    scopedReader,
+                    perField,
+                    IndexSearcher.getDefaultQueryCache(),
+                    IndexSearcher.getDefaultQueryCachingPolicy(),
+                    true,
+                    null,
+                    baseContext()
+                );
+                searcher.visibleSubsetFilter(VISIBLE);
+                IndexSearcher whole = new IndexSearcher(scopedReader);
+                whole.setSimilarity(perField);
+                IndexSearcher reference = new IndexSearcher(referenceReader);
+                reference.setSimilarity(perField);
+
+                assertSameStatistics(whole.collectionStatistics("lm"), searcher.collectionStatistics("lm"));
+                assertSameStatistics(whole.collectionStatistics("lm"), searcher.visibleSubsetCollectionStatistics("lm"));
+                CollectionStatistics expectedBody = reference.collectionStatistics("body");
+                CollectionStatistics scopedBody = searcher.collectionStatistics("body");
+                assertEquals(expectedBody.docCount(), scopedBody.docCount());
+                assertEquals(expectedBody.sumTotalTermFreq(), scopedBody.sumTotalTermFreq());
+                // Taken from norms, which give sumDocFreq as its lower bound.
+                assertEquals(scopedBody.docCount(), scopedBody.sumDocFreq());
+                for (String text : List.of("red", "green", "only_hidden")) {
+                    Term term = new Term("lm", text);
+                    int docFreq = scopedReader.docFreq(term);
+                    long ttf = scopedReader.totalTermFreq(term);
+                    TermStatistics expected = whole.termStatistics(term, docFreq, ttf);
+                    assertEquals(text, expected.docFreq(), searcher.termStatistics(term, docFreq, ttf).docFreq());
+                    assertEquals(text, expected.totalTermFreq(), searcher.termStatistics(term, docFreq, ttf).totalTermFreq());
+                    assertEquals(text, expected.docFreq(), searcher.visibleSubsetTermStatistics(term, docFreq, ttf).docFreq());
+                }
+                Term alpha = new Term("body", "alpha");
+                assertEquals(
+                    referenceReader.docFreq(alpha),
+                    searcher.termStatistics(alpha, scopedReader.docFreq(alpha), scopedReader.totalTermFreq(alpha)).docFreq()
+                );
+
+                // In one query, the BM25 clause scores as on the filtered index and the LMDirichlet clause as on the shard.
+                ContextIndexSearcher unscoped = new ContextIndexSearcher(
+                    scopedReader,
+                    perField,
+                    IndexSearcher.getDefaultQueryCache(),
+                    IndexSearcher.getDefaultQueryCachingPolicy(),
+                    true,
+                    null,
+                    baseContext()
+                );
+                Query bm25 = new TermQuery(alpha);
+                Query lm = new SynonymQuery.Builder("lm").addTerm(new Term("lm", "red")).addTerm(new Term("lm", "only_hidden")).build();
+                Query mixed = new BooleanQuery.Builder().add(bm25, BooleanClause.Occur.SHOULD)
+                    .add(lm, BooleanClause.Occur.SHOULD)
+                    .add(VISIBLE, BooleanClause.Occur.FILTER)
+                    .build();
+                Map<String, Float> expected = new HashMap<>();
+                addScores(reference, reference.search(bm25, 10), expected);
+                addScores(
+                    unscoped,
+                    unscoped.search(
+                        new BooleanQuery.Builder().add(lm, BooleanClause.Occur.MUST).add(VISIBLE, BooleanClause.Occur.FILTER).build(),
+                        10
+                    ),
+                    expected
+                );
+                Map<String, Float> actual = new HashMap<>();
+                addScores(searcher, searcher.search(mixed, 10), actual);
+                assertEquals(expected.keySet(), actual.keySet());
+                for (Map.Entry<String, Float> entry : expected.entrySet()) {
+                    assertEquals(entry.getKey(), entry.getValue(), actual.get(entry.getKey()), 1e-5f);
+                }
+            }
+        }
+    }
+
+    private static void assertSameStatistics(CollectionStatistics expected, CollectionStatistics actual) {
+        assertEquals(expected.field(), expected.maxDoc(), actual.maxDoc());
+        assertEquals(expected.field(), expected.docCount(), actual.docCount());
+        assertEquals(expected.field(), expected.sumTotalTermFreq(), actual.sumTotalTermFreq());
+        assertEquals(expected.field(), expected.sumDocFreq(), actual.sumDocFreq());
+    }
+
+    private static void addScores(IndexSearcher searcher, TopDocs top, Map<String, Float> scores) throws IOException {
+        StoredFields stored = searcher.storedFields();
+        for (ScoreDoc hit : top.scoreDocs) {
+            scores.merge(stored.document(hit.doc).get("id"), hit.score, Float::sum);
+        }
     }
 }
