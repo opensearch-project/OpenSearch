@@ -113,23 +113,8 @@ public class TransportClusterStateAction extends TransportClusterManagerNodeRead
             return response;
         }
         // A forwarded response may come from a cluster manager that does not yet filter private index metadata.
-        Metadata.Builder metadata = null;
-        for (IndexMetadata index : state.metadata()) {
-            IndexMetadata filtered = index.filterCustomDataForContext(Metadata.XContentContext.API);
-            if (filtered != index) {
-                if (metadata == null) {
-                    metadata = Metadata.builder(state.metadata());
-                }
-                metadata.put(filtered, false);
-            }
-        }
-        return metadata == null
-            ? response
-            : new ClusterStateResponse(
-                response.getClusterName(),
-                ClusterState.builder(state).metadata(metadata).build(),
-                response.isWaitForTimedOut()
-            );
+        ClusterState filtered = state.filterIndexCustomDataForContext(Metadata.XContentContext.API);
+        return filtered == state ? response : new ClusterStateResponse(response.getClusterName(), filtered, response.isWaitForTimedOut());
     }
 
     @Override
@@ -234,14 +219,11 @@ public class TransportClusterStateAction extends TransportClusterManagerNodeRead
                 for (String filteredIndex : indices) {
                     IndexMetadata indexMetadata = currentState.metadata().index(filteredIndex);
                     if (indexMetadata != null) {
-                        mdBuilder.put(indexMetadata.filterCustomDataForContext(Metadata.XContentContext.API), false);
+                        mdBuilder.put(indexMetadata, false);
                     }
                 }
             } else {
                 mdBuilder = Metadata.builder(currentState.metadata());
-                for (IndexMetadata indexMetadata : currentState.metadata()) {
-                    mdBuilder.put(indexMetadata.filterCustomDataForContext(Metadata.XContentContext.API), false);
-                }
             }
 
             // filter out metadata that shouldn't be returned by the API
@@ -261,6 +243,10 @@ public class TransportClusterStateAction extends TransportClusterManagerNodeRead
             }
         }
 
-        return new ClusterStateResponse(currentState.getClusterName(), builder.build(), false);
+        return new ClusterStateResponse(
+            currentState.getClusterName(),
+            builder.build().filterIndexCustomDataForContext(Metadata.XContentContext.API),
+            false
+        );
     }
 }
