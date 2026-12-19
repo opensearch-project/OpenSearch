@@ -81,6 +81,7 @@ import org.junit.AfterClass;
 import org.junit.BeforeClass;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
@@ -91,6 +92,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -152,6 +154,15 @@ public class NodeJoinTests extends OpenSearchTestCase {
     }
 
     private void setupFakeClusterManagerServiceAndCoordinator(long term, ClusterState initialState, NodeHealthService nodeHealthService) {
+        setupFakeClusterManagerServiceAndCoordinator(term, initialState, nodeHealthService, emptyList());
+    }
+
+    private void setupFakeClusterManagerServiceAndCoordinator(
+        long term,
+        ClusterState initialState,
+        NodeHealthService nodeHealthService,
+        Collection<BiConsumer<DiscoveryNode, ClusterState>> onJoinValidators
+    ) {
         deterministicTaskQueue = new DeterministicTaskQueue(
             Settings.builder().put(Node.NODE_NAME_SETTING.getKey(), "test").build(),
             random()
@@ -169,7 +180,8 @@ public class NodeJoinTests extends OpenSearchTestCase {
             fakeClusterManagerService,
             fakeThreadPool,
             Randomness.get(),
-            nodeHealthService
+            nodeHealthService,
+            onJoinValidators
         );
         fakeClusterManagerService.setClusterStatePublisher((event, publishListener, ackListener) -> {
             coordinator.handlePublishRequest(new PublishRequest(event.state()));
@@ -196,7 +208,8 @@ public class NodeJoinTests extends OpenSearchTestCase {
             clusterManagerService,
             threadPool,
             new Random(Randomness.get().nextLong()),
-            () -> new StatusInfo(HEALTHY, "healthy-info")
+            () -> new StatusInfo(HEALTHY, "healthy-info"),
+            emptyList()
         );
         clusterManagerService.setClusterStateSupplier(clusterStateRef::get);
         clusterManagerService.start();
@@ -208,7 +221,8 @@ public class NodeJoinTests extends OpenSearchTestCase {
         ClusterManagerService clusterManagerService,
         ThreadPool threadPool,
         Random random,
-        NodeHealthService nodeHealthService
+        NodeHealthService nodeHealthService,
+        Collection<BiConsumer<DiscoveryNode, ClusterState>> onJoinValidators
     ) {
         if (this.clusterManagerService != null || coordinator != null) {
             throw new IllegalStateException("method setupClusterManagerServiceAndCoordinator can only be called once");
@@ -271,7 +285,7 @@ public class NodeJoinTests extends OpenSearchTestCase {
             () -> persistedStateRegistry.getPersistedState(PersistedStateType.LOCAL),
             r -> emptyList(),
             new NoOpClusterApplier(),
-            Collections.emptyList(),
+            onJoinValidators,
             random,
             (s, p, r) -> {},
             ElectionStrategy.DEFAULT_INSTANCE,
@@ -498,6 +512,81 @@ public class NodeJoinTests extends OpenSearchTestCase {
         assertTrue(clusterStateHasNode(node2));
         FutureUtils.get(futNode0);
         FutureUtils.get(futNode1);
+    }
+
+    public void testJoinAccumulationRunsJoinValidators() {
+        DiscoveryNode node0 = newNode(0, true);
+        DiscoveryNode node1 = newNode(1, true);
+        DiscoveryNode node2 = newNode(2, true);
+        long initialTerm = randomLongBetween(1, 10);
+        long initialVersion = randomLongBetween(1, 10);
+        setupFakeClusterManagerServiceAndCoordinator(
+            initialTerm,
+            initialState(node0, initialTerm, initialVersion, VotingConfiguration.of(node2)),
+            () -> new StatusInfo(HEALTHY, "healthy-info"),
+            singletonList(refuseJoinOf(node1))
+        );
+        long newTerm = initialTerm + randomLongBetween(1, 10);
+        SimpleFuture futNode0 = joinNodeAsync(
+            new JoinRequest(node0, newTerm, Optional.of(new Join(node0, node0, newTerm, initialTerm, initialVersion)))
+        );
+        // the candidate accumulates this join, so the validators have not run on it yet
+        SimpleFuture futNode1 = joinNodeAsync(
+            new JoinRequest(node1, newTerm, Optional.of(new Join(node1, node0, newTerm, initialTerm, initialVersion)))
+        );
+        deterministicTaskQueue.runAllRunnableTasks();
+        assertFalse(futNode1.isDone());
+        assertFalse(isLocalNodeElectedMaster());
+        joinNodeAndRun(new JoinRequest(node2, newTerm, Optional.of(new Join(node2, node0, newTerm, initialTerm, initialVersion))));
+        assertTrue(isLocalNodeElectedMaster());
+        assertTrue(clusterStateHasNode(node2));
+        assertFalse(clusterStateHasNode(node1));
+        FutureUtils.get(futNode0);
+        assertJoinRefused(futNode1, node1);
+    }
+
+    public void testJoinBeforeFirstPublicationRunsJoinValidators() {
+        DiscoveryNode node0 = newNode(0, true);
+        DiscoveryNode node1 = newNode(1, true);
+        DiscoveryNode node2 = newNode(2, true);
+        long initialTerm = randomLongBetween(1, 10);
+        long initialVersion = randomLongBetween(1, 10);
+        setupFakeClusterManagerServiceAndCoordinator(
+            initialTerm,
+            initialState(node0, initialTerm, initialVersion, VotingConfiguration.of(node1)),
+            () -> new StatusInfo(HEALTHY, "healthy-info"),
+            singletonList(refuseJoinOf(node2))
+        );
+        long newTerm = initialTerm + randomLongBetween(1, 10);
+        SimpleFuture futNode1 = joinNodeAsync(
+            new JoinRequest(node1, newTerm, Optional.of(new Join(node1, node0, newTerm, initialTerm, initialVersion)))
+        );
+        assertEquals(Coordinator.Mode.LEADER, coordinator.getMode());
+        assertNull(coordinator.getStateForClusterManagerService().nodes().getClusterManagerNodeId());
+        // the leader has not published a state in its new term, so it accepts this join without running the validators
+        SimpleFuture futNode2 = joinNodeAsync(
+            new JoinRequest(node2, newTerm, Optional.of(new Join(node2, node0, newTerm, initialTerm, initialVersion)))
+        );
+        deterministicTaskQueue.runAllRunnableTasks();
+        assertTrue(isLocalNodeElectedMaster());
+        assertTrue(clusterStateHasNode(node1));
+        assertFalse(clusterStateHasNode(node2));
+        FutureUtils.get(futNode1);
+        assertJoinRefused(futNode2, node2);
+    }
+
+    private static BiConsumer<DiscoveryNode, ClusterState> refuseJoinOf(DiscoveryNode refusedNode) {
+        return (node, state) -> {
+            if (node.equals(refusedNode)) {
+                throw new IllegalStateException("join of [" + node + "] refused");
+            }
+        };
+    }
+
+    private static void assertJoinRefused(SimpleFuture future, DiscoveryNode refusedNode) {
+        assertTrue(future.isDone());
+        final Exception e = expectThrows(Exception.class, () -> FutureUtils.get(future));
+        assertThat(e.getMessage(), containsString("join of [" + refusedNode + "] refused"));
     }
 
     public void testJoinFollowerWithHigherTerm() throws Exception {

@@ -198,6 +198,11 @@ public class JoinHelper {
                 return super.execute(currentState, joiningTasks);
             }
 
+            @Override
+            protected void validateJoiningNode(DiscoveryNode node, ClusterState state) {
+                joinValidators.forEach(validator -> validator.accept(node, state));
+            }
+
         };
 
         transportService.registerRequestHandler(
