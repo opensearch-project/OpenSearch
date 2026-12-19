@@ -144,6 +144,15 @@ public abstract class SearchContext implements Releasable {
 
     public abstract boolean isCancelled();
 
+    /**
+     * Whether this request scores without corpus statistics, so its shard sends none to the dfs phase.
+     *
+     * @return true for a {@code no_stats} alias, and for a {@code filtered_stats} alias over its ceiling
+     */
+    public boolean scoresWithoutStatistics() {
+        return false;
+    }
+
     public boolean isSearchTimedOut() {
         return this.searchTimedOut;
     }

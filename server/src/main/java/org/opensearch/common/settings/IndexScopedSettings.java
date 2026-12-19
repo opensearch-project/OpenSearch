@@ -60,6 +60,7 @@ import org.opensearch.index.store.FsDirectoryFactory;
 import org.opensearch.index.store.Store;
 import org.opensearch.indices.IndicesBitsetFilterCache;
 import org.opensearch.indices.IndicesRequestCache;
+import org.opensearch.search.internal.AliasFilter;
 import org.opensearch.search.streaming.FlushModeResolver;
 import org.opensearch.storage.slowlogs.TieredStorageSearchSlowLog;
 
@@ -148,6 +149,7 @@ public final class IndexScopedSettings extends AbstractScopedSettings {
                 IndexSortConfig.INDEX_SORT_MISSING_SETTING,
                 IndexSortConfig.INDEX_SORT_MODE_SETTING,
                 IndexSettings.INDEX_TRANSLOG_DURABILITY_SETTING,
+                AliasFilter.FILTERED_STATS_MAX_VISIBLE_DOCS_SETTING,
                 IndexSettings.INDEX_TRANSLOG_READ_FORWARD_SETTING,
                 IndexSettings.INDEX_WARMER_ENABLED_SETTING,
                 IndexSettings.INDEX_TRANSLOG_BATCH_APPEND_ENABLED_SETTING,
