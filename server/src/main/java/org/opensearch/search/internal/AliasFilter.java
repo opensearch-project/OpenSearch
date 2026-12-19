@@ -38,6 +38,7 @@ import org.opensearch.cluster.metadata.Template;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.annotation.PublicApi;
+import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.common.io.stream.StreamOutput;
@@ -70,7 +71,9 @@ public final class AliasFilter implements Writeable, Rewriteable<AliasFilter> {
      * <p>
      * {@link #FILTERED_STATS} scores with BM25 over collection and term statistics computed only over the documents
      * the alias admits, so relevance ordering is kept. The shard declares the alias filter with
-     * {@link VisibleSubsetQueryBuilder}, which scopes the statistics.
+     * {@link VisibleSubsetQueryBuilder}, which scopes the statistics. It requires the experimental feature flag
+     * {@link FeatureFlags#VISIBLE_SUBSET_STATISTICS}: without it, a request cannot set this mode, and an alias that holds
+     * it from a time the flag was enabled scores as {@link #NO_STATS}.
      *
      * @opensearch.experimental
      */
@@ -109,6 +112,23 @@ public final class AliasFilter implements Writeable, Rewriteable<AliasFilter> {
             throw new IllegalArgumentException(
                 "unknown alias scoring mode [" + value + "], expected one of [unfiltered_stats, no_stats, filtered_stats]"
             );
+        }
+
+        /**
+         * Checks a scoring mode that a request sets on an alias. {@link #FILTERED_STATS} requires the experimental feature
+         * flag {@link FeatureFlags#VISIBLE_SUBSET_STATISTICS}.
+         *
+         * @param value the mode as the request gives it
+         * @throws IllegalArgumentException if the mode is unknown, or is filtered_stats while the flag is disabled
+         */
+        public static void ensureAvailable(String value) {
+            if (fromString(value) == FILTERED_STATS && FeatureFlags.isEnabled(FeatureFlags.VISIBLE_SUBSET_STATISTICS_SETTING) == false) {
+                throw new IllegalArgumentException(
+                    "alias scoring mode [filtered_stats] requires the experimental feature flag ["
+                        + FeatureFlags.VISIBLE_SUBSET_STATISTICS
+                        + "]"
+                );
+            }
         }
 
         // By name rather than ordinal, so a mode added later does not need a wire version of its own.
