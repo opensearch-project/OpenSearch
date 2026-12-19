@@ -44,6 +44,7 @@ import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.SetOnce;
+import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.lease.Releasables;
 import org.opensearch.common.settings.ClusterSettings;
@@ -154,11 +155,38 @@ public class TaskManager implements ClusterStateApplier {
 
     /**
      * Listener that gets invoked during an event such as task cancellation/completion.
+     *
+     * The interface is left unannotated: marking it {@code @ExperimentalApi} makes the API annotation
+     * processor require {@code CancellableTask} (referenced by {@link #onTaskCancelled}) to be annotated
+     * too. The new methods below carry {@code @ExperimentalApi} individually.
      */
     public interface TaskEventListeners {
         default void onTaskCancelled(CancellableTask task) {}
 
         default void onTaskCompleted(Task task) {}
+
+        /**
+         * Invoked when a task completes, carrying its {@link TaskOutcome}. The default delegates to
+         * {@link #onTaskCompleted(Task)} so existing listeners keep working; {@code outcome} is
+         * {@code null} when the completion point did not supply one.
+         *
+         * @opensearch.experimental
+         */
+        @ExperimentalApi
+        default void onTaskCompleted(Task task, @Nullable TaskOutcome outcome) {
+            onTaskCompleted(task);
+        }
+
+        /**
+         * Invoked after a task's response has been handed to the delegate listener (for a REST
+         * request, after the response was sent). Fires once per completed top-level transport
+         * action, strictly after {@link #onTaskCompleted(Task, TaskOutcome)} and after the task is
+         * unregistered. Unlike completion, this runs off the request's critical path.
+         *
+         * @opensearch.experimental
+         */
+        @ExperimentalApi
+        default void onTaskResponseDelivered(Task task) {}
     }
 
     public void addTaskEventListeners(TaskEventListeners taskEventListeners) {
@@ -297,11 +325,20 @@ public class TaskManager implements ClusterStateApplier {
      * Unregister the task
      */
     public Task unregister(Task task) {
+        return unregister(task, null);
+    }
+
+    /**
+     * Unregister the task, carrying its {@link TaskOutcome} to the completion listeners. {@code outcome}
+     * is {@code null} when the caller does not know it (every caller other than the top-level transport
+     * action path).
+     */
+    public Task unregister(Task task, @Nullable TaskOutcome outcome) {
         logger.trace("unregister task for id: {}", task.getId());
         List<Exception> exceptions = new ArrayList<>();
         for (TaskEventListeners taskEventListener : taskEventListeners) {
             try {
-                taskEventListener.onTaskCompleted(task);
+                taskEventListener.onTaskCompleted(task, outcome);
             } catch (Exception e) {
                 exceptions.add(e);
             }
@@ -331,6 +368,21 @@ public class TaskManager implements ClusterStateApplier {
             }
         } else {
             return tasks.remove(task.getId());
+        }
+    }
+
+    /**
+     * Notify listeners that a task's response has been handed to its delegate listener. Runs after the
+     * task is unregistered and off the request's critical path, so a listener exception is logged and
+     * swallowed rather than surfaced to the caller.
+     */
+    public void onTaskResponseDelivered(Task task) {
+        for (TaskEventListeners taskEventListener : taskEventListeners) {
+            try {
+                taskEventListener.onTaskResponseDelivered(task);
+            } catch (Exception e) {
+                logger.error("task event listener failed on response delivered for task [{}]", task.getId(), e);
+            }
         }
     }
 

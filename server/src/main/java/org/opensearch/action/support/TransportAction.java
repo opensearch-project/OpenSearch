@@ -47,6 +47,7 @@ import org.opensearch.core.tasks.TaskId;
 import org.opensearch.tasks.Task;
 import org.opensearch.tasks.TaskListener;
 import org.opensearch.tasks.TaskManager;
+import org.opensearch.tasks.TaskOutcome;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -110,18 +111,20 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
                 @Override
                 public void onResponse(Response response) {
                     try {
-                        Releasables.close(unregisterChildNode, () -> taskManager.unregister(task));
+                        Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, new TaskOutcome(true, null)));
                     } finally {
                         listener.onResponse(response);
+                        taskManager.onTaskResponseDelivered(task);
                     }
                 }
 
                 @Override
                 public void onFailure(Exception e) {
                     try {
-                        Releasables.close(unregisterChildNode, () -> taskManager.unregister(task));
+                        Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, new TaskOutcome(false, e)));
                     } finally {
                         listener.onFailure(e);
+                        taskManager.onTaskResponseDelivered(task);
                     }
                 }
             });
@@ -151,18 +154,20 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
                 @Override
                 public void onResponse(Response response) {
                     try {
-                        Releasables.close(unregisterChildNode, () -> taskManager.unregister(task));
+                        Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, new TaskOutcome(true, null)));
                     } finally {
                         listener.onResponse(task, response);
+                        taskManager.onTaskResponseDelivered(task);
                     }
                 }
 
                 @Override
                 public void onFailure(Exception e) {
                     try {
-                        Releasables.close(unregisterChildNode, () -> taskManager.unregister(task));
+                        Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, new TaskOutcome(false, e)));
                     } finally {
                         listener.onFailure(task, e);
+                        taskManager.onTaskResponseDelivered(task);
                     }
                 }
             });

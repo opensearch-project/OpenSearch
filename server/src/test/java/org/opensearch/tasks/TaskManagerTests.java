@@ -67,6 +67,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Phaser;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -267,6 +268,84 @@ public class TaskManagerTests extends OpenSearchTestCase {
         final Task task = taskManager.register("transport", "test", new CancellableRequest("1"));
 
         assertNull(taskManager.getLocalTask(new TaskId("local", task.getId())));
+    }
+
+    public void testUnregisterCarriesOutcomeToListener() {
+        final TaskManager taskManager = taskManagerOnNode("local");
+        final AtomicReference<TaskOutcome> seen = new AtomicReference<>();
+        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+            @Override
+            public void onTaskCompleted(Task task, TaskOutcome outcome) {
+                seen.set(outcome);
+            }
+        });
+        final Task task = taskManager.register("transport", "test", new CancellableRequest("1"));
+        final Exception failure = new IllegalStateException("boom");
+        taskManager.unregister(task, new TaskOutcome(false, failure));
+
+        assertNotNull(seen.get());
+        assertFalse(seen.get().isSuccess());
+        assertSame(failure, seen.get().getFailure());
+    }
+
+    public void testUnregisterWithoutOutcomeStillInvokesLegacyCompletion() {
+        final TaskManager taskManager = taskManagerOnNode("local");
+        final AtomicBoolean legacyCalled = new AtomicBoolean(false);
+        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+            @Override
+            public void onTaskCompleted(Task task) {
+                legacyCalled.set(true);
+            }
+        });
+        final Task task = taskManager.register("transport", "test", new CancellableRequest("1"));
+        taskManager.unregister(task);
+
+        assertTrue("legacy onTaskCompleted(Task) must still fire via the default", legacyCalled.get());
+    }
+
+    public void testOutcomeOverloadDefaultDelegatesToLegacyCompletion() {
+        final TaskManager taskManager = taskManagerOnNode("local");
+        final AtomicBoolean legacyCalled = new AtomicBoolean(false);
+        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+            @Override
+            public void onTaskCompleted(Task task) {
+                legacyCalled.set(true);
+            }
+        });
+        final Task task = taskManager.register("transport", "test", new CancellableRequest("1"));
+        taskManager.unregister(task, new TaskOutcome(true, null));
+
+        assertTrue("a listener overriding only the legacy callback must still be notified", legacyCalled.get());
+    }
+
+    public void testOnTaskResponseDeliveredNotifiesListeners() {
+        final TaskManager taskManager = taskManagerOnNode("local");
+        final AtomicReference<Task> delivered = new AtomicReference<>();
+        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+            @Override
+            public void onTaskResponseDelivered(Task task) {
+                delivered.set(task);
+            }
+        });
+        final Task task = taskManager.register("transport", "test", new CancellableRequest("1"));
+        taskManager.unregister(task, new TaskOutcome(true, null));
+        taskManager.onTaskResponseDelivered(task);
+
+        assertSame(task, delivered.get());
+    }
+
+    public void testOnTaskResponseDeliveredSwallowsListenerException() {
+        final TaskManager taskManager = taskManagerOnNode("local");
+        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+            @Override
+            public void onTaskResponseDelivered(Task task) {
+                throw new RuntimeException("listener boom");
+            }
+        });
+        final Task task = taskManager.register("transport", "test", new CancellableRequest("1"));
+        taskManager.unregister(task, new TaskOutcome(true, null));
+        // Must not propagate: the client response has already been delivered.
+        taskManager.onTaskResponseDelivered(task);
     }
 
     /** A task manager on a node with id {@code nodeId}, as it is once the node has applied a cluster state. */

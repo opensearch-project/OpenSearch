@@ -1,0 +1,47 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * The OpenSearch Contributors require contributions made to
+ * this file be licensed under the Apache-2.0 license or a
+ * compatible open source license.
+ */
+
+package org.opensearch.tasks;
+
+import org.opensearch.common.Nullable;
+import org.opensearch.common.annotation.ExperimentalApi;
+
+/**
+ * The outcome of a completed task: whether it succeeded, and, when it failed, the exception that
+ * failed it. Passed to {@link TaskManager.TaskEventListeners#onTaskCompleted(Task, TaskOutcome)} so
+ * a listener can tell success from failure without re-running the action.
+ *
+ * @opensearch.experimental
+ */
+@ExperimentalApi
+public final class TaskOutcome {
+
+    private final boolean success;
+    @Nullable
+    private final Exception failure;
+
+    public TaskOutcome(boolean success, @Nullable Exception failure) {
+        this.success = success;
+        this.failure = failure;
+    }
+
+    /**
+     * Whether the task completed successfully.
+     */
+    public boolean isSuccess() {
+        return success;
+    }
+
+    /**
+     * The exception that failed the task, or {@code null} when it succeeded.
+     */
+    @Nullable
+    public Exception getFailure() {
+        return failure;
+    }
+}
