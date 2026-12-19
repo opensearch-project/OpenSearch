@@ -11,6 +11,7 @@ package org.opensearch.search;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.search.SearchType;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.search.internal.VisibleSubsetQueryBuilder;
@@ -32,6 +33,11 @@ import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertNoFailures
  * field in any case.
  */
 public class VisibleSubsetDfsFieldStatisticsIT extends OpenSearchIntegTestCase {
+
+    @Override
+    protected Settings featureFlagSettings() {
+        return Settings.builder().put(super.featureFlagSettings()).put(FeatureFlags.VISIBLE_SUBSET_STATISTICS, true).build();
+    }
 
     private static final String VISIBLE = "one";
 
