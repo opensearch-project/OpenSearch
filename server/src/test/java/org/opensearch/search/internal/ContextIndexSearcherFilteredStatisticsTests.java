@@ -37,6 +37,7 @@ import org.opensearch.common.lease.Releasables;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.BigArrays;
+import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.core.common.breaker.CircuitBreaker;
 import org.opensearch.core.common.breaker.CircuitBreakingException;
 import org.opensearch.core.indices.breaker.CircuitBreakerService;
@@ -47,6 +48,8 @@ import org.opensearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.opensearch.search.dfs.AggregatedDfs;
 import org.opensearch.search.profile.query.QueryProfiler;
 import org.opensearch.test.OpenSearchTestCase;
+import org.junit.After;
+import org.junit.Before;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -67,6 +70,18 @@ import static org.mockito.Mockito.when;
  * that BM25 reads must equal what that index reports.
  */
 public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestCase {
+
+    private FeatureFlags.TestUtils.FlagWriteLock visibleSubsetFlag;
+
+    @Before
+    public void enableVisibleSubsetStatistics() {
+        visibleSubsetFlag = new FeatureFlags.TestUtils.FlagWriteLock(FeatureFlags.VISIBLE_SUBSET_STATISTICS);
+    }
+
+    @After
+    public void restoreVisibleSubsetStatistics() {
+        visibleSubsetFlag.close();
+    }
 
     private static final Query VISIBLE = new TermQuery(new Term("dept", "visible"));
 

@@ -11,6 +11,7 @@ package org.opensearch.search.internal;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.Query;
 import org.opensearch.common.annotation.ExperimentalApi;
+import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.common.io.stream.StreamOutput;
 import org.opensearch.core.xcontent.XContentBuilder;
@@ -31,16 +32,31 @@ import java.util.Objects;
  * The filter must apply to the entire search, never an optional branch. Repeated declarations
  * must resolve to equal Lucene queries. Distinct restrictions must be combined by the caller.
  * The marker survives transport and rewriting until the shard builds the Lucene query.
+ * <p>
+ * Requires the experimental feature flag {@link FeatureFlags#VISIBLE_SUBSET_STATISTICS}. Without it, core does not
+ * register this query, so a request that carries it fails to deserialize, and a shard rejects it when it builds the query.
  */
 @ExperimentalApi
 public final class VisibleSubsetQueryBuilder extends AbstractQueryBuilder<VisibleSubsetQueryBuilder> {
+    /** The name of the query on the transport wire. */
     public static final String NAME = "_visible_subset";
     private final QueryBuilder filter;
 
+    /**
+     * Marks the filter.
+     *
+     * @param filter the mandatory filter that admits the documents to compute statistics over
+     */
     public VisibleSubsetQueryBuilder(QueryBuilder filter) {
         this.filter = Objects.requireNonNull(filter);
     }
 
+    /**
+     * Reads the marker from the transport wire.
+     *
+     * @param in the stream to read from
+     * @throws IOException if the stream cannot be read
+     */
     public VisibleSubsetQueryBuilder(StreamInput in) throws IOException {
         super(in);
         filter = in.readNamedWriteable(QueryBuilder.class);
@@ -64,12 +80,19 @@ public final class VisibleSubsetQueryBuilder extends AbstractQueryBuilder<Visibl
 
     @Override
     protected Query doToQuery(QueryShardContext context) throws IOException {
+        if (FeatureFlags.isEnabled(FeatureFlags.VISIBLE_SUBSET_STATISTICS_SETTING) == false) {
+            throw new IllegalStateException(disabledMessage());
+        }
         if (!(context.searcher() instanceof ContextIndexSearcher searcher)) {
             throw new IllegalStateException("Scoped statistics require a context index searcher");
         }
         Query restriction = filter.toQuery(context);
         searcher.visibleSubsetFilter(restriction);
         return restriction;
+    }
+
+    static String disabledMessage() {
+        return "[" + NAME + "] requires the experimental feature flag [" + FeatureFlags.VISIBLE_SUBSET_STATISTICS + "]";
     }
 
     @Override
