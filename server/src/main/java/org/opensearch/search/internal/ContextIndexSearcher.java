@@ -39,6 +39,8 @@ import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.QueryTimeout;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.search.BlendedTermQuery;
+import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BulkScorer;
 import org.apache.lucene.search.CollectionStatistics;
 import org.apache.lucene.search.CollectionTerminatedException;
@@ -53,6 +55,7 @@ import org.apache.lucene.search.LeafCollector;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryCache;
 import org.apache.lucene.search.QueryCachingPolicy;
+import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Scorer;
@@ -61,16 +64,21 @@ import org.apache.lucene.search.TermStatistics;
 import org.apache.lucene.search.TopFieldDocs;
 import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.search.Weight;
+import org.apache.lucene.search.similarities.BM25Similarity;
+import org.apache.lucene.search.similarities.PerFieldSimilarityWrapper;
 import org.apache.lucene.search.similarities.Similarity;
 import org.apache.lucene.util.BitSet;
 import org.apache.lucene.util.BitSetIterator;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.SparseFixedBitSet;
+import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.lucene.Lucene;
 import org.opensearch.common.lucene.search.TopDocsAndMaxScore;
+import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.core.tasks.TaskCancelledException;
+import org.opensearch.lucene.similarity.LegacyBM25Similarity;
 import org.opensearch.lucene.util.CombinedBitSet;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchHits;
@@ -95,8 +103,12 @@ import org.opensearch.search.streaming.FlushMode;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.Executor;
 
 /**
@@ -119,6 +131,17 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     private QueryProfiler profiler;
     private MutableQueryTimeout cancellable;
     private SearchContext searchContext;
+    // Read once, so a search without the feature takes one branch on a final field in each statistics method.
+    private final boolean visibleSubsetEnabled = FeatureFlags.isEnabled(FeatureFlags.VISIBLE_SUBSET_STATISTICS_SETTING);
+    private VisibleSubsetStatistics subset;
+    private volatile boolean statisticsServed;
+    // Term statistics handed out for terms that no visible document holds, by identity, so the similarity can drop them.
+    // Created with the subset.
+    private Set<TermStatistics> placeholders;
+    // Visible-subset statistics that a query computed for one Term instance, as a blend across terms does. Created with
+    // the subset.
+    private Map<Term, TermStatistics> givenStatistics;
+    private volatile VisibleSubsetSimilarity visibleSubsetSimilarity;
 
     public ContextIndexSearcher(
         IndexReader reader,
@@ -217,12 +240,102 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
         }
 
         try {
-            return super.rewrite(original);
+            return hasVisibleSubset() ? rewriteWithVisibleSubset(original) : super.rewrite(original);
         } finally {
             if (profiler != null) {
                 profiler.stopAndAddRewriteTime();
             }
         }
+    }
+
+    /**
+     * Rewrites one step at a time, as {@link IndexSearcher#rewrite(Query)} does, and before each step blends the
+     * visible-subset statistics of every Lucene {@link BlendedTermQuery} in the tree, which the next step replaces.
+     */
+    private Query rewriteWithVisibleSubset(Query original) throws IOException {
+        List<Term[]> blends = new ArrayList<>();
+        QueryVisitor blendCollector = new QueryVisitor() {
+            @Override
+            public void consumeTerms(Query source, Term... terms) {
+                if (source instanceof BlendedTermQuery) {
+                    blends.add(terms);
+                }
+            }
+
+            @Override
+            public QueryVisitor getSubVisitor(BooleanClause.Occur occur, Query parent) {
+                return this;
+            }
+        };
+        Query query = original;
+        while (true) {
+            blends.clear();
+            query.visit(blendCollector);
+            useVisibleBlendedStatistics(blends);
+            Query rewritten = query.rewrite(this);
+            if (rewritten == query) {
+                // The query is final; super.rewrite keeps Lucene's check of the number of clauses.
+                return super.rewrite(query);
+            }
+            query = rewritten;
+        }
+    }
+
+    /**
+     * Lucene's {@link BlendedTermQuery}, the default rewrite of fuzzy queries, gives every term the largest docFreq
+     * and the sum of the totalTermFreq of its terms, and its rewrite is final. It scores each term with a TermQuery
+     * on the same Term instance, so register that blend over the visible subset for each instance.
+     */
+    private void useVisibleBlendedStatistics(List<Term[]> blends) throws IOException {
+        for (Term[] terms : blends) {
+            // A fuzzy blend is over one field; a field that is not scoped keeps Lucene's whole-shard blend.
+            if (terms.length == 0 || scopes(terms[0].field()) == false) {
+                continue;
+            }
+            TermStatistics[] visible = new TermStatistics[terms.length];
+            long docFreq = 0;
+            long totalTermFreq = 0;
+            for (int i = 0; i < terms.length; i++) {
+                visible[i] = subset.termStatistics(terms[i]);
+                if (visible[i] != null) {
+                    // The same rule as Lucene's BlendedTermQuery: the largest docFreq and the summed totalTermFreq.
+                    docFreq = Math.max(docFreq, visible[i].docFreq());
+                    totalTermFreq += visible[i].totalTermFreq();
+                }
+            }
+            for (int i = 0; i < terms.length; i++) {
+                // A term that no visible document holds keeps its placeholder, as it has no statistics to blend.
+                if (visible[i] != null) {
+                    givenStatistics.put(terms[i], new TermStatistics(terms[i].bytes(), docFreq, totalTermFreq));
+                }
+            }
+        }
+    }
+
+    /**
+     * Returns a copy of the term for which {@link #termStatistics} and {@link #visibleSubsetTermStatistics} return
+     * the given statistics instead of computing them over the visible subset. A query that computes its own
+     * statistics over the visible subset, as {@link org.opensearch.lucene.queries.BlendedTermQuery} blends them
+     * across fields, scores the copy with those statistics. Other queries on an equal term are not affected.
+     *
+     * @param term the term to score
+     * @param docFreq the document frequency over the visible subset
+     * @param totalTermFreq the total term frequency over the visible subset
+     * @return the copy to put in the scoring query
+     */
+    public Term withVisibleSubsetStatistics(Term term, long docFreq, long totalTermFreq) {
+        if (hasVisibleSubset() == false) {
+            throw new IllegalStateException("No visible subset is declared");
+        }
+        Term copy = new Term(term.field(), term.bytes());
+        givenStatistics.put(copy, new TermStatistics(term.bytes(), docFreq, totalTermFreq));
+        return copy;
+    }
+
+    /** Statistics over the visible subset for the term, or null when no visible document holds it. */
+    private TermStatistics visibleStatistics(Term term) throws IOException {
+        TermStatistics given = givenStatistics.get(term);
+        return given != null ? given : subset.termStatistics(term);
     }
 
     @Override
@@ -552,6 +665,12 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
 
     @Override
     public TermStatistics termStatistics(Term term, int docFreq, long totalTermFreq) throws IOException {
+        if (visibleSubsetEnabled) {
+            statisticsServed = true;
+            if (scopes(term.field())) {
+                return scopedTermStatistics(term);
+            }
+        }
         if (aggregatedDfs == null) {
             // we are either executing the dfs phase or the search_type doesn't include the dfs phase.
             return super.termStatistics(term, docFreq, totalTermFreq);
@@ -564,8 +683,124 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
         return termStatistics;
     }
 
+    // Lucene asks for statistics only for a term this shard holds. A physically filtered shard would not hold a term that
+    // occurs here only outside the subset, so such a term gets a placeholder even when the dfs aggregate has statistics
+    // for it from other shards.
+    private TermStatistics scopedTermStatistics(Term term) throws IOException {
+        TermStatistics visible = visibleStatistics(term);
+        if (visible == null) {
+            return placeholder(term);
+        }
+        if (aggregatedDfs != null) {
+            TermStatistics aggregate = aggregatedDfs.termStatistics().get(term);
+            if (aggregate != null) {
+                return aggregate;
+            }
+        }
+        return visible;
+    }
+
+    /**
+     * Statistics for a term that no visible document holds. Lucene cannot take null here: TermQuery.TermWeight would
+     * leave its SimScorer null and still build a scorer supplier from the term's real postings. The value is the
+     * smallest TermStatistics permits, and {@link #getSimilarity()} drops it by identity, so it never reaches a
+     * score. A query that combines terms into one statistic before scoring, as SynonymQuery adds totalTermFreq, still
+     * sees one extra occurrence. BM25 does not read totalTermFreq for terms, and only BM25 fields are scoped. The dfs
+     * phase calls {@link #visibleSubsetTermStatistics} instead and never takes a placeholder.
+     */
+    private TermStatistics placeholder(Term term) {
+        TermStatistics stats = new TermStatistics(term.bytes(), 1, 1);
+        placeholders.add(stats);
+        return stats;
+    }
+
+    /**
+     * Whether statistics of the field are computed over the visible subset. Only BM25 fields are: the placeholder
+     * statistics rely on BM25 ignoring the totalTermFreq of a term, which other similarities read. A field with another
+     * similarity keeps whole-shard statistics; the filter still restricts its documents.
+     */
+    private boolean scopes(String field) {
+        return subset != null && scoresWithBm25(super.getSimilarity(), field);
+    }
+
+    /**
+     * Whether a visible subset is declared and statistics of the field are computed over it.
+     *
+     * @param field the field
+     * @return true when the field's statistics are scoped
+     */
+    @ExperimentalApi
+    public boolean scopesStatistics(String field) {
+        return scopes(field);
+    }
+
+    /**
+     * Whether the field scores with BM25 under the given searcher similarity.
+     *
+     * @param similarity the similarity of the searcher, which can give each field its own
+     * @param field the field
+     * @return true for {@link BM25Similarity} and {@link LegacyBM25Similarity}
+     */
+    static boolean scoresWithBm25(Similarity similarity, String field) {
+        if (similarity instanceof PerFieldSimilarityWrapper perField) {
+            similarity = perField.get(field);
+        }
+        return similarity instanceof BM25Similarity || similarity instanceof LegacyBM25Similarity;
+    }
+
+    /**
+     * The searcher's similarity. With a visible subset, the similarity drops placeholder statistics before it scores,
+     * so a term that no visible document holds adds nothing to a score, as in a physically filtered index.
+     */
+    @Override
+    public Similarity getSimilarity() {
+        Similarity similarity = super.getSimilarity();
+        if (subset == null) {
+            return similarity;
+        }
+        VisibleSubsetSimilarity wrapper = visibleSubsetSimilarity;
+        if (wrapper == null || wrapper.delegate() != similarity) {
+            wrapper = new VisibleSubsetSimilarity(similarity, placeholders::contains);
+            visibleSubsetSimilarity = wrapper;
+        }
+        return wrapper;
+    }
+
+    /**
+     * Term statistics for the dfs phase, which aggregates per-shard numbers on the coordinator. For a scoped field this
+     * returns null when the term occurs in no visible document, so a shard that holds the term only in filtered-out
+     * documents contributes nothing to the aggregate. {@link #termStatistics(Term, int, long)} substitutes a placeholder
+     * for that null because it feeds local scoring; using the placeholder here would make the aggregated docFreq depend
+     * on how many shards hold the term outside the subset.
+     *
+     * @param term the term
+     * @param docFreq the whole-shard document frequency Lucene read
+     * @param totalTermFreq the whole-shard total term frequency Lucene read
+     * @return the statistics this shard contributes, or null for none
+     * @throws IOException if the index cannot be read
+     */
+    @ExperimentalApi
+    public TermStatistics visibleSubsetTermStatistics(Term term, int docFreq, long totalTermFreq) throws IOException {
+        statisticsServed = true;
+        if (scopes(term.field())) {
+            return visibleStatistics(term);
+        }
+        return super.termStatistics(term, docFreq, totalTermFreq);
+    }
+
     @Override
     public CollectionStatistics collectionStatistics(String field) throws IOException {
+        if (visibleSubsetEnabled) {
+            statisticsServed = true;
+            if (scopes(field)) {
+                // Use the coordinator's aggregate when available. A field missing from DFS still needs the same
+                // restriction when we compute its statistics locally. Null when no visible document has the field, as
+                // Lucene returns for a field without documents: combined_fields adds the field lengths of its fields,
+                // so any other value would change the score of the other fields.
+                CollectionStatistics aggregate = aggregatedDfs == null ? null : aggregatedDfs.fieldStatistics().get(field);
+                return aggregate != null ? aggregate : subset.collectionStatistics(field);
+            }
+        }
         if (aggregatedDfs == null) {
             // we are either executing the dfs phase or the search_type doesn't include the dfs phase.
             return super.collectionStatistics(field);
@@ -576,6 +811,91 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
             return super.collectionStatistics(field);
         }
         return collectionStatistics;
+    }
+
+    /**
+     * Whether {@link #collectionStatistics(String)} returns statistics for the field, without computing them. For a
+     * scoped field this checks whether any visible document holds the field, and stops at the first one.
+     */
+    boolean hasCollectionStatistics(String field) throws IOException {
+        if (aggregatedDfs != null && aggregatedDfs.fieldStatistics().get(field) != null) {
+            return true;
+        }
+        return scopes(field) ? subset.hasVisibleDocumentWithField(field) : super.collectionStatistics(field) != null;
+    }
+
+    /**
+     * Collection statistics for the dfs phase. For a scoped field, returns null when no visible document has the field,
+     * so the shard adds nothing for the field to the coordinator's aggregate.
+     *
+     * @param field the field
+     * @return the statistics this shard contributes, or null for none
+     * @throws IOException if the index cannot be read
+     */
+    @ExperimentalApi
+    public CollectionStatistics visibleSubsetCollectionStatistics(String field) throws IOException {
+        statisticsServed = true;
+        if (scopes(field)) {
+            return subset.collectionStatistics(field);
+        }
+        return super.collectionStatistics(field);
+    }
+
+    /**
+     * Declare the Lucene filter while converting the request to a query, before DFS or query weights
+     * read statistics. The caller must also enforce the filter in the query it returns.
+     */
+    void visibleSubsetFilter(Query filter) {
+        if (visibleSubsetEnabled == false) {
+            throw new IllegalStateException(VisibleSubsetQueryBuilder.disabledMessage());
+        }
+        if (searchContext == null) {
+            throw new IllegalStateException("Scoped statistics require a search context");
+        }
+        Objects.requireNonNull(filter);
+        if (subset != null && subset.filter().equals(filter)) {
+            return;
+        }
+        if (statisticsServed || subset != null) {
+            throw new IllegalStateException("Declare one mandatory filter before reading statistics");
+        }
+        placeholders = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+        givenStatistics = Collections.synchronizedMap(new IdentityHashMap<>());
+        subset = new VisibleSubsetStatistics(this, searchContext, filter, cancellable::checkCancelled);
+    }
+
+    /**
+     * Whether DFS must collect statistics over a restricted population on this shard.
+     *
+     * @return true when a request declared a visible subset
+     */
+    @ExperimentalApi
+    public boolean hasVisibleSubset() {
+        return subset != null;
+    }
+
+    /**
+     * Whether this searcher accepts a visible subset, which the experimental feature flag decides.
+     *
+     * @return true when the feature flag is enabled
+     */
+    @ExperimentalApi
+    public boolean visibleSubsetEnabled() {
+        return visibleSubsetEnabled;
+    }
+
+    /**
+     * Number of documents this shard contributes to the DFS population.
+     *
+     * @return the number of visible documents with a subset, otherwise the shard's maxDoc
+     * @throws IOException if the index cannot be read
+     */
+    @ExperimentalApi
+    public int statisticsMaxDoc() throws IOException {
+        if (subset == null) {
+            return getIndexReader().maxDoc();
+        }
+        return subset.maxDoc();
     }
 
     /**
