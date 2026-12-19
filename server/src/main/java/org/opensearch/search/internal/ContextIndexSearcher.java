@@ -685,6 +685,17 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     }
 
     /**
+     * Whether {@link #collectionStatistics(String)} returns statistics for the field, without computing them. For a
+     * scoped field this checks whether any visible document holds the field, and stops at the first one.
+     */
+    boolean hasCollectionStatistics(String field) throws IOException {
+        if (aggregatedDfs != null && aggregatedDfs.fieldStatistics().get(field) != null) {
+            return true;
+        }
+        return scopes(field) ? subset.hasVisibleDocumentWithField(field) : super.collectionStatistics(field) != null;
+    }
+
+    /**
      * Collection statistics for the dfs phase. For a scoped field, returns null when no visible document has the field,
      * so the shard adds nothing for the field to the coordinator's aggregate.
      *

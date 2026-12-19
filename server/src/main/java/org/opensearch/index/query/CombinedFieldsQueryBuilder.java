@@ -260,7 +260,7 @@ public class CombinedFieldsQueryBuilder extends AbstractQueryBuilder<CombinedFie
         Analyzer sharedAnalyzer = validateAndGetSharedAnalyzer(fieldTypes);
 
         Query query = buildQuery(mappedFields, sharedAnalyzer);
-        // A visible subset can be declared later in the same request, so the wrapper decides when the query rewrites.
+        // A visible subset can be declared later in the same request, so the wrapper decides when it creates a weight.
         return context.searcher() instanceof ContextIndexSearcher searcher && searcher.visibleSubsetEnabled()
             ? new VisibleSubsetFieldsQuery(query, mappedFields.keySet())
             : query;
