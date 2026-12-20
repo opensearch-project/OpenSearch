@@ -400,15 +400,14 @@ public class RestRequest implements ToXContent.Params {
      * Consumes and parses a declared REST parameter. Missing optional parameters return {@code null}.
      */
     public final <T> T param(RestParameter<T> parameter) {
-        return parameter.get(this);
+        return parameter.get(this, null);
     }
 
     /**
      * Consumes and parses a declared REST parameter, using the action request's default when it is absent.
      */
     public final <T> T param(RestParameter<T> parameter, T defaultValue) {
-        T value = parameter.get(this);
-        return value == null ? defaultValue : value;
+        return parameter.get(this, defaultValue);
     }
 
     public Map<String, String> params() {

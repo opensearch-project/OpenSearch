@@ -15,7 +15,9 @@ import org.opensearch.core.common.unit.ByteSizeValue;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Function;
 
 import static org.opensearch.common.unit.TimeValue.parseTimeValue;
@@ -73,11 +75,61 @@ public final class RestParameter<T> {
         Deprecated
     }
 
+    /** A value constraint that can also be inspected without parsing a request. */
+    @ExperimentalApi
+    public sealed interface Constraint<T> permits IntRange, AllowedValues {
+        /** Reject a supplied value that does not satisfy this constraint. */
+        void validate(String key, T value);
+    }
+
+    /** Inclusive bounds for an integer parameter. */
+    @ExperimentalApi
+    public record IntRange(int minimum, int maximum) implements Constraint<Integer> {
+        public IntRange {
+            if (minimum > maximum) {
+                throw new IllegalArgumentException("minimum must not exceed maximum");
+            }
+        }
+
+        @Override
+        public void validate(String key, Integer value) {
+            if (value < minimum || value > maximum) {
+                throw new IllegalArgumentException(
+                    "parameter [" + key + "] must be between [" + minimum + "] and [" + maximum + "], got [" + value + "]"
+                );
+            }
+        }
+    }
+
+    /** An immutable set of case-sensitive string choices. */
+    @ExperimentalApi
+    public record AllowedValues(Set<String> values) implements Constraint<String> {
+        public AllowedValues {
+            if (values.isEmpty()) {
+                throw new IllegalArgumentException("allowed values must not be empty");
+            }
+            values = Collections.unmodifiableSet(new TreeSet<>(values));
+        }
+
+        @Override
+        public void validate(String key, String value) {
+            if (values.contains(value) == false) {
+                throw new IllegalArgumentException("parameter [" + key + "] must be one of " + values + ", got [" + value + "]");
+            }
+        }
+    }
+
     private final String key;
+    private final Constraint<T> constraint;
     private final Function<String, T> parser;
     private final Set<Property> properties;
 
     private RestParameter(String key, Function<String, T> parser, Property... properties) {
+        this(key, parser, null, properties);
+    }
+
+    private RestParameter(String key, Function<String, T> parser, Constraint<T> constraint, Property... properties) {
+        this.constraint = constraint;
         if (key == null || key.isEmpty()) {
             throw new IllegalArgumentException("parameter key must not be empty");
         }
@@ -100,6 +152,11 @@ public final class RestParameter<T> {
         return new RestParameter<>(key, Function.identity(), properties);
     }
 
+    /** A string parameter accepting only the given case-sensitive values. */
+    public static RestParameter<String> stringParam(String key, Set<String> allowedValues, Property... properties) {
+        return new RestParameter<>(key, Function.identity(), new AllowedValues(allowedValues), properties);
+    }
+
     /**
      * A boolean parameter. An empty value means {@code true}, matching
      * {@link RestRequest#paramAsBoolean(String, boolean)}.
@@ -113,6 +170,11 @@ public final class RestParameter<T> {
      */
     public static RestParameter<Integer> intParam(String key, Property... properties) {
         return new RestParameter<>(key, raw -> RestRequest.parseIntParam(key, raw), properties);
+    }
+
+    /** An integer parameter with inclusive bounds. */
+    public static RestParameter<Integer> intParam(String key, int minimum, int maximum, Property... properties) {
+        return new RestParameter<>(key, raw -> RestRequest.parseIntParam(key, raw), new IntRange(minimum, maximum), properties);
     }
 
     /**
@@ -167,14 +229,26 @@ public final class RestParameter<T> {
     }
 
     /**
-     * Consumes and parses this parameter. A missing optional value returns {@code null}.
+     * Consumes and parses this parameter. Constraints apply to the effective value, including a non-null default.
      * Requiredness is validated in bulk by {@link BaseRestHandler}.
      *
      * @throws IllegalArgumentException if the value cannot be parsed
      */
-    T get(RestRequest request) {
+    T get(RestRequest request, T defaultValue) {
         String raw = request.param(key);
-        return raw == null ? null : parser.apply(raw);
+        T value = raw == null ? null : parser.apply(raw);
+        if (value == null) {
+            value = defaultValue;
+        }
+        if (constraint != null && value != null) {
+            constraint.validate(key, value);
+        }
+        return value;
+    }
+
+    /** Returns the declared value constraint, if any. */
+    public Optional<Constraint<T>> constraint() {
+        return Optional.ofNullable(constraint);
     }
 
     public String getKey() {
