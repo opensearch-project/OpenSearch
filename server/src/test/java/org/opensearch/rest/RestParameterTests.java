@@ -29,6 +29,35 @@ import static org.hamcrest.Matchers.nullValue;
 
 public class RestParameterTests extends OpenSearchTestCase {
 
+    public void testDeclaredDefaults() {
+        var original = RestParameter.intParam("size");
+        var size = original.withMin(1).withMax(1000).withDefault(100);
+        var request = new FakeRestRequest();
+        assertNull(request.param(original));
+        assertEquals(new RestParameter.IntRange(1, 1000), size.constraint().orElseThrow());
+        assertEquals(100, size.defaultValue().orElseThrow().intValue());
+        assertEquals(100, request.param(size).intValue());
+        assertEquals(50, request.param(size, 50).intValue());
+        request.params().put("size", "20");
+        assertEquals(20, request.param(size, 50).intValue());
+        expectThrows(IllegalArgumentException.class, () -> size.withDefault(0));
+        expectThrows(IllegalArgumentException.class, () -> original.withDefault(10).withMax(9));
+        expectThrows(IllegalArgumentException.class, () -> original.withMax(5).withMin(6));
+        expectThrows(IllegalArgumentException.class, () -> RestParameter.intParam("id", Property.Path).withDefault(1));
+        var sort = RestParameter.stringParam("sort", Set.of("asc", "desc"));
+        assertEquals("asc", request.param(sort.withDefault("asc")));
+        expectThrows(IllegalArgumentException.class, () -> sort.withDefault("other"));
+    }
+
+    public void testArrayDefaultsAreIsolated() {
+        String[] values = { "original" };
+        var fields = RestParameter.stringArray("fields").withDefault(values);
+        values[0] = "changed";
+        fields.defaultValue().orElseThrow()[0] = "changed";
+        new FakeRestRequest().param(fields)[0] = "changed";
+        assertArrayEquals(new String[] { "original" }, new FakeRestRequest().param(fields));
+    }
+
     public void testBoundedInteger() {
         var size = RestParameter.intParam("size", 1, 1000);
         var request = new FakeRestRequest();
