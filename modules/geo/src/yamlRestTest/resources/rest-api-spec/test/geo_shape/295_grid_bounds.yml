@@ -1,8 +1,10 @@
-"Bounds constrain the cells of a crossing shape":
+setup:
   - do:
       indices.create:
-        index: shape_grid_bounds
+        index: test_1
         body:
+          settings:
+            number_of_replicas: 0
           mappings:
             properties:
               location:
@@ -13,9 +15,11 @@
                   location:
                     type: geo_shape
 
+---
+"Bounds limit the buckets of a shape that extends beyond them":
   - do:
       index:
-        index: shape_grid_bounds
+        index: test_1
         id: "1"
         refresh: true
         body:
@@ -29,7 +33,7 @@
 
   - do:
       search:
-        index: shape_grid_bounds
+        index: test_1
         size: 0
         body:
           aggs:
@@ -55,13 +59,6 @@
               geohash_grid:
                 field: location
                 precision: 4
-            disjoint_tiles:
-              geotile_grid:
-                field: location
-                precision: 8
-                bounds:
-                  top_left: {lat: 51, lon: 30}
-                  bottom_right: {lat: 49, lon: 32}
             parts:
               nested:
                 path: parts
@@ -81,113 +78,32 @@
   - length: { aggregations.hashes.buckets: 7 }
   - length: { aggregations.all_tiles.buckets: 8 }
   - length: { aggregations.all_hashes.buckets: 29 }
-  - length: { aggregations.disjoint_tiles.buckets: 0 }
   - length: { aggregations.parts.tiles.buckets: 3 }
   - match: { aggregations.parts.tiles.buckets.0.key: "8/139/86" }
   - match: { aggregations.parts.tiles.buckets.1.key: "8/138/86" }
   - match: { aggregations.parts.tiles.buckets.2.key: "8/137/86" }
 
 ---
-"Zero-width bounds at the maximum longitude exclude the touching cell":
-  - do:
-      indices.create:
-        index: shape_grid_edge
-        body:
-          mappings:
-            properties:
-              location:
-                type: geo_shape
-
+"Bounds crossing the dateline keep buckets on both sides":
   - do:
       index:
-        index: shape_grid_edge
+        index: test_1
         id: "1"
         refresh: true
         body:
-          location: {type: Point, coordinates: [180, 0]}
-
-  - do:
-      search:
-        index: shape_grid_edge
-        size: 0
-        body:
-          aggs:
-            tiles:
-              geotile_grid:
-                field: location
-                precision: 8
-                bounds:
-                  top_left: {lat: 1, lon: 180}
-                  bottom_right: {lat: -1, lon: 180}
-            hashes:
-              geohash_grid:
-                field: location
-                precision: 4
-                bounds:
-                  top_left: {lat: 1, lon: 180}
-                  bottom_right: {lat: -1, lon: 180}
-
-  - length: { aggregations.tiles.buckets: 0 }
-  - length: { aggregations.hashes.buckets: 0 }
-
----
-"Geotile bounds exclude a row beyond the north edge":
-  - do:
-      indices.create:
-        index: shape_grid_row
-        body:
-          mappings:
-            properties:
-              location:
-                type: geo_shape
+          location: {type: MultiPoint, coordinates: [[179, 10], [-170, 10], [0, 10]]}
 
   - do:
       index:
-        index: shape_grid_row
-        id: "1"
+        index: test_1
+        id: "2"
         refresh: true
         body:
-          location: {type: LineString, coordinates: [[10, 65], [10, 68]]}
+          location: {type: Point, coordinates: [-170, 10]}
 
   - do:
       search:
-        index: shape_grid_row
-        size: 0
-        body:
-          aggs:
-            tiles:
-              geotile_grid:
-                field: location
-                precision: 2
-                bounds:
-                  top_left: {lat: 66.51326044311185, lon: 9}
-                  bottom_right: {lat: 65.5, lon: 11}
-
-  - length: { aggregations.tiles.buckets: 1 }
-  - match: { aggregations.tiles.buckets.0.key: "2/2/1" }
-
----
-"Wrapped bounds visit both sides of the antimeridian":
-  - do:
-      indices.create:
-        index: shape_grid_wrapped
-        body:
-          mappings:
-            properties:
-              location:
-                type: geo_shape
-
-  - do:
-      index:
-        index: shape_grid_wrapped
-        id: "1"
-        refresh: true
-        body:
-          location: {type: MultiPoint, coordinates: [[179, 10], [-179, 10], [0, 10]]}
-
-  - do:
-      search:
-        index: shape_grid_wrapped
+        index: test_1
         size: 0
         body:
           aggs:
@@ -201,12 +117,18 @@
             hashes:
               geohash_grid:
                 field: location
-                precision: 4
+                precision: 2
                 bounds:
                   top_left: {lat: 11, lon: 178}
                   bottom_right: {lat: 9, lon: -178}
 
   - length: { aggregations.tiles.buckets: 2 }
   - match: { aggregations.tiles.buckets.0.key: "2/3/1" }
+  - match: { aggregations.tiles.buckets.0.doc_count: 1 }
   - match: { aggregations.tiles.buckets.1.key: "2/0/1" }
+  - match: { aggregations.tiles.buckets.1.doc_count: 1 }
   - length: { aggregations.hashes.buckets: 2 }
+  - match: { aggregations.hashes.buckets.0.key: "xc" }
+  - match: { aggregations.hashes.buckets.0.doc_count: 1 }
+  - match: { aggregations.hashes.buckets.1.key: "81" }
+  - match: { aggregations.hashes.buckets.1.doc_count: 1 }

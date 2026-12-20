@@ -115,14 +115,6 @@ public class GeoBoundingBox implements ToXContentObject, Writeable {
         return bottomRight.lon();
     }
 
-    /** Checks overlap between non-wrapping rectangles, excluding cells that only touch the bounds. */
-    public static boolean cellOverlapsBounds(Rectangle cell, Rectangle bounds) {
-        return cell.getMinX() < bounds.getMaxX()
-            && cell.getMaxX() > bounds.getMinX()
-            && cell.getMinY() < bounds.getMaxY()
-            && cell.getMaxY() > bounds.getMinY();
-    }
-
     @Override
     public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
         builder.startObject(BOUNDS_FIELD.getPreferredName());
@@ -169,6 +161,26 @@ public class GeoBoundingBox implements ToXContentObject, Writeable {
             }
         }
         return false;
+    }
+
+    /**
+     * Checks whether a grid cell overlaps the bounds. A cell that only touches the edge of the bounds does not overlap.
+     * If the bounds cross the dateline (west greater than east) then the cell need only reach east of the west edge
+     * or west of the east edge. Otherwise, it must do both.
+     *
+     * @param cell the rectangle of the cell; its west edge must not be greater than its east edge
+     * @param bounds the bounds
+     * @return whether the cell overlaps the bounds
+     */
+    public static boolean cellOverlapsBounds(Rectangle cell, Rectangle bounds) {
+        if (cell.getMinY() >= bounds.getMaxY() || cell.getMaxY() <= bounds.getMinY()) {
+            return false;
+        }
+        if (bounds.getMinX() <= bounds.getMaxX()) {
+            return cell.getMinX() < bounds.getMaxX() && cell.getMaxX() > bounds.getMinX();
+        }
+        // The bounds are [west, 180] plus [-180, east]. Every cell passes the checks against 180 and -180.
+        return cell.getMaxX() > bounds.getMinX() || cell.getMinX() < bounds.getMaxX();
     }
 
     @Override

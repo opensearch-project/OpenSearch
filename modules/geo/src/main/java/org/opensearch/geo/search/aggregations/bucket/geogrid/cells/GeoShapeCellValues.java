@@ -15,10 +15,7 @@ import org.opensearch.index.fielddata.AbstractSortingNumericDocValues;
 import org.opensearch.index.fielddata.GeoShapeValue;
 
 import java.io.IOException;
-import java.util.Collection;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 
 /**
  * Class representing the long-encoded grid-cells belonging to the geoshape-doc-values. Class must encode the values
@@ -56,7 +53,7 @@ abstract class GeoShapeCellValues extends AbstractSortingNumericDocValues {
      */
     abstract void relateShape(final GeoShapeDocValue geoShapeDocValue);
 
-    final void setCells(Collection<Long> cells) {
+    final void setCells(List<Long> cells) {
         resize(cells.size());
         int index = 0;
         for (long cell : cells) {
@@ -91,28 +88,12 @@ abstract class GeoShapeCellValues extends AbstractSortingNumericDocValues {
         void relateShape(final GeoShapeDocValue geoShapeDocValue) {
             if (geoShapeDocValue.isIntersectingRectangle(geoBoundingBox)) {
                 // Generate cells that intersect the shape and overlap the bounds.
-                final double west = geoBoundingBox.getMinX();
-                final double east = geoBoundingBox.getMaxX();
-                if (west <= east) {
-                    setCells(encoder.encode(geoShapeDocValue, precision, geoBoundingBox));
-                } else {
-                    final Set<Long> cells = new HashSet<>(encodeWithin(geoShapeDocValue, west, 180));
-                    cells.addAll(encodeWithin(geoShapeDocValue, -180, east));
-                    setCells(cells);
-                }
+                setCells(encoder.encode(geoShapeDocValue, precision, geoBoundingBox));
             } else {
                 // As the shape is not intersecting with GeoBounding box, we need to reset the GeoShapeCellValues
                 // calling this function resets the CellValues for the current shape.
                 resize(0);
             }
-        }
-
-        private List<Long> encodeWithin(final GeoShapeDocValue geoShapeDocValue, final double west, final double east) {
-            return encoder.encode(
-                geoShapeDocValue,
-                precision,
-                new Rectangle(west, east, geoBoundingBox.getMaxY(), geoBoundingBox.getMinY())
-            );
         }
     }
 

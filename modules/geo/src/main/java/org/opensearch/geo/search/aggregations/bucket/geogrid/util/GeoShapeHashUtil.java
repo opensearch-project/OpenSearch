@@ -8,8 +8,10 @@
 
 package org.opensearch.geo.search.aggregations.bucket.geogrid.util;
 
+import org.opensearch.common.Nullable;
 import org.opensearch.common.geo.GeoBoundingBox;
 import org.opensearch.common.geo.GeoShapeDocValue;
+import org.opensearch.common.geo.GeoUtils;
 import org.opensearch.geometry.Rectangle;
 import org.opensearch.geometry.utils.Geohash;
 
@@ -34,25 +36,39 @@ public class GeoShapeHashUtil {
         return encodeShape(geoShapeDocValue, precision, null);
     }
 
-    public static List<Long> encodeShape(final GeoShapeDocValue geoShapeDocValue, final int precision, final Rectangle bounds) {
+    /**
+     * Same as {@link #encodeShape(GeoShapeDocValue, int)}, but returns only the cells that overlap the bounds.
+     *
+     * @param bounds {@link Rectangle} that may cross the dateline, or {@code null} for no bounds
+     */
+    public static List<Long> encodeShape(final GeoShapeDocValue geoShapeDocValue, final int precision, @Nullable final Rectangle bounds) {
         final GeoShapeDocValue.BoundingRectangle shapeBounds = geoShapeDocValue.getBoundingRectangle();
-        final Rectangle boundingRectangle = bounds == null ? shapeBounds.toRectangle() : shapeBounds.intersect(bounds);
-        if (boundingRectangle.isEmpty()) {
-            return List.of();
-        }
+        double minX = shapeBounds.getMinX();
+        double maxX = shapeBounds.getMaxX();
+        double minY = shapeBounds.getMinY();
+        double maxY = shapeBounds.getMaxY();
         final List<Long> encodedValues = new ArrayList<>();
-        long topLeftGeoHash = Geohash.longEncode(boundingRectangle.getMinX(), boundingRectangle.getMaxY(), precision);
-        long topRightGeoHash = Geohash.longEncode(boundingRectangle.getMaxX(), boundingRectangle.getMaxY(), precision);
-        long bottomRightGeoHash = Geohash.longEncode(boundingRectangle.getMaxX(), boundingRectangle.getMinY(), precision);
+        if (bounds != null) {
+            // Walk only the cells inside the bounds. A shape outside them is clamped to their edge: a cell there may still intersect it.
+            minY = clamp(minY, bounds.getMinY(), bounds.getMaxY());
+            maxY = clamp(maxY, bounds.getMinY(), bounds.getMaxY());
+            // Bounds that cross the dateline reach both ends of the longitude range, so the shape's longitudes are kept.
+            if (bounds.getMinX() <= bounds.getMaxX()) {
+                minX = clamp(minX, bounds.getMinX(), bounds.getMaxX());
+                maxX = clamp(maxX, bounds.getMinX(), bounds.getMaxX());
+            }
+        }
+        long topLeftGeoHash = Geohash.longEncode(minX, maxY, precision);
+        long topRightGeoHash = Geohash.longEncode(maxX, maxY, precision);
+        long bottomRightGeoHash = Geohash.longEncode(maxX, minY, precision);
 
         long currentValue = topLeftGeoHash;
         long rightMax = topRightGeoHash;
         long tempCurrent = currentValue;
         while (true) {
             // Check if the cell overlaps the bounds, if supplied, and intersects the shape.
-            final String hash = Geohash.stringEncode(tempCurrent);
-            final Rectangle geohashRectangle = bounds == null ? Geohash.toBoundingBox(hash) : nonWrappingCellBounds(hash);
-            if ((bounds == null || GeoBoundingBox.cellOverlapsBounds(geohashRectangle, bounds))
+            final Rectangle geohashRectangle = Geohash.toBoundingBox(Geohash.stringEncode(tempCurrent));
+            if ((bounds == null || overlapsBounds(geohashRectangle, bounds))
                 && geoShapeDocValue.isIntersectingRectangle(geohashRectangle)) {
                 encodedValues.add(tempCurrent);
             }
@@ -76,8 +92,15 @@ public class GeoShapeHashUtil {
         return encodedValues;
     }
 
-    private static Rectangle nonWrappingCellBounds(String hash) {
-        Rectangle bounds = Geohash.toBoundingBox(hash);
-        return bounds.getMaxX() < bounds.getMinX() ? new Rectangle(bounds.getMinX(), 180, bounds.getMaxY(), bounds.getMinY()) : bounds;
+    private static double clamp(double value, double min, double max) {
+        return Math.max(min, Math.min(value, max));
+    }
+
+    private static boolean overlapsBounds(Rectangle cell, Rectangle bounds) {
+        if (cell.getMaxX() < cell.getMinX()) {
+            // At the maximum precision Geohash.toBoundingBox ends the easternmost cells at -180 instead of 180.
+            cell = new Rectangle(cell.getMinX(), GeoUtils.MAX_LON, cell.getMaxY(), cell.getMinY());
+        }
+        return GeoBoundingBox.cellOverlapsBounds(cell, bounds);
     }
 }
