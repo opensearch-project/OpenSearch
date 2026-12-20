@@ -16,6 +16,7 @@ import org.opensearch.core.action.ActionResponse;
 import org.opensearch.core.common.io.stream.StreamOutput;
 import org.opensearch.node.Node;
 import org.opensearch.tasks.Task;
+import org.opensearch.tasks.TaskListener;
 import org.opensearch.tasks.TaskManager;
 import org.opensearch.tasks.TaskOutcome;
 import org.opensearch.test.OpenSearchTestCase;
@@ -150,9 +151,6 @@ public class TransportActionTests extends OpenSearchTestCase {
             }
         });
 
-        // Throw on both delegate paths: the response-delivered event must still fire, which only holds
-        // because it runs in its own finally (the M1 fix). Without it, both the onResponse and the
-        // filter-chain onFailure fallback would skip the event.
         try {
             action(taskManager, false).execute(new TestRequest(), new ActionListener<>() {
                 @Override
@@ -166,9 +164,101 @@ public class TransportActionTests extends OpenSearchTestCase {
                 }
             });
         } catch (RuntimeException expected) {
-            // the delegate's onFailure throw propagates out; the event still fired below
+            // the delegate's onFailure throw propagates out; the event still fired exactly once
         }
 
-        assertTrue("response-delivered fires even when the delegate throws", delivered.get() >= 1);
+        assertEquals("response-delivered fires exactly once even when the delegate throws", 1, delivered.get());
+    }
+
+    /** Registers a listener counting onTaskCompleted(Task, TaskOutcome) and onTaskResponseDelivered. */
+    private static void register(TaskManager taskManager, AtomicInteger completed, AtomicInteger delivered) {
+        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+            @Override
+            public void onTaskCompleted(Task task, TaskOutcome o) {
+                completed.incrementAndGet();
+            }
+
+            @Override
+            public void onTaskResponseDelivered(Task task) {
+                delivered.incrementAndGet();
+            }
+        });
+    }
+
+    /**
+     * M1: when the delegate's onResponse throws synchronously, RequestFilterChain.proceed re-invokes
+     * the wrapper's onFailure. The task-manager side effects must still fire exactly once.
+     */
+    public void testCompletionAndDeliveredFireOnceWhenDelegateOnResponseThrows() {
+        TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
+        AtomicInteger completed = new AtomicInteger();
+        AtomicInteger delivered = new AtomicInteger();
+        register(taskManager, completed, delivered);
+
+        action(taskManager, false).execute(new TestRequest(), new ActionListener<>() {
+            @Override
+            public void onResponse(TestResponse response) {
+                throw new RuntimeException("delegate onResponse failed");
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                // swallow the re-dispatched failure so execute returns normally
+            }
+        });
+
+        assertEquals("onTaskCompleted fires once", 1, completed.get());
+        assertEquals("onTaskResponseDelivered fires once", 1, delivered.get());
+    }
+
+    /** Same as above for the {@link TaskListener} execute overload. */
+    public void testCompletionAndDeliveredFireOnceWhenDelegateOnResponseThrows_taskListener() {
+        TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
+        AtomicInteger completed = new AtomicInteger();
+        AtomicInteger delivered = new AtomicInteger();
+        register(taskManager, completed, delivered);
+
+        action(taskManager, false).execute(new TestRequest(), new TaskListener<TestResponse>() {
+            @Override
+            public void onResponse(Task task, TestResponse response) {
+                throw new RuntimeException("delegate onResponse failed");
+            }
+
+            @Override
+            public void onFailure(Task task, Exception e) {
+                // swallow the re-dispatched failure so execute returns normally
+            }
+        });
+
+        assertEquals("onTaskCompleted fires once", 1, completed.get());
+        assertEquals("onTaskResponseDelivered fires once", 1, delivered.get());
+    }
+
+    /**
+     * M1 symmetric variant: when the delegate's onFailure throws synchronously, the same re-entry
+     * occurs. The task-manager side effects must still fire exactly once.
+     */
+    public void testCompletionAndDeliveredFireOnceWhenDelegateOnFailureThrows() {
+        TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
+        AtomicInteger completed = new AtomicInteger();
+        AtomicInteger delivered = new AtomicInteger();
+        register(taskManager, completed, delivered);
+
+        try {
+            action(taskManager, true).execute(new TestRequest(), new ActionListener<>() {
+                @Override
+                public void onResponse(TestResponse response) {}
+
+                @Override
+                public void onFailure(Exception e) {
+                    throw new RuntimeException("delegate onFailure failed");
+                }
+            });
+        } catch (RuntimeException expected) {
+            // the re-dispatched delegate onFailure throw propagates out
+        }
+
+        assertEquals("onTaskCompleted fires once", 1, completed.get());
+        assertEquals("onTaskResponseDelivered fires once", 1, delivered.get());
     }
 }

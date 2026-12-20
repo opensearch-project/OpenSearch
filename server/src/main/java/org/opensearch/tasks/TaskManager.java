@@ -179,9 +179,11 @@ public class TaskManager implements ClusterStateApplier {
 
         /**
          * Invoked after a task's response has been handed to the delegate listener (for a REST
-         * request, after the response was sent). Fires once per completed top-level transport
-         * action, strictly after {@link #onTaskCompleted(Task, TaskOutcome)} and after the task is
-         * unregistered. Unlike completion, this runs off the request's critical path.
+         * request, after the response was sent). Fires exactly once per completed top-level transport
+         * action, including when the delegate listener itself throws, strictly after
+         * {@link #onTaskCompleted(Task, TaskOutcome)} and after the task is unregistered. Unlike
+         * completion, this runs off the request's critical path. It is not reached by overriding
+         * {@link TaskManager#unregister(Task, TaskOutcome)}; override this method to observe delivery.
          *
          * @opensearch.experimental
          */
@@ -331,7 +333,8 @@ public class TaskManager implements ClusterStateApplier {
     /**
      * Unregister the task, carrying its {@link TaskOutcome} to the completion listeners. {@code outcome}
      * is {@code null} when the caller does not know it (every caller other than the top-level transport
-     * action path). This is the method a subclass overrides to observe unregistration (see MockTaskManager).
+     * action path). This is the method a subclass overrides to observe unregistration (see MockTaskManager);
+     * it does not observe {@link TaskEventListeners#onTaskResponseDelivered}, which is a separate event.
      */
     public Task unregister(Task task, @Nullable TaskOutcome outcome) {
         logger.trace("unregister task for id: {}", task.getId());
