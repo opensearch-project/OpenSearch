@@ -1,0 +1,65 @@
+---
+"A string that matches a date format but is not a real date is indexed as text":
+  - skip:
+      version: " - 3.10.99"
+      reason: "fixed in 3.11.0"
+
+  - do:
+      index:
+        index:   test_1
+        id:      1
+        refresh: true
+        body:    { not_a_date: "1406-21", a_date: "2024-12" }
+
+  - match: { result: created }
+
+  - do:
+      indices.get_mapping:
+        index: test_1
+
+  - match: { test_1.mappings.properties.not_a_date.type: text }
+  - match: { test_1.mappings.properties.a_date.type: date }
+
+  - do:
+      search:
+        rest_total_hits_as_int: true
+        index: test_1
+        body: { query: { match: { not_a_date: "1406-21" } } }
+
+  - match: { hits.total: 1 }
+
+---
+"A string that is not a real date stays searchable when ignore_malformed is set":
+  - skip:
+      version: " - 3.10.99"
+      reason: "fixed in 3.11.0"
+
+  - do:
+      indices.create:
+        index: test_1
+        body:
+          settings:
+            index.mapping.ignore_malformed: true
+
+  - do:
+      index:
+        index:   test_1
+        id:      1
+        refresh: true
+        body:    { not_a_date: "1406-21" }
+
+  - match: { result: created }
+
+  - do:
+      indices.get_mapping:
+        index: test_1
+
+  - match: { test_1.mappings.properties.not_a_date.type: text }
+
+  - do:
+      search:
+        rest_total_hits_as_int: true
+        index: test_1
+        body: { query: { exists: { field: not_a_date } } }
+
+  - match: { hits.total: 1 }

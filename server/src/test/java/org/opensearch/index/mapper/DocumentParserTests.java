@@ -42,6 +42,7 @@ import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
+import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.index.engine.dataformat.DocumentInput;
 import org.opensearch.index.mapper.ParseContext.Document;
@@ -1654,6 +1655,161 @@ public class DocumentParserTests extends MapperServiceTestCase {
         Mapper dateMapper = update.root().getMapper("foo");
         assertNotNull(dateMapper);
         assertThat(dateMapper, instanceOf(DateFieldMapper.class));
+    }
+
+    public void testDynamicDateDetectionSkipsValuesThatAreNotRealDates() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(mapping(b -> {}));
+
+        // These match the shape of a year and a month, but there is no such month,
+        // so they cannot be indexed as a date and must not be mapped as one
+        for (String value : new String[] { "1406-21", "2024-13", "2024-00", "9999-00" }) {
+            ParsedDocument doc = mapper.parse(source(b -> b.field("foo", value)));
+            Mapping update = doc.dynamicMappingsUpdate();
+            assertNotNull(update);
+            assertThat(value, update.root().getMapper("foo"), instanceOf(TextFieldMapper.class));
+        }
+    }
+
+    public void testDynamicDateDetectionKeepsDetectingRealDates() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(mapping(b -> {}));
+        String firstDefaultFormat = RootObjectMapper.Defaults.DYNAMIC_DATE_TIME_FORMATTERS[0].pattern();
+        String secondDefaultFormat = RootObjectMapper.Defaults.DYNAMIC_DATE_TIME_FORMATTERS[1].pattern();
+        String[][] valuesAndFormats = {
+            { "2024-12", firstDefaultFormat },
+            { "2024-12-20", firstDefaultFormat },
+            { "2024-12-20T10:15:30Z", firstDefaultFormat },
+            { "2015/09/02", secondDefaultFormat } };
+
+        for (String[] valueAndFormat : valuesAndFormats) {
+            ParsedDocument doc = mapper.parse(source(b -> b.field("foo", valueAndFormat[0])));
+            Mapping update = doc.dynamicMappingsUpdate();
+            assertNotNull(update);
+            Mapper dateMapper = update.root().getMapper("foo");
+            assertThat(valueAndFormat[0], dateMapper, instanceOf(DateFieldMapper.class));
+            assertEquals(valueAndFormat[0], valueAndFormat[1], ((DateFieldMapper) dateMapper).fieldType().dateTimeFormatter().pattern());
+        }
+    }
+
+    public void testDynamicDateDetectionSkipsInvalidDatesWithCustomFormat() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(topMapping(b -> b.startArray("dynamic_date_formats").value("MM/dd/yyyy").endArray()));
+
+        ParsedDocument doc = mapper.parse(source(b -> b.field("foo", "13/45/2024")));
+        Mapping update = doc.dynamicMappingsUpdate();
+        assertNotNull(update);
+        assertThat(update.root().getMapper("foo"), instanceOf(TextFieldMapper.class));
+
+        doc = mapper.parse(source(b -> b.field("bar", "12/25/2024")));
+        update = doc.dynamicMappingsUpdate();
+        assertNotNull(update);
+        assertThat(update.root().getMapper("bar"), instanceOf(DateFieldMapper.class));
+    }
+
+    public void testDynamicDateDetectionTriesTheNextFormat() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(
+            topMapping(b -> b.startArray("dynamic_date_formats").value("MM/dd/yyyy").value("dd/MM/yyyy").endArray())
+        );
+
+        // There is no month 25, so the first format does not apply, but the second one does
+        ParsedDocument doc = mapper.parse(source(b -> b.field("foo", "25/12/2024")));
+        Mapping update = doc.dynamicMappingsUpdate();
+        assertNotNull(update);
+        Mapper dateMapper = update.root().getMapper("foo");
+        assertThat(dateMapper, instanceOf(DateFieldMapper.class));
+        assertEquals("dd/MM/yyyy", ((DateFieldMapper) dateMapper).fieldType().dateTimeFormatter().pattern());
+    }
+
+    public void testDynamicDateDetectionWithIgnoreMalformed() throws IOException {
+        Settings settings = Settings.builder().put("index.mapping.ignore_malformed", true).build();
+        DocumentMapper mapper = createDocumentMapper(settings, mapping(b -> {}));
+
+        // Without the check the field is mapped as a date and the value is silently dropped as malformed
+        ParsedDocument doc = mapper.parse(source(b -> b.field("foo", "1406-21")));
+        Mapping update = doc.dynamicMappingsUpdate();
+        assertNotNull(update);
+        assertThat(update.root().getMapper("foo"), instanceOf(TextFieldMapper.class));
+        assertNull(doc.rootDoc().getField("_ignored"));
+        assertNotNull(doc.rootDoc().getField("foo"));
+    }
+
+    public void testDynamicDateDetectionUsesStringTemplateForValuesThatAreNotRealDates() throws IOException {
+        for (String dynamic : new String[] { "true", "strict_allow_templates", "false_allow_templates" }) {
+            DocumentMapper mapper = createDocumentMapper(dateDetectionMapping(dynamic, "string", "keyword"));
+
+            ParsedDocument doc = mapper.parse(source(b -> b.field("foo", "1406-21")));
+            Mapping update = doc.dynamicMappingsUpdate();
+            assertNotNull(dynamic, update);
+            assertThat(dynamic, update.root().getMapper("foo"), instanceOf(KeywordFieldMapper.class));
+        }
+    }
+
+    public void testDynamicDateDetectionKeepsDateTemplateThatMapsToAnotherType() throws IOException {
+        // A template may map everything that looks like a date to a type that does not need a real date.
+        // Such a value was accepted before and must still match the template.
+        for (String dynamic : new String[] { "true", "strict_allow_templates", "false_allow_templates" }) {
+            DocumentMapper mapper = createDocumentMapper(dateDetectionMapping(dynamic, "date", "keyword"));
+
+            ParsedDocument doc = mapper.parse(source(b -> b.field("foo", "1406-21")));
+            Mapping update = doc.dynamicMappingsUpdate();
+            assertNotNull(dynamic, update);
+            assertThat(dynamic, update.root().getMapper("foo"), instanceOf(KeywordFieldMapper.class));
+        }
+    }
+
+    public void testDynamicDateDetectionSkipsDateTemplateForValuesThatAreNotRealDates() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(dateDetectionMapping("true", "date", "date"));
+
+        ParsedDocument doc = mapper.parse(source(b -> b.field("foo", "1406-21")));
+        Mapping update = doc.dynamicMappingsUpdate();
+        assertNotNull(update);
+        assertThat(update.root().getMapper("foo"), instanceOf(TextFieldMapper.class));
+
+        doc = mapper.parse(source(b -> b.field("bar", "2024-12")));
+        update = doc.dynamicMappingsUpdate();
+        assertNotNull(update);
+        assertThat(update.root().getMapper("bar"), instanceOf(DateFieldMapper.class));
+    }
+
+    public void testDynamicDateDetectionWithoutTemplateForValuesThatAreNotRealDates() throws IOException {
+        // false_allow_templates: the field is left out, as any other field without a template is
+        DocumentMapper falseAllowTemplates = createDocumentMapper(topMapping(b -> b.field("dynamic", "false_allow_templates")));
+        ParsedDocument doc = falseAllowTemplates.parse(source(b -> b.field("foo", "1406-21")));
+        assertNull(doc.dynamicMappingsUpdate());
+        assertEquals(0, doc.rootDoc().getFields("foo").length);
+
+        // strict_allow_templates: the field is refused, as any other field without a template is
+        DocumentMapper strictAllowTemplates = createDocumentMapper(topMapping(b -> b.field("dynamic", "strict_allow_templates")));
+        StrictDynamicMappingException e = expectThrows(
+            StrictDynamicMappingException.class,
+            () -> strictAllowTemplates.parse(source(b -> b.field("foo", "1406-21")))
+        );
+        assertThat(e.getMessage(), containsString("dynamic introduction of [foo] within [_doc] is not allowed"));
+    }
+
+    public void testMappedDateFieldStillRejectsValuesThatAreNotRealDates() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(b -> b.field("type", "date")));
+
+        MapperParsingException e = expectThrows(MapperParsingException.class, () -> mapper.parse(source(b -> b.field("field", "2024-13"))));
+        assertThat(e.getMessage(), containsString("failed to parse field [field] of type [date]"));
+    }
+
+    private XContentBuilder dateDetectionMapping(String dynamic, String matchMappingType, String mappingType) throws IOException {
+        return topMapping(b -> {
+            b.field("dynamic", dynamic);
+            b.startArray("dynamic_templates");
+            {
+                b.startObject();
+                {
+                    b.startObject("template");
+                    {
+                        b.field("match_mapping_type", matchMappingType);
+                        b.startObject("mapping").field("type", mappingType).endObject();
+                    }
+                    b.endObject();
+                }
+                b.endObject();
+            }
+            b.endArray();
+        });
     }
 
     public void testDynamicFieldsStartingAndEndingWithDot() throws Exception {
