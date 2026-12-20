@@ -93,10 +93,10 @@ public class RestRequest implements ToXContent.Params {
     private final String rawPath;
     private final Consumption consumption;
     private final SetOnce<MediaType> mediaType = new SetOnce<>();
+    private final SetOnce<RestHandler.Route> matchedRoute = new SetOnce<>();
     private final HttpChannel httpChannel;
 
     private HttpRequest httpRequest;
-    private RestHandler.Route matchedRoute;
 
     // Copies of a dispatched request share consumption with the channel request.
     private static final class Consumption {
@@ -158,8 +158,11 @@ public class RestRequest implements ToXContent.Params {
         this.httpChannel = request.getHttpChannel();
         this.requestId = request.getRequestId();
         this.mediaType.set(request.getMediaType());
-        this.matchedRoute = request.matchedRoute;
-        this.consumption = matchedRoute == null ? new Consumption() : request.consumption;
+        RestHandler.Route route = request.matchedRoute();
+        if (route != null) {
+            this.matchedRoute.set(route);
+        }
+        this.consumption = route == null ? new Consumption() : request.consumption;
     }
 
     /**
@@ -169,15 +172,12 @@ public class RestRequest implements ToXContent.Params {
     @ExperimentalApi
     @Nullable
     public final RestHandler.Route matchedRoute() {
-        return matchedRoute;
+        return matchedRoute.get();
     }
 
     // The controller binds the route before handing the request to any wrapper or handler.
     final void setMatchedRoute(RestHandler.Route route) {
-        if (matchedRoute != null && matchedRoute != route) {
-            throw new IllegalStateException("Cannot change the matched REST route");
-        }
-        matchedRoute = Objects.requireNonNull(route);
+        matchedRoute.set(Objects.requireNonNull(route));
     }
 
     /**

@@ -32,6 +32,7 @@
 
 package org.opensearch.rest;
 
+import org.opensearch.common.SetOnce;
 import org.opensearch.common.lifecycle.AbstractLifecycleComponent;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
@@ -614,14 +615,19 @@ public class RestControllerTests extends OpenSearchTestCase {
     public void testMatchedRouteSurvivesCopyAndCannotBeReplaced() {
         RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withPath("/items").build();
         var route = new RestHandler.Route(RestRequest.Method.GET, "/items");
+        RestRequest beforeDispatch = new RestRequest(request);
         request.setMatchedRoute(route);
-        request.setMatchedRoute(route);
+        expectThrows(SetOnce.AlreadySetException.class, () -> request.setMatchedRoute(route));
         request.param("view");
         RestRequest copy = new RestRequest(request);
         assertSame(route, copy.matchedRoute());
         assertEquals(request.consumedParams(), copy.consumedParams());
         var other = new RestHandler.Route(RestRequest.Method.GET, "/items");
-        expectThrows(IllegalStateException.class, () -> request.setMatchedRoute(other));
+        expectThrows(SetOnce.AlreadySetException.class, () -> request.setMatchedRoute(other));
+        expectThrows(SetOnce.AlreadySetException.class, () -> copy.setMatchedRoute(other));
+        assertNull(beforeDispatch.matchedRoute());
+        beforeDispatch.setMatchedRoute(other);
+        assertSame(other, beforeDispatch.matchedRoute());
         assertSame(route, request.matchedRoute());
     }
 
