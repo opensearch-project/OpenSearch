@@ -1785,6 +1785,19 @@ public class DocumentParserTests extends MapperServiceTestCase {
         assertThat(e.getMessage(), containsString("dynamic introduction of [foo] within [_doc] is not allowed"));
     }
 
+    public void testDynamicDateDetectionWithStrictAllowTemplatesAndNoTemplate() throws IOException {
+        // A real date is refused as well when no template matches it
+        DocumentMapper mapper = createDocumentMapper(topMapping(b -> b.field("dynamic", "strict_allow_templates")));
+        StrictDynamicMappingException e = expectThrows(
+            StrictDynamicMappingException.class,
+            () -> mapper.parse(source(b -> b.field("foo", "2024-12-20")))
+        );
+        assertThat(
+            e.getMessage(),
+            containsString("mapping set to strict_allow_templates, dynamic introduction of [foo] within [_doc] is not allowed")
+        );
+    }
+
     public void testMappedDateFieldStillRejectsValuesThatAreNotRealDates() throws IOException {
         DocumentMapper mapper = createDocumentMapper(fieldMapping(b -> b.field("type", "date")));
 
