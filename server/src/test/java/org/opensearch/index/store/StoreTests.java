@@ -113,7 +113,9 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static java.util.Collections.unmodifiableMap;
 import static org.opensearch.index.seqno.SequenceNumbers.LOCAL_CHECKPOINT_KEY;
@@ -144,6 +146,32 @@ public class StoreTests extends OpenSearchTestCase {
 
     private static final Version MIN_SUPPORTED_LUCENE_VERSION = org.opensearch.Version.CURRENT
         .minimumIndexCompatibilityVersion().luceneVersion;
+
+    public void testCopyFromUsesMonotonicTimeForTransferStats() throws IOException {
+        try (
+            Directory source = new ByteBuffersDirectory();
+            ByteSizeCachingDirectory target = new ByteSizeCachingDirectory(new ByteBuffersDirectory(), TimeValue.ZERO)
+        ) {
+            try (IndexOutput output = source.createOutput("file", IOContext.DEFAULT)) {
+                output.writeInt(42);
+            }
+            AtomicLong nanos = new AtomicLong(TimeUnit.SECONDS.toNanos(10));
+            Store.StoreDirectory directory = new Store.StoreDirectory(target, logger, () -> nanos.getAndAdd(TimeUnit.SECONDS.toNanos(2)));
+            DirectoryFileTransferTracker tracker = directory.getDirectoryFileTransferTracker();
+
+            long before = System.currentTimeMillis();
+            directory.copyFrom(source, "file", "copy", IOContext.DEFAULT);
+            assertEquals(2_000L, tracker.getTotalTransferTimeInMs());
+            assertEquals(2.0, tracker.getTransferredBytesPerSecAverage(), 0.0);
+            long timestamp = tracker.getLastTransferTimestampMs();
+            assertTrue(timestamp >= before && timestamp <= System.currentTimeMillis());
+
+            // Copying to an existing file fails, but still contributes to the total transfer time.
+            expectThrows(IOException.class, () -> directory.copyFrom(source, "file", "copy", IOContext.DEFAULT));
+            assertEquals(4_000L, tracker.getTotalTransferTimeInMs());
+            assertEquals(timestamp, tracker.getLastTransferTimestampMs());
+        }
+    }
 
     public void testRefCount() {
         final ShardId shardId = new ShardId("index", "_na_", 1);

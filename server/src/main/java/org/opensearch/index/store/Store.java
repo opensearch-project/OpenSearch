@@ -128,6 +128,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.zip.CRC32;
 import java.util.zip.Checksum;
 
@@ -1124,12 +1125,18 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
      */
     static final class StoreDirectory extends FilterDirectory {
         private final Logger deletesLogger;
+        private final LongSupplier nanoTime;
 
         public final DirectoryFileTransferTracker directoryFileTransferTracker;
 
         StoreDirectory(ByteSizeCachingDirectory delegateDirectory, Logger deletesLogger) {
+            this(delegateDirectory, deletesLogger, System::nanoTime);
+        }
+
+        StoreDirectory(ByteSizeCachingDirectory delegateDirectory, Logger deletesLogger, LongSupplier nanoTime) {
             super(delegateDirectory);
             this.deletesLogger = deletesLogger;
+            this.nanoTime = nanoTime;
             this.directoryFileTransferTracker = new DirectoryFileTransferTracker();
         }
 
@@ -1181,47 +1188,26 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
             if (isCopyingFromRemoteDirectory) {
                 // Update the stats only when we are copying from remote to local directory. As this function gets called
                 // from addIndexes as well when data from child level writer is synced from parent level writer.
-                beforeDownload(fileSize);
+                directoryFileTransferTracker.addTransferredBytesStarted(fileSize);
             }
 
             boolean success = false;
-            long startTime = System.currentTimeMillis();
+            long startNanos = nanoTime.getAsLong();
             try {
                 super.copyFrom(from, src, dest, context);
                 success = true;
                 if (isCopyingFromRemoteDirectory) {
-                    afterDownload(fileSize, startTime);
+                    directoryFileTransferTracker.recordSuccessfulTransfer(fileSize, elapsedMillis(startNanos), System.currentTimeMillis());
                 }
             } finally {
-                if (!success) {
-                    downloadFailed(fileSize, startTime);
+                if (success == false) {
+                    directoryFileTransferTracker.recordFailedTransfer(fileSize, elapsedMillis(startNanos));
                 }
             }
         }
 
-        /**
-         * Updates the amount of bytes attempted for download
-         */
-        private void beforeDownload(long fileSize) {
-            directoryFileTransferTracker.addTransferredBytesStarted(fileSize);
-        }
-
-        /**
-         * Updates
-         * - The amount of bytes that has been successfully downloaded from the source store
-         * - The last successful download completion timestamp
-         * - The last successfully downloaded file
-         * - Download speed (in bytes/sec)
-         */
-        private void afterDownload(long fileSize, long startTimeInMs) {
-            directoryFileTransferTracker.addTransferredBytesSucceeded(fileSize, startTimeInMs);
-        }
-
-        /**
-         * Updates the amount of bytes failed in download
-         */
-        private void downloadFailed(long fileSize, long startTimeInMs) {
-            directoryFileTransferTracker.addTransferredBytesFailed(fileSize, startTimeInMs);
+        private long elapsedMillis(long startNanos) {
+            return TimeUnit.NANOSECONDS.toMillis(nanoTime.getAsLong() - startNanos);
         }
     }
 
