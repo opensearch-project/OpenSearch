@@ -95,6 +95,8 @@ public final class FilteredSegmentStats {
             return cached;
         }
         nodeCache.onMiss();
+        // Recorded on a miss of a kept entry only, so a reader that hides content adds no field to warm.
+        owner.track(key.filter, field);
         final long[] computed = compute.compute();
         final long weight = ITEM_OVERHEAD_BYTES + RamUsageEstimator.sizeOf(field) + RamUsageEstimator.sizeOf(computed);
         if (nodeCache.charge(this, weight) && fields.putIfAbsent(field, computed) != null) {
