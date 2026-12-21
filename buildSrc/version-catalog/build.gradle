@@ -22,7 +22,7 @@ catalog {
 
 publishing {
   publications {
-    versionCatalog(MavenPublication) {
+    nebula(MavenPublication) {
       from components.versionCatalog
     }
   }
