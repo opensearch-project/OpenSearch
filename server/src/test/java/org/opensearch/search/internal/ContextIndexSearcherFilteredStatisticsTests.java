@@ -71,6 +71,7 @@ import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.index.cache.bitset.BitsetFilterCache;
 import org.opensearch.index.cache.filteredstats.FilteredStatsCache;
+import org.opensearch.index.cache.filteredstats.FilteredStatsWarmer;
 import org.opensearch.index.cache.filteredstats.IndicesFilteredStatsCache;
 import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.mapper.SeqNoFieldMapper;
@@ -86,6 +87,8 @@ import org.opensearch.search.lookup.SearchLookup;
 import org.opensearch.search.profile.query.QueryProfiler;
 import org.opensearch.test.IndexSettingsModule;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.threadpool.TestThreadPool;
+import org.opensearch.threadpool.ThreadPool;
 import org.junit.After;
 import org.junit.Before;
 
@@ -255,7 +258,7 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
             LeafReaderContext added = newLeaf(scopedReader, refreshed);
             IndexSearcher plain = new IndexSearcher(refreshed);
             plain.setQueryCache(null);
-            cache.warm(plain, added);
+            assertEquals(new FilteredStatsCache.WarmResult(1, 0), cache.warm(plain, added));
 
             assertNotNull("warming built the field counts of the new segment", cache.segment(added, VISIBLE, () -> {
                 throw new AssertionError("warming built the visible documents");
@@ -263,6 +266,37 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
             long misses = nodeCache.stats().getMissCount();
             scopedSearcher(refreshed, cache).search(query, 10);
             assertEquals("the next search computes only the term counts of the new segment", misses + 1, nodeCache.stats().getMissCount());
+        }
+    }
+
+    /** The index warmer builds the field counts a search used for a new segment, so the next search reuses them. */
+    public void testTheWarmerBuildsTheFieldCountsASearchUsedForANewSegment() throws Exception {
+        IndicesFilteredStatsCache nodeCache = newNodeCache();
+        FilteredStatsCache cache = newCache(nodeCache);
+        Query query = new TermQuery(new Term("body", "alpha"));
+        scopedSearcher(scopedReader, cache).search(query, 10);
+
+        IndexShard shard = mock(IndexShard.class);
+        when(shard.indexSettings()).thenReturn(
+            IndexSettingsModule.newIndexSettings(
+                "idx",
+                Settings.builder().put(FilteredStatsWarmer.INDEX_WARM_FILTERED_STATS_SETTING.getKey(), true).build()
+            )
+        );
+        ThreadPool threadPool = new TestThreadPool(getTestName());
+        try (
+            DirectoryReader refreshed = addVisibleSegment(scopedDir, scopedReader);
+            OpenSearchDirectoryReader shardReader = OpenSearchDirectoryReader.wrap(refreshed, new ShardId("idx", "_na_", 0))
+        ) {
+            FilteredStatsWarmer warmer = new FilteredStatsWarmer(threadPool, cache);
+            warmer.warmReader(shard, shardReader).awaitTermination();
+            assertEquals(0, warmer.failedFilterWarms());
+
+            long misses = nodeCache.stats().getMissCount();
+            scopedSearcher(shardReader, cache).search(query, 10);
+            assertEquals("the next search computes only the term counts of the new segment", misses + 1, nodeCache.stats().getMissCount());
+        } finally {
+            terminate(threadPool);
         }
     }
 
