@@ -73,7 +73,8 @@ public final class VisibleSubsetFieldsQuery extends Query {
     public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) throws IOException {
         if (scoreMode.needsScores() && searcher instanceof ContextIndexSearcher contextSearcher && contextSearcher.hasVisibleSubset()) {
             for (String field : fields) {
-                if (contextSearcher.hasCollectionStatistics(field)) {
+                // The subset computes the statistics of a field once per request, so the weight below reuses them.
+                if (contextSearcher.collectionStatistics(field) != null) {
                     return searcher.createWeight(query, scoreMode, boost);
                 }
             }
@@ -94,9 +95,7 @@ public final class VisibleSubsetFieldsQuery extends Query {
 
     @Override
     public boolean equals(Object other) {
-        return sameClassAs(other)
-            && query.equals(((VisibleSubsetFieldsQuery) other).query)
-            && fields.equals(((VisibleSubsetFieldsQuery) other).fields);
+        return other instanceof VisibleSubsetFieldsQuery that && query.equals(that.query) && fields.equals(that.fields);
     }
 
     @Override
