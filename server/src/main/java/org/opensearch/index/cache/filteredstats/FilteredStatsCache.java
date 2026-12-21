@@ -111,7 +111,6 @@ public final class FilteredStatsCache extends AbstractIndexComponent implements 
     /** Returns the visible-subset {@code [docCount, sumTotalTermFreq, sumDocFreq]} for {@code (ctx, filter, field)}. */
     public long[] getOrComputeFieldContribution(LeafReaderContext ctx, Query filter, String field, Computation<long[]> compute)
         throws IOException {
-        track(filter, field);
         return segment(ctx, filter, () -> computeVisibleBitSetFor(ctx, filter)).field(field, compute);
     }
 
@@ -149,7 +148,10 @@ public final class FilteredStatsCache extends AbstractIndexComponent implements 
     private static final int MAX_TRACKED_FIELDS_PER_FILTER = 32;
     private final Map<Query, Set<String>> inUse = new ConcurrentHashMap<>();
 
-    private void track(Query filter, String field) {
+    /**
+     * Records a filter, and a field read under it, as in use. A {@code null} field records only the filter.
+     */
+    void track(Query filter, String field) {
         Set<String> fields = inUse.get(filter);
         if (fields == null) {
             if (inUse.size() >= MAX_TRACKED_FILTERS) {
