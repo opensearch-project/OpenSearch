@@ -51,6 +51,11 @@ public class UnsignedLongValuesComparatorSource extends IndexFieldData.XFieldCom
     ) {
         super(missingValue, sortMode, nested);
         this.indexFieldData = indexFieldData;
+        if (nested != null) {
+            // The doc values of a nested sort are built from the root documents and their children and cannot be iterated, which
+            // the skipping logic of the comparator does when the field is sparse in relation to the matching documents.
+            this.enableSkipping = false;
+        }
     }
 
     @Override
