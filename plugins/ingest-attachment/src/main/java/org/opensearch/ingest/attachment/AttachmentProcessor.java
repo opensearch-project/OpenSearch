@@ -70,6 +70,7 @@ public final class AttachmentProcessor extends AbstractProcessor {
     private final int indexedChars;
     private final boolean ignoreMissing;
     private final String indexedCharsField;
+    private final String resourceNameField;
 
     AttachmentProcessor(
         String tag,
@@ -79,7 +80,8 @@ public final class AttachmentProcessor extends AbstractProcessor {
         Set<Property> properties,
         int indexedChars,
         boolean ignoreMissing,
-        String indexedCharsField
+        String indexedCharsField,
+        String resourceNameField
     ) {
         super(tag, description);
         this.field = field;
@@ -88,6 +90,7 @@ public final class AttachmentProcessor extends AbstractProcessor {
         this.indexedChars = indexedChars;
         this.ignoreMissing = ignoreMissing;
         this.indexedCharsField = indexedCharsField;
+        this.resourceNameField = resourceNameField;
     }
 
     boolean isIgnoreMissing() {
@@ -118,6 +121,13 @@ public final class AttachmentProcessor extends AbstractProcessor {
         }
 
         Metadata metadata = new Metadata();
+        if (resourceNameField != null) {
+            String resourceName = ingestDocument.getFieldValue(resourceNameField, String.class, true);
+            if (Strings.hasLength(resourceName)) {
+                metadata.set(TikaCoreProperties.RESOURCE_NAME_KEY, resourceName);
+            }
+        }
+
         String parsedContent = "";
         try {
             parsedContent = TikaImpl.parse(input, metadata, indexedChars);
@@ -241,6 +251,10 @@ public final class AttachmentProcessor extends AbstractProcessor {
             int indexedChars = readIntProperty(TYPE, processorTag, config, "indexed_chars", NUMBER_OF_CHARS_INDEXED);
             boolean ignoreMissing = readBooleanProperty(TYPE, processorTag, config, "ignore_missing", false);
             String indexedCharsField = readOptionalStringProperty(TYPE, processorTag, config, "indexed_chars_field");
+            String resourceNameField = readOptionalStringProperty(TYPE, processorTag, config, "resource_name");
+            if (resourceNameField != null && resourceNameField.isEmpty()) {
+                throw newConfigurationException(TYPE, processorTag, "resource_name", "cannot be empty");
+            }
 
             final Set<Property> properties;
             if (propertyNames != null) {
@@ -269,7 +283,8 @@ public final class AttachmentProcessor extends AbstractProcessor {
                 properties,
                 indexedChars,
                 ignoreMissing,
-                indexedCharsField
+                indexedCharsField,
+                resourceNameField
             );
         }
     }
