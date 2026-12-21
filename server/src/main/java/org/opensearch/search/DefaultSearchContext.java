@@ -109,7 +109,6 @@ import org.opensearch.search.internal.ScrollContext;
 import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.internal.ShardSearchContextId;
 import org.opensearch.search.internal.ShardSearchRequest;
-import org.opensearch.search.internal.VisibleSubsetQueryBuilder;
 import org.opensearch.search.profile.Profilers;
 import org.opensearch.search.query.QueryPhaseExecutionException;
 import org.opensearch.search.query.QuerySearchResult;
@@ -455,10 +454,13 @@ final class DefaultSearchContext extends SearchContext {
             if (queryBuilder == null) {
                 aliasFilter = null;
             } else if (request.getAliasFilter().getScoringMode() == AliasFilter.ScoringMode.FILTERED_STATS) {
-                Query plain = queryBuilder.toQuery(queryShardContext);
-                filteredStatsOverCeiling = overFilteredStatsCeiling(plain);
-                // Within the ceiling, declare the alias filter as the population of this request's statistics.
-                aliasFilter = filteredStatsOverCeiling ? plain : new VisibleSubsetQueryBuilder(queryBuilder).toQuery(queryShardContext);
+                aliasFilter = queryBuilder.toQuery(queryShardContext);
+                filteredStatsOverCeiling = overFilteredStatsCeiling(aliasFilter);
+                // Within the ceiling, declare the alias filter as the population of this request's statistics. A filter
+                // that the request declared with VisibleSubsetQueryBuilder combines with it.
+                if (filteredStatsOverCeiling == false) {
+                    searcher.visibleSubsetAliasFilter(aliasFilter);
+                }
             } else {
                 aliasFilter = queryBuilder.toQuery(queryShardContext);
             }
