@@ -39,6 +39,8 @@ import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.QueryTimeout;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BulkScorer;
 import org.apache.lucene.search.CollectionStatistics;
 import org.apache.lucene.search.CollectionTerminatedException;
@@ -138,6 +140,9 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     private Set<TermStatistics> placeholders;
     // Whether each field scores with BM25, decided once per field. Created with the subset.
     private Map<String, Boolean> bm25Fields;
+    // The filters declared through VisibleSubsetQueryBuilder and through a filtered_stats alias. The subset covers both.
+    private Query markerSubsetFilter;
+    private Query aliasSubsetFilter;
     private volatile VisibleSubsetSimilarity visibleSubsetSimilarity;
 
     public ContextIndexSearcher(
@@ -713,6 +718,24 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
      * read statistics. The caller must also enforce the filter in the query it returns.
      */
     void visibleSubsetFilter(Query filter) {
+        declare(filter, false);
+    }
+
+    /**
+     * Declares the filter of a filtered_stats alias as the population of this request's statistics. When the request
+     * also declares a filter with {@link VisibleSubsetQueryBuilder}, the statistics cover the documents that both
+     * admit, in either order of declaration. The caller must also enforce the filter.
+     *
+     * @param filter the alias filter as a Lucene query
+     * @throws IllegalStateException if the feature flag is disabled, or if the declaration changes the population
+     *     after statistics were read
+     */
+    @ExperimentalApi
+    public void visibleSubsetAliasFilter(Query filter) {
+        declare(filter, true);
+    }
+
+    private void declare(Query filter, boolean alias) {
         if (visibleSubsetEnabled == false) {
             throw new IllegalStateException(VisibleSubsetQueryBuilder.disabledMessage());
         }
@@ -720,15 +743,44 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
             throw new IllegalStateException("Scoped statistics require a search context");
         }
         Objects.requireNonNull(filter);
-        if (subset != null && subset.filter().equals(filter)) {
-            return;
-        }
-        if (statisticsServed || subset != null) {
+        Query declared = alias ? aliasSubsetFilter : markerSubsetFilter;
+        if (declared != null) {
+            if (declared.equals(filter)) {
+                return;
+            }
             throw new IllegalStateException("Declare one mandatory filter before reading statistics");
         }
-        placeholders = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
-        bm25Fields = new ConcurrentHashMap<>();
-        subset = new VisibleSubsetStatistics(this, searchContext, filter, cancellable::checkCancelled);
+        Query population = alias ? conjunction(markerSubsetFilter, filter) : conjunction(filter, aliasSubsetFilter);
+        boolean unchanged = subset != null && subset.filter().equals(population);
+        if (unchanged == false && statisticsServed) {
+            throw new IllegalStateException("Declare one mandatory filter before reading statistics");
+        }
+        if (alias) {
+            aliasSubsetFilter = filter;
+        } else {
+            markerSubsetFilter = filter;
+        }
+        if (unchanged) {
+            return;
+        }
+        // No statistics were read, so no placeholder was handed out yet.
+        if (placeholders == null) {
+            placeholders = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+            bm25Fields = new ConcurrentHashMap<>();
+        }
+        subset = new VisibleSubsetStatistics(this, searchContext, population, cancellable::checkCancelled);
+    }
+
+    // The documents that both filters admit. The marker's filter comes first, so the order of declaration does not change
+    // the query.
+    private static Query conjunction(Query marker, Query alias) {
+        if (marker == null) {
+            return alias;
+        }
+        if (alias == null || alias.equals(marker)) {
+            return marker;
+        }
+        return new BooleanQuery.Builder().add(marker, BooleanClause.Occur.FILTER).add(alias, BooleanClause.Occur.FILTER).build();
     }
 
     /**
