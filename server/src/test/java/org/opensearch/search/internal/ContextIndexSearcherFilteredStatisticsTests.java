@@ -423,6 +423,10 @@ public class ContextIndexSearcherFilteredStatisticsTests extends VisibleSubsetTe
         markerFirst.collectionStatistics("body");
         expectThrows(IllegalStateException.class, () -> markerFirst.visibleSubsetAliasFilter(alpha));
 
+        ContextIndexSearcher afterMaxDoc = scopedSearcher(VISIBLE);
+        afterMaxDoc.statisticsMaxDoc();
+        expectThrows(IllegalStateException.class, () -> afterMaxDoc.visibleSubsetAliasFilter(alpha));
+
         ContextIndexSearcher sameFilter = scopedSearcher(VISIBLE);
         sameFilter.collectionStatistics("body");
         sameFilter.visibleSubsetAliasFilter(VISIBLE);
