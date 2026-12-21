@@ -86,10 +86,10 @@ public class PercolatorMatchedSlotSubFetchPhaseTests extends OpenSearchTestCase 
                         "_name",
                         queryStore,
                         Collections.emptyList(),
-                        new MatchAllDocsQuery(),
+                        MatchAllDocsQuery.INSTANCE,
                         memoryIndex.createSearcher(),
                         null,
-                        new MatchNoDocsQuery()
+                        MatchNoDocsQuery.INSTANCE
                     );
 
                     FetchContext sc = mock(FetchContext.class);
@@ -114,10 +114,10 @@ public class PercolatorMatchedSlotSubFetchPhaseTests extends OpenSearchTestCase 
                         "_name",
                         queryStore,
                         Collections.emptyList(),
-                        new MatchAllDocsQuery(),
+                        MatchAllDocsQuery.INSTANCE,
                         memoryIndex.createSearcher(),
                         null,
-                        new MatchNoDocsQuery()
+                        MatchNoDocsQuery.INSTANCE
                     );
 
                     FetchContext sc = mock(FetchContext.class);
@@ -141,10 +141,10 @@ public class PercolatorMatchedSlotSubFetchPhaseTests extends OpenSearchTestCase 
                         "_name",
                         queryStore,
                         Collections.emptyList(),
-                        new MatchAllDocsQuery(),
+                        MatchAllDocsQuery.INSTANCE,
                         memoryIndex.createSearcher(),
                         null,
-                        new MatchNoDocsQuery()
+                        MatchNoDocsQuery.INSTANCE
                     );
 
                     FetchContext sc = mock(FetchContext.class);

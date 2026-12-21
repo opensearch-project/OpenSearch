@@ -77,7 +77,7 @@ public class VariableWidthHistogramAggregatorTests extends AggregatorTestCase {
 
     private static final String NUMERIC_FIELD = "numeric";
 
-    private static final Query DEFAULT_QUERY = new MatchAllDocsQuery();
+    private static final Query DEFAULT_QUERY = MatchAllDocsQuery.INSTANCE;
 
     public void testNoDocs() throws Exception {
         final List<Number> dataset = Arrays.asList();

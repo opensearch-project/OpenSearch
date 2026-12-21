@@ -20,6 +20,8 @@ import org.apache.lucene.store.Lock;
 import org.opensearch.ExceptionsHelper;
 import org.opensearch.action.LatchedActionListener;
 import org.opensearch.cluster.metadata.CryptoMetadata;
+import org.opensearch.common.CheckedFunction;
+import org.opensearch.common.Nullable;
 import org.opensearch.common.blobstore.AsyncMultiStreamBlobContainer;
 import org.opensearch.common.blobstore.BlobContainer;
 import org.opensearch.common.blobstore.BlobMetadata;
@@ -159,6 +161,20 @@ public class RemoteDirectory extends Directory {
         } else {
             return sortedBlobList;
         }
+    }
+
+    /** {@link BlobContainer#listBlobsByPrefixInSortedOrderByPage} in lexicographic order, with file names instead of blob metadata. */
+    public boolean listFilesByPrefixInLexicographicOrderByPage(
+        String filenamePrefix,
+        @Nullable String startAfter,
+        CheckedFunction<List<String>, Boolean, IOException> pageConsumer
+    ) throws IOException {
+        return blobContainer.listBlobsByPrefixInSortedOrderByPage(
+            filenamePrefix,
+            startAfter,
+            BlobContainer.BlobNameSortOrder.LEXICOGRAPHIC,
+            page -> pageConsumer.apply(page.stream().map(BlobMetadata::name).collect(Collectors.toList()))
+        );
     }
 
     /**

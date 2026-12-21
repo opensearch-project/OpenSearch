@@ -150,7 +150,7 @@ public class IntervalQueryBuilder extends AbstractQueryBuilder<IntervalQueryBuil
         MappedFieldType fieldType = context.fieldMapper(field);
         if (fieldType == null) {
             // Be lenient with unmapped fields so that cross-index search will work nicely
-            return new MatchNoDocsQuery();
+            return MatchNoDocsQuery.INSTANCE;
         }
         Set<String> maskedFields = new HashSet<>();
         sourceProvider.extractFields(maskedFields);
@@ -158,7 +158,7 @@ public class IntervalQueryBuilder extends AbstractQueryBuilder<IntervalQueryBuil
             MappedFieldType ft = context.fieldMapper(maskedField);
             if (ft == null) {
                 // Be lenient with unmapped fields so that cross-index search will work nicely
-                return new MatchNoDocsQuery();
+                return MatchNoDocsQuery.INSTANCE;
             }
         }
         return new IntervalQuery(field, sourceProvider.getSource(context, fieldType));

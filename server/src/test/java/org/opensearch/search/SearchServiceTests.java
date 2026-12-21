@@ -993,7 +993,7 @@ public class SearchServiceTests extends OpenSearchSingleNodeTestCase {
         @Override
         public Query rewrite(IndexSearcher indexSearcher) {
             queryRewriteCount.incrementAndGet();
-            return new MatchAllDocsQuery();
+            return MatchAllDocsQuery.INSTANCE;
         }
 
         @Override

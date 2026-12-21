@@ -839,7 +839,7 @@ public class RoaringOrdinalsCollectorTests extends AggregatorTestCase {
         Map<String, Object> cardDebug
     ) throws IOException {
         Aggregator aggregator = createAggregatorWithCustomizableSearchContext(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             builder,
             searcher,
             createIndexSettings(),
@@ -854,7 +854,7 @@ public class RoaringOrdinalsCollectorTests extends AggregatorTestCase {
         // Look the cardinality aggregator up before collection starts, when it isn't wrapped by a breadth-first parent yet.
         Aggregator card = aggregator.subAggregator("card");
         aggregator.preCollection();
-        searcher.search(new MatchAllDocsQuery(), aggregator);
+        searcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
         aggregator.postCollection();
         Terms result = (Terms) aggregator.buildTopLevel();
         card.collectDebugInfo(cardDebug::put);

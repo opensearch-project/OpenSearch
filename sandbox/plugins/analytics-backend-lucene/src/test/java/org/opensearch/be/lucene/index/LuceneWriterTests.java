@@ -213,7 +213,7 @@ public class LuceneWriterTests extends LucenePluginBaseTests {
 
             try (NIOFSDirectory dir = new NIOFSDirectory(Path.of(wfs.directory())); IndexReader reader = DirectoryReader.open(dir)) {
                 IndexSearcher searcher = new IndexSearcher(reader);
-                assertThat(searcher.count(new MatchAllDocsQuery()), equalTo(1));
+                assertThat(searcher.count(MatchAllDocsQuery.INSTANCE), equalTo(1));
             }
         }
     }

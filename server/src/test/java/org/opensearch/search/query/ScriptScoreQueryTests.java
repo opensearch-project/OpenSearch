@@ -200,7 +200,7 @@ public class ScriptScoreQueryTests extends OpenSearchTestCase {
         float minScore = 1.0f; // This should be below the score produced by the script for all docs
         ScoreScript.LeafFactory factory = newFactory(script, false, explanation -> 2.0);
 
-        Query subQuery = new MatchAllDocsQuery();
+        Query subQuery = MatchAllDocsQuery.INSTANCE;
         ScriptScoreQuery scriptScoreQuery = new ScriptScoreQuery(subQuery, script, factory, minScore, "index", 0, Version.CURRENT);
 
         Weight weight = searcher.createWeight(searcher.rewrite(scriptScoreQuery), ScoreMode.COMPLETE, 1f);
