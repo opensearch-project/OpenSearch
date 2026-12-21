@@ -183,6 +183,9 @@ import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
+import static org.opensearch.action.search.SearchTransportService.FETCH_ID_SCROLL_ACTION_NAME;
+import static org.opensearch.action.search.SearchTransportService.QUERY_FETCH_SCROLL_ACTION_NAME;
+import static org.opensearch.action.search.SearchTransportService.QUERY_SCROLL_ACTION_NAME;
 import static org.opensearch.common.unit.TimeValue.timeValueHours;
 import static org.opensearch.common.unit.TimeValue.timeValueMillis;
 import static org.opensearch.common.unit.TimeValue.timeValueMinutes;
@@ -831,7 +834,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             processFailure(readerContext, e);
             throw e;
         } finally {
-            taskResourceTrackingService.writeTaskResourceUsage(task, clusterService.localNode().getId());
+            writeTaskResourceUsage(task);
         }
     }
 
@@ -986,7 +989,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             processFailure(readerContext, exception);
             throw exception;
         } finally {
-            taskResourceTrackingService.writeTaskResourceUsage(task, clusterService.localNode().getId());
+            writeTaskResourceUsage(task);
         }
     }
 
@@ -1040,6 +1043,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 logger.trace("Query phase failed", e);
                 // we handle the failure in the failure listener below
                 throw e;
+            } finally {
+                writeTaskResourceUsage(task);
             }
         }, wrapFailureListener(listener, readerContext, markAsUsed));
     }
@@ -1073,7 +1078,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 // we handle the failure in the failure listener below
                 throw e;
             } finally {
-                taskResourceTrackingService.writeTaskResourceUsage(task, clusterService.localNode().getId());
+                writeTaskResourceUsage(task);
             }
         }, wrapFailureListener(listener, readerContext, markAsUsed));
     }
@@ -1122,6 +1127,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 logger.trace("Fetch phase failed", e);
                 // we handle the failure in the failure listener below
                 throw e;
+            } finally {
+                writeTaskResourceUsage(task);
             }
         }, wrapFailureListener(listener, readerContext, markAsUsed));
     }
@@ -1135,24 +1142,6 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         SearchShardTask task,
         ActionListener<FetchSearchResult> listener,
         String executorName
-    ) {
-        executeFetchPhase(request, task, listener, executorName, true);
-    }
-
-    /**
-     * Executes the fetch phase of a scroll request. Unlike {@link #executeFetchPhase(ShardFetchRequest, SearchShardTask, ActionListener)},
-     * the task resource usage is not written to the response headers, because the coordinating node does not consume it for scrolls.
-     */
-    public void executeScrollFetchPhase(ShardFetchRequest request, SearchShardTask task, ActionListener<FetchSearchResult> listener) {
-        executeFetchPhase(request, task, listener, null, false);
-    }
-
-    private void executeFetchPhase(
-        ShardFetchRequest request,
-        SearchShardTask task,
-        ActionListener<FetchSearchResult> listener,
-        String executorName,
-        boolean writeTaskResourceUsage
     ) {
         final ReaderContext readerContext = findReaderContext(request.contextId(), request);
         final ShardSearchRequest shardSearchRequest = readerContext.getShardSearchRequest(request.getShardSearchRequest());
@@ -1188,11 +1177,22 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 // we handle the failure in the failure listener below
                 throw e;
             } finally {
-                if (writeTaskResourceUsage) {
-                    taskResourceTrackingService.writeTaskResourceUsage(task, clusterService.localNode().getId());
-                }
+                writeTaskResourceUsage(task);
             }
         }, wrapFailureListener(listener, readerContext, markAsUsed));
+    }
+
+    private void writeTaskResourceUsage(SearchShardTask task) {
+        if (shouldReportResourceUsage(task)) {
+            taskResourceTrackingService.writeTaskResourceUsage(task, clusterService.localNode().getId());
+        }
+    }
+
+    static boolean shouldReportResourceUsage(SearchShardTask task) {
+        return switch (task.getAction()) {
+            case QUERY_SCROLL_ACTION_NAME, QUERY_FETCH_SCROLL_ACTION_NAME, FETCH_ID_SCROLL_ACTION_NAME -> false;
+            case null, default -> true;
+        };
     }
 
     private ReaderContext getReaderContext(ShardSearchContextId id) {
