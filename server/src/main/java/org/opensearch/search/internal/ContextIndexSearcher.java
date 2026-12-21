@@ -103,8 +103,10 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 
 /**
@@ -121,7 +123,7 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
      * a {@link CancellableBulkScorer}. See {@link #intersectScorerAndBitSet}.
      */
 
-    private static final int CHECK_CANCELLED_SCORER_INTERVAL = 1 << 11;
+    static final int CHECK_CANCELLED_SCORER_INTERVAL = 1 << 11;
 
     private AggregatedDfs aggregatedDfs;
     private QueryProfiler profiler;
@@ -134,6 +136,8 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     // Term statistics handed out for terms that no visible document holds, by identity, so the similarity can drop them.
     // Created with the subset.
     private Set<TermStatistics> placeholders;
+    // Whether each field scores with BM25, decided once per field. Created with the subset.
+    private Map<String, Boolean> bm25Fields;
     private volatile VisibleSubsetSimilarity visibleSubsetSimilarity;
 
     public ContextIndexSearcher(
@@ -590,17 +594,14 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     // occurs here only outside the subset, so such a term gets a placeholder even when the dfs aggregate has statistics
     // for it from other shards.
     private TermStatistics scopedTermStatistics(Term term) throws IOException {
-        TermStatistics visible = subset.termStatistics(term);
-        if (visible == null) {
-            return placeholder(term);
-        }
         if (aggregatedDfs != null) {
             TermStatistics aggregate = aggregatedDfs.termStatistics().get(term);
             if (aggregate != null) {
-                return aggregate;
+                return subset.holdsTerm(term) ? aggregate : placeholder(term);
             }
         }
-        return visible;
+        TermStatistics visible = subset.termStatistics(term);
+        return visible == null ? placeholder(term) : visible;
     }
 
     /**
@@ -609,7 +610,7 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
      * smallest TermStatistics permits, and {@link #getSimilarity()} drops it by identity, so it never reaches a
      * score. A query that combines terms into one statistic before scoring, as SynonymQuery adds totalTermFreq, still
      * sees one extra occurrence. BM25 does not read totalTermFreq for terms, and only BM25 fields are scoped. The dfs
-     * phase calls {@link #visibleSubsetTermStatistics} instead and never takes a placeholder.
+     * phase sends no placeholder to the coordinator.
      */
     private TermStatistics placeholder(Term term) {
         TermStatistics stats = new TermStatistics(term.bytes(), 1, 1);
@@ -618,12 +619,36 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     }
 
     /**
+     * Collection statistics for the dfs phase to give a weight when this shard has none for the field. The dfs phase
+     * sends them to the coordinator as nothing; phrase and synonym weights still read them.
+     *
+     * @param field the field
+     * @return the smallest statistics that CollectionStatistics permits
+     */
+    @ExperimentalApi
+    public static CollectionStatistics placeholder(String field) {
+        return new CollectionStatistics(field, 1, 1, 1, 1);
+    }
+
+    /**
+     * Whether {@link #termStatistics} returned these statistics for a term that no visible document holds. The dfs
+     * phase sends such statistics to the coordinator as nothing.
+     *
+     * @param stats statistics that this searcher returned
+     * @return true for a placeholder
+     */
+    @ExperimentalApi
+    public boolean isPlaceholder(TermStatistics stats) {
+        return placeholders != null && placeholders.contains(stats);
+    }
+
+    /**
      * Whether statistics of the field are computed over the visible subset. Only BM25 fields are: the placeholder
      * statistics rely on BM25 ignoring the totalTermFreq of a term, which other similarities read. A field with another
      * similarity keeps whole-shard statistics; the filter still restricts its documents.
      */
     private boolean scopes(String field) {
-        return subset != null && scoresWithBm25(super.getSimilarity(), field);
+        return subset != null && bm25Fields.computeIfAbsent(field, f -> scoresWithBm25(super.getSimilarity(), f));
     }
 
     /**
@@ -652,32 +677,10 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
         }
         VisibleSubsetSimilarity wrapper = visibleSubsetSimilarity;
         if (wrapper == null || wrapper.delegate() != similarity) {
-            wrapper = new VisibleSubsetSimilarity(similarity, placeholders::contains);
+            wrapper = new VisibleSubsetSimilarity(similarity, placeholders);
             visibleSubsetSimilarity = wrapper;
         }
         return wrapper;
-    }
-
-    /**
-     * Term statistics for the dfs phase, which aggregates per-shard numbers on the coordinator. For a scoped field this
-     * returns null when the term occurs in no visible document, so a shard that holds the term only in filtered-out
-     * documents contributes nothing to the aggregate. {@link #termStatistics(Term, int, long)} substitutes a placeholder
-     * for that null because it feeds local scoring; using the placeholder here would make the aggregated docFreq depend
-     * on how many shards hold the term outside the subset.
-     *
-     * @param term the term
-     * @param docFreq the whole-shard document frequency Lucene read
-     * @param totalTermFreq the whole-shard total term frequency Lucene read
-     * @return the statistics this shard contributes, or null for none
-     * @throws IOException if the index cannot be read
-     */
-    @ExperimentalApi
-    public TermStatistics visibleSubsetTermStatistics(Term term, int docFreq, long totalTermFreq) throws IOException {
-        statisticsServed = true;
-        if (scopes(term.field())) {
-            return subset.termStatistics(term);
-        }
-        return super.termStatistics(term, docFreq, totalTermFreq);
     }
 
     @Override
@@ -706,34 +709,6 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     }
 
     /**
-     * Whether {@link #collectionStatistics(String)} returns statistics for the field, without computing them. For a
-     * scoped field this checks whether any visible document holds the field, and stops at the first one.
-     */
-    boolean hasCollectionStatistics(String field) throws IOException {
-        if (aggregatedDfs != null && aggregatedDfs.fieldStatistics().get(field) != null) {
-            return true;
-        }
-        return scopes(field) ? subset.hasVisibleDocumentWithField(field) : super.collectionStatistics(field) != null;
-    }
-
-    /**
-     * Collection statistics for the dfs phase. For a scoped field, returns null when no visible document has the field,
-     * so the shard adds nothing for the field to the coordinator's aggregate.
-     *
-     * @param field the field
-     * @return the statistics this shard contributes, or null for none
-     * @throws IOException if the index cannot be read
-     */
-    @ExperimentalApi
-    public CollectionStatistics visibleSubsetCollectionStatistics(String field) throws IOException {
-        statisticsServed = true;
-        if (scopes(field)) {
-            return subset.collectionStatistics(field);
-        }
-        return super.collectionStatistics(field);
-    }
-
-    /**
      * Declare the Lucene filter while converting the request to a query, before DFS or query weights
      * read statistics. The caller must also enforce the filter in the query it returns.
      */
@@ -752,6 +727,7 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
             throw new IllegalStateException("Declare one mandatory filter before reading statistics");
         }
         placeholders = Collections.synchronizedSet(Collections.newSetFromMap(new IdentityHashMap<>()));
+        bm25Fields = new ConcurrentHashMap<>();
         subset = new VisibleSubsetStatistics(this, searchContext, filter, cancellable::checkCancelled);
     }
 

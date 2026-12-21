@@ -17,7 +17,6 @@ import org.apache.lucene.document.TextField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
-import org.apache.lucene.index.StoredFields;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
@@ -30,7 +29,6 @@ import org.apache.lucene.search.MultiPhraseQuery;
 import org.apache.lucene.search.PhraseQuery;
 import org.apache.lucene.search.PrefixQuery;
 import org.apache.lucene.search.Query;
-import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.SynonymQuery;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.WildcardQuery;
@@ -40,29 +38,18 @@ import org.apache.lucene.tests.analysis.Token;
 import org.apache.lucene.util.BytesRef;
 import org.opensearch.action.search.SearchPhaseController;
 import org.opensearch.common.lucene.index.OpenSearchDirectoryReader;
-import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.core.index.shard.ShardId;
-import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.mapper.SeqNoFieldMapper;
-import org.opensearch.index.shard.IndexShard;
-import org.opensearch.index.shard.SearchOperationListener;
 import org.opensearch.search.dfs.AggregatedDfs;
 import org.opensearch.search.dfs.DfsPhase;
 import org.opensearch.search.dfs.DfsSearchResult;
-import org.opensearch.test.OpenSearchTestCase;
-import org.junit.After;
-import org.junit.Before;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
-
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
 /**
  * Compares scores through a declared visible subset with scores on a physically filtered index that holds only the
@@ -93,7 +80,7 @@ import static org.mockito.Mockito.when;
  * and combined_fields included, is compared under both search types.
  * All fields score with BM25, the only similarity whose statistics are scoped.
  */
-public class VisibleSubsetScoringOracleTests extends OpenSearchTestCase {
+public class VisibleSubsetScoringOracleTests extends VisibleSubsetTestCase {
 
     private static final String[] WORDS = { "ab", "ac", "ad", "ba", "bb", "bc", "ca", "cb", "da" };
     /** Fields with norms, so combined_fields can merge them, and one without norms. */
@@ -106,18 +93,6 @@ public class VisibleSubsetScoringOracleTests extends OpenSearchTestCase {
     static {
         NO_NORMS.setOmitNorms(true);
         NO_NORMS.freeze();
-    }
-
-    private FeatureFlags.TestUtils.FlagWriteLock visibleSubsetFlag;
-
-    @Before
-    public void enableVisibleSubsetStatistics() {
-        visibleSubsetFlag = new FeatureFlags.TestUtils.FlagWriteLock(FeatureFlags.VISIBLE_SUBSET_STATISTICS);
-    }
-
-    @After
-    public void restoreVisibleSubsetStatistics() {
-        visibleSubsetFlag.close();
     }
 
     public void testScoresMatchAPhysicallyFilteredIndex() throws IOException {
@@ -446,13 +421,7 @@ public class VisibleSubsetScoringOracleTests extends OpenSearchTestCase {
     }
 
     private static Map<String, Float> scores(IndexSearcher searcher, Query query) throws IOException {
-        Map<String, Float> scores = new LinkedHashMap<>();
-        int size = Math.max(1, searcher.getIndexReader().maxDoc());
-        StoredFields stored = searcher.storedFields();
-        for (ScoreDoc hit : searcher.search(query, size).scoreDocs) {
-            scores.put(stored.document(hit.doc).get("id"), hit.score);
-        }
-        return scores;
+        return scores(searcher, searcher.search(query, Math.max(1, searcher.getIndexReader().maxDoc())));
     }
 
     /**
@@ -462,13 +431,7 @@ public class VisibleSubsetScoringOracleTests extends OpenSearchTestCase {
     private Map<String, Float> dfsScores(List<DirectoryReader> shards, Query filtered, boolean nested, boolean scoped) throws IOException {
         List<DfsSearchResult> results = new ArrayList<>();
         for (DirectoryReader shard : shards) {
-            SearchContext context = shardSearcher(shard, nested, scoped).context();
-            DfsSearchResult result = new DfsSearchResult(null, null, null);
-            when(context.query()).thenReturn(filtered);
-            when(context.rescore()).thenReturn(List.of());
-            when(context.dfsResult()).thenReturn(result);
-            new DfsPhase().execute(context);
-            results.add(result);
+            results.add(dfs(shardSearcher(shard, nested, scoped).context(), filtered));
         }
         AggregatedDfs aggregated = new SearchPhaseController(null, request -> null).aggregateDfs(results);
         Map<String, Float> scores = new HashMap<>();
@@ -480,14 +443,6 @@ public class VisibleSubsetScoringOracleTests extends OpenSearchTestCase {
         return scores;
     }
 
-    private static void assertSameScores(String description, Map<String, Float> expected, Map<String, Float> actual) {
-        assertEquals(description, expected.keySet(), actual.keySet());
-        for (Map.Entry<String, Float> hit : expected.entrySet()) {
-            float tolerance = 1e-5f * Math.max(1f, Math.abs(hit.getValue()));
-            assertEquals(description + " id=" + hit.getKey(), hit.getValue(), actual.get(hit.getKey()), tolerance);
-        }
-    }
-
     /** A shard searcher and the search context it runs in. */
     private record Shard(ContextIndexSearcher searcher, SearchContext context) {
     }
@@ -495,35 +450,10 @@ public class VisibleSubsetScoringOracleTests extends OpenSearchTestCase {
     /** A shard searcher, with the subset declared when {@code scoped}. */
     private static Shard shardSearcher(DirectoryReader reader, boolean nested, boolean scoped) throws IOException {
         SearchContext context = context(nested);
-        ContextIndexSearcher searcher = new ContextIndexSearcher(
-            reader,
-            IndexSearcher.getDefaultSimilarity(),
-            IndexSearcher.getDefaultQueryCache(),
-            IndexSearcher.getDefaultQueryCachingPolicy(),
-            true,
-            null,
-            context
-        );
-        when(context.searcher()).thenReturn(searcher);
+        ContextIndexSearcher searcher = searcher(reader, context);
         if (scoped) {
             searcher.visibleSubsetFilter(VISIBLE);
         }
         return new Shard(searcher, context);
-    }
-
-    private static SearchContext context(boolean nested) {
-        SearchContext context = mock(SearchContext.class);
-        IndexShard indexShard = mock(IndexShard.class);
-        when(context.indexShard()).thenReturn(indexShard);
-        when(indexShard.getSearchOperationListener()).thenReturn(new SearchOperationListener() {
-        });
-        when(context.bucketCollectorProcessor()).thenReturn(SearchContext.NO_OP_BUCKET_COLLECTOR_PROCESSOR);
-        if (nested) {
-            MapperService mapperService = mock(MapperService.class);
-            when(mapperService.hasNested()).thenReturn(true);
-            when(context.mapperService()).thenReturn(mapperService);
-            when(context.bitsetFilterCache()).thenReturn(ContextIndexSearcherFilteredStatisticsTests.bitsetFilterCache());
-        }
-        return context;
     }
 }

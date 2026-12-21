@@ -63,7 +63,7 @@ public class DfsPhase {
             Map<Term, TermStatistics> stats = new HashMap<>();
             final ContextIndexSearcher contextSearcher = context.searcher();
             final boolean filteredStatistics = contextSearcher.hasVisibleSubset();
-            IndexSearcher searcher = new IndexSearcher(context.searcher().getIndexReader()) {
+            IndexSearcher searcher = new IndexSearcher(contextSearcher.getIndexReader()) {
                 // Over a visible subset: whether the weight that is being created asked for term statistics, and
                 // whether the subset holds one of those terms. Each weight that the searcher creates, such as each
                 // clause of a boolean query, starts with neither.
@@ -92,23 +92,17 @@ public class DfsPhase {
                     if (context.isCancelled()) {
                         throw new TaskCancelledException("cancelled task with reason: " + context.getTask().getReasonCancelled());
                     }
-                    // Delegate to the ContextIndexSearcher so filtered (visible-subset) stats are used during dfs.
-                    // visibleSubsetTermStatistics, not termStatistics: a shard whose visible subset does not contain
-                    // the term must contribute nothing here, and the local-scoring override substitutes a floor for
-                    // that case which would inflate the coordinator's aggregated docFreq.
                     TermStatistics ts = filteredStatistics
-                        ? contextSearcher.visibleSubsetTermStatistics(term, docFreq, totalTermFreq)
+                        ? contextSearcher.termStatistics(term, docFreq, totalTermFreq)
                         : super.termStatistics(term, docFreq, totalTermFreq);
+                    // A shard whose visible documents do not hold the term contributes nothing for it.
+                    boolean contributes = ts != null && contextSearcher.isPlaceholder(ts) == false;
                     if (filteredStatistics) {
                         askedForTerms = true;
-                        subsetHoldsATerm |= ts != null;
+                        subsetHoldsATerm |= contributes;
                     }
-                    if (ts != null) {
+                    if (contributes) {
                         stats.put(term, ts);
-                    } else if (filteredStatistics) {
-                        // Contribute nothing, but give Lucene non-null statistics: phrase and synonym weights
-                        // dereference them. This weight is discarded once the statistics are collected.
-                        return new TermStatistics(term.bytes(), 1, 1);
                     }
                     return ts;
                 }
@@ -118,11 +112,8 @@ public class DfsPhase {
                     if (context.isCancelled()) {
                         throw new TaskCancelledException("cancelled task with reason: " + context.getTask().getReasonCancelled());
                     }
-                    // Delegate to the ContextIndexSearcher so filtered (visible-subset) stats are used during dfs.
-                    // visibleSubsetCollectionStatistics: a shard whose visible subset has no document with the field
-                    // must contribute nothing.
                     CollectionStatistics cs = filteredStatistics
-                        ? contextSearcher.visibleSubsetCollectionStatistics(field)
+                        ? contextSearcher.collectionStatistics(field)
                         : super.collectionStatistics(field);
                     if (cs != null) {
                         // Phrase, span and combined_fields weights ask for field statistics after term statistics,
@@ -133,8 +124,7 @@ public class DfsPhase {
                             fieldStatistics.put(field, cs);
                         }
                     } else if (filteredStatistics && getIndexReader().maxDoc() > 0) {
-                        // As for terms: nothing for the coordinator, and non-null statistics for this weight.
-                        return new CollectionStatistics(field, 1, 1, 1, 1);
+                        return ContextIndexSearcher.placeholder(field);
                     }
                     return cs;
                 }
