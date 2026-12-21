@@ -466,7 +466,18 @@ public class ScriptScoreQueryTests extends OpenSearchTestCase {
 
     public void testExplainWhenSubQueryHasNoScorer() throws IOException {
         Script script = new Script("script using explain");
-        ScoreScript.LeafFactory factory = newFactory(script, true, explanation -> 1.0);
+        // explain() has to return before it creates the score script for a segment where the sub-query has no scorer.
+        ScoreScript.LeafFactory factory = new ScoreScript.LeafFactory() {
+            @Override
+            public boolean needs_score() {
+                return true;
+            }
+
+            @Override
+            public ScoreScript newInstance(LeafReaderContext ctx) {
+                throw new AssertionError("the score script must not be created when the sub-query produces no scorer");
+            }
+        };
 
         ScriptScoreQuery query = new ScriptScoreQuery(
             new MatchingExplanationNullScorerQuery(),
