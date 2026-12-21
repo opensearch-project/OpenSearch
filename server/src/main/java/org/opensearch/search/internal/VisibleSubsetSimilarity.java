@@ -15,7 +15,7 @@ import org.apache.lucene.search.TermStatistics;
 import org.apache.lucene.search.similarities.Similarity;
 
 import java.util.Arrays;
-import java.util.function.Predicate;
+import java.util.Set;
 
 /**
  * Wraps the searcher's similarity so that a term with no document in the visible subset adds nothing to a score.
@@ -28,12 +28,13 @@ import java.util.function.Predicate;
 final class VisibleSubsetSimilarity extends Similarity {
 
     private final Similarity delegate;
-    private final Predicate<TermStatistics> placeholder;
+    private final Set<TermStatistics> placeholders;
 
-    VisibleSubsetSimilarity(Similarity delegate, Predicate<TermStatistics> placeholder) {
+    // The placeholders are compared by identity.
+    VisibleSubsetSimilarity(Similarity delegate, Set<TermStatistics> placeholders) {
         super(delegate.getDiscountOverlaps());
         this.delegate = delegate;
-        this.placeholder = placeholder;
+        this.placeholders = placeholders;
     }
 
     /** The similarity this one wraps. */
@@ -53,7 +54,12 @@ final class VisibleSubsetSimilarity extends Similarity {
             // occur here outside the subset.
             return NO_VISIBLE_TERM;
         }
-        TermStatistics[] visible = Arrays.stream(termStats).filter(placeholder.negate()).toArray(TermStatistics[]::new);
+        if (placeholders.isEmpty()) {
+            return delegate.scorer(boost, collectionStats, termStats);
+        }
+        TermStatistics[] visible = Arrays.stream(termStats)
+            .filter(stats -> placeholders.contains(stats) == false)
+            .toArray(TermStatistics[]::new);
         if (visible.length == termStats.length) {
             return delegate.scorer(boost, collectionStats, termStats);
         }

@@ -28,8 +28,6 @@ import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.index.query.QueryShardContext;
-import org.opensearch.index.shard.IndexShard;
-import org.opensearch.index.shard.SearchOperationListener;
 import org.opensearch.search.SearchModule;
 import org.opensearch.test.OpenSearchTestCase;
 
@@ -72,14 +70,21 @@ public class VisibleSubsetFeatureFlagTests extends OpenSearchTestCase {
         );
     }
 
-    public void testAShardRejectsTheMarker() {
-        QueryShardContext context = mock(QueryShardContext.class);
-        when(context.searcher()).thenReturn(mock(ContextIndexSearcher.class));
-        IllegalStateException e = expectThrows(
-            IllegalStateException.class,
-            () -> new VisibleSubsetQueryBuilder(QueryBuilders.matchAllQuery()).toQuery(context)
-        );
-        assertThat(e.getMessage(), containsString(FeatureFlags.VISIBLE_SUBSET_STATISTICS));
+    public void testAShardRejectsTheMarker() throws IOException {
+        try (Directory dir = newDirectory()) {
+            new IndexWriter(dir, new IndexWriterConfig()).close();
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                QueryShardContext context = mock(QueryShardContext.class);
+                ContextIndexSearcher searcher = VisibleSubsetTestCase.searcher(reader, VisibleSubsetTestCase.context(false));
+                when(context.searcher()).thenReturn(searcher);
+                IllegalStateException e = expectThrows(
+                    IllegalStateException.class,
+                    () -> new VisibleSubsetQueryBuilder(QueryBuilders.matchAllQuery()).toQuery(context)
+                );
+                assertThat(e.getMessage(), containsString(FeatureFlags.VISIBLE_SUBSET_STATISTICS));
+                assertFalse(searcher.hasVisibleSubset());
+            }
+        }
     }
 
     public void testTheSearcherRejectsADeclarationAndReadsWholeShardStatistics() throws IOException {
@@ -93,21 +98,7 @@ public class VisibleSubsetFeatureFlagTests extends OpenSearchTestCase {
                 }
             }
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                SearchContext context = mock(SearchContext.class);
-                IndexShard shard = mock(IndexShard.class);
-                when(context.indexShard()).thenReturn(shard);
-                when(shard.getSearchOperationListener()).thenReturn(new SearchOperationListener() {
-                });
-                when(context.bucketCollectorProcessor()).thenReturn(SearchContext.NO_OP_BUCKET_COLLECTOR_PROCESSOR);
-                ContextIndexSearcher searcher = new ContextIndexSearcher(
-                    reader,
-                    IndexSearcher.getDefaultSimilarity(),
-                    IndexSearcher.getDefaultQueryCache(),
-                    IndexSearcher.getDefaultQueryCachingPolicy(),
-                    true,
-                    null,
-                    context
-                );
+                ContextIndexSearcher searcher = VisibleSubsetTestCase.searcher(reader, VisibleSubsetTestCase.context(false));
                 assertFalse(searcher.visibleSubsetEnabled());
                 IllegalStateException e = expectThrows(
                     IllegalStateException.class,
