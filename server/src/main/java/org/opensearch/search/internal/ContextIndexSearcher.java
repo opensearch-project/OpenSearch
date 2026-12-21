@@ -814,6 +814,7 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
         if (subset == null) {
             return getIndexReader().maxDoc();
         }
+        statisticsServed = true;
         return subset.maxDoc();
     }
 
