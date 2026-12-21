@@ -42,11 +42,20 @@ import java.util.Collection;
 
 import static org.opensearch.index.reindex.ReindexTestCase.matcher;
 import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertHitCount;
+import static org.hamcrest.Matchers.hasSize;
 
 public class ReindexSingleNodeTests extends OpenSearchSingleNodeTestCase {
     @Override
     protected Collection<Class<? extends Plugin>> getPlugins() {
         return Arrays.asList(ReindexModulePlugin.class);
+    }
+
+    public void testSlicedReindexFromEmptyIndexWithoutMappings() {
+        createIndex("source");
+        ReindexRequestBuilder copy = new ReindexRequestBuilder(client(), ReindexAction.INSTANCE).source("source")
+            .destination("dest")
+            .setSlices(4);
+        assertThat(copy.get(), matcher().created(0).slices(hasSize(4)));
     }
 
     public void testDeprecatedSort() {

@@ -229,6 +229,10 @@ public class SliceBuilder implements Writeable, ToXContentObject {
     public Query toFilter(ClusterService clusterService, ShardSearchRequest request, QueryShardContext context, Version minNodeVersion) {
         final MappedFieldType type = context.fieldMapper(field);
         if (type == null) {
+            // A newly created index without mappings has no _id mapper and no documents to slice.
+            if (IdFieldMapper.NAME.equals(field)) {
+                return new MatchNoDocsQuery("no _id mapping");
+            }
             throw new IllegalArgumentException("field " + field + " not found");
         }
 
