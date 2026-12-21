@@ -1575,6 +1575,38 @@ public class IndexShardTests extends IndexShardTestCase {
         }
     }
 
+    public void testRemoteTranslogSyncProcessorPropagatesAlreadyClosedException() throws Exception {
+        IndexShard shard = newShard(
+            true,
+            Settings.builder()
+                .put(IndexMetadata.SETTING_REMOTE_STORE_ENABLED, true)
+                .put(IndexMetadata.SETTING_REPLICATION_TYPE, ReplicationType.SEGMENT)
+                .build()
+        );
+        assertTrue(shard.getTranslogSyncProcessor() instanceof BufferedAsyncIOProcessor);
+        assertThat(syncAfterShardClose(shard), instanceOf(AlreadyClosedException.class));
+    }
+
+    public void testLocalTranslogSyncProcessorIgnoresAlreadyClosedException() throws Exception {
+        IndexShard shard = newShard(true);
+        assertFalse(shard.getTranslogSyncProcessor() instanceof BufferedAsyncIOProcessor);
+        assertNull(syncAfterShardClose(shard));
+    }
+
+    private Exception syncAfterShardClose(IndexShard shard) throws Exception {
+        var syncProcessor = shard.getTranslogSyncProcessor();
+        closeShards(shard);
+
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        CountDownLatch completed = new CountDownLatch(1);
+        syncProcessor.put(new Translog.Location(1, 1, 1), exception -> {
+            failure.set(exception);
+            completed.countDown();
+        });
+        assertTrue("sync listener was not completed", completed.await(30, TimeUnit.SECONDS));
+        return failure.get();
+    }
+
     public void testGlobalCheckpointSync() throws IOException {
         // create the primary shard with a callback that sets a boolean when the global checkpoint sync is invoked
         final ShardId shardId = new ShardId("index", "_na_", 0);

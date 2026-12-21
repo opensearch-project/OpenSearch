@@ -2608,7 +2608,23 @@ public class RemoteFsTranslogTests extends OpenSearchTestCase {
             TranslogOperationHelper.DEFAULT,
             null,
             false
-        );
+        ) {
+            @Override
+            protected boolean upload(long primaryTerm, long generation, long maxSeqNo) throws IOException {
+                if (blockUpload.get()) {
+                    blockedUploadStarted.countDown();
+                    try {
+                        if (releaseBlockedUpload.await(30, TimeUnit.SECONDS) == false) {
+                            throw new IOException("timed out waiting to release blocked fenced upload");
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("interrupted while waiting to release blocked fenced upload", e);
+                    }
+                }
+                return super.upload(primaryTerm, generation, maxSeqNo);
+            }
+        };
     }
 
     private BlobPath fenceDirectory(BlobStoreRepository fencedRepository) {
@@ -2641,6 +2657,71 @@ public class RemoteFsTranslogTests extends OpenSearchTestCase {
             // The CAS chain advanced: a new version token over new content
             assertNotEquals(afterFirst.versionToken(), afterSecond.versionToken());
             assertNotEquals(afterFirstContent, new String(afterSecond.content(), StandardCharsets.UTF_8));
+        }
+    }
+
+    public void testWaitingSyncSeesClosedTranslogAfterInflightUploadIsFenced() throws Exception {
+        BlobStoreRepository fencedRepository = createIsolatedRepository();
+        RemoteFsTranslog fenced = createFencedTranslog("node-old", fencedRepository);
+        AtomicReference<Thread> backgroundUploadRef = new AtomicReference<>();
+        AtomicReference<Thread> waitingSyncRef = new AtomicReference<>();
+        try {
+            fenced.add(new Translog.Index("0", 0, primaryTerm.get(), new byte[] { 1 }));
+            fenced.sync();
+
+            fenced.add(new Translog.Index("1", 1, primaryTerm.get(), new byte[] { 1 }));
+            blockUpload.set(true);
+            AtomicReference<Exception> backgroundFailure = new AtomicReference<>();
+            Thread backgroundUpload = new Thread(() -> {
+                try {
+                    fenced.sync();
+                } catch (Exception e) {
+                    backgroundFailure.set(e);
+                }
+            }, "test-fenced-background-upload");
+            backgroundUploadRef.set(backgroundUpload);
+            backgroundUpload.start();
+            assertTrue("background upload did not acquire the permit", blockedUploadStarted.await(30, TimeUnit.SECONDS));
+
+            blockUpload.set(false);
+            Translog.Location pending = fenced.add(new Translog.Index("2", 2, primaryTerm.get(), new byte[] { 1 }));
+            AtomicReference<Exception> waitingFailure = new AtomicReference<>();
+            Thread waitingSync = new Thread(() -> {
+                try {
+                    fenced.ensureSynced(pending);
+                } catch (Exception e) {
+                    waitingFailure.set(e);
+                }
+            }, "test-sync-waiting-behind-fenced-upload");
+            waitingSyncRef.set(waitingSync);
+            waitingSync.start();
+            assertBusy(() -> assertThat(waitingSync.getState(), anyOf(equalTo(Thread.State.WAITING), equalTo(Thread.State.TIMED_WAITING))));
+
+            BlobContainer fenceContainer = fencedRepository.blobStore().blobContainer(fenceDirectory(fencedRepository));
+            new RemoteStoreFence(fenceContainer, allocationIdOf("node-new"), "node-new", shardId).validateAndAdvance(primaryTerm.get() + 1);
+            releaseBlockedUpload.countDown();
+
+            backgroundUpload.join(TimeUnit.SECONDS.toMillis(30));
+            waitingSync.join(TimeUnit.SECONDS.toMillis(30));
+            assertFalse("background upload did not finish", backgroundUpload.isAlive());
+            assertFalse("waiting sync did not finish", waitingSync.isAlive());
+            assertThat(backgroundFailure.get(), instanceOf(TranslogFencedException.class));
+            assertThat(waitingFailure.get(), instanceOf(AlreadyClosedException.class));
+            assertFalse(fenced.allUploaded().contains(Translog.getFilename(pending.generation)));
+            assertEquals(1, fenced.availablePermits());
+        } finally {
+            releaseBlockedUpload.countDown();
+            if (backgroundUploadRef.get() != null) {
+                backgroundUploadRef.get().join(TimeUnit.SECONDS.toMillis(30));
+            }
+            if (waitingSyncRef.get() != null) {
+                waitingSyncRef.get().join(TimeUnit.SECONDS.toMillis(30));
+            }
+            try {
+                fenced.close();
+            } catch (Exception e) {
+                // closing a tragically-failed translog is expected to rethrow
+            }
         }
     }
 
