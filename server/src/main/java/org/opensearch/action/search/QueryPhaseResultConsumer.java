@@ -421,11 +421,12 @@ public class QueryPhaseResultConsumer extends ArraySearchPhaseResults<SearchPhas
             }
             // Check circuit breaker before consuming
             if (hasAggs) {
-                long aggsSize = ramBytesUsedQueryResult(result);
                 try {
+                    // Sizing a local shard result can fail while serializing its aggregations.
+                    long aggsSize = ramBytesUsedQueryResult(result);
                     addEstimateAndMaybeBreak(aggsSize);
                     aggsCurrentBufferSize += aggsSize;
-                } catch (CircuitBreakingException e) {
+                } catch (RuntimeException e) {
                     onFailure(e);
                     return true;
                 }
