@@ -79,6 +79,7 @@ import org.opensearch.core.common.io.stream.OutputStreamStreamOutput;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.env.ShardLock;
+import org.opensearch.index.BucketedCompositeDirectory;
 import org.opensearch.index.IndexModule;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.index.engine.Engine;
@@ -170,6 +171,28 @@ public class StoreTests extends OpenSearchTestCase {
             expectThrows(IOException.class, () -> directory.copyFrom(source, "file", "copy", IOContext.DEFAULT));
             assertEquals(4_000L, tracker.getTotalTransferTimeInMs());
             assertEquals(timestamp, tracker.getLastTransferTimestampMs());
+        }
+    }
+
+    public void testChildDirectoryCopiesDoNotAffectDownloadStats() throws IOException {
+        Path child = createTempDir().resolve(BucketedCompositeDirectory.CHILD_DIRECTORY_PREFIX + "0");
+        try (
+            Directory source = new NIOFSDirectory(child);
+            ByteSizeCachingDirectory target = new ByteSizeCachingDirectory(new ByteBuffersDirectory(), TimeValue.ZERO)
+        ) {
+            try (IndexOutput output = source.createOutput("file", IOContext.DEFAULT)) {
+                output.writeInt(42);
+            }
+            Store.StoreDirectory directory = new Store.StoreDirectory(target, logger);
+            directory.copyFrom(source, "file", "copy", IOContext.DEFAULT);
+            expectThrows(IOException.class, () -> directory.copyFrom(source, "file", "copy", IOContext.DEFAULT));
+
+            DirectoryFileTransferTracker tracker = directory.getDirectoryFileTransferTracker();
+            assertEquals(0L, tracker.getTransferredBytesStarted());
+            assertEquals(0L, tracker.getTransferredBytesSucceeded());
+            assertEquals(0L, tracker.getTransferredBytesFailed());
+            assertEquals(0L, tracker.getTotalTransferTimeInMs());
+            assertEquals(0L, tracker.getLastTransferTimestampMs());
         }
     }
 

@@ -89,7 +89,6 @@ import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.env.NodeEnvironment;
 import org.opensearch.env.ShardLock;
 import org.opensearch.env.ShardLockObtainFailedException;
-import org.opensearch.index.BucketedCompositeDirectory;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.index.engine.CombinedDeletionPolicy;
 import org.opensearch.index.engine.Engine;
@@ -134,6 +133,7 @@ import java.util.zip.Checksum;
 
 import static java.util.Collections.emptyMap;
 import static java.util.Collections.unmodifiableMap;
+import static org.opensearch.index.BucketedCompositeDirectory.CHILD_DIRECTORY_PREFIX;
 import static org.opensearch.index.seqno.SequenceNumbers.LOCAL_CHECKPOINT_KEY;
 import static org.opensearch.index.store.FsDirectoryFactory.INDEX_LOCK_FACTOR_SETTING;
 import static org.opensearch.index.store.Store.MetadataSnapshot.loadMetadata;
@@ -1182,23 +1182,20 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
 
         @Override
         public void copyFrom(Directory from, String src, String dest, IOContext context) throws IOException {
-            long fileSize = from.fileLength(src);
-            boolean isCopyingFromRemoteDirectory = !((from instanceof FSDirectory)
-                && ((((FSDirectory) from).getDirectory().toString().contains(BucketedCompositeDirectory.CHILD_DIRECTORY_PREFIX))));
-            if (isCopyingFromRemoteDirectory) {
-                // Update the stats only when we are copying from remote to local directory. As this function gets called
-                // from addIndexes as well when data from child level writer is synced from parent level writer.
-                directoryFileTransferTracker.addTransferredBytesStarted(fileSize);
+            // addIndexes copies from local child writers. Neither successful nor failed copies are remote downloads.
+            if (from instanceof FSDirectory fs && fs.getDirectory().toString().contains(CHILD_DIRECTORY_PREFIX)) {
+                super.copyFrom(from, src, dest, context);
+                return;
             }
 
+            long fileSize = from.fileLength(src);
+            directoryFileTransferTracker.addTransferredBytesStarted(fileSize);
             boolean success = false;
             long startNanos = nanoTime.getAsLong();
             try {
                 super.copyFrom(from, src, dest, context);
                 success = true;
-                if (isCopyingFromRemoteDirectory) {
-                    directoryFileTransferTracker.recordSuccessfulTransfer(fileSize, elapsedMillis(startNanos), System.currentTimeMillis());
-                }
+                directoryFileTransferTracker.recordSuccessfulTransfer(fileSize, elapsedMillis(startNanos), System.currentTimeMillis());
             } finally {
                 if (success == false) {
                     directoryFileTransferTracker.recordFailedTransfer(fileSize, elapsedMillis(startNanos));
