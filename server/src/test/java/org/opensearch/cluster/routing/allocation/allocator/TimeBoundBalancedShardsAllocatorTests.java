@@ -32,6 +32,7 @@ import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.Priority;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.test.ClusterServiceUtils;
 import org.opensearch.threadpool.TestThreadPool;
 import org.junit.After;
@@ -579,7 +580,7 @@ public class TimeBoundBalancedShardsAllocatorTests extends OpenSearchAllocationT
     public void testAllocatorNeverTimedOutIfValueIsMinusOne() {
         Settings build = Settings.builder().put("cluster.routing.allocation.balanced_shards_allocator.allocator_timeout", "-1").build();
         BalancedShardsAllocator allocator = new BalancedShardsAllocator(build);
-        assertFalse(allocator.allocatorTimedOut());
+        assertFalse(allocator.allocatorTimedOut(System.nanoTime(), TimeValue.MINUS_ONE));
     }
 
     public void testAllocatorTimeout() {
@@ -661,7 +662,7 @@ public class TimeBoundBalancedShardsAllocatorTests extends OpenSearchAllocationT
         }
 
         @Override
-        protected boolean allocatorTimedOut() {
+        protected boolean allocatorTimedOut(long startTimeNanos, TimeValue timeout) {
             if (timedOutLatch.getCount() == 0) {
                 return true;
             }
