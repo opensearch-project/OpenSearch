@@ -30,7 +30,8 @@ import java.util.Objects;
  * Marks a mandatory plugin filter as the population for relevance statistics.
  * Use only in a required filter clause. The enclosing query still enforces access.
  * The filter must apply to the entire search, never an optional branch. Repeated declarations
- * must resolve to equal Lucene queries. Distinct restrictions must be combined by the caller.
+ * must resolve to equal Lucene queries. Distinct restrictions must be combined by the caller. The filter of a
+ * {@code filtered_stats} alias on the same request combines with the marked filter: statistics cover the documents both admit.
  * The marker survives transport and rewriting until the shard builds the Lucene query.
  * <p>
  * Statistics are scoped only for fields that score with BM25. A field with another similarity keeps whole-shard
