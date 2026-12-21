@@ -61,25 +61,18 @@ public class DfsPhase {
             Map<Term, TermStatistics> stats = new HashMap<>();
             final ContextIndexSearcher contextSearcher = context.searcher();
             final boolean filteredStatistics = contextSearcher.hasVisibleSubset();
-            IndexSearcher searcher = new IndexSearcher(context.searcher().getIndexReader()) {
+            IndexSearcher searcher = new IndexSearcher(contextSearcher.getIndexReader()) {
                 @Override
                 public TermStatistics termStatistics(Term term, int docFreq, long totalTermFreq) throws IOException {
                     if (context.isCancelled()) {
                         throw new TaskCancelledException("cancelled task with reason: " + context.getTask().getReasonCancelled());
                     }
-                    // Delegate to the ContextIndexSearcher so filtered (visible-subset) stats are used during dfs.
-                    // visibleSubsetTermStatistics, not termStatistics: a shard whose visible subset does not contain
-                    // the term must contribute nothing here, and the local-scoring override substitutes a floor for
-                    // that case which would inflate the coordinator's aggregated docFreq.
                     TermStatistics ts = filteredStatistics
-                        ? contextSearcher.visibleSubsetTermStatistics(term, docFreq, totalTermFreq)
+                        ? contextSearcher.termStatistics(term, docFreq, totalTermFreq)
                         : super.termStatistics(term, docFreq, totalTermFreq);
-                    if (ts != null) {
+                    // A shard whose visible documents do not hold the term contributes nothing for it.
+                    if (ts != null && contextSearcher.isPlaceholder(ts) == false) {
                         stats.put(term, ts);
-                    } else if (filteredStatistics) {
-                        // Contribute nothing, but give Lucene non-null statistics: phrase and synonym weights
-                        // dereference them. This weight is discarded once the statistics are collected.
-                        return new TermStatistics(term.bytes(), 1, 1);
                     }
                     return ts;
                 }
@@ -89,17 +82,13 @@ public class DfsPhase {
                     if (context.isCancelled()) {
                         throw new TaskCancelledException("cancelled task with reason: " + context.getTask().getReasonCancelled());
                     }
-                    // Delegate to the ContextIndexSearcher so filtered (visible-subset) stats are used during dfs.
-                    // visibleSubsetCollectionStatistics: a shard whose visible subset has no document with the field
-                    // must contribute nothing.
                     CollectionStatistics cs = filteredStatistics
-                        ? contextSearcher.visibleSubsetCollectionStatistics(field)
+                        ? contextSearcher.collectionStatistics(field)
                         : super.collectionStatistics(field);
                     if (cs != null) {
                         fieldStatistics.put(field, cs);
                     } else if (filteredStatistics && getIndexReader().maxDoc() > 0) {
-                        // As for terms: nothing for the coordinator, and non-null statistics for this weight.
-                        return new CollectionStatistics(field, 1, 1, 1, 1);
+                        return ContextIndexSearcher.placeholder(field);
                     }
                     return cs;
                 }
