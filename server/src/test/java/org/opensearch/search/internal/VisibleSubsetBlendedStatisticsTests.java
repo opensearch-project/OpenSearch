@@ -37,11 +37,7 @@ import org.apache.lucene.search.similarities.Similarity;
 import org.apache.lucene.store.Directory;
 import org.opensearch.common.lucene.search.function.FunctionScoreQuery;
 import org.opensearch.common.lucene.search.function.WeightFactorFunction;
-import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.lucene.queries.BlendedTermQuery;
-import org.opensearch.test.OpenSearchTestCase;
-import org.junit.After;
-import org.junit.Before;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -56,19 +52,7 @@ import java.util.stream.Stream;
  * Queries that blend term statistics across terms must blend the statistics of the visible subset. The oracle is a
  * second index that holds only the visible documents, and a subset of every document must score like no subset.
  */
-public class VisibleSubsetBlendedStatisticsTests extends OpenSearchTestCase {
-
-    private FeatureFlags.TestUtils.FlagWriteLock visibleSubsetFlag;
-
-    @Before
-    public void enableVisibleSubsetStatistics() {
-        visibleSubsetFlag = new FeatureFlags.TestUtils.FlagWriteLock(FeatureFlags.VISIBLE_SUBSET_STATISTICS);
-    }
-
-    @After
-    public void restoreVisibleSubsetStatistics() {
-        visibleSubsetFlag.close();
-    }
+public class VisibleSubsetBlendedStatisticsTests extends VisibleSubsetTestCase {
 
     private static final Query VISIBLE = new TermQuery(new Term("dept", "visible"));
 
@@ -314,7 +298,9 @@ public class VisibleSubsetBlendedStatisticsTests extends OpenSearchTestCase {
         Set<Term> terms = new HashSet<>();
         searcher.rewrite(query).visit(QueryVisitor.termCollector(terms));
         for (Term term : terms) {
-            collected.put(term, searcher.visibleSubsetTermStatistics(term, scopedReader.docFreq(term), scopedReader.totalTermFreq(term)));
+            TermStatistics stats = searcher.termStatistics(term, scopedReader.docFreq(term), scopedReader.totalTermFreq(term));
+            // The dfs phase sends no placeholder to the coordinator.
+            collected.put(term, searcher.isPlaceholder(stats) ? null : stats);
         }
         assertEquals(expected, collected);
         assertBlendChangesStatistics(referenceReader, expected);
@@ -385,15 +371,7 @@ public class VisibleSubsetBlendedStatisticsTests extends OpenSearchTestCase {
     }
 
     private ContextIndexSearcher searcher(Query filter, Similarity similarity) throws IOException {
-        ContextIndexSearcher searcher = new ContextIndexSearcher(
-            scopedReader,
-            similarity,
-            IndexSearcher.getDefaultQueryCache(),
-            IndexSearcher.getDefaultQueryCachingPolicy(),
-            true,
-            null,
-            ContextIndexSearcherFilteredStatisticsTests.baseContext()
-        );
+        ContextIndexSearcher searcher = searcher(scopedReader, similarity, context(false));
         if (filter != null) {
             searcher.visibleSubsetFilter(filter);
         }

@@ -139,7 +139,7 @@ public abstract class BlendedTermQuery extends Query {
         long[] sumTotalTermFreqs = new long[terms.length];
         int[] docCounts = new int[terms.length];
         for (int i = 0; i < terms.length; i++) {
-            TermStatistics term = searcher.visibleSubsetTermStatistics(terms[i], ctx[i].docFreq(), ctx[i].totalTermFreq());
+            TermStatistics term = searcher.visibleSubsetTermStatistics(terms[i]);
             if (term != null) {
                 CollectionStatistics field = searcher.visibleSubsetCollectionStatistics(terms[i].field());
                 docFreqs[i] = Math.toIntExact(term.docFreq());

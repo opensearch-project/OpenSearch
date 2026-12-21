@@ -8,10 +8,7 @@
 
 package org.opensearch.search.internal;
 
-import org.apache.lucene.index.FieldInfo;
-import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
-import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.index.PostingsEnum;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.index.Terms;
@@ -19,6 +16,7 @@ import org.apache.lucene.index.TermsEnum;
 import org.apache.lucene.search.CollectionStatistics;
 import org.apache.lucene.search.ConjunctionUtils;
 import org.apache.lucene.search.DocIdSetIterator;
+import org.apache.lucene.search.FilterDocIdSetIterator;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreMode;
@@ -29,8 +27,8 @@ import org.apache.lucene.search.join.BitSetProducer;
 import org.apache.lucene.util.BitSet;
 import org.apache.lucene.util.BitSetIterator;
 import org.apache.lucene.util.Bits;
+import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
-import org.apache.lucene.util.IOBooleanSupplier;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.opensearch.common.lucene.search.Queries;
 import org.opensearch.common.util.BigArrays;
@@ -46,19 +44,15 @@ import java.util.Map;
 
 /** Per-search BM25 statistics over live documents admitted by one mandatory filter. */
 final class VisibleSubsetStatistics {
-    private static final int CANCELLATION_INTERVAL = 1024;
     private final IndexSearcher searcher;
     private final SearchContext context;
     private final Query filter;
     private final Runnable checkCancelled;
     private final CircuitBreaker breaker;
     private final Map<String, CollectionStatistics> fields = new HashMap<>();
-    private final Map<String, Boolean> fieldsHeld = new HashMap<>();
-    // Rewrites can run more than once per search, as for dfs then query or inner hits, and expand the same terms again.
-    private final Map<Term, TermStatistics> termsSeen = new HashMap<>();
+    private final Map<Term, TermStatistics> cachedTerms = new HashMap<>();
     private final List<LeafReaderContext> leaves;
     private BitSet[] visible;
-    private int[] visibleCounts;
     private int maxDoc;
 
     VisibleSubsetStatistics(IndexSearcher searcher, SearchContext context, Query filter, Runnable checkCancelled) {
@@ -103,12 +97,15 @@ final class VisibleSubsetStatistics {
             ? context.bitsetFilterCache().getBitSetProducer(Queries.newNonNestedFilter())
             : null;
         BitSet[] segments = new BitSet[leaves.size()];
-        int[] counts = new int[leaves.size()];
         int count = 0;
         for (LeafReaderContext leaf : leaves) {
             checkCancellation();
             Scorer scorer = weight.scorer(leaf);
             if (scorer == null) {
+                continue;
+            }
+            BitSet roots = parents == null ? null : parents.getBitSet(leaf);
+            if (parents != null && roots == null) {
                 continue;
             }
             int size = leaf.reader().maxDoc();
@@ -118,15 +115,11 @@ final class VisibleSubsetStatistics {
                 context.addReleasable(() -> breaker.addWithoutBreaking(-bytes));
             }
             FixedBitSet docs = new FixedBitSet(size);
-            BitSet roots = parents == null ? null : parents.getBitSet(leaf);
-            if (parents != null && roots == null) {
-                continue;
-            }
             Bits live = leaf.reader().getLiveDocs();
             DocIdSetIterator matches = scorer.iterator();
             int visited = 0;
             for (int doc = matches.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = matches.nextDoc()) {
-                if ((visited++ % CANCELLATION_INTERVAL) == 0) {
+                if ((visited++ % ContextIndexSearcher.CHECK_CANCELLED_SCORER_INTERVAL) == 0) {
                     checkCancellation();
                 }
                 if (live == null || live.get(doc)) {
@@ -136,12 +129,10 @@ final class VisibleSubsetStatistics {
             int cardinality = docs.cardinality();
             if (cardinality > 0) {
                 segments[leaf.ord] = docs;
-                counts[leaf.ord] = cardinality;
                 count += cardinality;
             }
         }
         maxDoc = count;
-        visibleCounts = counts;
         visible = segments;
         return visible;
     }
@@ -200,80 +191,10 @@ final class VisibleSubsetStatistics {
         return result;
     }
 
-    /**
-     * Whether any visible document holds a term of the field, which is when {@link #collectionStatistics} is not null.
-     * This stops at the first such document and reads, per segment, the cheapest source that answers it exactly.
-     */
-    synchronized boolean hasVisibleDocumentWithField(String field) throws IOException {
-        if (fields.containsKey(field)) {
-            return fields.get(field) != null;
-        }
-        Boolean held = fieldsHeld.get(field);
-        if (held == null) {
-            BitSet[] docs = visibleDocs();
-            held = false;
-            for (LeafReaderContext leaf : leaves) {
-                if (docs[leaf.ord] != null && holdsField(leaf.reader(), field, docs[leaf.ord], visibleCounts[leaf.ord])) {
-                    held = true;
-                    break;
-                }
-            }
-            fieldsHeld.put(field, held);
-        }
-        return held;
-    }
-
-    private boolean holdsField(LeafReader reader, String field, BitSet docs, int visibleCount) throws IOException {
-        Terms terms = reader.terms(field);
-        if (terms == null) {
-            return false;
-        }
-        // The documents with the field and the visible documents must overlap when together they outnumber the segment.
-        // getDocCount also counts deleted documents, but every visible document is live, so the overlap is live.
-        if ((long) terms.getDocCount() + visibleCount > reader.maxDoc()) {
-            return true;
-        }
-        checkCancellation();
-        FieldInfo info = reader.getFieldInfos().fieldInfo(field);
-        if (info != null && info.hasNorms()) {
-            // Lucene writes a norm of 0 only for a document whose field has no tokens, and a nonzero norm otherwise.
-            NumericDocValues norms = reader.getNormValues(field);
-            return norms != null && anyMatch(docs, norms, () -> norms.longValue() != 0);
-        }
-        // Without norms, as for match_only_text or norms disabled, the postings are the only source. Text fields have no
-        // doc values. The walk stops at the first visible document.
-        TermsEnum iterator = terms.iterator();
-        PostingsEnum postings = null;
-        while (iterator.next() != null) {
-            checkCancellation();
-            postings = iterator.postings(postings, PostingsEnum.NONE);
-            if (anyMatch(docs, postings, () -> true)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private boolean anyMatch(BitSet docs, DocIdSetIterator candidates, IOBooleanSupplier accept) throws IOException {
-        DocIdSetIterator both = ConjunctionUtils.intersectIterators(
-            Arrays.asList(new BitSetIterator(docs, docs.approximateCardinality()), candidates)
-        );
-        int visited = 0;
-        for (int doc = both.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = both.nextDoc()) {
-            if (accept.get()) {
-                return true;
-            }
-            if ((++visited % CANCELLATION_INTERVAL) == 0) {
-                checkCancellation();
-            }
-        }
-        return false;
-    }
-
-    /** Counts the postings of the term in visible documents; null when no visible document holds it. */
+    /** Statistics of the term over the visible documents, or null when none holds it. Computed once per request. */
     synchronized TermStatistics termStatistics(Term term) throws IOException {
-        if (termsSeen.containsKey(term)) {
-            return termsSeen.get(term);
+        if (cachedTerms.containsKey(term)) {
+            return cachedTerms.get(term);
         }
         BitSet[] docs = visibleDocs();
         Counts counts = new Counts();
@@ -291,8 +212,58 @@ final class VisibleSubsetStatistics {
             }
         }
         TermStatistics result = counts.docFreq == 0 ? null : new TermStatistics(term.bytes(), counts.docFreq, counts.totalTermFreq);
-        termsSeen.put(term, result);
+        cachedTerms.put(copyOf(term), result);
         return result;
+    }
+
+    /**
+     * Whether any visible document holds the term, which is when {@link #termStatistics} is not null. This stops at the
+     * first such document, for a query phase that takes the statistics from the dfs aggregate.
+     */
+    synchronized boolean holdsTerm(Term term) throws IOException {
+        if (cachedTerms.containsKey(term)) {
+            return cachedTerms.get(term) != null;
+        }
+        BitSet[] docs = visibleDocs();
+        for (LeafReaderContext leaf : leaves) {
+            if (docs[leaf.ord] == null) {
+                continue;
+            }
+            checkCancellation();
+            Terms terms = leaf.reader().terms(term.field());
+            if (terms != null) {
+                TermsEnum iterator = terms.iterator();
+                if (iterator.seekExact(term.bytes())
+                    && intersect(docs[leaf.ord], iterator.postings(null, PostingsEnum.NONE)).nextDoc() != DocIdSetIterator.NO_MORE_DOCS) {
+                    return true;
+                }
+            }
+        }
+        cachedTerms.put(copyOf(term), null);
+        return false;
+    }
+
+    // A caller can reuse the bytes of its term, so the cache keeps its own copy.
+    private static Term copyOf(Term term) {
+        return new Term(term.field(), BytesRef.deepCopyOf(term.bytes()));
+    }
+
+    /** The candidates that are visible documents. The iterator checks for cancellation as it advances. */
+    private DocIdSetIterator intersect(BitSet docs, DocIdSetIterator candidates) {
+        DocIdSetIterator both = ConjunctionUtils.intersectIterators(
+            Arrays.asList(new BitSetIterator(docs, docs.approximateCardinality()), candidates)
+        );
+        return new FilterDocIdSetIterator(both) {
+            private int visited;
+
+            @Override
+            public int nextDoc() throws IOException {
+                if ((visited++ % ContextIndexSearcher.CHECK_CANCELLED_SCORER_INTERVAL) == 0) {
+                    checkCancellation();
+                }
+                return super.nextDoc();
+            }
+        };
     }
 
     private final class Counts {
@@ -302,14 +273,8 @@ final class VisibleSubsetStatistics {
         // Leapfrog the postings against the visible bitset: the conjunction advances whichever side is behind, so the
         // cost is O(min(visible, docFreq)) rather than O(docFreq). The counts are the same as a full walk.
         void add(PostingsEnum postings, BitSet docs, FixedBitSet withField) throws IOException {
-            DocIdSetIterator both = ConjunctionUtils.intersectIterators(
-                Arrays.asList(new BitSetIterator(docs, docs.approximateCardinality()), postings)
-            );
-            int visited = 0;
+            DocIdSetIterator both = intersect(docs, postings);
             for (int doc = both.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = both.nextDoc()) {
-                if ((visited++ % CANCELLATION_INTERVAL) == 0) {
-                    checkCancellation();
-                }
                 docFreq++;
                 totalTermFreq += postings.freq();
                 if (withField != null) {

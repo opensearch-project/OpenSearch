@@ -102,8 +102,7 @@ public class VisibleSubsetStatisticsTests extends OpenSearchTestCase {
     }
 
     private static long[] scoped(DirectoryReader reader, Query filter, String field) throws IOException {
-        VisibleSubsetStatistics stats = new VisibleSubsetStatistics(new IndexSearcher(reader), mock(SearchContext.class), filter, () -> {});
-        CollectionStatistics result = stats.collectionStatistics(field);
+        CollectionStatistics result = statistics(reader, filter).collectionStatistics(field);
         return new long[] { result.docCount(), result.sumTotalTermFreq(), result.sumDocFreq() };
     }
 
@@ -176,23 +175,22 @@ public class VisibleSubsetStatisticsTests extends OpenSearchTestCase {
                 Directory refDir = newDirectory();
                 DirectoryReader reference = index(refDir, visibleOnly)
             ) {
-                VisibleSubsetStatistics stats = new VisibleSubsetStatistics(
-                    new IndexSearcher(reader),
-                    mock(SearchContext.class),
-                    view,
-                    () -> {}
-                );
+                VisibleSubsetStatistics stats = statistics(reader, view);
                 for (String field : FIELDS) {
                     assertArrayEquals(field, lucene(reference, field), scoped(reader, view, field));
+                    assertSame("computed once per request", stats.collectionStatistics(field), stats.collectionStatistics(field));
                     for (String word : new String[] { "car", "automobile", "w0", "w7", "w29" }) {
                         Term term = new Term(field, word);
-                        TermStatistics actual = stats.termStatistics(term);
                         int expectedDocFreq = reference.docFreq(term);
+                        // Before the statistics are cached, so the existence check reads the segments.
+                        assertEquals(field + ":" + word + " is held", expectedDocFreq > 0, stats.holdsTerm(term));
+                        TermStatistics actual = stats.termStatistics(term);
                         if (expectedDocFreq == 0) {
                             assertNull(field + ":" + word, actual);
                         } else {
                             assertEquals(field + ":" + word + " docFreq", expectedDocFreq, actual.docFreq());
                             assertEquals(field + ":" + word + " totalTermFreq", reference.totalTermFreq(term), actual.totalTermFreq());
+                            assertSame("computed once per request", actual, stats.termStatistics(term));
                         }
                     }
                 }
@@ -285,50 +283,8 @@ public class VisibleSubsetStatisticsTests extends OpenSearchTestCase {
         NO_NORMS.freeze();
     }
 
-    /**
-     * The existence check that combined_fields uses must agree with the field statistics: a field is held by a visible
-     * document exactly when its statistics are not null. Fields with norms, without norms, and with values that have no
-     * tokens take different paths, and deleted documents must not count.
-     */
-    public void testFieldExistenceAgreesWithFieldStatistics() throws IOException {
-        String[] fields = { "normed", "no_norms", "docs_only", "rare_normed", "rare_no_norms" };
-        for (int round = 0; round < 20; round++) {
-            try (Directory dir = newDirectory()) {
-                int docCount = 1 + random().nextInt(60);
-                try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig(analyzer()))) {
-                    for (int i = 0; i < docCount; i++) {
-                        Document doc = new Document();
-                        doc.add(new StringField("id", Integer.toString(i), Field.Store.NO));
-                        doc.add(new StringField("dept", random().nextInt(4) == 0 ? "visible" : "hidden", Field.Store.NO));
-                        addRandomValue(doc, "normed", TextField.TYPE_NOT_STORED, 2);
-                        addRandomValue(doc, "no_norms", NO_NORMS, 2);
-                        addRandomValue(doc, "docs_only", DOCS_ONLY, 2);
-                        addRandomValue(doc, "rare_normed", TextField.TYPE_NOT_STORED, 8);
-                        addRandomValue(doc, "rare_no_norms", NO_NORMS, 8);
-                        writer.addDocument(doc);
-                        if (random().nextInt(10) == 0) {
-                            writer.commit();
-                        }
-                    }
-                    for (int i = 0; i < docCount; i++) {
-                        if (random().nextInt(8) == 0) {
-                            writer.deleteDocuments(new Term("id", Integer.toString(i)));
-                        }
-                    }
-                }
-                try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                    Query view = new TermQuery(new Term("dept", "visible"));
-                    for (String field : fields) {
-                        boolean expected = statistics(reader, view).collectionStatistics(field) != null;
-                        assertEquals(field, expected, statistics(reader, view).hasVisibleDocumentWithField(field));
-                    }
-                }
-            }
-        }
-    }
-
-    /** A visible value with no tokens has a norm of 0, so it does not make the field held. */
-    public void testAVisibleValueWithNoTokensDoesNotHoldTheField() throws IOException {
+    /** A visible value with no tokens has a norm of 0, so it gives the field no statistics. */
+    public void testAVisibleValueWithNoTokensGivesNoFieldStatistics() throws IOException {
         try (Directory dir = newDirectory()) {
             try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig(analyzer()))) {
                 for (int i = 0; i < 4; i++) {
@@ -343,22 +299,9 @@ public class VisibleSubsetStatisticsTests extends OpenSearchTestCase {
                 Query view = new TermQuery(new Term("dept", "visible"));
                 for (String field : List.of("normed", "no_norms")) {
                     assertNull(field, statistics(reader, view).collectionStatistics(field));
-                    assertFalse(field, statistics(reader, view).hasVisibleDocumentWithField(field));
                 }
             }
         }
-    }
-
-    private static void addRandomValue(Document doc, String field, FieldType type, int oneIn) {
-        if (random().nextInt(oneIn) != 0) {
-            return;
-        }
-        int length = random().nextInt(3);
-        StringBuilder text = new StringBuilder();
-        for (int t = 0; t < length; t++) {
-            text.append("w").append(random().nextInt(5)).append(' ');
-        }
-        doc.add(new Field(field, text.toString(), type));
     }
 
     private static VisibleSubsetStatistics statistics(DirectoryReader reader, Query filter) {
