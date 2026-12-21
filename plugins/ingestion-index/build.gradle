@@ -10,5 +10,5 @@ apply plugin: 'opensearch.internal-cluster-test'
 
 opensearchplugin {
   description = 'Append-only pull-based ingestion plugin that ingests from a source OpenSearch index into a target index'
-  classname = 'org.opensearch.plugin.ingestion.index.IndexPlugin'
+  classname = 'org.opensearch.plugin.ingestion.index.IndexIngestionPlugin'
 }

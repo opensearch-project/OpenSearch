@@ -22,6 +22,7 @@ import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.search.ShardSearchFailure;
 import org.opensearch.action.support.WriteRequest;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.concurrent.UncategorizedExecutionException;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.action.ActionResponse;
@@ -314,6 +315,133 @@ public class IndexPartitionConsumerTests extends OpenSearchSingleNodeTestCase {
         }
         try (IndexPartitionConsumer consumer = consumer(Map.of())) {
             assertEquals(5, consumer.readNext(new IndexOffset(0), true, 10, 10_000).size());
+        }
+    }
+
+    private Client countingRefreshes(java.util.concurrent.atomic.AtomicInteger refreshes) {
+        return intercepting(client(), (action, request) -> {
+            if (action == RefreshAction.INSTANCE) {
+                refreshes.incrementAndGet();
+            }
+            return null;
+        });
+    }
+
+    public void testScheduledRefreshesOfTheSourceAreAwaitedNotForced() throws Exception {
+        createIndexWithMappingSource(
+            SRC,
+            Settings.builder()
+                .put("index.number_of_shards", 1)
+                .put("index.number_of_replicas", 0)
+                .put("index.refresh_interval", "100ms")
+                .build(),
+            "{\"enabled\":false}"
+        );
+        for (int i = 0; i < 5; i++) {
+            client().prepareIndex(SRC).setId("id" + i).setSource("{\"n\":" + i + "}", MediaTypeRegistry.JSON).get();
+        }
+        java.util.concurrent.atomic.AtomicInteger refreshes = new java.util.concurrent.atomic.AtomicInteger();
+        try (
+            IndexPartitionConsumer consumer = new IndexPartitionConsumer(
+                countingRefreshes(refreshes),
+                config(),
+                0,
+                () -> true,
+                null,
+                () -> TimeValue.timeValueMillis(100)
+            )
+        ) {
+            List<Long> read = new java.util.ArrayList<>(seqNos(consumer.readNext(new IndexOffset(0), true, 10, 10_000)));
+            // under steady ingestion the scheduled refreshes keep coming; a quiet source would need one forced refresh at the tail
+            assertBusy(() -> {
+                client().prepareIndex(SRC).setSource("{\"n\":0}", MediaTypeRegistry.JSON).get();
+                read.addAll(seqNos(consumer.readNext(10, 10_000)));
+                assertTrue(read.size() >= 5);
+            }, 30, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(List.of(0L, 1L, 2L, 3L, 4L), read.subList(0, 5));
+            assertEquals(0, refreshes.get());
+        }
+    }
+
+    public void testSourceWithoutScheduledRefreshesIsRefreshedByTheConsumer() throws Exception {
+        createIndexWithMappingSource(
+            SRC,
+            Settings.builder()
+                .put("index.number_of_shards", 1)
+                .put("index.number_of_replicas", 0)
+                .put("index.refresh_interval", "-1")
+                .build(),
+            "{\"enabled\":false}"
+        );
+        client().prepareIndex(SRC).setId("a").setSource("{\"n\":1}", MediaTypeRegistry.JSON).get();
+        java.util.concurrent.atomic.AtomicInteger refreshes = new java.util.concurrent.atomic.AtomicInteger();
+        try (
+            IndexPartitionConsumer consumer = new IndexPartitionConsumer(
+                countingRefreshes(refreshes),
+                config(),
+                0,
+                () -> true,
+                null,
+                () -> TimeValue.MINUS_ONE
+            )
+        ) {
+            assertEquals(List.of(0L), seqNos(consumer.readNext(new IndexOffset(0), true, 10, 10_000)));
+            assertEquals(1, refreshes.get());
+        }
+    }
+
+    public void testRefreshIsForcedWhenAScheduledOneDoesNotComeInTime() throws Exception {
+        // the source never refreshes although the consumer is told that it does, like a search-idle shard
+        createIndexWithMappingSource(
+            SRC,
+            Settings.builder()
+                .put("index.number_of_shards", 1)
+                .put("index.number_of_replicas", 0)
+                .put("index.refresh_interval", "-1")
+                .build(),
+            "{\"enabled\":false}"
+        );
+        client().prepareIndex(SRC).setId("a").setSource("{\"n\":1}", MediaTypeRegistry.JSON).get();
+        java.util.concurrent.atomic.AtomicInteger refreshes = new java.util.concurrent.atomic.AtomicInteger();
+        try (
+            IndexPartitionConsumer consumer = new IndexPartitionConsumer(
+                countingRefreshes(refreshes),
+                config(),
+                0,
+                () -> true,
+                null,
+                () -> TimeValue.timeValueMillis(10)
+            )
+        ) {
+            assertTrue(consumer.readNext(new IndexOffset(0), true, 10, 10_000).isEmpty());
+            assertEquals(0, refreshes.get());
+            List<Long> read = new java.util.ArrayList<>();
+            assertBusy(() -> {
+                read.addAll(seqNos(consumer.readNext(10, 10_000)));
+                assertEquals(List.of(0L), read);
+            }, 30, java.util.concurrent.TimeUnit.SECONDS);
+            assertEquals(1, refreshes.get());
+        }
+    }
+
+    public void testLagCountsLiveDocumentsNotOverwrittenOperations() throws Exception {
+        createSource();
+        for (int round = 0; round < 3; round++) {
+            for (int i = 0; i < 3; i++) {
+                indexDoc("id" + i, "{\"n\":" + round + "}");
+            }
+        }
+        // 9 operations, 3 live documents; the consumer has not read yet, so the source is not known to be searchable
+        try (IndexPartitionConsumer consumer = consumer(Map.of())) {
+            assertEquals(9, consumer.getPointerBasedLag(new IndexOffset(0)));
+            assertEquals(3, consumer.readNext(new IndexOffset(0), true, 10, 10_000).size());
+            assertEquals(0, consumer.getPointerBasedLag(new IndexOffset(0)));
+            indexDoc("id0", "{\"n\":9}");
+            indexDoc("id0", "{\"n\":10}");
+            // searchable bound is behind: the two new operations count as operations
+            assertEquals(2, consumer.getPointerBasedLag(new IndexOffset(0)));
+            assertEquals(1, consumer.readNext(10, 10_000).size());
+            assertEquals(0, consumer.getPointerBasedLag(new IndexOffset(0)));
         }
     }
 

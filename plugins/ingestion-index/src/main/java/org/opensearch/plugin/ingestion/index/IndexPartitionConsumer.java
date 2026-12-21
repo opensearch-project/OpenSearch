@@ -44,6 +44,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeoutException;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 /**
  * Reads the documents of one shard of the source index in {@code _seq_no} order. Target shard {@code n} reads source
@@ -70,12 +71,23 @@ public class IndexPartitionConsumer implements IngestionShardConsumer<IndexOffse
     // the UUID of the source index the consumer was created for; null if not checked
     @Nullable
     private final String expectedSourceUuid;
+    // the current refresh_interval of the source; negative if it does not refresh by itself
+    private final Supplier<TimeValue> sourceRefreshInterval;
     // the next sequence number to read; -1 until the first read
     private volatile long nextSeqNo = -1;
     // System.nanoTime() until which reads return nothing because the source was fully consumed; 0 if not idle
     private volatile long idleUntilNanos = 0;
     // the number of documents a search asks for; halved after a timed-out search so that a slow source still progresses
     private volatile int pageSize;
+    // the allocation id of the source primary that the three positions below refer to
+    private String trackedAllocationId;
+    // every operation up to this _seq_no is searchable on the source primary; -1 if unknown. Volatile: also read by
+    // getPointerBasedLag
+    private volatile long visibleBound = -1;
+    // a global checkpoint that becomes searchable once the source's refresh count reaches pendingRefreshCount + 2; -1 if none
+    private long pendingBound = -1;
+    private long pendingRefreshCount;
+    private long pendingSinceNanos;
 
     /**
      * Constructor. Performs no I/O.
@@ -116,6 +128,30 @@ public class IndexPartitionConsumer implements IngestionShardConsumer<IndexOffse
         BooleanSupplier sourceAllowedSupplier,
         @Nullable String expectedSourceUuid
     ) {
+        // without knowledge of the source's refresh_interval, assume that it never refreshes by itself
+        this(client, config, shardId, sourceAllowedSupplier, expectedSourceUuid, () -> TimeValue.MINUS_ONE);
+    }
+
+    /**
+     * Constructor. Performs no I/O.
+     * @param client the node client
+     * @param config the source config
+     * @param shardId the source shard to read, equal to the target shard id
+     * @param sourceAllowedSupplier supplies whether the source index may currently be read; checked on every read
+     * @param expectedSourceUuid the UUID of the source index, or {@code null} to disable the check
+     * @param sourceRefreshInterval supplies the current {@code index.refresh_interval} of the source. The consumer waits for
+     *                              the source's scheduled refreshes instead of refreshing it, and refreshes it itself only if
+     *                              the interval is negative (no scheduled refresh) or a scheduled refresh did not come in time
+     */
+    public IndexPartitionConsumer(
+        Client client,
+        IndexSourceConfig config,
+        int shardId,
+        BooleanSupplier sourceAllowedSupplier,
+        @Nullable String expectedSourceUuid,
+        Supplier<TimeValue> sourceRefreshInterval
+    ) {
+        this.sourceRefreshInterval = sourceRefreshInterval;
         this.client = client;
         this.config = config;
         this.shardId = shardId;
@@ -179,23 +215,21 @@ public class IndexPartitionConsumer implements IngestionShardConsumer<IndexOffse
         final long bound;
         final SearchHit[] hits;
         try {
-            SeqNoStats stats = primarySeqNoStats(timeout);
-            if (stats == null) {
+            PrimaryState state = primaryState(timeout);
+            if (state == null) {
                 // relocating or not yet assigned: transient, a failure here would pause the shard until a manual resume
                 logger.warn("primary of shard {} of source index [{}] is not available, will retry", shardId, config.getSourceIndex());
                 return List.of();
             }
-            bound = stats.getGlobalCheckpoint();
-            if (bound < from) {
+            long checkpoint = state.seqNoStats.getGlobalCheckpoint();
+            if (checkpoint < from) {
                 startIdlePeriod();
                 return List.of();
             }
             idleUntilNanos = 0;
-            // The refresh must start after the bound was read: it then makes every operation up to the bound visible to
-            // the search below. Without it an operation with a lower _seq_no that was processed after the source's last
-            // refresh could be invisible while a higher one is visible; the higher one would be read and the lower one
-            // skipped for good.
-            if (refreshSource(timeout) == false) {
+            bound = searchableBound(state, checkpoint, timeout);
+            if (bound < from) {
+                // waiting for a refresh of the source, or a forced one failed
                 return List.of();
             }
 
@@ -267,6 +301,57 @@ public class IndexPartitionConsumer implements IngestionShardConsumer<IndexOffse
     }
 
     /**
+     * Returns the highest {@code _seq_no} up to which every operation is searchable on the source primary, or -1 if none is
+     * known yet.
+     * <p>
+     * An operation with a lower {@code _seq_no} that is invisible while a higher one is visible would be skipped for good,
+     * so a bound is only used once a refresh that <em>started after the bound was read</em> has completed. The refresh count
+     * of the shard is incremented when a refresh completes, so a refresh that was running when the count was sampled shows
+     * up as one more and may have missed operations; the one after it started later. Hence the count must advance by two.
+     * <p>
+     * The source's own scheduled refreshes provide that, which keeps a write-optimised source from being refreshed on every
+     * poll. The consumer refreshes the source itself only if no scheduled refresh will come: the interval is negative, or
+     * the source did not refresh within twice the interval (a search-idle shard skips scheduled refreshes).
+     */
+    private long searchableBound(PrimaryState state, long checkpoint, TimeValue timeout) {
+        TimeValue interval = sourceRefreshInterval.get();
+        if (interval.millis() < 0) {
+            pendingBound = -1;
+            if (refreshSource(timeout) == false) {
+                return -1;
+            }
+            // the refresh started after the checkpoint was read, so everything up to it is searchable; also what
+            // getPointerBasedLag uses to tell searchable operations from those that are not searchable yet
+            visibleBound = checkpoint;
+            return checkpoint;
+        }
+        if (state.allocationId.equals(trackedAllocationId) == false) {
+            // a different primary has different engine and refresh count: nothing known about it
+            trackedAllocationId = state.allocationId;
+            visibleBound = -1;
+            pendingBound = -1;
+        }
+        if (pendingBound >= 0 && state.refreshCount >= pendingRefreshCount + 2) {
+            visibleBound = pendingBound;
+            pendingBound = -1;
+        }
+        if (pendingBound < 0) {
+            if (checkpoint > visibleBound) {
+                pendingBound = checkpoint;
+                pendingRefreshCount = state.refreshCount;
+                pendingSinceNanos = System.nanoTime();
+            }
+        } else if (System.nanoTime() - pendingSinceNanos > Math.max(interval.nanos() * 2, TimeValue.timeValueSeconds(1).nanos())) {
+            // started after pendingBound was read, so it makes everything up to it visible
+            if (refreshSource(timeout)) {
+                visibleBound = pendingBound;
+                pendingBound = -1;
+            }
+        }
+        return visibleBound;
+    }
+
+    /**
      * Refreshes the source index.
      *
      * @return {@code false} if the refresh failed on a copy of the shard to read, so visibility up to the bound is not
@@ -332,13 +417,21 @@ public class IndexPartitionConsumer implements IngestionShardConsumer<IndexOffse
         }
     }
 
+    private record PrimaryState(SeqNoStats seqNoStats, long refreshCount, String allocationId) {
+    }
+
+    private SeqNoStats primarySeqNoStats(TimeValue timeout) {
+        PrimaryState state = primaryState(timeout);
+        return state == null ? null : state.seqNoStats;
+    }
+
     /**
-     * Returns the sequence-number stats of the active primary of the source shard, or {@code null} while there is none.
+     * Returns the state of the active primary of the source shard, or {@code null} while there is none.
      *
      * @throws IllegalStateException if the source index is not the one the consumer was created for
      */
-    private SeqNoStats primarySeqNoStats(TimeValue timeout) {
-        IndicesStatsResponse stats = client.admin().indices().prepareStats(config.getSourceIndex()).clear().get(timeout);
+    private PrimaryState primaryState(TimeValue timeout) {
+        IndicesStatsResponse stats = client.admin().indices().prepareStats(config.getSourceIndex()).clear().setRefresh(true).get(timeout);
         for (ShardStats shardStats : stats.getShards()) {
             ShardRouting routing = shardStats.getShardRouting();
             // active: during a relocation the initializing target is a primary too, and its checkpoints are not
@@ -357,7 +450,8 @@ public class IndexPartitionConsumer implements IngestionShardConsumer<IndexOffse
                             + " target, or reset it with reset_by_offset"
                     );
                 }
-                return shardStats.getSeqNoStats();
+                long refreshCount = shardStats.getStats().getRefresh() == null ? 0 : shardStats.getStats().getRefresh().getExternalTotal();
+                return new PrimaryState(shardStats.getSeqNoStats(), refreshCount, routing.allocationId().getId());
             }
         }
         return null;
@@ -421,17 +515,39 @@ public class IndexPartitionConsumer implements IngestionShardConsumer<IndexOffse
     }
 
     /**
-     * Approximate: gaps in the sequence numbers (updates, no-ops) are counted as unread.
+     * The number of documents not yet read. Overwritten documents, deletes and no-ops leave gaps in the sequence numbers
+     * that are never read, so the part of the source that is known to be searchable is counted by its live documents. The
+     * rest, up to the global checkpoint, is not searchable yet and counted by operations, which can overstate it.
      *
      * @param expectedStartPointer the pointer ingestion starts from, used until something was read
-     * @return the approximate number of unread operations, or -1 if it cannot be determined
+     * @return the approximate number of unread documents, or -1 if it cannot be determined
      */
     @Override
     public long getPointerBasedLag(IngestionShardPointer expectedStartPointer) {
         try {
-            long latest = ((IndexOffset) latestPointer()).getSeqNo();
             long next = nextSeqNo >= 0 ? nextSeqNo : ((IndexOffset) expectedStartPointer).getSeqNo();
-            return Math.max(0, latest - next);
+            long checkpoint = requirePrimarySeqNoStats(LATEST_POINTER_TIMEOUT).getGlobalCheckpoint();
+            // [next, searchable] can be searched, so its live documents can be counted exactly. Counting its sequence
+            // numbers instead would include overwritten documents, deletes and no-ops, which are never read: the lag
+            // would then stay above the warmup's lag threshold for a source with many overwrites until the last read.
+            long searchable = Math.min(visibleBound, checkpoint);
+            // (searchable, checkpoint] cannot be searched yet, so it is counted by operations. Counting it as 0 would end
+            // the warmup before those documents are read; the overstatement ends with the next refresh of the source.
+            long lag = Math.max(0, checkpoint - Math.max(searchable, next - 1));
+            if (searchable >= next) {
+                SearchSourceBuilder source = new SearchSourceBuilder().query(
+                    QueryBuilders.rangeQuery(SEQ_NO_FIELD).gte(next).lte(searchable)
+                )
+                    .size(0)
+                    // exact: the default caps the count at 10,000, which would hold a large backlog at that value
+                    .trackTotalHits(true);
+                SearchRequest request = new SearchRequest(config.getSourceIndex()).source(source)
+                    .allowPartialSearchResults(false)
+                    .preference("_shards:" + shardId + "|_primary");
+                SearchResponse response = client.search(request).actionGet(LATEST_POINTER_TIMEOUT);
+                lag += response.getHits().getTotalHits().value();
+            }
+            return lag;
         } catch (Exception e) {
             logger.warn("failed to compute lag for shard {} of source index {}", shardId, config.getSourceIndex(), e);
             // not 0: that would report the shard as caught up, and end the warmup while the source is unreachable

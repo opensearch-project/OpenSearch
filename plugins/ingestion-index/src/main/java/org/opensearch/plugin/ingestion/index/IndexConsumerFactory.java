@@ -15,6 +15,7 @@ import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IngestionSource;
 import org.opensearch.cluster.metadata.MappingMetadata;
 import org.opensearch.common.Booleans;
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.index.IngestionConsumerFactory;
@@ -30,8 +31,9 @@ import static org.opensearch.plugin.ingestion.index.IndexIngestionPlugin.ALLOW_A
 /**
  * Factory for creating consumers that read from a source index.
  * <p>
- * The consumer runs without the identity of the user who created the target index, so the source is gated here: it must
- * have {@link IndexIngestionPlugin#ALLOW_AS_SOURCE} enabled and must not be a hidden or system index.
+ * The consumer runs without the identity of the user who created the target index, so the source is gated twice: when
+ * the source is set, {@link SourceReadAccessFilter} requires the user to be able to read it; and here, it must have
+ * {@link IndexIngestionPlugin#ALLOW_AS_SOURCE} enabled and must not be a hidden or system index.
  * <p>
  * Configuration errors (a missing or mistyped source, a different shard count, an alias, a source that does not store
  * {@code _source}) yield an {@link IndexConfigErrorConsumer}, so the shard pauses and a settings update reinitializes it.
@@ -94,11 +96,21 @@ public class IndexConsumerFactory implements IngestionConsumerFactory<IngestionS
             config,
             shardId,
             () -> isAllowed(sourceName),
-            source.getIndexUUID()
+            source.getIndexUUID(),
+            () -> refreshInterval(sourceName)
         );
         // fail here, so that the poller retries the initialization, rather than at the first read
         consumer.verifyAvailable();
         return consumer;
+    }
+
+    // read from the current cluster state: the setting is dynamic
+    private TimeValue refreshInterval(String sourceName) {
+        ClusterState state = stateSupplier.get();
+        IndexMetadata source = state == null ? null : state.metadata().index(sourceName);
+        return source == null
+            ? IndexSettings.DEFAULT_REFRESH_INTERVAL
+            : IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.get(source.getSettings());
     }
 
     // read from the current cluster state, so that revoking access takes effect on shards that are already running
