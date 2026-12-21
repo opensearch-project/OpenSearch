@@ -94,6 +94,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -241,6 +242,57 @@ public class ContextIndexSearcherFilteredStatisticsTests extends OpenSearchTestC
 
         ContextIndexSearcher masking = scopedSearcher(uncachedQueries(hidingField(scopedReader, "body", false), cacheContext(cache)));
         assertFalse("no visible document has the field through the masking reader", masking.hasCollectionStatistics("body"));
+    }
+
+    /** A search records the fields it scores, so warming a new segment builds their counts before the next search. */
+    public void testWarmingANewSegmentBuildsTheFieldCountsASearchUsed() throws IOException {
+        IndicesFilteredStatsCache nodeCache = newNodeCache();
+        FilteredStatsCache cache = newCache(nodeCache);
+        Query query = new TermQuery(new Term("body", "alpha"));
+        scopedSearcher(scopedReader, cache).search(query, 10);
+
+        try (DirectoryReader refreshed = addVisibleSegment(scopedDir, scopedReader)) {
+            LeafReaderContext added = newLeaf(scopedReader, refreshed);
+            IndexSearcher plain = new IndexSearcher(refreshed);
+            plain.setQueryCache(null);
+            cache.warm(plain, added);
+
+            assertNotNull("warming built the field counts of the new segment", cache.segment(added, VISIBLE, () -> {
+                throw new AssertionError("warming built the visible documents");
+            }).cachedField("body"));
+            long misses = nodeCache.stats().getMissCount();
+            scopedSearcher(refreshed, cache).search(query, 10);
+            assertEquals("the next search computes only the term counts of the new segment", misses + 1, nodeCache.stats().getMissCount());
+        }
+    }
+
+    /** Commits one more visible document to its own segment and returns a reader that includes it. */
+    private static DirectoryReader addVisibleSegment(Directory dir, DirectoryReader current) throws IOException {
+        try (
+            IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()).setMergePolicy(NoMergePolicy.INSTANCE))
+        ) {
+            writer.addDocument(doc("visible", "alpha refreshed", "v_new"));
+            writer.commit();
+        }
+        DirectoryReader refreshed = DirectoryReader.openIfChanged(current);
+        assertNotNull(refreshed);
+        return refreshed;
+    }
+
+    /** Returns the one segment of {@code refreshed} that {@code current} does not have. */
+    private static LeafReaderContext newLeaf(DirectoryReader current, DirectoryReader refreshed) {
+        Set<IndexReader.CacheKey> known = new HashSet<>();
+        for (LeafReaderContext leaf : current.leaves()) {
+            known.add(leaf.reader().getCoreCacheHelper().getKey());
+        }
+        List<LeafReaderContext> added = new ArrayList<>();
+        for (LeafReaderContext leaf : refreshed.leaves()) {
+            if (known.contains(leaf.reader().getCoreCacheHelper().getKey()) == false) {
+                added.add(leaf);
+            }
+        }
+        assertEquals(1, added.size());
+        return added.get(0);
     }
 
     public void testTheShardAndCancellationWrappersShareTheCache() throws IOException {
