@@ -12,20 +12,30 @@ import org.apache.lucene.search.join.ScoreMode;
 import org.opensearch.action.admin.indices.alias.Alias;
 import org.opensearch.action.admin.indices.alias.IndicesAliasesRequest.AliasActions;
 import org.opensearch.action.bulk.BulkRequestBuilder;
+import org.opensearch.action.search.CreatePitAction;
+import org.opensearch.action.search.CreatePitRequest;
+import org.opensearch.action.search.CreatePitResponse;
+import org.opensearch.action.search.DeletePitAction;
+import org.opensearch.action.search.DeletePitRequest;
+import org.opensearch.action.search.SearchRequestBuilder;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.search.SearchType;
 import org.opensearch.action.support.WriteRequest.RefreshPolicy;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
+import org.opensearch.search.builder.PointInTimeBuilder;
+import org.opensearch.search.internal.VisibleSubsetQueryBuilder;
 import org.opensearch.search.profile.ProfileResult;
 import org.opensearch.search.profile.ProfileShardResult;
 import org.opensearch.search.profile.query.QueryProfileShardResult;
 import org.opensearch.search.rescore.QueryRescorerBuilder;
 import org.opensearch.test.OpenSearchIntegTestCase;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -661,6 +671,123 @@ public class FilterAwareAliasIT extends OpenSearchIntegTestCase {
                 .get();
             assertEquals(query + " must not fail a shard under dfs", 0, resp.getFailedShards());
             assertEquals(query + " must match nothing", 0, resp.getHits().getHits().length);
+        }
+    }
+
+    /**
+     * A filtered_stats alias and a filter that the request declares with {@link VisibleSubsetQueryBuilder}, as a plugin
+     * does, combine: the statistics cover the documents that both admit, and the scores equal those of an index that
+     * holds only those documents, under query_then_fetch and dfs_query_then_fetch.
+     */
+    public void testADeclaredFilterAndAFilteredStatsAliasScoreLikeTheirIntersection() throws Exception {
+        buildIntersectionCorpus();
+        for (SearchType type : List.of(SearchType.QUERY_THEN_FETCH, SearchType.DFS_QUERY_THEN_FETCH)) {
+            Map<String, Float> expected = scores(client().prepareSearch("both_ref").setSearchType(type).setQuery(INTERSECTION_TEXT));
+            Map<String, Float> actual = scores(client().prepareSearch("both_view").setSearchType(type).setQuery(declaredTenant()));
+            assertSameScores(type.toString(), expected, actual);
+            assertNotEquals(
+                "control: the alias alone scores over more documents",
+                expected,
+                scores(client().prepareSearch("both_view").setSearchType(type).setQuery(tenantFilter()))
+            );
+        }
+    }
+
+    /** A point in time opened through the alias keeps the alias filter, so the declared filter combines with it there too. */
+    public void testAPointInTimeThroughTheAliasCombinesWithADeclaredFilter() throws Exception {
+        buildIntersectionCorpus();
+        CreatePitRequest request = new CreatePitRequest(TimeValue.timeValueMinutes(5), true);
+        request.setIndices(new String[] { "both_view" });
+        CreatePitResponse pit = client().execute(CreatePitAction.INSTANCE, request).get();
+        try {
+            Map<String, Float> expected = scores(client().prepareSearch("both_ref").setQuery(INTERSECTION_TEXT));
+            Map<String, Float> actual = scores(
+                client().prepareSearch().setPointInTime(new PointInTimeBuilder(pit.getId())).setQuery(declaredTenant())
+            );
+            assertSameScores("point in time", expected, actual);
+            assertNotEquals(
+                "control: the tenant alone scores over more documents",
+                expected,
+                scores(client().prepareSearch("both_docs").setQuery(declaredTenant()))
+            );
+        } finally {
+            client().execute(DeletePitAction.INSTANCE, new DeletePitRequest(pit.getId())).get();
+        }
+    }
+
+    private static final QueryBuilder INTERSECTION_TEXT = QueryBuilders.matchQuery("content", "blue sky");
+
+    // The text query with tenant one declared as the population, as the security plugin declares its filter.
+    private static QueryBuilder declaredTenant() {
+        return QueryBuilders.boolQuery()
+            .must(INTERSECTION_TEXT)
+            .filter(new VisibleSubsetQueryBuilder(QueryBuilders.termQuery("tenant", "one")));
+    }
+
+    private static QueryBuilder tenantFilter() {
+        return QueryBuilders.boolQuery().must(INTERSECTION_TEXT).filter(QueryBuilders.termQuery("tenant", "one"));
+    }
+
+    /**
+     * Index both_docs with a filtered_stats alias both_view on the visible department, and index both_ref with only
+     * the documents of the visible department and tenant one.
+     */
+    private void buildIntersectionCorpus() {
+        Settings settings = Settings.builder().put("index.number_of_shards", 1).put("index.number_of_replicas", 0).build();
+        for (String index : List.of("both_docs", "both_ref")) {
+            assertAcked(
+                prepareCreate(index).setSettings(settings)
+                    .setMapping("dept", "type=keyword", "tenant", "type=keyword", "content", "type=text")
+            );
+        }
+        // Department, tenant, content. The intersection, the alias alone and the tenant alone admit different documents,
+        // with different document frequencies for "blue" and "sky".
+        String[][] rows = {
+            { VISIBLE_DEPT, "one", "blue sky" },
+            { VISIBLE_DEPT, "one", "grey sky" },
+            { VISIBLE_DEPT, "two", "blue blue sky" },
+            { RESTRICTED_DEPT, "one", "blue" },
+            { RESTRICTED_DEPT, "two", "sky blue" },
+            { VISIBLE_DEPT, "one", "blue water" },
+            { VISIBLE_DEPT, "one", "sky" },
+            { VISIBLE_DEPT, "two", "sky" },
+            { RESTRICTED_DEPT, "one", "blue sky sky" },
+            { RESTRICTED_DEPT, "one", "blue" } };
+        for (int i = 0; i < rows.length; i++) {
+            Map<String, Object> source = Map.of("dept", rows[i][0], "tenant", rows[i][1], "content", rows[i][2]);
+            client().prepareIndex("both_docs").setId("d" + i).setSource(source).get();
+            if (rows[i][0].equals(VISIBLE_DEPT) && rows[i][1].equals("one")) {
+                client().prepareIndex("both_ref").setId("d" + i).setSource(source).get();
+            }
+        }
+        refresh("both_docs", "both_ref");
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareAliases()
+                .addAliasAction(
+                    AliasActions.add()
+                        .index("both_docs")
+                        .alias("both_view")
+                        .filter(QueryBuilders.termQuery("dept", VISIBLE_DEPT))
+                        .scoringMode("filtered_stats")
+                )
+        );
+    }
+
+    private static Map<String, Float> scores(SearchRequestBuilder search) {
+        SearchResponse response = search.setSize(20).get();
+        assertEquals(0, response.getFailedShards());
+        Map<String, Float> scores = new HashMap<>();
+        response.getHits().forEach(hit -> scores.put(hit.getId(), hit.getScore()));
+        return scores;
+    }
+
+    private static void assertSameScores(String label, Map<String, Float> expected, Map<String, Float> actual) {
+        assertFalse(label + ": no hits", expected.isEmpty());
+        assertEquals(label + ": same documents", expected.keySet(), actual.keySet());
+        for (Map.Entry<String, Float> hit : expected.entrySet()) {
+            assertEquals(label + ": score of document " + hit.getKey(), hit.getValue(), actual.get(hit.getKey()), 1e-5f);
         }
     }
 }

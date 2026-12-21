@@ -375,6 +375,69 @@ public class ContextIndexSearcherFilteredStatisticsTests extends VisibleSubsetTe
         assertMatchesReference(searcher);
     }
 
+    /**
+     * A filter declared with the marker and the filter of a filtered_stats alias scope the statistics to the documents
+     * that both admit, in either order of declaration.
+     */
+    public void testADeclaredFilterAndAnAliasFilterCombineInEitherOrder() throws IOException {
+        Query alpha = new TermQuery(new Term("body", "alpha"));
+        try (Directory dir = newDirectory()) {
+            try (IndexWriter writer = new IndexWriter(dir, new IndexWriterConfig(new StandardAnalyzer()))) {
+                // The visible documents that hold "alpha".
+                writer.addDocument(doc("visible", "alpha beta", "v0"));
+                writer.addDocument(doc("visible", "alpha", "v1"));
+            }
+            try (DirectoryReader intersection = DirectoryReader.open(dir)) {
+                IndexSearcher reference = new IndexSearcher(intersection);
+                ContextIndexSearcher markerFirst = searcher(context(false));
+                markerFirst.visibleSubsetFilter(VISIBLE);
+                markerFirst.visibleSubsetAliasFilter(alpha);
+                ContextIndexSearcher aliasFirst = searcher(context(false));
+                aliasFirst.visibleSubsetAliasFilter(alpha);
+                aliasFirst.visibleSubsetFilter(VISIBLE);
+                for (ContextIndexSearcher searcher : List.of(markerFirst, aliasFirst)) {
+                    assertSameStatistics(reference.collectionStatistics("body"), searcher.collectionStatistics("body"));
+                    Term beta = new Term("body", "beta");
+                    assertEquals(intersection.docFreq(beta), searcher.termStatistics(beta, 2, 2).docFreq());
+                    // "gamma" is in a visible document without "alpha", so it is outside the intersection.
+                    assertTrue(searcher.isPlaceholder(searcher.termStatistics(new Term("body", "gamma"), 1, 1)));
+                    Query text = new TermQuery(beta);
+                    Query filtered = new BooleanQuery.Builder().add(text, BooleanClause.Occur.MUST)
+                        .add(VISIBLE, BooleanClause.Occur.FILTER)
+                        .add(alpha, BooleanClause.Occur.FILTER)
+                        .build();
+                    assertSameScores(
+                        text.toString(),
+                        scores(reference, reference.search(text, 10)),
+                        scores(searcher, searcher.search(filtered, 10))
+                    );
+                }
+            }
+        }
+    }
+
+    /** A declaration that changes the population after statistics were read fails; one that does not change it is ignored. */
+    public void testADeclarationThatChangesThePopulationAfterStatisticsFails() throws IOException {
+        Query alpha = new TermQuery(new Term("body", "alpha"));
+        ContextIndexSearcher markerFirst = scopedSearcher(VISIBLE);
+        markerFirst.collectionStatistics("body");
+        expectThrows(IllegalStateException.class, () -> markerFirst.visibleSubsetAliasFilter(alpha));
+
+        ContextIndexSearcher sameFilter = scopedSearcher(VISIBLE);
+        sameFilter.collectionStatistics("body");
+        sameFilter.visibleSubsetAliasFilter(VISIBLE);
+        assertMatchesReference(sameFilter);
+
+        ContextIndexSearcher aliasFirst = searcher(context(false));
+        aliasFirst.visibleSubsetAliasFilter(alpha);
+        aliasFirst.collectionStatistics("body");
+        expectThrows(IllegalStateException.class, () -> aliasFirst.visibleSubsetFilter(VISIBLE));
+        // A second filter that differs from the first one through the same path still fails before statistics too.
+        ContextIndexSearcher twoAliases = searcher(context(false));
+        twoAliases.visibleSubsetAliasFilter(alpha);
+        expectThrows(IllegalStateException.class, () -> twoAliases.visibleSubsetAliasFilter(VISIBLE));
+    }
+
     public void testCancellationReleasesTemporaryFieldBitSet() throws IOException {
         CircuitBreakerService breakers = breakerService(Settings.EMPTY);
         List<Releasable> releasables = new ArrayList<>();
