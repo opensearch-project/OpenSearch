@@ -1,0 +1,313 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * The OpenSearch Contributors require contributions made to
+ * this file be licensed under the Apache-2.0 license or a
+ * compatible open source license.
+ */
+
+package org.opensearch.plugin.wlm;
+
+import org.opensearch.ExceptionsHelper;
+import org.opensearch.action.search.SearchResponse;
+import org.opensearch.cluster.metadata.WorkloadGroup;
+import org.opensearch.common.action.ActionFuture;
+import org.opensearch.common.settings.Settings;
+import org.opensearch.common.unit.TimeValue;
+import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
+import org.opensearch.core.tasks.TaskCancelledException;
+import org.opensearch.index.query.QueryBuilders;
+import org.opensearch.plugin.wlm.rule.WorkloadGroupFeatureType;
+import org.opensearch.rule.autotagging.AutoTaggingRegistry;
+import org.opensearch.rule.autotagging.FeatureType;
+import org.opensearch.test.OpenSearchIntegTestCase;
+import org.opensearch.wlm.MutableWorkloadGroupFragment;
+import org.opensearch.wlm.ResourceType;
+import org.opensearch.wlm.WorkloadGroupQueueSettings;
+import org.opensearch.wlm.WorkloadGroupThrottleSettings;
+import org.opensearch.wlm.WorkloadManagementSettings;
+import org.opensearch.wlm.stats.WorkloadGroupStats.WorkloadGroupStatsHolder;
+import org.joda.time.Instant;
+
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+
+import static org.hamcrest.Matchers.greaterThan;
+
+/**
+ * End-to-end tests for WLM request queueing on top of node-level throttling. With {@code node_limit=1}, a second concurrent
+ * search parks in the queue instead of getting a 429, and is admitted once the first search frees the permit.
+ */
+@OpenSearchIntegTestCase.ClusterScope(scope = OpenSearchIntegTestCase.Scope.TEST, numDataNodes = 1, numClientNodes = 0, supportsDedicatedMasters = false)
+public class WlmQueueingIT extends WlmThrottlingIntegTestCase {
+
+    @Override
+    protected Settings nodeSettings(int nodeOrdinal) {
+        return Settings.builder()
+            .put(super.nodeSettings(nodeOrdinal))
+            // Keep the WLM service loop, which also runs the queue backstop sweep on every run (WorkloadGroupService#doRun),
+            // from running during a test. Otherwise the backstop admits a parked search within a second even if the primary
+            // path a test names (the node-completion handoff, or a live-configuration release) were broken. The backstop has
+            // unit coverage.
+            .put(WorkloadManagementSettings.QUERYGROUP_SERVICE_RUN_INTERVAL_SETTING.getKey(), TimeValue.timeValueHours(1).millis())
+            .build();
+    }
+
+    public void testSecondConcurrentSearchQueuedThenAdmitted() throws Exception {
+        String workloadGroupId = "wlm_queue_group";
+        String indexName = "queue_index";
+        setUpQueueingGroup("queue_test_group", workloadGroupId, indexName, 5);
+
+        List<ScriptedBlockPlugin> plugins = initBlockFactory();
+        ActionFuture<SearchResponse> firstBlocked;
+        ActionFuture<SearchResponse> secondQueued;
+        long completedBefore;
+        try {
+            // First search blocks in the query phase, holding the single permit.
+            firstBlocked = blockingSearch(indexName).execute();
+            awaitForBlock(plugins);
+
+            completedBefore = getQueueCompletions(workloadGroupId);
+            long throttledBefore = getThrottled(workloadGroupId);
+
+            // The second search parks instead of being rejected.
+            secondQueued = blockingSearch(indexName).execute();
+            assertBusy(
+                () -> assertEquals("second search should be parked in the queue", 1, getQueueCurrent(workloadGroupId)),
+                30,
+                TimeUnit.SECONDS
+            );
+            // It was queued, not throttle-rejected.
+            assertEquals("a queued request must not be counted as throttled", throttledBefore, getThrottled(workloadGroupId));
+            // queue.completions counts a wait only when it ends, so the still-parked request is not in it yet.
+            assertEquals("the parked request's wait has not ended", completedBefore, getQueueCompletions(workloadGroupId));
+        } finally {
+            // The first search completes and the node-completion handoff admits the parked second search.
+            disableBlocks(plugins);
+        }
+        assertNotNull(firstBlocked.actionGet(TIMEOUT));
+        assertNotNull("the queued search must be admitted and complete once a permit frees", secondQueued.actionGet(TIMEOUT));
+
+        assertEquals("queue must drain to empty", 0, getQueueCurrent(workloadGroupId));
+        // Wait-time amounts are covered by WorkloadGroupQueueServiceTests#testEveryAdmissionPathRecordsTheWaitOnce.
+        assertEquals("exactly one wait ended, counted once", completedBefore + 1, getQueueCompletions(workloadGroupId));
+    }
+
+    public void testQueueFullRejectsWith429() throws Exception {
+        String workloadGroupId = "wlm_queuefull_group";
+        String indexName = "queuefull_index";
+        // One search runs and one waits in the single queue slot, so a third is rejected.
+        setUpQueueingGroup("queuefull_test_group", workloadGroupId, indexName, 1);
+
+        List<ScriptedBlockPlugin> plugins = initBlockFactory();
+        ActionFuture<SearchResponse> firstBlocked;
+        ActionFuture<SearchResponse> secondQueued;
+        try {
+            // First search blocks, holding the permit.
+            firstBlocked = blockingSearch(indexName).execute();
+            awaitForBlock(plugins);
+
+            // Second search parks (fills the single queue slot).
+            secondQueued = blockingSearch(indexName).execute();
+            assertBusy(() -> assertEquals("second search should be parked", 1, getQueueCurrent(workloadGroupId)), 30, TimeUnit.SECONDS);
+
+            long queueRejectionsBefore = getQueueRejections(workloadGroupId);
+
+            // A third concurrent search finds the permit taken and the queue full, so it gets the throttle 429 naming the full queue.
+            Throwable rejection = expectThrows(Throwable.class, () -> blockingSearch(indexName).execute().actionGet(TIMEOUT));
+            Throwable cause = ExceptionsHelper.unwrap(rejection, OpenSearchRejectedExecutionException.class);
+            assertNotNull("Expected an OpenSearchRejectedExecutionException in the cause chain but was: " + rejection, cause);
+            assertEquals(
+                "Request throttled: workload group [queuefull_test_group] reached its per-node limit of 1 concurrent requests, "
+                    + "and its request queue is full.",
+                cause.getMessage()
+            );
+            assertEquals(
+                "queue-full rejection should increment queue.rejections",
+                queueRejectionsBefore + 1,
+                getQueueRejections(workloadGroupId)
+            );
+        } finally {
+            // The first and the queued second both complete.
+            disableBlocks(plugins);
+        }
+        assertNotNull(firstBlocked.actionGet(TIMEOUT));
+        assertNotNull(secondQueued.actionGet(TIMEOUT));
+    }
+
+    public void testCancelAfterTimeIntervalEvictsQueuedSearch() throws Exception {
+        String workloadGroupId = "wlm_queue_cancel_group";
+        String indexName = "queue_cancel_index";
+        setUpQueueingGroup("queue_cancel_group", workloadGroupId, indexName, 5);
+
+        List<ScriptedBlockPlugin> plugins = initBlockFactory();
+        ActionFuture<SearchResponse> firstBlocked;
+        try {
+            firstBlocked = blockingSearch(indexName).execute();
+            awaitForBlock(plugins);
+            long completedBefore = getQueueCompletions(workloadGroupId);
+            long throttledBefore = getThrottled(workloadGroupId);
+            long rejectionsBefore = getQueueRejections(workloadGroupId);
+            long waitBefore = getQueueWaitTimeMillis(workloadGroupId);
+
+            // There is no queue timeout. cancel_after_time_interval, armed in TransportSearchAction#doExecute before
+            // admission, bounds a parked request. The queue message and stats below prove it parked.
+            ActionFuture<SearchResponse> parked = blockingSearch(indexName).setCancelAfterTimeInterval(TimeValue.timeValueSeconds(4))
+                .execute();
+
+            Exception failure = expectThrows(Exception.class, () -> parked.actionGet(TIMEOUT));
+            Throwable cancelled = ExceptionsHelper.unwrap(failure, TaskCancelledException.class);
+            assertNotNull("Expected a TaskCancelledException in the cause chain but was: " + failure, cancelled);
+            assertEquals(
+                "cancelled task while waiting for a WLM throttle permit, with reason: Cancellation timeout of 4s is expired",
+                cancelled.getMessage()
+            );
+            // The first search still holds the only permit, so only the task-cancellation callback can have completed the
+            // parked search (a freed permit would fail it with the same message via admit's cancellation re-check).
+            assertFalse("the first search must still hold the only permit", firstBlocked.isDone());
+
+            assertEquals("eviction removes the parked request", 0, getQueueCurrent(workloadGroupId));
+            // The eviction recorded the wait, and counted it in queue.completions, before failing the request.
+            assertEquals("the cancelled request's wait ended once", completedBefore + 1, getQueueCompletions(workloadGroupId));
+            long waitAfter = getQueueWaitTimeMillis(workloadGroupId);
+            assertThat("the eviction records how long the cancelled request waited", waitAfter, greaterThan(waitBefore));
+            assertEquals("a cancelled request is not a throttle rejection", throttledBefore, getThrottled(workloadGroupId));
+            assertEquals("a cancelled request is not a queue rejection", rejectionsBefore, getQueueRejections(workloadGroupId));
+        } finally {
+            disableBlocks(plugins);
+        }
+        assertNotNull(firstBlocked.actionGet(TIMEOUT));
+    }
+
+    public void testThrottleTierSwitchReleasesQueuedSearch() throws Exception {
+        String workloadGroupId = "wlm_tier_switch_release_group";
+        String indexName = "tier_switch_release_index";
+        setUpQueueingGroup("tier_switch_release_group", workloadGroupId, indexName, 5);
+
+        List<ScriptedBlockPlugin> plugins = initBlockFactory();
+        ActionFuture<SearchResponse> firstBlocked;
+        ActionFuture<SearchResponse> secondQueued;
+        try {
+            firstBlocked = blockingSearch(indexName).execute();
+            awaitBlockedCount(plugins, 1);
+
+            long completedBefore = getQueueCompletions(workloadGroupId);
+            secondQueued = blockingSearch(indexName).execute();
+            assertBusy(() -> assertEquals("second search should be parked", 1, getQueueCurrent(workloadGroupId)), 30, TimeUnit.SECONDS);
+
+            Settings sharedOnlyThrottling = Settings.builder().put(WorkloadGroupThrottleSettings.SHARED_LIMIT.getKey(), 1).build();
+            WorkloadGroup sharedOnly = createQueueingWorkloadGroup("tier_switch_release_group", workloadGroupId, sharedOnlyThrottling, 5);
+            updateWorkloadGroupInClusterState(PUT, sharedOnly);
+
+            // The first search still holds the old node permit and the backstop sweep is off (see nodeSettings), so reaching
+            // two blocked scripts proves the cluster-change callback released the old backlog.
+            awaitBlockedCount(plugins, 2);
+            assertEquals("tier switch must empty the old queue", 0, getQueueCurrent(workloadGroupId));
+            assertEquals("the release ends the parked wait once", completedBefore + 1, getQueueCompletions(workloadGroupId));
+        } finally {
+            disableBlocks(plugins);
+        }
+        assertNotNull(firstBlocked.actionGet(TIMEOUT));
+        assertNotNull(secondQueued.actionGet(TIMEOUT));
+    }
+
+    public void testScrollPageAtTheLimitIsRejectedNotQueued() throws Exception {
+        String workloadGroupId = "wlm_queue_scroll_group";
+        String indexName = "queue_scroll_index";
+        setUpQueueingGroup("queue_scroll_group", workloadGroupId, indexName, 5);
+
+        // Open a scroll context with a cheap query, so the initial search returns its permit at once.
+        String scrollId = client().prepareSearch(indexName)
+            .setQuery(QueryBuilders.matchAllQuery())
+            .setSize(1)
+            .setScroll(TIMEOUT)
+            .get()
+            .getScrollId();
+        try {
+            List<ScriptedBlockPlugin> plugins = initBlockFactory();
+            ActionFuture<SearchResponse> firstBlocked;
+            try {
+                // The first search blocks, holding the only permit.
+                firstBlocked = blockingSearch(indexName).execute();
+                awaitForBlock(plugins);
+                long throttledBefore = getThrottled(workloadGroupId);
+
+                // A scroll page at the limit gets the 429 instead of waiting in the queue.
+                Throwable rejection = expectThrows(
+                    Throwable.class,
+                    () -> client().prepareSearchScroll(scrollId).setScroll(TIMEOUT).execute().actionGet(TIMEOUT)
+                );
+                Throwable cause = ExceptionsHelper.unwrap(rejection, OpenSearchRejectedExecutionException.class);
+                assertNotNull("Expected an OpenSearchRejectedExecutionException in the cause chain but was: " + rejection, cause);
+                assertEquals(
+                    "Request throttled: workload group [queue_scroll_group] reached its per-node limit of 1 concurrent requests.",
+                    cause.getMessage()
+                );
+                assertEquals("a scroll page is never queued", 0, getQueueCurrent(workloadGroupId));
+                assertEquals("the rejected page counts as throttled", throttledBefore + 1, getThrottled(workloadGroupId));
+            } finally {
+                disableBlocks(plugins);
+            }
+            assertNotNull(firstBlocked.actionGet(TIMEOUT));
+        } finally {
+            client().prepareClearScroll().addScrollId(scrollId).get();
+        }
+    }
+
+    // Helpers
+
+    private long getQueueCompletions(String groupId) throws Exception {
+        return sumGroupStat(groupId, WorkloadGroupStatsHolder::getQueueCompletions);
+    }
+
+    private long getQueueCurrent(String groupId) throws Exception {
+        return sumGroupStat(groupId, WorkloadGroupStatsHolder::getQueueCurrent);
+    }
+
+    private long getQueueRejections(String groupId) throws Exception {
+        return sumGroupStat(groupId, WorkloadGroupStatsHolder::getQueueRejections);
+    }
+
+    private long getQueueWaitTimeMillis(String groupId) throws Exception {
+        return sumGroupStat(groupId, WorkloadGroupStatsHolder::getQueueWaitTimeMillis);
+    }
+
+    /**
+     * Creates a group with {@code node_limit=1} and the given queue size, tags {@code indexName} into it, indexes one
+     * document and waits until a search is tagged to the group.
+     */
+    private void setUpQueueingGroup(String name, String groupId, String indexName, int queueSizePerBucket) throws Exception {
+        setWlmMode("enabled");
+        updateWorkloadGroupInClusterState(PUT, createQueueingWorkloadGroup(name, groupId, 1, queueSizePerBucket));
+        FeatureType featureType = AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME);
+        createRule(groupId + "_rule", name + " rule", indexName, featureType, groupId);
+        indexDocument(indexName);
+        assertBusy(() -> {
+            long before = getCompletions(groupId);
+            client().prepareSearch(indexName).setQuery(QueryBuilders.matchAllQuery()).get();
+            assertTrue("Expected search to be tagged to the workload group", getCompletions(groupId) > before);
+        }, 30, TimeUnit.SECONDS);
+    }
+
+    private WorkloadGroup createQueueingWorkloadGroup(String name, String id, int nodeLimit, int queueSizePerBucket) {
+        Settings throttling = Settings.builder().put(WorkloadGroupThrottleSettings.NODE_LIMIT.getKey(), nodeLimit).build();
+        return createQueueingWorkloadGroup(name, id, throttling, queueSizePerBucket);
+    }
+
+    private WorkloadGroup createQueueingWorkloadGroup(String name, String id, Settings throttling, int queueSizePerBucket) {
+        Settings queue = Settings.builder().put(WorkloadGroupQueueSettings.SIZE_PER_BUCKET.getKey(), queueSizePerBucket).build();
+        return new WorkloadGroup(
+            name,
+            id,
+            new MutableWorkloadGroupFragment(
+                MutableWorkloadGroupFragment.ResiliencyMode.SOFT,
+                Map.of(ResourceType.CPU, 0.9, ResourceType.MEMORY, 0.9),
+                Settings.EMPTY,
+                throttling,
+                queue
+            ),
+            Instant.now().getMillis()
+        );
+    }
+}

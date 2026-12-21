@@ -34,6 +34,7 @@ import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.RegExp;
+import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 import org.opensearch.Version;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.lucene.search.AutomatonQueries;
@@ -454,6 +455,60 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             // The suffix document contains every required trigram but cannot match the full regexp.
             assertEquals(2, indexSearcher.count(approximation));
             assertEquals(1, indexSearcher.count(query));
+        });
+    }
+
+    public void testRegexpMatchingOneValueFindsIt() throws IOException {
+        MapperService mapperService = createMapperService(fieldMapping(this::minimalMapping));
+        QueryShardContext context = createQueryShardContext(mapperService);
+        when(context.sourcePath(FIELD_NAME)).thenReturn(Set.of(FIELD_NAME));
+        withLuceneIndex(mapperService, iw -> {
+            for (String value : List.of("ab-123", "ab-124", "a\"b")) {
+                iw.addDocument(mapperService.documentMapper().parse(source(b -> b.field(FIELD_NAME, value))).rootDoc());
+            }
+        }, reader -> {
+            IndexSearcher searcher = new IndexSearcher(reader);
+            // Each pattern matches only ab-123, written a different way
+            for (String pattern : List.of("ab-123", "ab\\-123", "\"ab-1\"23", "ab[-]123", "ab-123&ab.*", "ab-123&.*3")) {
+                Query query = mapperService.fieldType(FIELD_NAME).regexpQuery(pattern, RegExp.ALL, 0, 10_000, null, context);
+                assertEquals(pattern, 1, searcher.count(query));
+            }
+            Query quote = mapperService.fieldType(FIELD_NAME).regexpQuery("a\\\"b", RegExp.ALL, 0, 10_000, null, context);
+            assertEquals(1, searcher.count(quote));
+            Query other = mapperService.fieldType(FIELD_NAME).regexpQuery("ab\\-125", RegExp.ALL, 0, 10_000, null, context);
+            assertEquals(0, searcher.count(other));
+        });
+    }
+
+    public void testRegexpHonoursMaxDeterminizedStates() throws IOException {
+        MapperService mapperService = createMapperService(fieldMapping(this::minimalMapping));
+        QueryShardContext context = createQueryShardContext(mapperService);
+        MappedFieldType fieldType = mapperService.fieldType(FIELD_NAME);
+        TooComplexToDeterminizeException e = expectThrows(
+            TooComplexToDeterminizeException.class,
+            () -> fieldType.regexpQuery("(a|b)*a(a|b|c){18}", RegExp.ALL, 0, 100, null, context)
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("more than 100 effort"));
+        // A small pattern stays within the same limit
+        assertNotNull(fieldType.regexpQuery("ab-12[0-9]", RegExp.ALL, 0, 100, null, context));
+    }
+
+    public void testPrefixMatchesWildcardCharactersLiterally() throws IOException {
+        MapperService mapperService = createMapperService(fieldMapping(this::minimalMapping));
+        QueryShardContext context = createQueryShardContext(mapperService);
+        when(context.sourcePath(FIELD_NAME)).thenReturn(Set.of(FIELD_NAME));
+        withLuceneIndex(mapperService, iw -> {
+            for (String value : List.of("A*b", "Axb", "A?c", "Ayc", "A\\d", "Ad")) {
+                iw.addDocument(mapperService.documentMapper().parse(source(b -> b.field(FIELD_NAME, value))).rootDoc());
+            }
+        }, reader -> {
+            IndexSearcher searcher = new IndexSearcher(reader);
+            MappedFieldType fieldType = mapperService.fieldType(FIELD_NAME);
+            assertEquals(1, searcher.count(fieldType.prefixQuery("A*", null, false, context)));
+            assertEquals(1, searcher.count(fieldType.prefixQuery("A?", null, false, context)));
+            assertEquals(1, searcher.count(fieldType.prefixQuery("A\\", null, false, context)));
+            assertEquals(1, searcher.count(fieldType.prefixQuery("a*", null, true, context)));
+            assertEquals(6, searcher.count(fieldType.prefixQuery("A", null, false, context)));
         });
     }
 

@@ -124,7 +124,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
         supportedDimensions.put(new NumericDimension(STATUS), STATUS_FIELD_TYPE);
         supportedDimensions.put(new NumericDimension(SIZE), SIZE_FIELD_NAME);
 
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
         QueryBuilder queryBuilder = null;
         RangeAggregationBuilder rangeAggregationBuilder = range("range_agg").field(STATUS).addRange(10, 30).addRange(30, 50);
         // no sub-aggregation
@@ -138,7 +138,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
             avg("_avg").field(SIZE) };
 
         for (ValuesSourceAggregationBuilder aggregationBuilder : aggBuilders) {
-            query = new MatchAllDocsQuery();
+            query = MatchAllDocsQuery.INSTANCE;
             queryBuilder = null;
             rangeAggregationBuilder = range("range_agg").field(STATUS).addRange(10, 30).addRange(30, 50).subAggregation(aggregationBuilder);
             // sub-aggregation, no top level query

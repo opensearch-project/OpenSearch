@@ -261,9 +261,14 @@ abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult> exten
                 }
                 if (missingShards.length() > 0) {
                     // Status red - shard is missing all copies and would produce partial results for an index search
+                    final String setting = TransportCreatePitAction.CREATE_PIT_ACTION.equals(getName())
+                        ? "allow_partial_pit_creation"
+                        : "allow_partial_search_results";
                     final String msg = "Search rejected due to missing shards ["
                         + missingShards
-                        + "]. Consider using `allow_partial_search_results` setting to bypass this error.";
+                        + "]. Consider using `"
+                        + setting
+                        + "` setting to bypass this error.";
                     throw new SearchPhaseExecutionException(getName(), msg, null, ShardSearchFailure.EMPTY_ARRAY);
                 }
             }

@@ -105,7 +105,7 @@ public abstract class GeoGridAggregatorTestCase<T extends BaseGeoGridBucket> ext
 
     public void testNoDocs() throws IOException {
         testCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             FIELD_NAME,
             randomPrecision(),
             null,
@@ -118,7 +118,7 @@ public abstract class GeoGridAggregatorTestCase<T extends BaseGeoGridBucket> ext
 
     public void testUnmapped() throws IOException {
         testCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             "wrong_field",
             randomPrecision(),
             null,
@@ -132,7 +132,7 @@ public abstract class GeoGridAggregatorTestCase<T extends BaseGeoGridBucket> ext
     public void testUnmappedMissing() throws IOException {
         GeoGridAggregationBuilder builder = createBuilder("_name").field("wrong_field").missing("53.69437,6.475031");
         testCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             randomPrecision(),
             null,
             geoGrid -> assertEquals(1, geoGrid.getBuckets().size()),
@@ -146,7 +146,7 @@ public abstract class GeoGridAggregatorTestCase<T extends BaseGeoGridBucket> ext
         int precision = randomPrecision();
         int numPoints = randomIntBetween(8, 128);
         Map<String, Integer> expectedCountPerGeoHash = new HashMap<>();
-        testCase(new MatchAllDocsQuery(), FIELD_NAME, precision, null, geoHashGrid -> {
+        testCase(MatchAllDocsQuery.INSTANCE, FIELD_NAME, precision, null, geoHashGrid -> {
             assertEquals(expectedCountPerGeoHash.size(), geoHashGrid.getBuckets().size());
             for (GeoGrid.Bucket bucket : geoHashGrid.getBuckets()) {
                 assertEquals((long) expectedCountPerGeoHash.get(bucket.getKeyAsString()), bucket.getDocCount());
@@ -212,7 +212,7 @@ public abstract class GeoGridAggregatorTestCase<T extends BaseGeoGridBucket> ext
             }
             assertThat(actual, equalTo(expectedCountPerTPerGeoHash));
         };
-        testCase(aggregationBuilder, new MatchAllDocsQuery(), buildIndex, verify, keywordField("t"), geoPointField(FIELD_NAME));
+        testCase(aggregationBuilder, MatchAllDocsQuery.INSTANCE, buildIndex, verify, keywordField("t"), geoPointField(FIELD_NAME));
     }
 
     private double[] randomLatLng() {
@@ -282,7 +282,7 @@ public abstract class GeoGridAggregatorTestCase<T extends BaseGeoGridBucket> ext
         final long numDocsInBucket = in;
         final int precision = randomPrecision();
 
-        testCase(new MatchAllDocsQuery(), FIELD_NAME, precision, bbox, geoGrid -> {
+        testCase(MatchAllDocsQuery.INSTANCE, FIELD_NAME, precision, bbox, geoGrid -> {
             assertTrue(AggregationInspectionHelper.hasValue(geoGrid));
             long docCount = 0;
             for (int i = 0; i < geoGrid.getBuckets().size(); i++) {

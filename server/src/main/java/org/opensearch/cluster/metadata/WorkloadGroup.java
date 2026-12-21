@@ -24,6 +24,7 @@ import org.opensearch.core.xcontent.XContentParser;
 import org.opensearch.wlm.MutableWorkloadGroupFragment;
 import org.opensearch.wlm.MutableWorkloadGroupFragment.ResiliencyMode;
 import org.opensearch.wlm.ResourceType;
+import org.opensearch.wlm.WorkloadGroupQueueSettings;
 import org.opensearch.wlm.WorkloadGroupThrottleSettings;
 import org.joda.time.Instant;
 
@@ -107,7 +108,8 @@ public class WorkloadGroup extends AbstractDiffable<WorkloadGroup> implements To
             );
         }
 
-        // Cross-field checks. Advisory on deserialization, since throwing while applying cluster state wedges the node.
+        // Merged-config checks (throttling cross-field, queue per-key). Advisory on deserialization, since throwing while applying cluster
+        // state wedges the node.
         if (deserializing) {
             try {
                 WorkloadGroupThrottleSettings.validateMergedConfig(mutableWorkloadGroupFragment.getThrottling());
@@ -119,9 +121,22 @@ public class WorkloadGroup extends AbstractDiffable<WorkloadGroup> implements To
                     e.getMessage()
                 );
             }
+            try {
+                WorkloadGroupQueueSettings.validate(mutableWorkloadGroupFragment.getQueue());
+            } catch (IllegalArgumentException e) {
+                logger.warn(
+                    "Accepting workload group [{}] with a queue config this node considers invalid ({}); "
+                        + "throttled requests will not be queued for it here",
+                    name,
+                    e.getMessage()
+                );
+            }
         } else {
             WorkloadGroupThrottleSettings.validateMergedConfig(mutableWorkloadGroupFragment.getThrottling());
+            WorkloadGroupQueueSettings.validate(mutableWorkloadGroupFragment.getQueue());
         }
+        // A queue without a throttle limit is allowed and inert, since queueing engages only on a throttle denial.
+        // Rejecting it would force clearing queue.* whenever throttling.* is cleared.
 
         this.name = name;
         this._id = _id;

@@ -78,6 +78,7 @@ import org.opensearch.join.aggregations.ChildrenAggregationBuilder;
 import org.opensearch.search.SearchHits;
 import org.opensearch.search.aggregations.Aggregation;
 import org.opensearch.search.aggregations.InternalAggregations;
+import org.opensearch.search.aggregations.analytics.stringstats.StringStatsAggregationBuilder;
 import org.opensearch.search.aggregations.matrix.stats.MatrixStatsAggregationBuilder;
 import org.opensearch.search.suggest.Suggest;
 import org.opensearch.test.InternalAggregationTestCase;
@@ -809,7 +810,7 @@ public class RestHighLevelClientTests extends OpenSearchTestCase {
 
     public void testProvidedNamedXContents() {
         List<NamedXContentRegistry.Entry> namedXContents = RestHighLevelClient.getProvidedNamedXContents();
-        assertEquals(13, namedXContents.size());
+        assertEquals(14, namedXContents.size());
         Map<Class<?>, Integer> categories = new HashMap<>();
         List<String> names = new ArrayList<>();
         for (NamedXContentRegistry.Entry namedXContent : namedXContents) {
@@ -820,9 +821,10 @@ public class RestHighLevelClientTests extends OpenSearchTestCase {
             }
         }
         assertEquals("Had: " + categories, 3, categories.size());
-        assertEquals(Integer.valueOf(3), categories.get(Aggregation.class));
+        assertEquals(Integer.valueOf(4), categories.get(Aggregation.class));
         assertTrue(names.contains(ChildrenAggregationBuilder.NAME));
         assertTrue(names.contains(MatrixStatsAggregationBuilder.NAME));
+        assertTrue(names.contains(StringStatsAggregationBuilder.NAME));
         assertEquals(Integer.valueOf(5), categories.get(EvaluationMetric.class));
         assertTrue(names.contains(PrecisionAtK.NAME));
         assertTrue(names.contains(RecallAtK.NAME));

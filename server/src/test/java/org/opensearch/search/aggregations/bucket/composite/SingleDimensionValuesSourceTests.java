@@ -70,7 +70,7 @@ public class SingleDimensionValuesSourceTests extends OpenSearchTestCase {
         );
         assertNull(source.createSortedDocsProducerOrNull(mockIndexReader(100, 49), null));
         IndexReader reader = mockIndexReader(1, 1);
-        assertNotNull(source.createSortedDocsProducerOrNull(reader, new MatchAllDocsQuery()));
+        assertNotNull(source.createSortedDocsProducerOrNull(reader, MatchAllDocsQuery.INSTANCE));
         assertNotNull(source.createSortedDocsProducerOrNull(reader, null));
         assertNull(source.createSortedDocsProducerOrNull(reader, new TermQuery(new Term("foo", "bar"))));
         assertNull(source.createSortedDocsProducerOrNull(reader, new TermQuery(new Term("keyword", "toto)"))));
@@ -86,7 +86,7 @@ public class SingleDimensionValuesSourceTests extends OpenSearchTestCase {
             1,
             1
         );
-        assertNull(source.createSortedDocsProducerOrNull(reader, new MatchAllDocsQuery()));
+        assertNull(source.createSortedDocsProducerOrNull(reader, MatchAllDocsQuery.INSTANCE));
         assertNull(source.createSortedDocsProducerOrNull(reader, null));
 
         source = new BinaryValuesSource(
@@ -131,7 +131,7 @@ public class SingleDimensionValuesSourceTests extends OpenSearchTestCase {
         );
         assertNull(source.createSortedDocsProducerOrNull(mockIndexReader(100, 49), null));
         IndexReader reader = mockIndexReader(1, 1);
-        assertNotNull(source.createSortedDocsProducerOrNull(reader, new MatchAllDocsQuery()));
+        assertNotNull(source.createSortedDocsProducerOrNull(reader, MatchAllDocsQuery.INSTANCE));
         assertNotNull(source.createSortedDocsProducerOrNull(reader, null));
         assertNull(source.createSortedDocsProducerOrNull(reader, new TermQuery(new Term("foo", "bar"))));
         assertNull(source.createSortedDocsProducerOrNull(reader, new TermQuery(new Term("keyword", "toto)"))));
@@ -146,7 +146,7 @@ public class SingleDimensionValuesSourceTests extends OpenSearchTestCase {
             1,
             1
         );
-        assertNull(source.createSortedDocsProducerOrNull(reader, new MatchAllDocsQuery()));
+        assertNull(source.createSortedDocsProducerOrNull(reader, MatchAllDocsQuery.INSTANCE));
         assertNull(source.createSortedDocsProducerOrNull(reader, null));
         assertNull(source.createSortedDocsProducerOrNull(reader, new TermQuery(new Term("foo", "bar"))));
 
@@ -201,13 +201,13 @@ public class SingleDimensionValuesSourceTests extends OpenSearchTestCase {
                 );
                 assertNull(source.createSortedDocsProducerOrNull(mockIndexReader(100, 49), null));
                 IndexReader reader = mockIndexReader(1, 1);
-                assertNotNull(source.createSortedDocsProducerOrNull(reader, new MatchAllDocsQuery()));
+                assertNotNull(source.createSortedDocsProducerOrNull(reader, MatchAllDocsQuery.INSTANCE));
                 assertNotNull(source.createSortedDocsProducerOrNull(reader, null));
                 assertNotNull(source.createSortedDocsProducerOrNull(reader, LongPoint.newRangeQuery("number", 0, 1)));
                 assertNotNull(
                     source.createSortedDocsProducerOrNull(
                         reader,
-                        new IndexOrDocValuesQuery(LongPoint.newRangeQuery("number", 0, 1), new MatchAllDocsQuery())
+                        new IndexOrDocValuesQuery(LongPoint.newRangeQuery("number", 0, 1), MatchAllDocsQuery.INSTANCE)
                     )
                 );
                 assertNotNull(source.createSortedDocsProducerOrNull(reader, new FieldExistsQuery("number")));
@@ -215,7 +215,7 @@ public class SingleDimensionValuesSourceTests extends OpenSearchTestCase {
                 assertNotNull(
                     source.createSortedDocsProducerOrNull(
                         reader,
-                        new BoostQuery(new IndexOrDocValuesQuery(LongPoint.newRangeQuery("number", 0, 1), new MatchAllDocsQuery()), 2.0f)
+                        new BoostQuery(new IndexOrDocValuesQuery(LongPoint.newRangeQuery("number", 0, 1), MatchAllDocsQuery.INSTANCE), 2.0f)
                     )
                 );
                 assertNull(source.createSortedDocsProducerOrNull(reader, new TermQuery(new Term("keyword", "toto)"))));
@@ -231,7 +231,7 @@ public class SingleDimensionValuesSourceTests extends OpenSearchTestCase {
                     1,
                     1
                 );
-                assertNull(sourceWithMissing.createSortedDocsProducerOrNull(reader, new MatchAllDocsQuery()));
+                assertNull(sourceWithMissing.createSortedDocsProducerOrNull(reader, MatchAllDocsQuery.INSTANCE));
                 assertNull(sourceWithMissing.createSortedDocsProducerOrNull(reader, null));
                 assertNull(sourceWithMissing.createSortedDocsProducerOrNull(reader, new TermQuery(new Term("keyword", "toto)"))));
                 assertNull(sourceWithMissing.createSortedDocsProducerOrNull(reader, new FieldExistsQuery("number")));

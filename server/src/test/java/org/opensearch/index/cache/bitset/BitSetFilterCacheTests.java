@@ -235,7 +235,7 @@ public class BitSetFilterCacheTests extends OpenSearchTestCase {
         assertThat(cache.createListener(threadPool), nullValue());
 
         // getBitSetProducer throws when indicesCache is null
-        expectThrows(IllegalStateException.class, () -> cache.getBitSetProducer(new MatchAllDocsQuery()));
+        expectThrows(IllegalStateException.class, () -> cache.getBitSetProducer(MatchAllDocsQuery.INSTANCE));
 
         cache.close();
     }
@@ -314,7 +314,7 @@ public class BitSetFilterCacheTests extends OpenSearchTestCase {
         writer.close();
         reader = OpenSearchDirectoryReader.wrap(reader, new ShardId("test2", "_na_", 0));
 
-        BitSetProducer producer = cache.getBitSetProducer(new MatchAllDocsQuery());
+        BitSetProducer producer = cache.getBitSetProducer(MatchAllDocsQuery.INSTANCE);
 
         // The node-level cache doesn't validate index identity — it just caches.
         // This test verifies the producer works for any index.

@@ -56,7 +56,7 @@ public class AggregatorFactoriesCancellationTests extends AggregatorTestCase {
                 SearchContext searchContext = createSearchContext(
                     searcher,
                     createIndexSettings(),
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     bucketConsumer,
                     keywordField("field")
                 );
