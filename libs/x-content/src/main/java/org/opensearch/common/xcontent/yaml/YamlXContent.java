@@ -58,7 +58,9 @@ import org.snakeyaml.engine.v2.nodes.Tag;
 import org.snakeyaml.engine.v2.resolver.CoreScalarResolver;
 import org.snakeyaml.engine.v2.resolver.ScalarResolver;
 import org.snakeyaml.engine.v2.schema.CoreSchema;
+import tools.jackson.core.JacksonException;
 import tools.jackson.core.JsonEncoding;
+import tools.jackson.core.JsonToken;
 import tools.jackson.core.ObjectReadContext;
 import tools.jackson.core.StreamReadConstraints;
 import tools.jackson.core.StreamReadFeature;
@@ -124,6 +126,14 @@ public class YamlXContent implements XContent, XContentConstraints {
                     r,
                     false
                 ) {
+                    @Override
+                    public JsonToken nextToken() throws JacksonException {
+                        // Jackson YAML 3.3.1 leaves this flag set after NaN or infinity, blocking later BigInteger conversions.
+                        // Remove this override once OpenSearch uses a release with the fix for FasterXML/jackson-dataformats-text#825.
+                        _numberIsNaN = false;
+                        return super.nextToken();
+                    }
+
                     @Override
                     protected Boolean _matchYAMLBoolean(String value, int len) {
                         switch (len) {
