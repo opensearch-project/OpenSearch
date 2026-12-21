@@ -317,7 +317,7 @@ public class ContextIndexSearcherTests extends OpenSearchTestCase {
         assertEquals(1, searcher.count(new TermQuery(new Term("foo", "bar"))));
 
         // make sure scorers are created only once, see #1725
-        assertEquals(1, searcher.count(new CreateScorerOnceQuery(new MatchAllDocsQuery())));
+        assertEquals(1, searcher.count(new CreateScorerOnceQuery(MatchAllDocsQuery.INSTANCE)));
 
         TopDocs topDocs = searcher.search(new BoostQuery(new ConstantScoreQuery(new TermQuery(new Term("foo", "bar"))), 3f), 1);
         assertEquals(1, topDocs.totalHits.value());

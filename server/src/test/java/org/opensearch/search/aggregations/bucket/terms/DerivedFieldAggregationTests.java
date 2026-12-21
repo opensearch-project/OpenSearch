@@ -130,7 +130,7 @@ public class DerivedFieldAggregationTests extends AggregatorTestCase {
 
         TermsAggregationBuilder aggregationBuilder = new TermsAggregationBuilder("derived_terms").field("status").size(10);
 
-        testCase(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testCase(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             for (Document d : docs) {
                 iw.addDocument(d);
             }

@@ -100,7 +100,7 @@ public class ChildrenToParentAggregatorTests extends AggregatorTestCase {
         indexWriter.close();
         IndexReader indexReader = DirectoryReader.open(directory);
 
-        testCase(new MatchAllDocsQuery(), newSearcher(indexReader, false, true), childrenToParent -> {
+        testCase(MatchAllDocsQuery.INSTANCE, newSearcher(indexReader, false, true), childrenToParent -> {
             assertEquals(0, childrenToParent.getDocCount());
             Aggregation parentAggregation = childrenToParent.getAggregations().get("in_parent");
             assertEquals(0, childrenToParent.getDocCount());
@@ -124,7 +124,7 @@ public class ChildrenToParentAggregatorTests extends AggregatorTestCase {
         IndexSearcher indexSearcher = newSearcher(indexReader, false, true);
 
         // verify with all documents
-        testCase(new MatchAllDocsQuery(), indexSearcher, parent -> {
+        testCase(MatchAllDocsQuery.INSTANCE, indexSearcher, parent -> {
             int expectedTotalParents = 0;
             int expectedMinValue = Integer.MAX_VALUE;
             for (Tuple<Integer, Integer> expectedValues : expectedParentChildRelations.values()) {
@@ -193,7 +193,7 @@ public class ChildrenToParentAggregatorTests extends AggregatorTestCase {
         IndexSearcher indexSearcher = newSearcher(indexReader, false, true);
 
         // verify a terms-aggregation inside the parent-aggregation
-        testCaseTerms(new MatchAllDocsQuery(), indexSearcher, parent -> {
+        testCaseTerms(MatchAllDocsQuery.INSTANCE, indexSearcher, parent -> {
             assertNotNull(parent);
             assertTrue(JoinAggregationInspectionHelper.hasValue(parent));
             LongTerms valueTerms = parent.getAggregations().get("value_terms");
@@ -235,7 +235,7 @@ public class ChildrenToParentAggregatorTests extends AggregatorTestCase {
 
         // verify a terms-aggregation inside the parent-aggregation which itself is inside a
         // terms-aggregation on the child-documents
-        testCaseTermsParentTerms(new MatchAllDocsQuery(), indexSearcher, longTerms -> {
+        testCaseTermsParentTerms(MatchAllDocsQuery.INSTANCE, indexSearcher, longTerms -> {
             assertNotNull(longTerms);
 
             for (LongTerms.Bucket bucket : longTerms.getBuckets()) {
