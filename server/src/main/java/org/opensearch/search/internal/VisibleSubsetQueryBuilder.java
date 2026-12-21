@@ -83,9 +83,7 @@ public final class VisibleSubsetQueryBuilder extends AbstractQueryBuilder<Visibl
 
     @Override
     protected Query doToQuery(QueryShardContext context) throws IOException {
-        if (FeatureFlags.isEnabled(FeatureFlags.VISIBLE_SUBSET_STATISTICS_SETTING) == false) {
-            throw new IllegalStateException(disabledMessage());
-        }
+        // The searcher rejects the declaration when the feature flag is disabled.
         if (!(context.searcher() instanceof ContextIndexSearcher searcher)) {
             throw new IllegalStateException("Scoped statistics require a context index searcher");
         }
