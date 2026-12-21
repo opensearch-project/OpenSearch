@@ -34,6 +34,7 @@ import org.opensearch.transport.TransportRequest;
 import org.opensearch.wlm.MutableWorkloadGroupFragment;
 import org.opensearch.wlm.MutableWorkloadGroupFragment.ResiliencyMode;
 import org.opensearch.wlm.ResourceType;
+import org.opensearch.wlm.WorkloadGroupQueueSettings;
 import org.opensearch.wlm.WorkloadGroupThrottleSettings;
 import org.junit.After;
 import org.junit.Before;
@@ -46,7 +47,8 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Sends throttled create/update requests from a {@link WorkloadGroupThrottleSettings#MIN_SUPPORTED_VERSION} node to a
- * pre-throttling node over a real transport connection, as when the cluster-manager has not been upgraded yet, and checks
+ * pre-throttling node, and queue-configured ones from a {@link WorkloadGroupQueueSettings#MIN_SUPPORTED_VERSION} node to a
+ * pre-queueing node, over a real transport connection, as when the cluster-manager has not been upgraded yet, and checks
  * the error an operator would see.
  */
 public class ThrottledRequestForwardingTests extends OpenSearchTestCase {
@@ -56,6 +58,8 @@ public class ThrottledRequestForwardingTests extends OpenSearchTestCase {
     private ThreadPool threadPool;
     private MockTransportService newNode;
     private MockTransportService oldNode;
+    private MockTransportService queueNode;
+    private MockTransportService preQueueNode;
 
     @Before
     public void startNodes() {
@@ -63,12 +67,17 @@ public class ThrottledRequestForwardingTests extends OpenSearchTestCase {
         oldNode = startNode(VersionUtils.getPreviousVersion(WorkloadGroupThrottleSettings.MIN_SUPPORTED_VERSION));
         newNode = startNode(WorkloadGroupThrottleSettings.MIN_SUPPORTED_VERSION);
         newNode.connectToNode(oldNode.getLocalNode());
+        preQueueNode = startNode(VersionUtils.getPreviousVersion(WorkloadGroupQueueSettings.MIN_SUPPORTED_VERSION));
+        queueNode = startNode(WorkloadGroupQueueSettings.MIN_SUPPORTED_VERSION);
+        queueNode.connectToNode(preQueueNode.getLocalNode());
     }
 
     @After
     public void stopNodes() {
         newNode.close();
         oldNode.close();
+        queueNode.close();
+        preQueueNode.close();
         ThreadPool.terminate(threadPool, 30, TimeUnit.SECONDS);
     }
 
@@ -86,6 +95,20 @@ public class ThrottledRequestForwardingTests extends OpenSearchTestCase {
         assertBadRequestNamingVersion(forward(new UpdateWorkloadGroupRequest("throttled_group", throttledFragment())));
     }
 
+    public void testQueueOnlyCreateToPre311NodeIsBadRequest() throws IOException {
+        WorkloadGroup group = WorkloadGroup.builder()
+            .name("queued_group")
+            ._id("queued_group_id")
+            .mutableWorkloadGroupFragment(queueOnlyFragment())
+            .updatedAt(1690934400000L)
+            .build();
+        assertQueueBadRequest(forwardQueued(new CreateWorkloadGroupRequest(group)));
+    }
+
+    public void testQueueOnlyUpdateToPre311NodeIsBadRequest() throws IOException {
+        assertQueueBadRequest(forwardQueued(new UpdateWorkloadGroupRequest("queued_group", queueOnlyFragment())));
+    }
+
     private MockTransportService startNode(Version version) {
         MockTransportService service = MockTransportService.createNewService(Settings.EMPTY, version, threadPool, NoopTracer.INSTANCE);
         service.registerRequestHandler(
@@ -100,18 +123,35 @@ public class ThrottledRequestForwardingTests extends OpenSearchTestCase {
     }
 
     private Exception forward(TransportRequest request) {
+        return forward(newNode, oldNode, request);
+    }
+
+    private Exception forwardQueued(TransportRequest request) {
+        return forward(queueNode, preQueueNode, request);
+    }
+
+    private Exception forward(MockTransportService from, MockTransportService to, TransportRequest request) {
         PlainActionFuture<AcknowledgedResponse> future = new PlainActionFuture<>();
-        newNode.sendRequest(
-            oldNode.getLocalNode(),
-            ACTION,
-            request,
-            new ActionListenerResponseHandler<>(future, AcknowledgedResponse::new)
-        );
+        from.sendRequest(to.getLocalNode(), ACTION, request, new ActionListenerResponseHandler<>(future, AcknowledgedResponse::new));
         ExecutionException e = expectThrows(ExecutionException.class, () -> future.get(30, TimeUnit.SECONDS));
         return (Exception) e.getCause();
     }
 
     private void assertBadRequestNamingVersion(Exception e) throws IOException {
+        assertBadRequest(
+            e,
+            "cannot send workload group throttling to a node before version " + WorkloadGroupThrottleSettings.MIN_SUPPORTED_VERSION
+        );
+    }
+
+    private void assertQueueBadRequest(Exception e) throws IOException {
+        assertBadRequest(
+            e,
+            "cannot send workload group queue config to a node before version " + WorkloadGroupQueueSettings.MIN_SUPPORTED_VERSION
+        );
+    }
+
+    private void assertBadRequest(Exception e, String reason) throws IOException {
         assertTrue("expected a send failure but was " + e, e instanceof SendRequestTransportException);
         assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(e));
 
@@ -123,10 +163,7 @@ public class ThrottledRequestForwardingTests extends OpenSearchTestCase {
         @SuppressWarnings("unchecked")
         Map<String, Object> rootCause = ((List<Map<String, Object>>) ((Map<String, Object>) body.get("error")).get("root_cause")).get(0);
         assertEquals("illegal_argument_exception", rootCause.get("type"));
-        assertEquals(
-            "cannot send workload group throttling to a node before version " + WorkloadGroupThrottleSettings.MIN_SUPPORTED_VERSION,
-            rootCause.get("reason")
-        );
+        assertEquals(reason, rootCause.get("reason"));
     }
 
     private static MutableWorkloadGroupFragment throttledFragment() {
@@ -135,6 +172,16 @@ public class ThrottledRequestForwardingTests extends OpenSearchTestCase {
             Map.of(ResourceType.MEMORY, 0.5),
             Settings.EMPTY,
             Settings.builder().put("node_limit", 5).build()
+        );
+    }
+
+    private static MutableWorkloadGroupFragment queueOnlyFragment() {
+        return new MutableWorkloadGroupFragment(
+            ResiliencyMode.ENFORCED,
+            Map.of(ResourceType.MEMORY, 0.5),
+            Settings.EMPTY,
+            Settings.EMPTY,
+            Settings.builder().put("size_per_bucket", 50).build()
         );
     }
 }

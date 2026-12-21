@@ -450,6 +450,24 @@ public class AggregatorFactories {
         }
 
         /**
+         * A copy of this builder holding the same aggregation builders, in the same order, in collections
+         * of its own: adding an aggregation to the copy does not add it to this builder, while an
+         * aggregation both hold is the very same {@link AggregationBuilder} instance, so state another
+         * component attached to one of them is still reachable through either.
+         * <p>
+         * For a caller that may add an aggregation to a request's source without changing the source the
+         * request's own sender holds; see {@code SearchSourceBuilder#copyForRewrite}.
+         *
+         * @return a new builder with the same aggregations
+         */
+        public Builder shallowCopy() {
+            Builder copy = new Builder();
+            aggregationBuilders.forEach(copy::addAggregator);
+            pipelineAggregatorBuilders.forEach(copy::addPipelineAggregator);
+            return copy;
+        }
+
+        /**
          * Validate the root of the aggregation tree.
          */
         public ActionRequestValidationException validate(ActionRequestValidationException e) {

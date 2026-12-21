@@ -400,6 +400,32 @@ public class MultiMatchQueryBuilderTests extends AbstractQueryTestCase<MultiMatc
         assertEquals("[multi_match] unknown token [START_ARRAY] after [query]", e.getMessage());
     }
 
+    public void testNullFieldInFieldsArray() {
+        String json = """
+            {
+              "multi_match" : {
+                "query" : "test",
+                "fields" : [ "field1", null, "field2" ]
+              }
+            }""";
+
+        ParsingException e = expectThrows(ParsingException.class, () -> parseQuery(json));
+        assertEquals("[multi_match] field name in [fields] cannot be null", e.getMessage());
+    }
+
+    public void testNullFieldsValue() {
+        String json = """
+            {
+              "multi_match" : {
+                "query" : "test",
+                "fields" : null
+              }
+            }""";
+
+        ParsingException e = expectThrows(ParsingException.class, () -> parseQuery(json));
+        assertEquals("[multi_match] query does not support [fields]", e.getMessage());
+    }
+
     public void testExceptionUsingAnalyzerOnNumericField() {
         QueryShardContext shardContext = createShardContext();
         MultiMatchQueryBuilder multiMatchQueryBuilder = new MultiMatchQueryBuilder(6.075210893508043E-4);
@@ -556,19 +582,19 @@ public class MultiMatchQueryBuilderTests extends AbstractQueryTestCase<MultiMatc
             .field(KEYWORD_FIELD_NAME)
             .analyzer("stop")
             .toQuery(createShardContext());
-        expected = new DisjunctionMaxQuery(Arrays.asList(new MatchNoDocsQuery(), new MatchNoDocsQuery()), 0f);
+        expected = new DisjunctionMaxQuery(Arrays.asList(MatchNoDocsQuery.INSTANCE, MatchNoDocsQuery.INSTANCE), 0f);
         assertEquals(expected, query);
 
         query = new BoolQueryBuilder().should(new MultiMatchQueryBuilder("the").field(TEXT_FIELD_NAME).analyzer("stop"))
             .toQuery(createShardContext());
-        expected = new BooleanQuery.Builder().add(new MatchNoDocsQuery(), BooleanClause.Occur.SHOULD).build();
+        expected = new BooleanQuery.Builder().add(MatchNoDocsQuery.INSTANCE, BooleanClause.Occur.SHOULD).build();
         assertEquals(expected, query);
 
         query = new BoolQueryBuilder().should(
             new MultiMatchQueryBuilder("the").field(TEXT_FIELD_NAME).field(KEYWORD_FIELD_NAME).analyzer("stop")
         ).toQuery(createShardContext());
         expected = new BooleanQuery.Builder().add(
-            new DisjunctionMaxQuery(Arrays.asList(new MatchNoDocsQuery(), new MatchNoDocsQuery()), 0f),
+            new DisjunctionMaxQuery(Arrays.asList(MatchNoDocsQuery.INSTANCE, MatchNoDocsQuery.INSTANCE), 0f),
             BooleanClause.Occur.SHOULD
         ).build();
         assertEquals(expected, query);

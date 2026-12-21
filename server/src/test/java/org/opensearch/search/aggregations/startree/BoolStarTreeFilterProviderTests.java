@@ -1343,4 +1343,30 @@ public class BoolStarTreeFilterProviderTests extends OpenSearchTestCase {
     private void assertExactMatchValue(ExactMatchDimFilter filter, Long expectedValue) {
         assertEquals(expectedValue, filter.getRawValues().getFirst());
     }
+
+    public void testClauseThatMatchesNothingNextToAnotherOnTheSameDimensionReturnsNull() throws IOException {
+        // A range beyond the field type's bounds matches nothing; intersecting it used to fail the request
+        for (BoolQueryBuilder boolQuery : List.of(
+            new BoolQueryBuilder().filter(new TermQueryBuilder(STATUS, 200)).filter(new RangeQueryBuilder(STATUS).gt(Integer.MAX_VALUE)),
+            new BoolQueryBuilder().filter(new RangeQueryBuilder(STATUS).gt(Integer.MAX_VALUE)).filter(new TermQueryBuilder(STATUS, 200))
+        )) {
+            StarTreeFilterProvider provider = StarTreeFilterProvider.SingletonFactory.getProvider(boolQuery);
+            assertNull(boolQuery.toString(), provider.getFilter(searchContext, boolQuery, compositeFieldType));
+        }
+    }
+
+    public void testMustNotNextToOtherClausesReturnsNull() throws IOException {
+        // The star-tree cannot exclude documents: a must_not next to other clauses must not be dropped
+        for (BoolQueryBuilder boolQuery : List.of(
+            new BoolQueryBuilder().filter(new TermQueryBuilder(METHOD, "GET")).mustNot(new TermQueryBuilder(STATUS, 200)),
+            new BoolQueryBuilder().must(new TermQueryBuilder(METHOD, "GET")).mustNot(new TermQueryBuilder(STATUS, 200)),
+            new BoolQueryBuilder().should(new TermQueryBuilder(METHOD, "GET")).mustNot(new TermQueryBuilder(STATUS, 200)),
+            new BoolQueryBuilder().filter(
+                new BoolQueryBuilder().must(new TermQueryBuilder(METHOD, "GET")).mustNot(new TermQueryBuilder(STATUS, 200))
+            )
+        )) {
+            StarTreeFilterProvider provider = StarTreeFilterProvider.SingletonFactory.getProvider(boolQuery);
+            assertNull(boolQuery.toString(), provider.getFilter(searchContext, boolQuery, compositeFieldType));
+        }
+    }
 }

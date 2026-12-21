@@ -53,6 +53,7 @@ import org.junit.BeforeClass;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -126,6 +127,52 @@ public class JsonLoggerTests extends OpenSearchTestCase {
         });
     }
 
+
+    public void testSearchSlowLogJsonReportsQueueWait() throws IOException {
+        final Logger searchSlowLogger = LogManager.getLogger("index.search.slowlog.query");
+        searchSlowLogger.trace(new TestSearchSlowLogMessage());
+
+        final Path path = PathUtils.get(
+            System.getProperty("opensearch.logs.base_path"),
+            System.getProperty("opensearch.logs.cluster_name") + "_index_search_slowlog.json"
+        );
+
+        try (Stream<Map<String, String>> stream = JsonLogsStream.mapStreamFrom(path)) {
+            List<Map<String, String>> jsonLogs = stream.collect(Collectors.toList());
+
+            assertThat(
+                jsonLogs,
+                contains(
+                    allOf(
+                        hasEntry("type", "index_search_slowlog"),
+                        hasEntry("took", "10ms"),
+                        hasEntry("took_millis", "10"),
+                        hasEntry("queue_wait", "487ms"),
+                        hasEntry("queue_wait_millis", "487")
+                    )
+                )
+            );
+        }
+    }
+
+    /**
+     * Stands in for {@code SearchSlowLog.SearchSlowLogMessage}, which is not visible from this package. Only the
+     * fields this test asserts on are populated, which is enough to exercise the appender's field list.
+     */
+    private static class TestSearchSlowLogMessage extends OpenSearchLogMessage {
+        TestSearchSlowLogMessage() {
+            super(fields(), "");
+        }
+
+        private static Map<String, Object> fields() {
+            Map<String, Object> fields = new HashMap<>();
+            fields.put("took", "10ms");
+            fields.put("took_millis", "10");
+            fields.put("queue_wait", "487ms");
+            fields.put("queue_wait_millis", "487");
+            return fields;
+        }
+    }
 
     public void testDeprecatedMessageWithoutXOpaqueId() throws IOException {
         final Logger testLogger = LogManager.getLogger("test");

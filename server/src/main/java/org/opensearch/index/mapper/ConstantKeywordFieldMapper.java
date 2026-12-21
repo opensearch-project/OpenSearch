@@ -160,7 +160,7 @@ public class ConstantKeywordFieldMapper extends ParametrizedFieldMapper {
 
         @Override
         public Query existsQuery(QueryShardContext context) {
-            return new MatchAllDocsQuery();
+            return MatchAllDocsQuery.INSTANCE;
         }
 
         @Override
@@ -182,17 +182,17 @@ public class ConstantKeywordFieldMapper extends ParametrizedFieldMapper {
             }
 
             if (lowerTerm != null && upperTerm != null && ((String) lowerTerm).compareTo((String) upperTerm) > 0) {
-                return new MatchNoDocsQuery();
+                return MatchNoDocsQuery.INSTANCE;
             }
 
             if (lowerTerm != null && ((String) lowerTerm).compareTo(value) > (includeLower ? 0 : -1)) {
-                return new MatchNoDocsQuery();
+                return MatchNoDocsQuery.INSTANCE;
             }
 
             if (upperTerm != null && ((String) upperTerm).compareTo(value) < (includeUpper ? 0 : 1)) {
-                return new MatchNoDocsQuery();
+                return MatchNoDocsQuery.INSTANCE;
             }
-            return new MatchAllDocsQuery();
+            return MatchAllDocsQuery.INSTANCE;
         }
 
         @Override
@@ -212,9 +212,9 @@ public class ConstantKeywordFieldMapper extends ParametrizedFieldMapper {
             ByteRunAutomaton byteRunAutomaton = new ByteRunAutomaton(automaton);
             BytesRef valueBytes = BytesRefs.toBytesRef(this.value);
             if (byteRunAutomaton.run(valueBytes.bytes, valueBytes.offset, valueBytes.length)) {
-                return new MatchAllDocsQuery();
+                return MatchAllDocsQuery.INSTANCE;
             } else {
-                return new MatchNoDocsQuery();
+                return MatchNoDocsQuery.INSTANCE;
             }
         }
 

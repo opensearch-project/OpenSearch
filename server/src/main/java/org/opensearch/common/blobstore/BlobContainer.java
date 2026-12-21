@@ -34,6 +34,7 @@ package org.opensearch.common.blobstore;
 
 import org.apache.logging.log4j.LogManager;
 import org.opensearch.cluster.metadata.CryptoMetadata;
+import org.opensearch.common.CheckedFunction;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.core.action.ActionListener;
@@ -438,5 +439,26 @@ public interface BlobContainer {
         List<BlobMetadata> blobNames = new ArrayList<>(listBlobsByPrefix(blobNamePrefix).values());
         blobNames.sort(blobNameSortOrder.comparator());
         return blobNames.subList(0, Math.min(blobNames.size(), limit));
+    }
+
+    /**
+     * Lists the blobs that match the prefix in sorted order, one page at a time, without holding the whole listing. Pages come
+     * in order and are never empty. The listing stops when the consumer returns false or after the last page. Consumer
+     * exceptions propagate unchanged, and a failed listing may already have delivered pages. The default lists nothing.
+     *
+     * @param blobNamePrefix    the prefix to match against blob names in the container
+     * @param startAfter        list only blobs whose names sort after this name, or null to start from the first blob
+     * @param blobNameSortOrder the order to list blobs in
+     * @param pageConsumer      receives each page; returns false to stop the listing
+     * @return false, without calling {@code pageConsumer}, if this container cannot list page by page in this order
+     * @throws IOException if the listing fails
+     */
+    default boolean listBlobsByPrefixInSortedOrderByPage(
+        String blobNamePrefix,
+        @Nullable String startAfter,
+        BlobNameSortOrder blobNameSortOrder,
+        CheckedFunction<List<BlobMetadata>, Boolean, IOException> pageConsumer
+    ) throws IOException {
+        return false;
     }
 }

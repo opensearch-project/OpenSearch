@@ -71,9 +71,14 @@ import static org.opensearch.cluster.metadata.IndexMetadata.INDEX_NUMBER_OF_SHAR
 public class ShardLimitValidator {
 
     public static final String SETTING_MAX_SHARDS_PER_CLUSTER_KEY = "cluster.routing.allocation.total_shards_limit";
+    public static final int DEFAULT_MAX_SHARDS_PER_NODE = 1000;
+    /**
+     * Default per warm node shard limit, four times the per node limit for local shards.
+     */
+    public static final int DEFAULT_MAX_REMOTE_CAPABLE_SHARDS_PER_NODE = 4 * DEFAULT_MAX_SHARDS_PER_NODE;
     public static final Setting<Integer> SETTING_CLUSTER_MAX_SHARDS_PER_NODE = Setting.intSetting(
         "cluster.max_shards_per_node",
-        1000,
+        DEFAULT_MAX_SHARDS_PER_NODE,
         1,
         new MaxShardPerNodeLimitValidator(),
         Setting.Property.Dynamic,
@@ -91,7 +96,7 @@ public class ShardLimitValidator {
 
     public static final Setting<Integer> SETTING_CLUSTER_MAX_REMOTE_CAPABLE_SHARDS_PER_NODE = Setting.intSetting(
         "cluster.max_remote_capable_shards_per_node",
-        1000,
+        DEFAULT_MAX_REMOTE_CAPABLE_SHARDS_PER_NODE,
         1,
         new MaxRemoteCapableShardPerNodeLimitValidator(),
         Setting.Property.Dynamic,

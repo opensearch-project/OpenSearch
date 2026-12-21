@@ -97,6 +97,7 @@ import org.opensearch.index.mapper.ParsedDocument;
 import org.opensearch.index.mapper.Uid;
 import org.opensearch.index.remote.RemoteStoreUtils;
 import org.opensearch.index.remote.RemoteTranslogTransferTracker;
+import org.opensearch.index.security.ReadAccessPolicyProvider;
 import org.opensearch.index.shard.IndexEventListener;
 import org.opensearch.index.shard.IndexingOperationListener;
 import org.opensearch.index.shard.SearchOperationListener;
@@ -837,7 +838,8 @@ public class IndexModuleTests extends OpenSearchTestCase {
             storeFactories,
             null,
             null,
-            Collections.emptyMap()
+            Collections.emptyMap(),
+            ReadAccessPolicyProvider.unrestricted()
         );
 
         // Test that IndexService can be created successfully with valid store factory
@@ -870,7 +872,8 @@ public class IndexModuleTests extends OpenSearchTestCase {
             storeFactories,
             null,
             null,
-            Collections.emptyMap()
+            Collections.emptyMap(),
+            ReadAccessPolicyProvider.unrestricted()
         );
 
         // Test that IndexService uses default store when setting is empty
@@ -901,7 +904,8 @@ public class IndexModuleTests extends OpenSearchTestCase {
             Collections.emptyMap(),
             null,
             null,
-            Collections.emptyMap()
+            Collections.emptyMap(),
+            ReadAccessPolicyProvider.unrestricted()
         );
 
         IllegalArgumentException exception = expectThrows(IllegalArgumentException.class, () -> newIndexService(module));

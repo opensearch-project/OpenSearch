@@ -80,7 +80,7 @@ public class SerialDiffAggregatorTests extends AggregatorTestCase {
                 MappedFieldType valueFieldType = new NumberFieldMapper.NumberFieldType(VALUE_FIELD, NumberFieldMapper.NumberType.LONG);
                 InternalDateHistogram histogram = searchAndReduce(
                     indexSearcher,
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     histo,
                     1000,
                     new MappedFieldType[] { dateFieldType, valueFieldType }
