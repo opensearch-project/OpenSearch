@@ -42,23 +42,34 @@ public class Constraint implements Predicate<Constraint.ConstraintParams> {
 
     static class ConstraintParams {
         private ShardsBalancer balancer;
-        private BalancedShardsAllocator.ModelNode node;
+        final int indexShards;
+        final int primaryShards;
+        final int indexPrimaryShards;
         private String index;
         private long PrimaryConstraintThreshold;
 
         ConstraintParams(ShardsBalancer balancer, BalancedShardsAllocator.ModelNode node, String index, long primaryConstraintThreshold) {
+            this(balancer, index, node.numShards(index), node.numPrimaryShards(), node.numPrimaryShards(index), primaryConstraintThreshold);
+        }
+
+        ConstraintParams(
+            ShardsBalancer balancer,
+            String index,
+            int indexShards,
+            int primaryShards,
+            int indexPrimaryShards,
+            long primaryConstraintThreshold
+        ) {
             this.balancer = balancer;
-            this.node = node;
+            this.indexShards = indexShards;
+            this.primaryShards = primaryShards;
+            this.indexPrimaryShards = indexPrimaryShards;
             this.index = index;
             this.PrimaryConstraintThreshold = primaryConstraintThreshold;
         }
 
         public ShardsBalancer getBalancer() {
             return balancer;
-        }
-
-        public BalancedShardsAllocator.ModelNode getNode() {
-            return node;
         }
 
         public String getIndex() {

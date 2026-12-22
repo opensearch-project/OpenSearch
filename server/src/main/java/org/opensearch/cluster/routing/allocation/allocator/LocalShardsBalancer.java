@@ -27,12 +27,14 @@ import org.opensearch.cluster.routing.allocation.AllocationDecision;
 import org.opensearch.cluster.routing.allocation.MoveDecision;
 import org.opensearch.cluster.routing.allocation.NodeAllocationResult;
 import org.opensearch.cluster.routing.allocation.RoutingAllocation;
+import org.opensearch.cluster.routing.allocation.allocator.BalancedShardsAllocator.ModelNode;
 import org.opensearch.cluster.routing.allocation.decider.AllocationDeciders;
 import org.opensearch.cluster.routing.allocation.decider.Decision;
 import org.opensearch.cluster.routing.allocation.decider.DiskThresholdDecider;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.collect.Tuple;
 import org.opensearch.common.util.FeatureFlags;
+import org.opensearch.core.index.Index;
 import org.opensearch.gateway.PriorityComparator;
 
 import java.util.ArrayList;
@@ -69,6 +71,8 @@ public class LocalShardsBalancer extends ShardsBalancer {
     @Nullable
     private final NodeGroup group;
     private final Map<String, BalancedShardsAllocator.ModelNode> nodes;
+    private final Set<String> nodesWithExclusions = new HashSet<>();
+    private boolean hasSimulatedChanges;
     private final RoutingAllocation allocation;
     private final RoutingNodes routingNodes;
     private final ShardMovementStrategy shardMovementStrategy;
@@ -886,6 +890,10 @@ public class LocalShardsBalancer extends ShardsBalancer {
                     }
                 }
             }
+            // Before any simulations a difference means the node also owns shards outside this group or pool.
+            if (rn.numberOfOwningShards() != node.numShards()) {
+                nodesWithExclusions.add(rn.nodeId());
+            }
         }
         return nodes;
     }
@@ -1026,6 +1034,7 @@ public class LocalShardsBalancer extends ShardsBalancer {
                             allocation.metadata(),
                             allocation.routingTable()
                         );
+                        hasSimulatedChanges = true;
                         minNode.addShard(shard.initialize(minNode.getNodeId(), null, shardSize));
                         ++totalShardCount;
                     } else {
@@ -1174,9 +1183,8 @@ public class LocalShardsBalancer extends ShardsBalancer {
     private static final Comparator<ShardRouting> PRIMARY_FIRST = Comparator.comparing(ShardRouting::primary).reversed();
 
     /**
-     * Tries to find a relocation from the max node to the minimal node for an arbitrary shard of the given index on the
-     * balance model. Iff this method returns a <code>true</code> the relocation has already been executed on the
-     * simulation model as well as on the cluster.
+     * Returns true when the model changed and the caller must refresh both node weights.
+     * A throttled relocation changes only the model. A rejected pair changes neither view.
      */
     private boolean tryRelocateShard(BalancedShardsAllocator.ModelNode minNode, BalancedShardsAllocator.ModelNode maxNode, String idx) {
         final BalancedShardsAllocator.ModelIndex index = maxNode.getIndex(idx);
@@ -1202,42 +1210,89 @@ public class LocalShardsBalancer extends ShardsBalancer {
                 if (allocationDecision.type() == Decision.Type.NO) {
                     continue;
                 }
-                // This is a safety net which prevents un-necessary primary shard relocations from maxNode to minNode when
-                // doing such relocation wouldn't help in primary balance. The condition won't be applicable when we enable node level
-                // primary rebalance
-                if (preferPrimaryBalance == true
-                    && preferPrimaryRebalance == false
-                    && shard.primary()
-                    && maxNode.numPrimaryShards(shard.getIndexName()) - minNode.numPrimaryShards(shard.getIndexName()) < 2) {
+                if (shard.primary() && canMovePrimary(maxNode, minNode, idx) == false) {
                     continue;
                 }
-                // Relax the above condition to per node to allow rebalancing to attain global balance
-                if (preferPrimaryRebalance == true && shard.primary() && maxNode.numPrimaryShards() - minNode.numPrimaryShards() < 2) {
-                    continue;
+                final boolean relocate = allocationDecision.type() == Decision.Type.YES && rebalanceDecision.type() == Decision.Type.YES;
+                if (relocate && hasSimulatedChanges) {
+                    final RoutingNode source = maxNode.getRoutingNode();
+                    final RoutingNode target = minNode.getRoutingNode();
+                    if (shard.primary()
+                        && (preferPrimaryBalance || preferPrimaryRebalance)
+                        && owningPrimaries(source, shard.index()) - owningPrimaries(target, shard.index()) < 2) {
+                        continue;
+                    }
+                    // Keep the sign. A projected donor can actually be lighter than the destination.
+                    final float delta = routingWeight(source, shard.index()) - routingWeight(target, shard.index());
+                    if (delta <= 1.0f || lessThan(delta, threshold)) {
+                        // Leave the model unchanged so another destination can be tried.
+                        return false;
+                    }
                 }
-                final Decision decision = new Decision.Multi().add(allocationDecision).add(rebalanceDecision);
                 maxNode.removeShard(shard);
-                --totalShardCount;
                 long shardSize = allocation.clusterInfo().getShardSize(shard, ShardRouting.UNAVAILABLE_EXPECTED_SHARD_SIZE);
-
-                if (decision.type() == Decision.Type.YES) {
-                    /* only allocate on the cluster if we are not throttled */
+                if (relocate) {
                     logger.debug("Relocate [{}] from [{}] to [{}]", shard, maxNode.getNodeId(), minNode.getNodeId());
                     minNode.addShard(routingNodes.relocateShard(shard, minNode.getNodeId(), shardSize, allocation.changes()).v1());
-                    ++totalShardCount;
-                    return true;
                 } else {
-                    /* allocate on the model even if throttled */
                     logger.debug("Simulate relocation of [{}] from [{}] to [{}]", shard, maxNode.getNodeId(), minNode.getNodeId());
-                    assert decision.type() == Decision.Type.THROTTLE;
+                    hasSimulatedChanges = true;
                     minNode.addShard(shard.relocate(minNode.getNodeId(), shardSize));
-                    ++totalShardCount;
-                    return false;
                 }
+                return true;
             }
         }
         logger.trace("No shards of [{}] can relocate from [{}] to [{}]", idx, maxNode.getNodeId(), minNode.getNodeId());
         return false;
     }
 
+    private boolean canMovePrimary(ModelNode source, ModelNode target, String index) {
+        // Node-level primary rebalancing relaxes the per-index restriction to achieve global balance.
+        if (preferPrimaryRebalance) {
+            return source.numPrimaryShards() - target.numPrimaryShards() >= 2;
+        }
+        return preferPrimaryBalance == false || source.numPrimaryShards(index) - target.numPrimaryShards(index) >= 2;
+    }
+
+    private int owningPrimaries(RoutingNode node, Index index) {
+        int count = preferPrimaryRebalance ? node.numberOfOwningPrimaryShards() : node.numberOfOwningPrimaryShardsForIndex(index);
+        if (nodesWithExclusions.contains(node.nodeId())) {
+            for (ShardRouting shard : node) {
+                if (shard.primary()
+                    && (preferPrimaryRebalance || index.equals(shard.index()))
+                    && shard.relocating() == false
+                    && canShardBeSkipped(shard)) {
+                    count--;
+                }
+            }
+        }
+        return count;
+    }
+
+    private float routingWeight(RoutingNode node, Index index) {
+        int shards = node.numberOfOwningShards();
+        int indexShards = node.numberOfOwningShardsForIndex(index);
+        int primaryShards = node.numberOfOwningPrimaryShards();
+        int indexPrimaryShards = preferPrimaryBalance ? node.numberOfOwningPrimaryShardsForIndex(index) : 0;
+        if (nodesWithExclusions.contains(node.nodeId())) {
+            for (ShardRouting shard : node) {
+                if (shard.relocating() == false && canShardBeSkipped(shard)) {
+                    shards--;
+                    if (shard.primary()) {
+                        primaryShards--;
+                    }
+                    if (index.equals(shard.index())) {
+                        indexShards--;
+                        if (preferPrimaryBalance && shard.primary()) {
+                            indexPrimaryShards--;
+                        }
+                    }
+                }
+            }
+        }
+        if (preferPrimaryBalance == false && preferPrimaryRebalance == false) {
+            return weight.weight(this, index.getName(), shards, indexShards);
+        }
+        return weight.weightWithRebalanceConstraints(this, index.getName(), shards, indexShards, primaryShards, indexPrimaryShards);
+    }
 }

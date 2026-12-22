@@ -46,4 +46,16 @@ public class RebalanceConstraints {
         Constraint.ConstraintParams params = new Constraint.ConstraintParams(balancer, node, index, primaryConstraintThreshold);
         return params.weight(constraints);
     }
+
+    public long weight(
+        ShardsBalancer balancer,
+        String index,
+        int indexShards,
+        int primaryShards,
+        int indexPrimaryShards,
+        long primaryConstraintThreshold
+    ) {
+        return new Constraint.ConstraintParams(balancer, index, indexShards, primaryShards, indexPrimaryShards, primaryConstraintThreshold)
+            .weight(constraints);
+    }
 }
