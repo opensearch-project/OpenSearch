@@ -182,10 +182,10 @@ public class PercolateQueryTests extends OpenSearchTestCase {
                 "_name",
                 queryStore,
                 Collections.singletonList(new BytesArray("c")),
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 percolateSearcher,
                 null,
-                new MatchAllDocsQuery()
+                MatchAllDocsQuery.INSTANCE
             )
         );
         topDocs = shardSearcher.search(query, 10);

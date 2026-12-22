@@ -44,6 +44,7 @@ public class WorkloadGroupTask extends CancellableTask {
     private volatile String throttlePrincipal;
     private volatile boolean throttleCounted;
     private volatile boolean admissionRejected;
+    private volatile boolean waitedInQueue;
 
     public WorkloadGroupTask(long id, String type, String action, String description, TaskId parentTaskId, Map<String, String> headers) {
         this(id, type, action, description, parentTaskId, headers, NO_TIMEOUT, System::nanoTime);
@@ -149,6 +150,16 @@ public class WorkloadGroupTask extends CancellableTask {
     /** Whether search admission refused this task. */
     boolean isAdmissionRejected() {
         return admissionRejected;
+    }
+
+    /** Marks this task's request as having waited in the WLM request queue before it was admitted. */
+    void markWaitedInQueue() {
+        this.waitedInQueue = true;
+    }
+
+    /** Whether this task's request waited in the WLM request queue before it was admitted. */
+    boolean hasWaitedInQueue() {
+        return waitedInQueue;
     }
 
     public long getElapsedTime() {

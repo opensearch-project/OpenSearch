@@ -191,7 +191,7 @@ public class NestedAggregatorTests extends AggregatorTestCase {
 
                 InternalNested nested = searchAndReduce(
                     newSearcher(indexReader, false, true),
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     nestedBuilder,
                     fieldType
                 );
@@ -242,7 +242,7 @@ public class NestedAggregatorTests extends AggregatorTestCase {
                 InternalNested nested = searchAndReduce(
                     createIndexSettings(),
                     newSearcher(indexReader, false, true),
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     nestedBuilder,
                     DEFAULT_MAX_BUCKETS,
                     true,
@@ -301,7 +301,7 @@ public class NestedAggregatorTests extends AggregatorTestCase {
                 InternalNested nested = searchAndReduce(
                     createIndexSettings(),
                     newSearcher(indexReader, false, true),
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     nestedBuilder,
                     DEFAULT_MAX_BUCKETS,
                     true,
@@ -361,7 +361,7 @@ public class NestedAggregatorTests extends AggregatorTestCase {
                 InternalNested nested = searchAndReduce(
                     createIndexSettings(),
                     newSearcher(indexReader, false, true),
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     nestedBuilder,
                     DEFAULT_MAX_BUCKETS,
                     true,
@@ -486,7 +486,7 @@ public class NestedAggregatorTests extends AggregatorTestCase {
 
                 Terms terms = searchAndReduce(
                     newSearcher(indexReader, false, true),
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     termsBuilder,
                     fieldType1,
                     fieldType2
@@ -541,7 +541,7 @@ public class NestedAggregatorTests extends AggregatorTestCase {
 
                 terms = searchAndReduce(
                     newSearcher(indexReader, false, true),
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     termsBuilder,
                     fieldType1,
                     fieldType2
@@ -633,7 +633,7 @@ public class NestedAggregatorTests extends AggregatorTestCase {
 
                 Terms terms = searchAndReduce(
                     newSearcher(indexReader, false, true),
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     termsBuilder,
                     fieldType1,
                     fieldType2
@@ -796,7 +796,7 @@ public class NestedAggregatorTests extends AggregatorTestCase {
                 InternalNested nested = searchAndReduce(
                     createIndexSettings(),
                     newSearcher(indexReader, false, true),
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     agg,
                     DEFAULT_MAX_BUCKETS,
                     true,
@@ -805,7 +805,7 @@ public class NestedAggregatorTests extends AggregatorTestCase {
                 Nested aliasNested = searchAndReduce(
                     createIndexSettings(),
                     newSearcher(indexReader, false, true),
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     aliasAgg,
                     DEFAULT_MAX_BUCKETS,
                     true,
@@ -860,7 +860,7 @@ public class NestedAggregatorTests extends AggregatorTestCase {
                 InternalNested nested = searchAndReduce(
                     createIndexSettings(),
                     newSearcher(indexReader, false, true),
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     nestedBuilder,
                     DEFAULT_MAX_BUCKETS,
                     true,
@@ -897,7 +897,7 @@ public class NestedAggregatorTests extends AggregatorTestCase {
                     new TermsAggregationBuilder("resellers").field("reseller_id").size(numResellers)
                 )
             );
-        testCase(b, new MatchAllDocsQuery(), buildResellerData(numProducts, numResellers), result -> {
+        testCase(b, MatchAllDocsQuery.INSTANCE, buildResellerData(numProducts, numResellers), result -> {
             LongTerms products = (LongTerms) result;
             assertThat(
                 products.getBuckets().stream().map(LongTerms.Bucket::getKeyAsNumber).collect(toList()),

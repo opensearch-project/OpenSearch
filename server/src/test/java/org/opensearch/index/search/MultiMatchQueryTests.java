@@ -201,13 +201,13 @@ public class MultiMatchQueryTests extends OpenSearchSingleNodeTestCase {
         FakeFieldType ft2 = new FakeFieldType("bar") {
             @Override
             public Query termQuery(Object value, QueryShardContext context) {
-                return new MatchAllDocsQuery();
+                return MatchAllDocsQuery.INSTANCE;
             }
         };
         Term[] terms = new Term[] { new Term("foo", "baz") };
         float[] boosts = new float[] { 2 };
         Query expectedDisjunct1 = BlendedTermQuery.dismaxBlendedQuery(terms, boosts, 1.0f);
-        Query expectedDisjunct2 = new BoostQuery(new MatchAllDocsQuery(), 3);
+        Query expectedDisjunct2 = new BoostQuery(MatchAllDocsQuery.INSTANCE, 3);
         Query expected = new DisjunctionMaxQuery(Arrays.asList(expectedDisjunct2, expectedDisjunct1), 1.0f);
         Query actual = MultiMatchQuery.blendTerm(indexService.newQueryShardContext(randomInt(20), null, () -> {
             throw new UnsupportedOperationException();

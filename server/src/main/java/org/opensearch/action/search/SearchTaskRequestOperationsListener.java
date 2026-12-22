@@ -24,15 +24,18 @@ public final class SearchTaskRequestOperationsListener extends SearchRequestOper
     }
 
     @Override
-    public void onRequestEnd(SearchPhaseContext context, SearchRequestContext searchRequestContext) {
+    public void onRequestEnd(SearchRequestContext searchRequestContext) {
         // Refresh the coordinator node level resource usages
-        taskResourceTrackingService.refreshResourceStats(context.getTask());
+        final SearchTask task = searchRequestContext.getTask();
+        if (task != null) {
+            taskResourceTrackingService.refreshResourceStats(task);
+        }
         // Remove the shard level resource usages from thread context
         taskResourceTrackingService.removeTaskResourceUsage();
     }
 
     @Override
-    public void onRequestFailure(SearchPhaseContext context, SearchRequestContext searchRequestContext) {
+    public void onRequestFailure(SearchRequestContext searchRequestContext) {
         taskResourceTrackingService.removeTaskResourceUsage();
     }
 }

@@ -84,7 +84,7 @@ public class IndicesRequestCacheCleanupIT extends OpenSearchIntegTestCase {
 
         assertCacheState(client, index, 0, 1);
         // Index but don't refresh
-        indexRandom(false, client.prepareIndex(index).setSource("k", "hello2"));
+        client.prepareIndex(index).setSource("k", "hello2").get();
         resp = client.prepareSearch(index).setRequestCache(true).setQuery(QueryBuilders.termQuery("k", "hello")).get();
         assertSearchResponse(resp);
         // Should expect hit as here as refresh didn't happen
@@ -182,7 +182,7 @@ public class IndicesRequestCacheCleanupIT extends OpenSearchIntegTestCase {
         assertTrue(getRequestCacheStats(client, index2).getMemorySizeInBytes() > 0);
 
         // create 1 stale key
-        indexRandom(false, client.prepareIndex(index2).setId("1").setSource("d", "hello"));
+        client.prepareIndex(index2).setId("1").setSource("d", "hello").get();
         forceMerge(client, index2);
         // sleep until cache cleaner would have cleaned up the stale key from index 2
         assertBusy(() -> {
@@ -232,7 +232,7 @@ public class IndicesRequestCacheCleanupIT extends OpenSearchIntegTestCase {
         assertTrue(getRequestCacheStats(client, index2).getMemorySizeInBytes() > 0);
 
         // create 1 stale key
-        indexRandom(false, client.prepareIndex(index2).setId("1").setSource("d", "hello"));
+        client.prepareIndex(index2).setId("1").setSource("d", "hello").get();
         forceMerge(client, index2);
         // sleep until cache cleaner would have cleaned up the stale key from index 2
         assertBusy(() -> {
@@ -328,7 +328,7 @@ public class IndicesRequestCacheCleanupIT extends OpenSearchIntegTestCase {
         assertTrue(getRequestCacheStats(client, index2).getMemorySizeInBytes() > 0);
 
         // create 1 stale key
-        indexRandom(false, client.prepareIndex(index2).setId("1").setSource("d", "hello"));
+        client.prepareIndex(index2).setId("1").setSource("d", "hello").get();
         forceMerge(client, index2);
         // sleep until cache cleaner would have cleaned up the stale key from index 2
         assertBusy(() -> {
@@ -376,7 +376,7 @@ public class IndicesRequestCacheCleanupIT extends OpenSearchIntegTestCase {
         assertTrue(getRequestCacheStats(client, index2).getMemorySizeInBytes() > 0);
 
         // force refresh so that it creates 1 stale key
-        indexRandom(false, client.prepareIndex(index2).setId("1").setSource("d", "hello"));
+        client.prepareIndex(index2).setId("1").setSource("d", "hello").get();
         forceMerge(client, index2);
         // sleep until cache cleaner would have cleaned up the stale key from index 2
         assertBusy(() -> {
@@ -419,7 +419,7 @@ public class IndicesRequestCacheCleanupIT extends OpenSearchIntegTestCase {
         assertTrue(getRequestCacheStats(client, index2).getMemorySizeInBytes() > 0);
 
         // create 1 stale key
-        indexRandom(false, client.prepareIndex(index2).setId("1").setSource("d", "hello"));
+        client.prepareIndex(index2).setId("1").setSource("d", "hello").get();
         forceMerge(client, index2);
         // sleep until cache cleaner would have cleaned up the stale key from index 2
         assertBusy(() -> {
@@ -468,7 +468,7 @@ public class IndicesRequestCacheCleanupIT extends OpenSearchIntegTestCase {
         assertTrue(finalMemorySizeForIndex1 > 0);
 
         // create 1 stale key
-        indexRandom(false, client.prepareIndex(index2).setId("1").setSource("d", "hello"));
+        client.prepareIndex(index2).setId("1").setSource("d", "hello").get();
         forceMerge(client, index2);
         assertBusy(() -> {
             // cache cleaner should NOT have cleaned up the stale key from index 2
@@ -623,13 +623,13 @@ public class IndicesRequestCacheCleanupIT extends OpenSearchIntegTestCase {
         assertTrue(getRequestCacheStats(client, index2).getMemorySizeInBytes() > 0);
 
         // invalidate the cache for index1
-        indexRandom(false, client.prepareIndex(index1).setId("1").setSource("d", "hello"));
+        client.prepareIndex(index1).setId("1").setSource("d", "hello").get();
         forceMerge(client, index1);
         // Assert cache is cleared up
         assertBusy(() -> { assertEquals(0, getRequestCacheStats(client, index1).getMemorySizeInBytes()); });
 
         // invalidate the cache for index2
-        indexRandom(false, client.prepareIndex(index2).setId("1").setSource("d", "hello"));
+        client.prepareIndex(index2).setId("1").setSource("d", "hello").get();
         forceMerge(client, index2);
 
         // create another cache entry in index 1 same as memorySizeForIndex1With1Entries, this should not be cleaned up.
@@ -667,8 +667,8 @@ public class IndicesRequestCacheCleanupIT extends OpenSearchIntegTestCase {
                 )
                 .get()
         );
-        indexRandom(false, client.prepareIndex(index).setSource("k", "hello"));
-        indexRandom(false, client.prepareIndex(index).setSource("k", "there"));
+        client.prepareIndex(index).setSource("k", "hello").get();
+        client.prepareIndex(index).setSource("k", "there").get();
         ensureSearchable(index);
         forceMerge(client, index);
     }

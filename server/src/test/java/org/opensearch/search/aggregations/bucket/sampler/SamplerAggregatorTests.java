@@ -160,7 +160,7 @@ public class SamplerAggregatorTests extends AggregatorTestCase {
                 SamplerAggregationBuilder sampler = new SamplerAggregationBuilder("sampler").subAggregation(samplerChild);
                 samplerParent.subAggregation(sampler);
 
-                InternalFilters response = searchAndReduce(searcher, new MatchAllDocsQuery(), samplerParent);
+                InternalFilters response = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, samplerParent);
                 assertEquals(response.getBuckets().size(), 2);
                 assertEquals(response.getBuckets().get(0).getDocCount(), 1);
                 assertEquals(response.getBuckets().get(1).getDocCount(), 0);
