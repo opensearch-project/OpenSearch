@@ -11,6 +11,7 @@ package org.opensearch.action.ingestion;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.message.ParameterizedMessage;
+import org.opensearch.ExceptionsHelper;
 import org.opensearch.OpenSearchTimeoutException;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.ActionRequestValidationException;
@@ -40,6 +41,7 @@ import org.opensearch.common.xcontent.json.JsonXContent;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.index.Index;
+import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.index.IndexingPressureService;
 import org.opensearch.index.IngestionShardPointer;
@@ -62,6 +64,7 @@ import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /**
@@ -109,9 +112,10 @@ public class TransportIngestionBulkAction extends HandledTransportAction<Ingesti
     protected void doExecute(Task task, IngestionBulkRequest request, ActionListener<IngestionBulkResponse> listener) {
         final Releasable releasable = indexingPressureService.markCoordinatingOperationStarted(() -> ramBytesUsed(request), false);
         final ActionListener<IngestionBulkResponse> releasingListener = ActionListener.runBefore(listener, releasable::close);
-        // creating a writer and sending can wait for the stream, so this runs on a write thread, not the one that received
-        // the request; a full write queue rejects the request (429), as for _bulk
-        threadPool.executor(ThreadPool.Names.WRITE).execute(ActionRunnable.wrap(releasingListener, l -> doInternalExecute(request, l)));
+        // sending can wait for the stream, so this runs on this API's own thread pool, apart from other indexing; a full
+        // queue rejects the request (429), as for _bulk
+        threadPool.executor(ThreadPool.Names.INGESTION_WRITE)
+            .execute(ActionRunnable.wrap(releasingListener, l -> doInternalExecute(request, l)));
     }
 
     private void doInternalExecute(IngestionBulkRequest request, ActionListener<IngestionBulkResponse> listener) {
@@ -274,7 +278,7 @@ public class TransportIngestionBulkAction extends HandledTransportAction<Ingesti
         }, i -> {
             DocWriteRequest<?> item = toProcess.get(i);
             responses.set(pending.get(i), IngestionBulkItemResponse.noop(item.opType(), index.getName(), item.id()));
-        }, ThreadPool.Names.WRITE);
+        }, ThreadPool.Names.INGESTION_WRITE);
     }
 
     private void write(
@@ -316,46 +320,13 @@ public class TransportIngestionBulkAction extends HandledTransportAction<Ingesti
             respond.run();
             return;
         }
-        // a Kafka producer, for example, answers on its single I/O thread: the response is built and sent from this node's
-        // threads, so that thread is not held
-        final Thread caller = Thread.currentThread();
-        final Runnable respondFromWriter = () -> {
-            if (Thread.currentThread() == caller) {
-                respond.run(); // answered while the writes were issued
-                return;
-            }
-            try {
-                threadPool.executor(ThreadPool.Names.WRITE).execute(new AbstractRunnable() {
-                    @Override
-                    public boolean isForceExecution() {
-                        return true; // the response must be sent even when the queue is full
-                    }
 
-                    @Override
-                    protected void doRun() {
-                        respond.run();
-                    }
-
-                    @Override
-                    public void onFailure(Exception e) {
-                        // not run: answer from this thread rather than not at all
-                        respond.run();
-                    }
-                });
-            } catch (Exception e) {
-                respond.run();
-            }
-        };
-        final IngestionWriter writer;
-        try {
-            writer = ingestionWriterService.getWriter(indexMetadata);
-        } catch (Exception e) {
-            listener.onFailure(e);
-            return;
-        }
-
+        // started before the writer is ready, so the timeout also covers waiting for the writer to be created
         final TimeValue timeout = request.timeout();
+        final AtomicReference<Runnable> stopWaiting = new AtomicReference<>(() -> {});
         final Scheduler.ScheduledCancellable timer = threadPool.schedule(() -> {
+            // a request still waiting for the writer stops holding on to its documents
+            stopWaiting.get().run();
             for (Integer slot : slots) {
                 if (responses.get(slot) != null) {
                     continue;
@@ -371,12 +342,124 @@ public class TransportIngestionBulkAction extends HandledTransportAction<Ingesti
             respond.run();
         }, timeout, ThreadPool.Names.GENERIC);
 
+        final Thread caller = Thread.currentThread();
+        // requests waiting for the same writer are answered on the thread that created it: each continues in its own context
+        final ActionListener<IngestionWriter> writerListener = ContextPreservingActionListener.wrapPreservingContext(
+            ActionListener.wrap(writer -> {
+                if (responded.get()) {
+                    return; // timed out while the writer was being created
+                }
+                if (Thread.currentThread() == caller) {
+                    sendOrFail(writer, index, indexMetadata, metadata, items, slots, responses, outstanding, responded, timer, respond);
+                    return;
+                }
+                // the writer was created on another thread; send from this API's thread pool
+                threadPool.executor(ThreadPool.Names.INGESTION_WRITE).execute(new AbstractRunnable() {
+                    @Override
+                    protected void doRun() {
+                        sendOrFail(writer, index, indexMetadata, metadata, items, slots, responses, outstanding, responded, timer, respond);
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        // not sent, such as when this API's thread pool is full (429)
+                        failUnanswered(e, index, items, slots, responses, outstanding, timer, respond);
+                    }
+                });
+            }, e -> {
+                if (responded.compareAndSet(false, true)) {
+                    timer.cancel();
+                    listener.onFailure(e);
+                }
+            }),
+            threadPool.getThreadContext()
+        );
+        stopWaiting.set(ingestionWriterService.getWriter(indexMetadata, writerListener));
+        if (responded.get()) {
+            stopWaiting.get().run(); // timed out before the handle was set
+        }
+    }
+
+    // a writer that throws fails the items not answered yet; those already written keep their response
+    private void sendOrFail(
+        IngestionWriter writer,
+        Index index,
+        IndexMetadata indexMetadata,
+        Metadata metadata,
+        List<DocWriteRequest<?>> items,
+        List<Integer> slots,
+        AtomicReferenceArray<IngestionBulkItemResponse> responses,
+        AtomicInteger outstanding,
+        AtomicBoolean responded,
+        Scheduler.ScheduledCancellable timer,
+        Runnable respond
+    ) {
+        try {
+            send(writer, index, indexMetadata, metadata, items, slots, responses, outstanding, responded, timer, respond);
+        } catch (Exception e) {
+            logger.warn(new ParameterizedMessage("failed to write to the stream of index [{}]", index.getName()), e);
+            failUnanswered(e, index, items, slots, responses, outstanding, timer, respond);
+        }
+    }
+
+    private static void failUnanswered(
+        Exception e,
+        Index index,
+        List<DocWriteRequest<?>> items,
+        List<Integer> slots,
+        AtomicReferenceArray<IngestionBulkItemResponse> responses,
+        AtomicInteger outstanding,
+        Scheduler.ScheduledCancellable timer,
+        Runnable respond
+    ) {
+        for (Integer slot : slots) {
+            DocWriteRequest<?> item = items.get(slot);
+            complete(
+                slot,
+                IngestionBulkItemResponse.failed(item.opType(), index.getName(), item.id(), e),
+                responses,
+                outstanding,
+                timer,
+                respond
+            );
+        }
+    }
+
+    private void send(
+        IngestionWriter writer,
+        Index index,
+        IndexMetadata indexMetadata,
+        Metadata metadata,
+        List<DocWriteRequest<?>> items,
+        List<Integer> slots,
+        AtomicReferenceArray<IngestionBulkItemResponse> responses,
+        AtomicInteger outstanding,
+        AtomicBoolean responded,
+        Scheduler.ScheduledCancellable timer,
+        Runnable respond
+    ) {
+        // set by the first write the stream rejects as overloaded (429), such as when its buffer is full
+        final AtomicReference<Exception> overloaded = new AtomicReference<>();
+        final Runnable respondFromWriter = respondFromWriter(respond);
         // writes are issued in request order, so operations on the same document reach their partition in order
         for (Integer slot : slots) {
             if (responded.get()) {
-                break; // timed out: the remaining items already have their timeout response
+                return; // timed out: the remaining items already have their timeout response
             }
             final DocWriteRequest<?> item = items.get(slot);
+            Exception rejected = overloaded.get();
+            if (rejected != null) {
+                // each further write would wait for the stream again, so the rest fail at once with the same error
+                complete(
+                    slot,
+                    IngestionBulkItemResponse.failed(item.opType(), index.getName(), item.id(), rejected),
+                    responses,
+                    outstanding,
+                    timer,
+                    respond
+                );
+                continue;
+            }
             final int partition;
             final byte[] message;
             try {
@@ -430,6 +513,9 @@ public class TransportIngestionBulkAction extends HandledTransportAction<Ingesti
                         new ParameterizedMessage("failed to write to partition [{}] of index [{}]", partition, index.getName()),
                         e
                     );
+                    if (ExceptionsHelper.status(e) == RestStatus.TOO_MANY_REQUESTS) {
+                        overloaded.compareAndSet(null, e);
+                    }
                     complete(
                         slot,
                         IngestionBulkItemResponse.failed(item.opType(), index.getName(), item.id(), e),
@@ -443,6 +529,39 @@ public class TransportIngestionBulkAction extends HandledTransportAction<Ingesti
         }
     }
 
+    // a Kafka producer, for example, answers on its single I/O thread: the response is built and sent from this API's thread
+    // pool, so that thread is not held; answers that arrive while this thread issues the writes are sent from here
+    private Runnable respondFromWriter(Runnable respond) {
+        final Thread sender = Thread.currentThread();
+        return () -> {
+            if (Thread.currentThread() == sender) {
+                respond.run();
+                return;
+            }
+            try {
+                threadPool.executor(ThreadPool.Names.INGESTION_WRITE).execute(new AbstractRunnable() {
+                    @Override
+                    public boolean isForceExecution() {
+                        return true; // the response must be sent even when the queue is full
+                    }
+
+                    @Override
+                    protected void doRun() {
+                        respond.run();
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        // not run: answer from this thread rather than not at all
+                        respond.run();
+                    }
+                });
+            } catch (Exception e) {
+                respond.run();
+            }
+        };
+    }
+
     private static void complete(
         int slot,
         IngestionBulkItemResponse response,
@@ -451,9 +570,8 @@ public class TransportIngestionBulkAction extends HandledTransportAction<Ingesti
         Scheduler.ScheduledCancellable timer,
         Runnable respond
     ) {
-        // an item that already timed out keeps its timeout response
-        responses.compareAndSet(slot, null, response);
-        if (outstanding.decrementAndGet() == 0) {
+        // only an item's first answer counts: one that is already answered, such as one that timed out, keeps its response
+        if (responses.compareAndSet(slot, null, response) && outstanding.decrementAndGet() == 0) {
             timer.cancel();
             respond.run();
         }
