@@ -20,6 +20,7 @@ import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.Version;
 import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.lucene.store.InputStreamIndexInput;
+import org.opensearch.common.util.io.IOUtils;
 import org.opensearch.index.snapshots.blobstore.BlobStoreIndexShardSnapshot;
 import org.opensearch.index.store.remote.file.OnDemandBlockSnapshotIndexInput;
 import org.opensearch.index.store.remote.filecache.CachedFullFileIndexInput;
@@ -31,11 +32,13 @@ import org.opensearch.index.store.remote.utils.TransferManager;
 import org.opensearch.storage.utils.DirectoryUtils;
 import org.opensearch.threadpool.ThreadPool;
 
+import java.io.Closeable;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
@@ -259,11 +262,28 @@ public class CompositeDirectory extends FilterDirectory implements RemoteSyncLis
             .filter(FileTypeUtils::isBlockFile)
             .map(file -> file.substring(0, file.indexOf(BLOCK_FILE_IDENTIFIER)))
             .collect(Collectors.toSet());
-        Collection<String> fullFilesToSync = names.stream()
-            .filter(name -> (remoteFiles.contains(name) == false) && (localFilesHavingBlocks.contains(name) == false))
-            .collect(Collectors.toList());
-        logger.trace("Composite Directory[{}]: Synced files : {}", this::toString, () -> fullFilesToSync);
-        localDirectory.sync(fullFilesToSync);
+        List<String> fullFilesToSync = new ArrayList<>();
+        List<Closeable> cacheRefs = new ArrayList<>();
+        try {
+            for (String name : names) {
+                if (remoteFiles.contains(name) || localFilesHavingBlocks.contains(name)) {
+                    continue;
+                }
+                Path path = getFilePath(name);
+                if (fileCache.get(path) != null) {
+                    // Keep the local file alive if its upload completes during sync.
+                    cacheRefs.add(() -> fileCache.decRef(path));
+                } else if (remoteDirectory.getSegmentsUploadedToRemoteStore().containsKey(name) && Files.notExists(path)) {
+                    // An uploaded file can be evicted before the next metadata checkpoint lists it.
+                    continue;
+                }
+                fullFilesToSync.add(name);
+            }
+            logger.trace("Composite Directory[{}]: Synced files : {}", this::toString, () -> fullFilesToSync);
+            localDirectory.sync(fullFilesToSync);
+        } finally {
+            IOUtils.close(cacheRefs);
+        }
     }
 
     /**
