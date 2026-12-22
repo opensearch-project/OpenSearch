@@ -45,6 +45,7 @@ import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.AbortMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.Checksum;
+import software.amazon.awssdk.services.s3.model.CommonPrefix;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
@@ -1416,6 +1417,33 @@ public class S3BlobStoreContainerTests extends OpenSearchTestCase {
             .map(s -> s.substring(blobPath.buildAsString().length()))
             .collect(Collectors.toSet());
         assertEquals(keys, listOfBlobs.keySet());
+    }
+
+    public void testChildrenWithCommonPrefixRepeatedAcrossPages() throws IOException {
+        final S3BlobStore blobStore = mock(S3BlobStore.class);
+        when(blobStore.getStatsMetricPublisher()).thenReturn(new StatsMetricPublisher());
+        when(blobStore.blobContainer(any(BlobPath.class))).thenReturn(mock(BlobContainer.class));
+
+        final S3Client client = mock(S3Client.class);
+        final AmazonS3Reference clientReference = new AmazonS3Reference(client);
+        when(blobStore.clientReference()).thenReturn(clientReference);
+
+        final BlobPath blobPath = new BlobPath().add("indices");
+        final S3BlobContainer blobContainer = new S3BlobContainer(blobPath, blobStore);
+
+        final ListObjectsV2Iterable listObjectsV2Iterable = mock(ListObjectsV2Iterable.class);
+        when(client.listObjectsV2Paginator(any(ListObjectsV2Request.class))).thenReturn(listObjectsV2Iterable);
+
+        final CommonPrefix first = CommonPrefix.builder().prefix("indices/first/").build();
+        final CommonPrefix repeated = CommonPrefix.builder().prefix("indices/repeated/").build();
+        final CommonPrefix second = CommonPrefix.builder().prefix("indices/second/").build();
+        final List<ListObjectsV2Response> pages = List.of(
+            ListObjectsV2Response.builder().commonPrefixes(first, repeated).build(),
+            ListObjectsV2Response.builder().commonPrefixes(repeated, second).build()
+        );
+        when(listObjectsV2Iterable.iterator()).thenReturn(pages.iterator());
+
+        assertEquals(Set.of("first", "repeated", "second"), blobContainer.children().keySet());
     }
 
     private void testListBlobsByPrefixInLexicographicOrder(
