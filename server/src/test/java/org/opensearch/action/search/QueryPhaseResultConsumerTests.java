@@ -185,6 +185,8 @@ public class QueryPhaseResultConsumerTests extends OpenSearchTestCase {
             result.aggregations(InternalAggregations.from(List.of(max)));
             consumer.consumeResult(result, callbacks::incrementAndGet);
 
+            assertNull(result.aggregations());
+            assertTrue(result.hasConsumedTopDocs());
             assertSame(error, failure.get());
             assertEquals(1, callbacks.get());
             assertSame(error, expectThrows(IllegalStateException.class, consumer::reduce));
@@ -219,6 +221,8 @@ public class QueryPhaseResultConsumerTests extends OpenSearchTestCase {
         QuerySearchResult querySearchResult = getQuerySearchResult(7);
         querySearchResult.aggregations(InternalAggregations.from(List.of(new InternalMax("test", 23, DocValueFormat.RAW, null))));
         queryPhaseResultConsumer.consumeResult(querySearchResult, () -> {});
+        assertNull(querySearchResult.aggregations());
+        assertTrue(querySearchResult.hasConsumedTopDocs());
         assertThrows(CircuitBreakingException.class, queryPhaseResultConsumer::reduce);
     }
 
