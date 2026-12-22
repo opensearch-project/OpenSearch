@@ -472,7 +472,7 @@ public class SearchAsYouTypeFieldMapperTests extends MapperTestCase {
 
         {
             Query q = new MatchPhrasePrefixQueryBuilder("field._3gram", "two words").toQuery(queryShardContext);
-            Query expected = new MatchNoDocsQuery();
+            Query expected = MatchNoDocsQuery.INSTANCE;
             assertThat(q, equalTo(expected));
         }
 

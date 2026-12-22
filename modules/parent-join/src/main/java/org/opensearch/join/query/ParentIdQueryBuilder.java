@@ -177,7 +177,7 @@ public final class ParentIdQueryBuilder extends AbstractQueryBuilder<ParentIdQue
         ParentJoinFieldMapper joinFieldMapper = ParentJoinFieldMapper.getMapper(context.getMapperService());
         if (joinFieldMapper == null) {
             if (ignoreUnmapped) {
-                return new MatchNoDocsQuery();
+                return MatchNoDocsQuery.INSTANCE;
             } else {
                 final String indexName = context.getIndexSettings().getIndex().getName();
                 throw new QueryShardException(context, "[" + NAME + "] no join field found for index [" + indexName + "]");
@@ -186,7 +186,7 @@ public final class ParentIdQueryBuilder extends AbstractQueryBuilder<ParentIdQue
         final ParentIdFieldMapper childMapper = joinFieldMapper.getParentIdFieldMapper(type, false);
         if (childMapper == null) {
             if (ignoreUnmapped) {
-                return new MatchNoDocsQuery();
+                return MatchNoDocsQuery.INSTANCE;
             } else {
                 throw new QueryShardException(context, "[" + NAME + "] no relation found for child [" + type + "]");
             }

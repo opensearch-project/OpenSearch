@@ -79,7 +79,7 @@ public class FilterRewriteSubAggTests extends AggregatorTestCase {
     private final String longFieldName = "metric";
     private final String dateFieldName = "timestamp";
     private final String nameFieldName = "name";
-    private final Query matchAllQuery = new MatchAllDocsQuery();
+    private final Query matchAllQuery = MatchAllDocsQuery.INSTANCE;
     private final NumberFieldMapper.NumberFieldType longFieldType = new NumberFieldMapper.NumberFieldType(
         longFieldName,
         NumberFieldMapper.NumberType.LONG

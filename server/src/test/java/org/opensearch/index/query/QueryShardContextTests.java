@@ -426,7 +426,7 @@ public class QueryShardContextTests extends OpenSearchTestCase {
     }
 
     private static List<String> collect(String field, QueryShardContext queryShardContext) throws IOException {
-        return collect(field, queryShardContext, new MatchAllDocsQuery());
+        return collect(field, queryShardContext, MatchAllDocsQuery.INSTANCE);
     }
 
     private static List<String> collect(String field, QueryShardContext queryShardContext, Query query) throws IOException {

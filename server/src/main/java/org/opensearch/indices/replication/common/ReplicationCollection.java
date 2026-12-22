@@ -41,6 +41,7 @@ import org.opensearch.common.util.concurrent.ConcurrentCollections;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.shard.IndexShard;
 import org.opensearch.index.shard.IndexShardClosedException;
+import org.opensearch.index.shard.IndexShardState;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.util.ArrayList;
@@ -84,9 +85,11 @@ public class ReplicationCollection<T extends ReplicationTarget> {
             if (isPresent) {
                 throw new ReplicationFailedException("Shard " + target.shardId() + " is already replicating");
             } else {
-                return start(target, activityTimeout);
+                register(target);
             }
         }
+        monitorOrCancelIfShardClosed(target, activityTimeout);
+        return target.getId();
     }
 
     /**
@@ -95,14 +98,28 @@ public class ReplicationCollection<T extends ReplicationTarget> {
      * @return the id of the new target event.
      */
     public long start(T target, TimeValue activityTimeout) {
-        startInternal(target, activityTimeout);
+        register(target);
+        monitorOrCancelIfShardClosed(target, activityTimeout);
         return target.getId();
     }
 
-    private void startInternal(T target, TimeValue activityTimeout) {
+    private void register(T target) {
         T existingTarget = onGoingTargetEvents.putIfAbsent(target.getId(), target);
         assert existingTarget == null : "found two Target instances with the same id";
         logger.trace("started {}", target.description());
+    }
+
+    /**
+     * Starts the monitor of a target that was just registered, or cancels the target if its shard has closed. A closing shard
+     * cancels the targets it finds registered. A target that registers after that would hold the store open with nothing left
+     * to end it. The target is registered before this check, so a concurrent close either finds it or is seen here. This runs
+     * outside the lock of the collection, as {@link #cancelForShard} cancels: a cancel notifies the listener and can close the store.
+     */
+    private void monitorOrCancelIfShardClosed(T target, TimeValue activityTimeout) {
+        if (target.indexShard.state() == IndexShardState.CLOSED) {
+            cancel(target.getId(), "shard closed");
+            return;
+        }
         threadPool.schedule(
             new ReplicationMonitor(target.getId(), target.lastAccessTime(), activityTimeout),
             activityTimeout,
@@ -131,8 +148,9 @@ public class ReplicationCollection<T extends ReplicationTarget> {
                 }
 
                 newTarget = (T) oldTarget.retryCopy();
-                startInternal(newTarget, activityTimeout);
+                register(newTarget);
             }
+            monitorOrCancelIfShardClosed(newTarget, activityTimeout);
 
             // Closes the current target
             boolean successfulReset = oldTarget.reset(newTarget.cancellableThreads());

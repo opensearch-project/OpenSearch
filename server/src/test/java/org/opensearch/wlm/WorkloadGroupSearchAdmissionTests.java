@@ -383,6 +383,23 @@ public class WorkloadGroupSearchAdmissionTests extends OpenSearchTestCase {
         assertFalse(parentAlreadyCounted.get().getAsBoolean());
     }
 
+    public void testCollapseExpansionInheritsTheCountedSearchAboveItsMultiSearch() {
+        // Collapse expansion sends an internal _msearch parented on the outer search, which parents each expansion search.
+        SearchTask outer = searchTask(TaskId.EMPTY_TASK_ID);
+        outer.setThrottleCounted(true);
+        when(taskManager.getTask(PARENT_ID)).thenReturn(outer);
+        Task msearch = new MultiSearchRequest().createTask(
+            PARENT_ID + 1,
+            "transport",
+            MultiSearchAction.NAME,
+            new TaskId("local", PARENT_ID),
+            Map.of()
+        );
+        when(taskManager.getTask(PARENT_ID + 1)).thenReturn(msearch);
+        admit(searchTask(new TaskId("local", PARENT_ID + 1)), new SearchRequest());
+        assertTrue(parentAlreadyCounted.get().getAsBoolean());
+    }
+
     public void testLooksUpTheParentOnlyWhenAsked() {
         admit(searchTask(new TaskId("local", PARENT_ID)), new SearchRequest());
         // The service asks only once a throttle applies; until then the admission must not look up any task.

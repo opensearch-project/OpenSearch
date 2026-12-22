@@ -67,6 +67,7 @@ import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.message.ParameterizedMessage;
 import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.cluster.metadata.CryptoMetadata;
+import org.opensearch.common.CheckedFunction;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.SetOnce;
 import org.opensearch.common.StreamContext;
@@ -105,6 +106,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.NoSuchFileException;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -597,6 +599,53 @@ class S3BlobContainer extends AbstractBlobContainer implements AsyncMultiStreamB
                 return blobs.subList(0, Math.min(limit, blobs.size()));
             } catch (final Exception e) {
                 throw new IOException("Exception when listing blobs by prefix [" + prefix + "]", e);
+            }
+        }
+    }
+
+    @Override
+    public boolean listBlobsByPrefixInSortedOrderByPage(
+        String blobNamePrefix,
+        @Nullable String startAfter,
+        BlobNameSortOrder blobNameSortOrder,
+        CheckedFunction<List<BlobMetadata>, Boolean, IOException> pageConsumer
+    ) throws IOException {
+        if (blobNameSortOrder != BlobNameSortOrder.LEXICOGRAPHIC) {
+            return false;
+        }
+        final String prefix = blobNamePrefix == null ? keyPath : buildKey(blobNamePrefix);
+        final ListObjectsV2Request.Builder request = listObjectsRequest(prefix).toBuilder();
+        if (startAfter != null) {
+            request.startAfter(buildKey(startAfter));
+        }
+        try (AmazonS3Reference clientReference = blobStore.clientReference()) {
+            Iterator<ListObjectsV2Response> pages = null;
+            while (true) {
+                final List<BlobMetadata> blobs;
+                try {
+                    if (pages == null) {
+                        final ListObjectsV2Iterable iterable = AccessController.doPrivileged(
+                            () -> clientReference.get().listObjectsV2Paginator(request.build())
+                        );
+                        pages = AccessController.doPrivileged(iterable::iterator);
+                    }
+                    if (AccessController.doPrivileged(pages::hasNext) == false) {
+                        return true;
+                    }
+                    blobs = AccessController.doPrivileged(pages::next)
+                        .contents()
+                        .stream()
+                        .map(s3Object -> (BlobMetadata) new PlainBlobMetadata(s3Object.key().substring(keyPath.length()), s3Object.size()))
+                        .collect(Collectors.toList());
+                } catch (final SdkException e) {
+                    throw new IOException("Exception when listing blobs by prefix [" + prefix + "]", e);
+                }
+                if (blobs.isEmpty()) {
+                    continue;
+                }
+                if (pageConsumer.apply(blobs) == false) {
+                    return true;
+                }
             }
         }
     }
