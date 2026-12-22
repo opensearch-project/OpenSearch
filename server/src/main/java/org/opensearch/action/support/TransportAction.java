@@ -137,7 +137,7 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
                     boolean fire = taskEventsFired.compareAndSet(false, true);
                     try {
                         if (fire) {
-                            Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, new TaskOutcome(false, e)));
+                            Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, TaskOutcome.failure(e)));
                         }
                     } finally {
                         try {
@@ -198,7 +198,7 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
                     boolean fire = taskEventsFired.compareAndSet(false, true);
                     try {
                         if (fire) {
-                            Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, new TaskOutcome(false, e)));
+                            Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, TaskOutcome.failure(e)));
                         }
                     } finally {
                         try {

@@ -11,6 +11,8 @@ package org.opensearch.tasks;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.annotation.ExperimentalApi;
 
+import java.util.Objects;
+
 /**
  * The outcome of a completed task: whether it succeeded, and, when it failed, the exception that
  * failed it. Passed to {@link TaskManager.TaskEventListeners#onTaskCompleted(Task, TaskOutcome)} so
@@ -28,9 +30,16 @@ public final class TaskOutcome {
     @Nullable
     private final Exception failure;
 
-    public TaskOutcome(boolean success, @Nullable Exception failure) {
+    private TaskOutcome(boolean success, @Nullable Exception failure) {
         this.success = success;
         this.failure = failure;
+    }
+
+    /**
+     * The outcome of a task that failed with {@code failure}.
+     */
+    public static TaskOutcome failure(Exception failure) {
+        return new TaskOutcome(false, Objects.requireNonNull(failure));
     }
 
     /**

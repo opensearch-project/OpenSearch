@@ -281,7 +281,7 @@ public class TaskManagerTests extends OpenSearchTestCase {
         });
         final Task task = taskManager.register("transport", "test", new CancellableRequest("1"));
         final Exception failure = new IllegalStateException("boom");
-        taskManager.unregister(task, new TaskOutcome(false, failure));
+        taskManager.unregister(task, TaskOutcome.failure(failure));
 
         assertNotNull(seen.get());
         assertFalse(seen.get().isSuccess());
@@ -313,7 +313,7 @@ public class TaskManagerTests extends OpenSearchTestCase {
             }
         });
         final Task task = taskManager.register("transport", "test", new CancellableRequest("1"));
-        taskManager.unregister(task, new TaskOutcome(true, null));
+        taskManager.unregister(task, TaskOutcome.SUCCESS);
 
         assertTrue("a listener overriding only the legacy callback must still be notified", legacyCalled.get());
     }
@@ -328,7 +328,7 @@ public class TaskManagerTests extends OpenSearchTestCase {
             }
         });
         final Task task = taskManager.register("transport", "test", new CancellableRequest("1"));
-        taskManager.unregister(task, new TaskOutcome(true, null));
+        taskManager.unregister(task, TaskOutcome.SUCCESS);
         taskManager.onTaskResponseDelivered(task);
 
         assertSame(task, delivered.get());
@@ -343,7 +343,7 @@ public class TaskManagerTests extends OpenSearchTestCase {
             }
         });
         final Task task = taskManager.register("transport", "test", new CancellableRequest("1"));
-        taskManager.unregister(task, new TaskOutcome(true, null));
+        taskManager.unregister(task, TaskOutcome.SUCCESS);
         // Must not propagate: the client response has already been delivered.
         taskManager.onTaskResponseDelivered(task);
     }
