@@ -49,6 +49,8 @@ import org.opensearch.common.Priority;
 import org.opensearch.common.compress.CompressedXContent;
 import org.opensearch.common.inject.Inject;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.util.concurrent.ConcurrentCollections;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.common.util.io.IOUtils;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.Strings;
@@ -60,6 +62,7 @@ import org.opensearch.index.mapper.DocumentMapper;
 import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.mapper.MapperService.MergeReason;
 import org.opensearch.indices.IndicesService;
+import org.opensearch.indices.pollingingest.IngestionMappingValidator;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -79,13 +82,17 @@ import static org.opensearch.indices.cluster.IndicesClusterStateService.Allocate
 public class MetadataMappingService {
 
     private static final Logger logger = LogManager.getLogger(MetadataMappingService.class);
+    private static final String WARNING_HEADER = "Warning";
 
     private final ClusterService clusterService;
     private final IndicesService indicesService;
     private final ClusterManagerTaskThrottler.ThrottlingKey putMappingTaskKey;
     // Plugin-provided validators, also run at index creation by MetadataCreateIndexService, so a
     // mapping rejected at creation cannot be introduced later through a mapping update.
-    private final List<IndexCreationValidator> indexCreationValidators = new ArrayList<>();
+    private final List<IndexCreationValidator> indexCreationValidators = new ArrayList<>(List.of(new IngestionMappingValidator()));
+
+    // warnings of a mapping update, kept until its caller is answered: the requests of a batch share one thread context
+    private final Map<PutMappingClusterStateUpdateRequest, List<String>> pendingWarnings = ConcurrentCollections.newConcurrentMap();
 
     final RefreshTaskExecutor refreshExecutor = new RefreshTaskExecutor();
     final PutMappingExecutor putMappingExecutor = new PutMappingExecutor();
@@ -246,9 +253,11 @@ public class MetadataMappingService {
         ) throws Exception {
             Map<Index, MapperService> indexMapperServices = new HashMap<>();
             ClusterTasksResult.Builder<PutMappingClusterStateUpdateRequest> builder = ClusterTasksResult.builder();
+            ThreadContext threadContext = clusterService.getClusterApplierService().threadPool().getThreadContext();
             try {
                 for (PutMappingClusterStateUpdateRequest request : tasks) {
-                    try {
+                    // drops the warnings this request adds from the shared context, so they reach only its own caller
+                    try (ThreadContext.StoredContext ignored = threadContext.newStoredContext(false)) {
                         for (Index index : request.indices()) {
                             final IndexMetadata indexMetadata = currentState.metadata().getIndexSafe(index);
                             if (indexMapperServices.containsKey(indexMetadata.getIndex()) == false) {
@@ -259,6 +268,10 @@ public class MetadataMappingService {
                             }
                         }
                         currentState = applyRequest(currentState, request, indexMapperServices);
+                        List<String> warnings = threadContext.getResponseHeaders().getOrDefault(WARNING_HEADER, List.of());
+                        if (warnings.isEmpty() == false) {
+                            pendingWarnings.put(request, warnings);
+                        }
                         builder.success(request);
                     } catch (Exception e) {
                         builder.failure(request, e);
@@ -394,6 +407,7 @@ public class MetadataMappingService {
 
                 @Override
                 public void onFailure(String source, Exception e) {
+                    pendingWarnings.remove(request);
                     listener.onFailure(e);
                 }
 
@@ -404,11 +418,13 @@ public class MetadataMappingService {
 
                 @Override
                 public void onAllNodesAcked(@Nullable Exception e) {
+                    addWarnings(request);
                     listener.onResponse(new ClusterStateUpdateResponse(e == null));
                 }
 
                 @Override
                 public void onAckTimeout() {
+                    addWarnings(request);
                     listener.onResponse(new ClusterStateUpdateResponse(false));
                 }
 
@@ -418,5 +434,14 @@ public class MetadataMappingService {
                 }
             }
         );
+    }
+
+    // runs in the caller's restored context
+    private void addWarnings(PutMappingClusterStateUpdateRequest request) {
+        List<String> warnings = pendingWarnings.remove(request);
+        if (warnings != null) {
+            ThreadContext threadContext = clusterService.getClusterApplierService().threadPool().getThreadContext();
+            warnings.forEach(warning -> threadContext.addResponseHeader(WARNING_HEADER, warning));
+        }
     }
 }
