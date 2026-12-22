@@ -302,7 +302,7 @@ public class NestedQueryBuilder extends AbstractQueryBuilder<NestedQueryBuilder>
         ObjectMapper nestedObjectMapper = context.getObjectMapper(path);
         if (nestedObjectMapper == null) {
             if (ignoreUnmapped) {
-                return new MatchNoDocsQuery();
+                return MatchNoDocsQuery.INSTANCE;
             } else {
                 throw new IllegalStateException("[" + NAME + "] failed to find nested object under path [" + path + "]");
             }

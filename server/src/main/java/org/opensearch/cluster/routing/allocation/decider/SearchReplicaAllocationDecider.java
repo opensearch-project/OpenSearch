@@ -9,6 +9,7 @@
 package org.opensearch.cluster.routing.allocation.decider;
 
 import org.opensearch.cluster.node.DiscoveryNode;
+import org.opensearch.cluster.routing.NodeGroup;
 import org.opensearch.cluster.routing.RoutingNode;
 import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.cluster.routing.allocation.RoutingAllocation;
@@ -33,9 +34,7 @@ public class SearchReplicaAllocationDecider extends AllocationDecider {
     }
 
     private Decision canAllocate(ShardRouting shardRouting, DiscoveryNode node, RoutingAllocation allocation) {
-        boolean isSearchReplica = shardRouting.isSearchOnly();
-
-        if ((node.isSearchNode() && isSearchReplica) || (node.isSearchNode() == false && isSearchReplica == false)) {
+        if (NodeGroup.of(shardRouting) == NodeGroup.of(node)) {
             return allocation.decision(
                 Decision.YES,
                 NAME,

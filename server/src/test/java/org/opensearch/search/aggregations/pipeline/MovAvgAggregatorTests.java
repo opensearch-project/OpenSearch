@@ -116,7 +116,7 @@ public class MovAvgAggregatorTests extends AggregatorTestCase {
                 MappedFieldType valueFieldType = new NumberFieldMapper.NumberFieldType(VALUE_FIELD, NumberFieldMapper.NumberType.LONG);
                 InternalDateHistogram histogram = searchAndReduce(
                     indexSearcher,
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     histo,
                     maxBucket,
                     new MappedFieldType[] { dateFieldType, valueFieldType }

@@ -574,7 +574,7 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
     public void testNonIndexedFields() throws IOException {
         IntervalsSourceProvider provider = new IntervalsSourceProvider.Match("test", 0, IntervalMode.ORDERED, null, null, null);
         IntervalQueryBuilder b = new IntervalQueryBuilder("no_such_field", provider);
-        assertThat(b.toQuery(createShardContext()), equalTo(new MatchNoDocsQuery()));
+        assertThat(b.toQuery(createShardContext()), equalTo(MatchNoDocsQuery.INSTANCE));
 
         Exception e = expectThrows(IllegalArgumentException.class, () -> {
             IntervalQueryBuilder builder = new IntervalQueryBuilder(INT_FIELD_NAME, provider);

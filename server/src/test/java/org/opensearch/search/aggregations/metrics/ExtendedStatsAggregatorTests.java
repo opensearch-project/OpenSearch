@@ -296,7 +296,7 @@ public class ExtendedStatsAggregatorTests extends AggregatorTestCase {
                 IndexSearcher searcher = new IndexSearcher(reader);
                 ExtendedStatsAggregationBuilder aggBuilder = new ExtendedStatsAggregationBuilder("my_agg").field("field")
                     .sigma(randomDoubleBetween(0, 10, true));
-                InternalExtendedStats stats = searchAndReduce(searcher, new MatchAllDocsQuery(), aggBuilder, ft);
+                InternalExtendedStats stats = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, aggBuilder, ft);
                 verify.accept(stats);
             }
         }

@@ -248,7 +248,7 @@ public class GeoDistanceQueryBuilder extends AbstractQueryBuilder<GeoDistanceQue
         MappedFieldType fieldType = shardContext.fieldMapper(fieldName);
         if (fieldType == null) {
             if (ignoreUnmapped) {
-                return new MatchNoDocsQuery();
+                return MatchNoDocsQuery.INSTANCE;
             } else {
                 throw new QueryShardException(shardContext, "failed to find geo field [" + fieldName + "]");
             }

@@ -183,7 +183,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         );
 
         for (ValuesSourceAggregationBuilder aggregationBuilder : agggBuilders) {
-            Query query = new MatchAllDocsQuery();
+            Query query = MatchAllDocsQuery.INSTANCE;
             QueryBuilder queryBuilder = null;
 
             DateHistogramAggregationBuilder dateHistogramAggregationBuilder = dateHistogram("by_day").field(TIMESTAMP_FIELD)
@@ -508,7 +508,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
      */
     public void testHistogramNestedUnderTermsIsTheSameWithProfile() throws IOException {
         TermsAggregationBuilder aggregation = terms("by_size").field("size").subAggregation(histogram(DateHistogramInterval.DAY));
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
         try (
             StarTreeSegment segment = indexStarTreeSegment(
                 MONTH_AND_DAY,
@@ -580,7 +580,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         return searchAndReduceStarTree(
             createIndexSettings(),
             segment.searcher(),
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             null,
             aggregation,
             starTree ? segment.starTree() : null,
@@ -708,7 +708,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
      * segment has no dimension of the field's name.
      */
     public void testTermsOnTheDateFieldAreNotServedByTheStarTree() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
         TermsAggregationBuilder byTimestamp = terms("by_timestamp").field(TIMESTAMP_FIELD)
             .subAggregation(sum("status_sum").field(FIELD_NAME));
         MultiTermsAggregationBuilder byTimestampAndSize = multiTerms("by_timestamp_and_size").terms(

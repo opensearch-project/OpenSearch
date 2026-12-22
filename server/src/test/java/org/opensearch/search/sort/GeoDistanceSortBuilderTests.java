@@ -513,7 +513,7 @@ public class GeoDistanceSortBuilderTests extends AbstractSortTestCase<GeoDistanc
                 for (GeoDistanceSortBuilder builder : builders) {
                     SortField sortField = builder.build(context).field;
                     assertEquals(SortField.class, sortField.getClass()); // the custom comparator, not the LatLon optimized sort
-                    TopFieldDocs topDocs = searcher.search(new MatchAllDocsQuery(), latitudes.length, new Sort(sortField));
+                    TopFieldDocs topDocs = searcher.search(MatchAllDocsQuery.INSTANCE, latitudes.length, new Sort(sortField));
 
                     // All documents are on the origin's meridian, and (0, 0) is farther from each of them than the origin.
                     // Doc values store coordinates in Lucene's encoding, so the expected distances use the encoded coordinates.

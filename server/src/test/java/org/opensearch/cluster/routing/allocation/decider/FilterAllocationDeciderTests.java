@@ -85,9 +85,12 @@ public class FilterAllocationDeciderTests extends OpenSearchAllocationTestCase {
             EmptyClusterInfoService.INSTANCE,
             EmptySnapshotsInfoService.INSTANCE
         );
+        // both nodes hold write copies in this test, so both are data nodes
         ClusterState state = createInitialClusterState(
             service,
-            Settings.builder().put("index.routing.allocation.initial_recovery._id", "node2").build()
+            Settings.builder().put("index.routing.allocation.initial_recovery._id", "node2").build(),
+            Settings.EMPTY,
+            newNode("node2")
         );
         RoutingTable routingTable = state.routingTable();
 
@@ -324,6 +327,15 @@ public class FilterAllocationDeciderTests extends OpenSearchAllocationTestCase {
     }
 
     static ClusterState createInitialClusterState(AllocationService service, Settings idxSettings, Settings clusterSettings) {
+        return createInitialClusterState(service, idxSettings, clusterSettings, newSearchNode("node2"));
+    }
+
+    static ClusterState createInitialClusterState(
+        AllocationService service,
+        Settings idxSettings,
+        Settings clusterSettings,
+        DiscoveryNode node2
+    ) {
         Metadata.Builder metadata = Metadata.builder();
         metadata.persistentSettings(clusterSettings);
         final Settings.Builder indexSettings = settings(Version.CURRENT).put(idxSettings);
@@ -354,9 +366,7 @@ public class FilterAllocationDeciderTests extends OpenSearchAllocationTestCase {
             .metadata(metadata)
             .routingTable(routingTable)
             .build();
-        clusterState = ClusterState.builder(clusterState)
-            .nodes(DiscoveryNodes.builder().add(newNode("node1")).add(newSearchNode("node2")))
-            .build();
+        clusterState = ClusterState.builder(clusterState).nodes(DiscoveryNodes.builder().add(newNode("node1")).add(node2)).build();
         return service.reroute(clusterState, "reroute");
     }
 

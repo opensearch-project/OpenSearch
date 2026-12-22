@@ -472,10 +472,10 @@
   - match: { acknowledged: true }
 
 ---
-"test queue field is reserved on the WorkloadGroup API":
+"test queue field on the WorkloadGroup API":
   - skip:
       version: " - 3.10.99"
-      reason: "the queue field was reserved in 3.11"
+      reason: "queueing was added to workload groups in 3.11"
 
   - do:
       cluster.put_settings:
@@ -484,9 +484,8 @@
           transient:
             wlm.workload_group.mode: "enabled"
 
-  # request queueing is not available yet: a create that sets queue, in any form, is rejected
+  # size_per_bucket of a created queue round-trips as a JSON number, not a string
   - do:
-      catch: /request queueing .*is not available yet/
       create_workload_group_context:
         body:
           {
@@ -503,39 +502,17 @@
             }
           }
 
-  - do:
-      catch: /request queueing .*is not available yet/
-      create_workload_group_context:
-        body:
-          {
-            "name": "queued",
-            "resiliency_mode": "enforced",
-            "resource_limits": {
-              "cpu": 0.1
-            },
-            "queue": {}
-          }
-
-  - do:
-      create_workload_group_context:
-        body:
-          {
-            "name": "queued",
-            "resiliency_mode": "enforced",
-            "resource_limits": {
-              "cpu": 0.1
-            },
-            "throttling": {
-              "node_limit": 5
-            }
-          }
-
-  - is_false: queue
+  - match: { queue.size_per_bucket: 50 }
   - match: { throttling.node_limit: 5 }
 
-  # so is an update that sets queue, in any form, and the group is left unchanged
   - do:
-      catch: /request queueing .*is not available yet/
+      get_workload_group_context:
+        name: "queued"
+
+  - match: { workload_groups.0.queue.size_per_bucket: 50 }
+
+  # a partial update changes the queue and keeps throttling
+  - do:
       update_workload_group_context:
         name: "queued"
         body:
@@ -545,8 +522,83 @@
             }
           }
 
+  - match: { queue.size_per_bucket: 7 }
+  - match: { throttling.node_limit: 5 }
+
   - do:
-      catch: /request queueing .*is not available yet/
+      catch: /queue.size_per_bucket must be non-negative but was -1/
+      update_workload_group_context:
+        name: "queued"
+        body:
+          {
+            "queue": {
+              "size_per_bucket": -1
+            }
+          }
+
+  - do:
+      catch: /queue.size_per_bucket must not exceed 1000 but was 1001/
+      update_workload_group_context:
+        name: "queued"
+        body:
+          {
+            "queue": {
+              "size_per_bucket": 1001
+            }
+          }
+
+  # there is no queue.timeout, since a search bounds its wait with cancel_after_time_interval
+  - do:
+      catch: /Unknown queue setting/
+      update_workload_group_context:
+        name: "queued"
+        body:
+          {
+            "queue": {
+              "timeout": "30s"
+            }
+          }
+
+  # a per-key null clears size_per_bucket, the now-empty queue is omitted, and throttling is untouched
+  - do:
+      update_workload_group_context:
+        name: "queued"
+        body:
+          {
+            "queue": {
+              "size_per_bucket": null
+            }
+          }
+
+  - is_false: queue
+  - match: { throttling.node_limit: 5 }
+
+  - do:
+      update_workload_group_context:
+        name: "queued"
+        body:
+          {
+            "queue": {
+              "size_per_bucket": 3
+            }
+          }
+
+  - match: { queue.size_per_bucket: 3 }
+
+  # clearing throttling keeps the (now inert) queue
+  - do:
+      update_workload_group_context:
+        name: "queued"
+        body:
+          {
+            "throttling": null
+          }
+
+  - is_false: throttling
+  - match: { queue.size_per_bucket: 3 }
+
+  # "queue": null clears all queue config
+  - do:
       update_workload_group_context:
         name: "queued"
         body:
@@ -559,7 +611,7 @@
         name: "queued"
 
   - is_false: workload_groups.0.queue
-  - match: { workload_groups.0.throttling.node_limit: 5 }
+  - is_false: workload_groups.0.throttling
 
   - do:
       delete_workload_group_context:

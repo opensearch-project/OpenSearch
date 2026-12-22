@@ -98,7 +98,7 @@ public class ParentToChildrenAggregatorTests extends AggregatorTestCase {
         indexWriter.close();
         IndexReader indexReader = DirectoryReader.open(directory);
 
-        testCase(new MatchAllDocsQuery(), newSearcher(indexReader, false, true), parentToChild -> {
+        testCase(MatchAllDocsQuery.INSTANCE, newSearcher(indexReader, false, true), parentToChild -> {
             assertEquals(0L, parentToChild.getDocCount());
             assertEquals(
                 Double.POSITIVE_INFINITY,
@@ -121,7 +121,7 @@ public class ParentToChildrenAggregatorTests extends AggregatorTestCase {
         // TODO set "maybeWrap" to true for IndexSearcher once #23338 is resolved
         IndexSearcher indexSearcher = newSearcher(indexReader, false, true);
 
-        testCase(new MatchAllDocsQuery(), indexSearcher, child -> {
+        testCase(MatchAllDocsQuery.INSTANCE, indexSearcher, child -> {
             int expectedTotalChildren = 0;
             int expectedMinValue = Integer.MAX_VALUE;
             for (Tuple<Integer, Integer> expectedValues : expectedParentChildRelations.values()) {
@@ -184,7 +184,7 @@ public class ParentToChildrenAggregatorTests extends AggregatorTestCase {
                 }
                 StringTerms result = searchAndReduce(
                     indexSearcher,
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     request,
                     longField("number"),
                     keywordField("kwd")

@@ -841,7 +841,7 @@ public class FunctionScoreTests extends OpenSearchTestCase {
 
     public void testWeightOnlyCreatesBoostFunction() throws IOException {
         FunctionScoreQuery filtersFunctionScoreQueryWithWeights = new FunctionScoreQuery(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             new WeightFactorFunction(2),
             CombineFunction.MULTIPLY,
             0.0f,
@@ -853,7 +853,7 @@ public class FunctionScoreTests extends OpenSearchTestCase {
     }
 
     public void testMinScoreExplain() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
         Explanation queryExpl = searcher.explain(query, 0);
 
         FunctionScoreQuery fsq = new FunctionScoreQuery(query, 0f, Float.POSITIVE_INFINITY);
@@ -880,7 +880,7 @@ public class FunctionScoreTests extends OpenSearchTestCase {
     }
 
     public void testPropagatesApproximations() throws IOException {
-        Query query = new RandomApproximationQuery(new MatchAllDocsQuery(), random());
+        Query query = new RandomApproximationQuery(MatchAllDocsQuery.INSTANCE, random());
         IndexSearcher searcher = newSearcher(reader);
         searcher.setQueryCache(null); // otherwise we could get a cached entry that does not have approximations
 

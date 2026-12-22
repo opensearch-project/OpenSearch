@@ -811,11 +811,11 @@ public class SimpleQueryStringBuilderTests extends AbstractQueryTestCase<SimpleQ
             .field(KEYWORD_FIELD_NAME)
             .analyzer("stop")
             .toQuery(createShardContext());
-        assertEquals(new MatchNoDocsQuery(), query);
+        assertEquals(MatchNoDocsQuery.INSTANCE, query);
 
         query = new BoolQueryBuilder().should(new SimpleQueryStringBuilder("the").field(TEXT_FIELD_NAME).analyzer("stop"))
             .toQuery(createShardContext());
-        expected = new BooleanQuery.Builder().add(new MatchNoDocsQuery(), BooleanClause.Occur.SHOULD).build();
+        expected = new BooleanQuery.Builder().add(MatchNoDocsQuery.INSTANCE, BooleanClause.Occur.SHOULD).build();
         assertEquals(expected, query);
 
         query = new BoolQueryBuilder().should(
@@ -856,9 +856,9 @@ public class SimpleQueryStringBuilderTests extends AbstractQueryTestCase<SimpleQ
             .field("another_unmapped")
             .defaultOperator(Operator.AND)
             .toQuery(createShardContext());
-        expected = new BooleanQuery.Builder().add(new MatchNoDocsQuery(), BooleanClause.Occur.MUST)
-            .add(new MatchNoDocsQuery(), BooleanClause.Occur.MUST)
-            .add(new MatchNoDocsQuery(), BooleanClause.Occur.MUST)
+        expected = new BooleanQuery.Builder().add(MatchNoDocsQuery.INSTANCE, BooleanClause.Occur.MUST)
+            .add(MatchNoDocsQuery.INSTANCE, BooleanClause.Occur.MUST)
+            .add(MatchNoDocsQuery.INSTANCE, BooleanClause.Occur.MUST)
             .build();
         assertEquals(expected, query);
     }

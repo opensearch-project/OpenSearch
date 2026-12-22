@@ -185,7 +185,7 @@ public class HasParentQueryBuilder extends AbstractQueryBuilder<HasParentQueryBu
         ParentJoinFieldMapper joinFieldMapper = ParentJoinFieldMapper.getMapper(context.getMapperService());
         if (joinFieldMapper == null) {
             if (ignoreUnmapped) {
-                return new MatchNoDocsQuery();
+                return MatchNoDocsQuery.INSTANCE;
             } else {
                 throw new QueryShardException(context, "[" + NAME + "] no join field has been configured");
             }
@@ -210,7 +210,7 @@ public class HasParentQueryBuilder extends AbstractQueryBuilder<HasParentQueryBu
             );
         } else {
             if (ignoreUnmapped) {
-                return new MatchNoDocsQuery();
+                return MatchNoDocsQuery.INSTANCE;
             } else {
                 throw new QueryShardException(
                     context,

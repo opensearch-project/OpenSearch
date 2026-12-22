@@ -148,11 +148,11 @@ public class MatchPhrasePrefixQueryBuilderTests extends AbstractQueryTestCase<Ma
     public void testPhrasePrefixZeroTermsQuery() throws IOException {
         MatchPhrasePrefixQueryBuilder matchQuery = new MatchPhrasePrefixQueryBuilder(TEXT_FIELD_NAME, "");
         matchQuery.zeroTermsQuery(ZeroTermsQuery.NONE);
-        assertEquals(new MatchNoDocsQuery(), matchQuery.doToQuery(createShardContext()));
+        assertEquals(MatchNoDocsQuery.INSTANCE, matchQuery.doToQuery(createShardContext()));
 
         matchQuery = new MatchPhrasePrefixQueryBuilder(TEXT_FIELD_NAME, "");
         matchQuery.zeroTermsQuery(ZeroTermsQuery.ALL);
-        assertEquals(new MatchAllDocsQuery(), matchQuery.doToQuery(createShardContext()));
+        assertEquals(MatchAllDocsQuery.INSTANCE, matchQuery.doToQuery(createShardContext()));
     }
 
     public void testPhrasePrefixMatchQuery() throws IOException {
