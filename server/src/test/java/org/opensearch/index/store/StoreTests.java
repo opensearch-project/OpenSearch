@@ -102,6 +102,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -171,6 +172,27 @@ public class StoreTests extends OpenSearchTestCase {
             expectThrows(IOException.class, () -> directory.copyFrom(source, "file", "copy", IOContext.DEFAULT));
             assertEquals(4_000L, tracker.getTotalTransferTimeInMs());
             assertEquals(timestamp, tracker.getLastTransferTimestampMs());
+        }
+    }
+
+    public void testCopyFromCountsDownloadsWhenAncestorNameHasChildPrefix() throws IOException {
+        // Only the source directory's own name identifies a child writer, not the name of an ancestor.
+        Path sourcePath = createTempDir().resolve(BucketedCompositeDirectory.CHILD_DIRECTORY_PREFIX + "parent").resolve("source");
+        Files.createDirectories(sourcePath);
+        try (
+            Directory source = new NIOFSDirectory(sourcePath);
+            ByteSizeCachingDirectory target = new ByteSizeCachingDirectory(new ByteBuffersDirectory(), TimeValue.ZERO)
+        ) {
+            try (IndexOutput output = source.createOutput("file", IOContext.DEFAULT)) {
+                output.writeInt(42);
+            }
+            Store.StoreDirectory directory = new Store.StoreDirectory(target, logger);
+            directory.copyFrom(source, "file", "copy", IOContext.DEFAULT);
+
+            DirectoryFileTransferTracker tracker = directory.getDirectoryFileTransferTracker();
+            assertEquals(4L, tracker.getTransferredBytesStarted());
+            assertEquals(4L, tracker.getTransferredBytesSucceeded());
+            assertEquals(0L, tracker.getTransferredBytesFailed());
         }
     }
 

@@ -1183,7 +1183,8 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
         @Override
         public void copyFrom(Directory from, String src, String dest, IOContext context) throws IOException {
             // addIndexes copies from local child writers. Neither successful nor failed copies are remote downloads.
-            if (from instanceof FSDirectory fs && fs.getDirectory().toString().contains(CHILD_DIRECTORY_PREFIX)) {
+            Path sourceName = from instanceof FSDirectory fs ? fs.getDirectory().getFileName() : null;
+            if (sourceName != null && sourceName.toString().startsWith(CHILD_DIRECTORY_PREFIX)) {
                 super.copyFrom(from, src, dest, context);
                 return;
             }
