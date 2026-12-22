@@ -344,7 +344,7 @@ public class TaskManagerTests extends OpenSearchTestCase {
         });
         final Task task = taskManager.register("transport", "test", new CancellableRequest("1"));
         taskManager.unregister(task, TaskOutcome.SUCCESS);
-        // Must not propagate: the client response has already been delivered.
+        // Must not propagate: the delegate listener has already returned.
         taskManager.onTaskResponseDelivered(task);
     }
 

@@ -333,8 +333,9 @@ public class TaskManager implements ClusterStateApplier {
 
     /**
      * Unregister the task, carrying its {@link TaskOutcome} to the completion listeners. {@code outcome}
-     * is {@code null} when the caller does not know it (every caller other than the top-level transport
-     * action path). This is the method a subclass overrides to observe unregistration (see MockTaskManager);
+     * is {@code null} when the caller does not know it (every caller other than the
+     * {@code TransportAction#execute(Request, ...)} wrappers). This is the method a subclass overrides to observe
+     * unregistration (see MockTaskManager);
      * it does not observe {@link TaskEventListeners#onTaskResponseDelivered}, which is a separate event.
      */
     public Task unregister(Task task, @Nullable TaskOutcome outcome) {
