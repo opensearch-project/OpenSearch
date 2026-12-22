@@ -95,7 +95,9 @@ import org.opensearch.action.admin.cluster.repositories.verify.TransportVerifyRe
 import org.opensearch.action.admin.cluster.repositories.verify.VerifyRepositoryAction;
 import org.opensearch.action.admin.cluster.reroute.ClusterRerouteAction;
 import org.opensearch.action.admin.cluster.reroute.TransportClusterRerouteAction;
+import org.opensearch.action.admin.cluster.settings.ClusterDescribeSettingsAction;
 import org.opensearch.action.admin.cluster.settings.ClusterUpdateSettingsAction;
+import org.opensearch.action.admin.cluster.settings.TransportClusterDescribeSettingsAction;
 import org.opensearch.action.admin.cluster.settings.TransportClusterUpdateSettingsAction;
 import org.opensearch.action.admin.cluster.shards.CatShardsAction;
 import org.opensearch.action.admin.cluster.shards.ClusterSearchShardsAction;
@@ -205,6 +207,8 @@ import org.opensearch.action.admin.indices.segments.IndicesSegmentsAction;
 import org.opensearch.action.admin.indices.segments.PitSegmentsAction;
 import org.opensearch.action.admin.indices.segments.TransportIndicesSegmentsAction;
 import org.opensearch.action.admin.indices.segments.TransportPitSegmentsAction;
+import org.opensearch.action.admin.indices.settings.describe.IndicesDescribeSettingsAction;
+import org.opensearch.action.admin.indices.settings.describe.TransportIndicesDescribeSettingsAction;
 import org.opensearch.action.admin.indices.settings.get.GetSettingsAction;
 import org.opensearch.action.admin.indices.settings.get.TransportGetSettingsAction;
 import org.opensearch.action.admin.indices.settings.put.TransportUpdateSettingsAction;
@@ -253,12 +257,6 @@ import org.opensearch.action.admin.indices.upgrade.post.UpgradeAction;
 import org.opensearch.action.admin.indices.upgrade.post.UpgradeSettingsAction;
 import org.opensearch.action.admin.indices.validate.query.TransportValidateQueryAction;
 import org.opensearch.action.admin.indices.validate.query.ValidateQueryAction;
-import org.opensearch.action.admin.indices.view.CreateViewAction;
-import org.opensearch.action.admin.indices.view.DeleteViewAction;
-import org.opensearch.action.admin.indices.view.GetViewAction;
-import org.opensearch.action.admin.indices.view.ListViewNamesAction;
-import org.opensearch.action.admin.indices.view.SearchViewAction;
-import org.opensearch.action.admin.indices.view.UpdateViewAction;
 import org.opensearch.action.bulk.BulkAction;
 import org.opensearch.action.bulk.TransportBulkAction;
 import org.opensearch.action.bulk.TransportShardBulkAction;
@@ -284,6 +282,8 @@ import org.opensearch.action.ingest.PutPipelineAction;
 import org.opensearch.action.ingest.PutPipelineTransportAction;
 import org.opensearch.action.ingest.SimulatePipelineAction;
 import org.opensearch.action.ingest.SimulatePipelineTransportAction;
+import org.opensearch.action.ingestion.IngestionBulkAction;
+import org.opensearch.action.ingestion.TransportIngestionBulkAction;
 import org.opensearch.action.main.MainAction;
 import org.opensearch.action.main.TransportMainAction;
 import org.opensearch.action.search.ClearScrollAction;
@@ -364,6 +364,7 @@ import org.opensearch.rest.action.admin.cluster.RestClearVotingConfigExclusionsA
 import org.opensearch.rest.action.admin.cluster.RestCloneSnapshotAction;
 import org.opensearch.rest.action.admin.cluster.RestClusterAllocationExplainAction;
 import org.opensearch.rest.action.admin.cluster.RestClusterDeleteWeightedRoutingAction;
+import org.opensearch.rest.action.admin.cluster.RestClusterDescribeSettingsAction;
 import org.opensearch.rest.action.admin.cluster.RestClusterGetSettingsAction;
 import org.opensearch.rest.action.admin.cluster.RestClusterGetWeightedRoutingAction;
 import org.opensearch.rest.action.admin.cluster.RestClusterHealthAction;
@@ -438,6 +439,7 @@ import org.opensearch.rest.action.admin.indices.RestGetSettingsAction;
 import org.opensearch.rest.action.admin.indices.RestIndexDeleteAliasesAction;
 import org.opensearch.rest.action.admin.indices.RestIndexPutAliasAction;
 import org.opensearch.rest.action.admin.indices.RestIndicesAliasesAction;
+import org.opensearch.rest.action.admin.indices.RestIndicesDescribeSettingsAction;
 import org.opensearch.rest.action.admin.indices.RestIndicesSegmentsAction;
 import org.opensearch.rest.action.admin.indices.RestIndicesShardStoresAction;
 import org.opensearch.rest.action.admin.indices.RestIndicesStatsAction;
@@ -462,7 +464,6 @@ import org.opensearch.rest.action.admin.indices.RestUpdateSettingsAction;
 import org.opensearch.rest.action.admin.indices.RestUpgradeAction;
 import org.opensearch.rest.action.admin.indices.RestUpgradeStatusAction;
 import org.opensearch.rest.action.admin.indices.RestValidateQueryAction;
-import org.opensearch.rest.action.admin.indices.RestViewAction;
 import org.opensearch.rest.action.cat.AbstractCatAction;
 import org.opensearch.rest.action.cat.RestAliasAction;
 import org.opensearch.rest.action.cat.RestAllocationAction;
@@ -492,6 +493,8 @@ import org.opensearch.rest.action.document.RestGetSourceAction;
 import org.opensearch.rest.action.document.RestIndexAction;
 import org.opensearch.rest.action.document.RestIndexAction.AutoIdHandler;
 import org.opensearch.rest.action.document.RestIndexAction.CreateHandler;
+import org.opensearch.rest.action.document.RestIngestionBulkAction;
+import org.opensearch.rest.action.document.RestIngestionDocAction;
 import org.opensearch.rest.action.document.RestMultiGetAction;
 import org.opensearch.rest.action.document.RestMultiTermVectorsAction;
 import org.opensearch.rest.action.document.RestTermVectorsAction;
@@ -535,6 +538,7 @@ import org.opensearch.storage.action.tiering.status.transport.TransportGetTierin
 import org.opensearch.storage.action.tiering.status.transport.TransportListTieringStatusAction;
 import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.node.NodeClient;
 import org.opensearch.usage.UsageService;
 import org.opensearch.wlm.WorkloadGroupTask;
@@ -545,11 +549,13 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -564,6 +570,7 @@ import static java.util.Objects.requireNonNull;
 public class ActionModule extends AbstractModule {
 
     private static final Logger logger = LogManager.getLogger(ActionModule.class);
+    private static final Pattern ACTION_NAMESPACE = Pattern.compile("[a-zA-Z0-9_-]{1,28}");
 
     private final Settings settings;
     private final IndexNameExpressionResolver indexNameExpressionResolver;
@@ -590,6 +597,7 @@ public class ActionModule extends AbstractModule {
     private final RequestValidators<IndicesAliasesRequest> indicesAliasesRequestRequestValidators;
     private final ThreadPool threadPool;
     private final ExtensionsManager extensionsManager;
+    private final SystemIndices systemIndices;
     private final ResponseLimitSettings responseLimitSettings;
 
     public ActionModule(
@@ -615,6 +623,7 @@ public class ActionModule extends AbstractModule {
         this.actionPlugins = actionPlugins;
         this.threadPool = threadPool;
         this.extensionsManager = extensionsManager;
+        this.systemIndices = systemIndices;
         actions = setupActions(actionPlugins);
         actionFilters = setupActionFilters(actionPlugins);
         dynamicActionRegistry = new DynamicActionRegistry();
@@ -659,6 +668,41 @@ public class ActionModule extends AbstractModule {
         return actions;
     }
 
+    /**
+     * Returns the transport action prefixes for namespaces declared by plugins at bootstrap.
+     * These prefixes describe naming conventions, not authorization or resource ownership.
+     */
+    public Set<String> getPluginActionPrefixes() {
+        return collectPluginActionPrefixes(actionPlugins);
+    }
+
+    static Set<String> collectPluginActionPrefixes(List<ActionPlugin> actionPlugins) {
+        Set<String> prefixes = new HashSet<>();
+        for (ActionPlugin plugin : actionPlugins) {
+            Set<String> namespaces = plugin.getTransportActionNamespaces();
+            if (namespaces == null) {
+                logger.warn("Ignoring null transport action namespaces from plugin [{}]", plugin.getClass().getName());
+                continue;
+            }
+            for (String namespace : namespaces) {
+                String prefix = namespace + ":";
+                if (namespace == null
+                    || ACTION_NAMESPACE.matcher(namespace).matches() == false
+                    || TransportService.VALID_ACTION_PREFIXES.stream().anyMatch(builtIn -> builtIn.startsWith(prefix))) {
+                    logger.warn(
+                        "Ignoring invalid transport action namespace [{}] from plugin [{}]. Expected 1 to 28 letters, digits, underscores,"
+                            + " or hyphens and a name outside the built-in namespaces.",
+                        namespace,
+                        plugin.getClass().getName()
+                    );
+                    continue;
+                }
+                prefixes.add(prefix);
+            }
+        }
+        return Set.copyOf(prefixes);
+    }
+
     static Map<String, ActionHandler<?, ?>> setupActions(List<ActionPlugin> actionPlugins) {
         // Subclass NamedRegistry for easy registration
         class ActionRegistry extends NamedRegistry<ActionHandler<?, ?>> {
@@ -701,6 +745,7 @@ public class ActionModule extends AbstractModule {
         actions.register(ClusterStateAction.INSTANCE, TransportClusterStateAction.class);
         actions.register(GetTermVersionAction.INSTANCE, TransportGetTermVersionAction.class);
         actions.register(ClusterHealthAction.INSTANCE, TransportClusterHealthAction.class);
+        actions.register(ClusterDescribeSettingsAction.INSTANCE, TransportClusterDescribeSettingsAction.class);
         actions.register(ClusterUpdateSettingsAction.INSTANCE, TransportClusterUpdateSettingsAction.class);
         actions.register(ClusterRerouteAction.INSTANCE, TransportClusterRerouteAction.class);
         actions.register(ClusterSearchShardsAction.INSTANCE, TransportClusterSearchShardsAction.class);
@@ -769,6 +814,7 @@ public class ActionModule extends AbstractModule {
         actions.register(ClearIndicesCacheAction.INSTANCE, TransportClearIndicesCacheAction.class);
         actions.register(GetAliasesAction.INSTANCE, TransportGetAliasesAction.class);
         actions.register(GetSettingsAction.INSTANCE, TransportGetSettingsAction.class);
+        actions.register(IndicesDescribeSettingsAction.INSTANCE, TransportIndicesDescribeSettingsAction.class);
 
         actions.register(IndexAction.INSTANCE, TransportIndexAction.class);
         actions.register(GetAction.INSTANCE, TransportGetAction.class);
@@ -823,14 +869,6 @@ public class ActionModule extends AbstractModule {
         actions.register(ResolveIndexAction.INSTANCE, ResolveIndexAction.TransportAction.class);
         actions.register(DataStreamsStatsAction.INSTANCE, DataStreamsStatsAction.TransportAction.class);
 
-        // Views:
-        actions.register(CreateViewAction.INSTANCE, CreateViewAction.TransportAction.class);
-        actions.register(DeleteViewAction.INSTANCE, DeleteViewAction.TransportAction.class);
-        actions.register(GetViewAction.INSTANCE, GetViewAction.TransportAction.class);
-        actions.register(UpdateViewAction.INSTANCE, UpdateViewAction.TransportAction.class);
-        actions.register(ListViewNamesAction.INSTANCE, ListViewNamesAction.TransportAction.class);
-        actions.register(SearchViewAction.INSTANCE, SearchViewAction.TransportAction.class);
-
         // Persistent tasks:
         actions.register(StartPersistentTaskAction.INSTANCE, StartPersistentTaskAction.TransportAction.class);
         actions.register(UpdatePersistentTaskStatusAction.INSTANCE, UpdatePersistentTaskStatusAction.TransportAction.class);
@@ -880,6 +918,7 @@ public class ActionModule extends AbstractModule {
         actions.register(PauseIngestionAction.INSTANCE, TransportPauseIngestionAction.class);
         actions.register(ResumeIngestionAction.INSTANCE, TransportResumeIngestionAction.class);
         actions.register(GetIngestionStateAction.INSTANCE, TransportGetIngestionStateAction.class);
+        actions.register(IngestionBulkAction.INSTANCE, TransportIngestionBulkAction.class);
         actions.register(UpdateIngestionStateAction.INSTANCE, TransportUpdateIngestionStateAction.class);
 
         // Tiering status actions
@@ -928,6 +967,7 @@ public class ActionModule extends AbstractModule {
         registerHandler.accept(new RestClusterStateAction(settingsFilter));
         registerHandler.accept(new RestClusterHealthAction());
         registerHandler.accept(new RestClusterUpdateSettingsAction());
+        registerHandler.accept(new RestClusterDescribeSettingsAction());
         registerHandler.accept(new RestClusterGetSettingsAction(settings, clusterSettings, settingsFilter));
         registerHandler.accept(new RestClusterRerouteAction(settingsFilter));
         registerHandler.accept(new RestClusterSearchShardsAction());
@@ -970,6 +1010,7 @@ public class ActionModule extends AbstractModule {
 
         registerHandler.accept(new RestUpdateSettingsAction());
         registerHandler.accept(new RestGetSettingsAction());
+        registerHandler.accept(new RestIndicesDescribeSettingsAction());
 
         registerHandler.accept(new RestAnalyzeAction());
         registerHandler.accept(new RestGetIndexTemplateAction());
@@ -1057,14 +1098,6 @@ public class ActionModule extends AbstractModule {
         registerHandler.accept(new RestResolveIndexAction());
         registerHandler.accept(new RestDataStreamsStatsAction());
 
-        // View API
-        registerHandler.accept(new RestViewAction.CreateViewHandler());
-        registerHandler.accept(new RestViewAction.DeleteViewHandler());
-        registerHandler.accept(new RestViewAction.GetViewHandler());
-        registerHandler.accept(new RestViewAction.UpdateViewHandler());
-        registerHandler.accept(new RestViewAction.SearchViewHandler());
-        registerHandler.accept(new RestViewAction.ListViewNamesHandler());
-
         // CAT API
         registerHandler.accept(new RestAllocationAction());
         registerHandler.accept(new RestCatSegmentReplicationAction());
@@ -1072,7 +1105,7 @@ public class ActionModule extends AbstractModule {
         registerHandler.accept(new RestClusterManagerAction());
         registerHandler.accept(new RestNodesAction());
         registerHandler.accept(new RestTasksAction(nodesInCluster));
-        registerHandler.accept(new RestIndicesAction(responseLimitSettings));
+        registerHandler.accept(new RestIndicesAction(responseLimitSettings, systemIndices));
         registerHandler.accept(new RestSegmentsAction(responseLimitSettings));
         // Fully qualified to prevent interference with rest.action.count.RestCountAction
         registerHandler.accept(new org.opensearch.rest.action.cat.RestCountAction());
@@ -1090,7 +1123,7 @@ public class ActionModule extends AbstractModule {
         registerHandler.accept(new RestTemplatesAction());
 
         // LIST API
-        registerHandler.accept(new RestIndicesListAction(responseLimitSettings));
+        registerHandler.accept(new RestIndicesListAction(responseLimitSettings, systemIndices));
         registerHandler.accept(new RestShardsListAction());
 
         // Point in time API
@@ -1139,6 +1172,8 @@ public class ActionModule extends AbstractModule {
         registerHandler.accept(new RestPauseIngestionAction());
         registerHandler.accept(new RestResumeIngestionAction());
         registerHandler.accept(new RestGetIngestionStateAction());
+        registerHandler.accept(new RestIngestionBulkAction());
+        registerHandler.accept(new RestIngestionDocAction());
 
         // Tiering status api
         if (FeatureFlags.isEnabled(FeatureFlags.WRITABLE_WARM_INDEX_EXPERIMENTAL_FLAG)) {
@@ -1267,6 +1302,20 @@ public class ActionModule extends AbstractModule {
          */
         public boolean isActionRegistered(String actionName) {
             return registeredActionNames.contains(actionName);
+        }
+
+        /**
+         * Returns an immutable snapshot of the action names registered on this node.
+         * Includes core and plugin actions, dynamic actions, and named routes with their legacy action names.
+         * Transport handlers registered outside this registry are not included.
+         * <p>
+         * Later registrations and removals do not change the returned set. Concurrent changes may or may not
+         * be reflected in the snapshot; it is not an atomic view of registration operations.
+         *
+         * @return registered action names in lexicographic order
+         */
+        public Set<String> getRegisteredActionNames() {
+            return Collections.unmodifiableSet(new TreeSet<>(registeredActionNames));
         }
 
         /**

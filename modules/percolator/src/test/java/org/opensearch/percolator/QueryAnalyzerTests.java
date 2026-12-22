@@ -329,7 +329,7 @@ public class QueryAnalyzerTests extends OpenSearchTestCase {
 
         builder = new BooleanQuery.Builder();
         builder.add(termQuery1, BooleanClause.Occur.MUST_NOT);
-        builder.add(new MatchAllDocsQuery(), BooleanClause.Occur.MUST);
+        builder.add(MatchAllDocsQuery.INSTANCE, BooleanClause.Occur.MUST);
         booleanQuery = builder.build();
         result = analyze(booleanQuery, Version.CURRENT);
         assertThat(result.matchAllDocs, is(true));
@@ -639,7 +639,7 @@ public class QueryAnalyzerTests extends OpenSearchTestCase {
     }
 
     public void testExtractQueryMetadata_matchAllDocsQuery() {
-        Result result = analyze(new MatchAllDocsQuery(), Version.CURRENT);
+        Result result = analyze(MatchAllDocsQuery.INSTANCE, Version.CURRENT);
         assertThat(result.verified, is(true));
         assertThat(result.matchAllDocs, is(true));
         assertThat(result.minimumShouldMatch, equalTo(0));
@@ -647,7 +647,7 @@ public class QueryAnalyzerTests extends OpenSearchTestCase {
 
         BooleanQuery.Builder builder = new BooleanQuery.Builder();
         builder.add(new TermQuery(new Term("field", "value")), BooleanClause.Occur.MUST);
-        builder.add(new MatchAllDocsQuery(), BooleanClause.Occur.MUST);
+        builder.add(MatchAllDocsQuery.INSTANCE, BooleanClause.Occur.MUST);
         result = analyze(builder.build(), Version.CURRENT);
         assertThat(result.verified, is(true));
         assertThat(result.matchAllDocs, is(false));
@@ -655,9 +655,9 @@ public class QueryAnalyzerTests extends OpenSearchTestCase {
         assertTermsEqual(result.extractions, new Term("field", "value"));
 
         builder = new BooleanQuery.Builder();
-        builder.add(new MatchAllDocsQuery(), BooleanClause.Occur.MUST);
-        builder.add(new MatchAllDocsQuery(), BooleanClause.Occur.MUST);
-        builder.add(new MatchAllDocsQuery(), BooleanClause.Occur.MUST);
+        builder.add(MatchAllDocsQuery.INSTANCE, BooleanClause.Occur.MUST);
+        builder.add(MatchAllDocsQuery.INSTANCE, BooleanClause.Occur.MUST);
+        builder.add(MatchAllDocsQuery.INSTANCE, BooleanClause.Occur.MUST);
         BooleanQuery bq1 = builder.build();
         result = analyze(bq1, Version.CURRENT);
         assertThat(result.verified, is(true));
@@ -666,9 +666,9 @@ public class QueryAnalyzerTests extends OpenSearchTestCase {
         assertThat(result.extractions.size(), equalTo(0));
 
         builder = new BooleanQuery.Builder();
-        builder.add(new MatchAllDocsQuery(), BooleanClause.Occur.MUST_NOT);
-        builder.add(new MatchAllDocsQuery(), BooleanClause.Occur.MUST);
-        builder.add(new MatchAllDocsQuery(), BooleanClause.Occur.MUST);
+        builder.add(MatchAllDocsQuery.INSTANCE, BooleanClause.Occur.MUST_NOT);
+        builder.add(MatchAllDocsQuery.INSTANCE, BooleanClause.Occur.MUST);
+        builder.add(MatchAllDocsQuery.INSTANCE, BooleanClause.Occur.MUST);
         BooleanQuery bq2 = builder.build();
         result = analyze(bq2, Version.CURRENT);
         assertThat(result.verified, is(false));
@@ -677,9 +677,9 @@ public class QueryAnalyzerTests extends OpenSearchTestCase {
         assertThat(result.extractions.size(), equalTo(0));
 
         builder = new BooleanQuery.Builder();
-        builder.add(new MatchAllDocsQuery(), BooleanClause.Occur.SHOULD);
-        builder.add(new MatchAllDocsQuery(), BooleanClause.Occur.SHOULD);
-        builder.add(new MatchAllDocsQuery(), BooleanClause.Occur.SHOULD);
+        builder.add(MatchAllDocsQuery.INSTANCE, BooleanClause.Occur.SHOULD);
+        builder.add(MatchAllDocsQuery.INSTANCE, BooleanClause.Occur.SHOULD);
+        builder.add(MatchAllDocsQuery.INSTANCE, BooleanClause.Occur.SHOULD);
         BooleanQuery bq3 = builder.build();
         result = analyze(bq3, Version.CURRENT);
         assertThat(result.verified, is(true));
@@ -688,9 +688,9 @@ public class QueryAnalyzerTests extends OpenSearchTestCase {
         assertThat(result.extractions.size(), equalTo(0));
 
         builder = new BooleanQuery.Builder();
-        builder.add(new MatchAllDocsQuery(), BooleanClause.Occur.MUST_NOT);
-        builder.add(new MatchAllDocsQuery(), BooleanClause.Occur.SHOULD);
-        builder.add(new MatchAllDocsQuery(), BooleanClause.Occur.SHOULD);
+        builder.add(MatchAllDocsQuery.INSTANCE, BooleanClause.Occur.MUST_NOT);
+        builder.add(MatchAllDocsQuery.INSTANCE, BooleanClause.Occur.SHOULD);
+        builder.add(MatchAllDocsQuery.INSTANCE, BooleanClause.Occur.SHOULD);
         BooleanQuery bq4 = builder.build();
         result = analyze(bq4, Version.CURRENT);
         assertThat(result.verified, is(false));
@@ -700,7 +700,7 @@ public class QueryAnalyzerTests extends OpenSearchTestCase {
 
         builder = new BooleanQuery.Builder();
         builder.add(new TermQuery(new Term("field", "value")), BooleanClause.Occur.SHOULD);
-        builder.add(new MatchAllDocsQuery(), BooleanClause.Occur.SHOULD);
+        builder.add(MatchAllDocsQuery.INSTANCE, BooleanClause.Occur.SHOULD);
         BooleanQuery bq5 = builder.build();
         result = analyze(bq5, Version.CURRENT);
         assertThat(result.verified, is(true));
@@ -709,7 +709,7 @@ public class QueryAnalyzerTests extends OpenSearchTestCase {
         assertThat(result.extractions.size(), equalTo(0));
 
         builder = new BooleanQuery.Builder();
-        builder.add(new MatchAllDocsQuery(), BooleanClause.Occur.SHOULD);
+        builder.add(MatchAllDocsQuery.INSTANCE, BooleanClause.Occur.SHOULD);
         builder.add(new TermQuery(new Term("field", "value")), BooleanClause.Occur.SHOULD);
         builder.setMinimumNumberShouldMatch(2);
         BooleanQuery bq6 = builder.build();
@@ -721,8 +721,8 @@ public class QueryAnalyzerTests extends OpenSearchTestCase {
         assertTermsEqual(result.extractions, new Term("field", "value"));
 
         builder = new BooleanQuery.Builder();
-        builder.add(new MatchAllDocsQuery(), BooleanClause.Occur.SHOULD);
-        builder.add(new MatchAllDocsQuery(), BooleanClause.Occur.SHOULD);
+        builder.add(MatchAllDocsQuery.INSTANCE, BooleanClause.Occur.SHOULD);
+        builder.add(MatchAllDocsQuery.INSTANCE, BooleanClause.Occur.SHOULD);
         builder.add(new TermQuery(new Term("field", "value")), BooleanClause.Occur.SHOULD);
         builder.setMinimumNumberShouldMatch(2);
         BooleanQuery bq7 = builder.build();
@@ -853,7 +853,7 @@ public class QueryAnalyzerTests extends OpenSearchTestCase {
     }
 
     public void testFunctionScoreQuery_withMatchAll() {
-        MatchAllDocsQuery innerQuery = new MatchAllDocsQuery();
+        MatchAllDocsQuery innerQuery = MatchAllDocsQuery.INSTANCE;
         FunctionScoreQuery functionScoreQuery1 = new FunctionScoreQuery(innerQuery, new RandomScoreFunction(0, 0, null));
         Result result = analyze(functionScoreQuery1, Version.CURRENT);
         assertThat(result.verified, is(true));

@@ -19,8 +19,10 @@ import org.apache.arrow.memory.RootAllocator;
 import org.opensearch.common.SuppressForbidden;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.plugins.SecureTransportSettingsProvider;
+import org.opensearch.test.KeyStoreUtils;
 import org.opensearch.test.OpenSearchTestCase;
 
+import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.TrustManager;
@@ -31,15 +33,13 @@ import java.net.Socket;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.List;
-import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Supplier;
 
 import io.grpc.ManagedChannel;
-import io.netty.pkitesting.CertificateBuilder;
-import io.netty.pkitesting.X509Bundle;
+import io.netty.pkitesting.CertificateBuilder.Algorithm;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -62,35 +62,15 @@ import static org.mockito.Mockito.when;
  */
 public class DefaultSslContextProviderFlightIT extends OpenSearchTestCase {
 
-    private Locale savedLocale;
-
-    @Override
-    public void setUp() throws Exception {
-        super.setUp();
-        // CertificateBuilder uses BouncyCastle's SimpleDateFormat for UTCTime, which is
-        // locale-sensitive. Non-Latin locales produce non-ASCII date strings that BouncyCastle
-        // cannot parse back, causing test failures. Pin to Locale.ROOT for the duration.
-        savedLocale = Locale.getDefault();
-        Locale.setDefault(Locale.ROOT);
-    }
-
-    @Override
-    public void tearDown() throws Exception {
-        Locale.setDefault(savedLocale);
-        super.tearDown();
-    }
-
     /** Cert reload via in-place {@code SSLContext.init()} on the same instance. */
     public void testHotReloadInPlace() throws Exception {
-        X509Bundle cert1 = selfSigned("cert1.example.com");
-        X509Bundle cert2 = selfSigned("cert2.example.com");
-
         SSLContext serverCtx = SSLContext.getInstance("TLS");
-        serverCtx.init(cert1.toKeyManagerFactory().getKeyManagers(), null, null);
+        serverCtx.init(keyManagers("cert1.example.com"), null, null);
+        KeyManager[] reloadedKeyManagers = keyManagers("cert2.example.com");
 
         runReloadTest(9600, () -> serverCtx, () -> {
             try {
-                serverCtx.init(cert2.toKeyManagerFactory().getKeyManagers(), null, null);
+                serverCtx.init(reloadedKeyManagers, null, null);
             } catch (Exception e) {
                 throw new RuntimeException(e);
             }
@@ -99,13 +79,10 @@ public class DefaultSslContextProviderFlightIT extends OpenSearchTestCase {
 
     /** Cert reload where the provider returns a new {@link SSLContext} instance on each call. */
     public void testHotReloadWithNewInstance() throws Exception {
-        X509Bundle cert1 = selfSigned("cert1.example.com");
-        X509Bundle cert2 = selfSigned("cert2.example.com");
-
         SSLContext ctx1 = SSLContext.getInstance("TLS");
-        ctx1.init(cert1.toKeyManagerFactory().getKeyManagers(), null, null);
+        ctx1.init(keyManagers("cert1.example.com"), null, null);
         SSLContext ctx2 = SSLContext.getInstance("TLS");
-        ctx2.init(cert2.toKeyManagerFactory().getKeyManagers(), null, null);
+        ctx2.init(keyManagers("cert2.example.com"), null, null);
 
         SSLContext[] current = { ctx1 };
         runReloadTest(9700, () -> current[0], () -> current[0] = ctx2, "cert1.example.com", "cert2.example.com");
@@ -182,8 +159,8 @@ public class DefaultSslContextProviderFlightIT extends OpenSearchTestCase {
 
     // ---- helpers ----
 
-    private static X509Bundle selfSigned(String cn) throws Exception {
-        return new CertificateBuilder().subject("CN=" + cn).setIsCertificateAuthority(true).buildSelfSigned();
+    private static KeyManager[] keyManagers(String cn) throws Exception {
+        return KeyStoreUtils.createServerKeyManagerFactory(Algorithm.ecp256, "CN=" + cn).getKeyManagers();
     }
 
     private static void triggerHandshake(FlightClient client) {

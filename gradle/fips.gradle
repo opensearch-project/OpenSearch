@@ -1,4 +1,4 @@
-import org.opensearch.gradle.info.BuildParams
+import org.opensearch.gradle.info.FipsBuildParams
 
 // Configure FIPS dependencies for full Java projects
 plugins.withId('java') {
@@ -71,16 +71,19 @@ plugins.withId('java-base') {
 
 plugins.withId('opensearch.testclusters') {
   testClusters.all { cluster ->
-    if (BuildParams.isInFipsJvm()) {
+    if (FipsBuildParams.isFipsModeEnabled()) {
+      // Test cluster nodes do not inherit the environment of the build, so they get the variable that turns FIPS mode on in
+      // a distribution, like the test JVMs.
+      cluster.environment 'OPENSEARCH_FIPS_MODE', 'true'
       keystorePassword 'notarealpasswordphrase'
       extraConfigFile 'opensearch-fips-truststore.bcfks',
           file("${project.rootDir}/buildSrc/src/main/resources/opensearch-fips-truststore.bcfks")
-      cluster.nodes.all { node ->
-        node.systemProperty 'javax.net.ssl.trustStore', '${OPENSEARCH_PATH_CONF}/opensearch-fips-truststore.bcfks'
-        node.systemProperty 'javax.net.ssl.trustStoreType', 'BCFKS'
-        node.systemProperty 'javax.net.ssl.trustStoreProvider', 'BCFIPS'
-        node.systemProperty 'javax.net.ssl.trustStorePassword', 'changeit'
-      }
+      // Cluster-wide, rather than through cluster.nodes: this runs as each cluster is created, and reading its nodes
+      // then would create them before the build script has said how many there are.
+      cluster.systemProperty 'javax.net.ssl.trustStore', '${OPENSEARCH_PATH_CONF}/opensearch-fips-truststore.bcfks'
+      cluster.systemProperty 'javax.net.ssl.trustStoreType', 'BCFKS'
+      cluster.systemProperty 'javax.net.ssl.trustStoreProvider', 'BCFIPS'
+      cluster.systemProperty 'javax.net.ssl.trustStorePassword', 'changeit'
     }
   }
 }
@@ -89,8 +92,11 @@ plugins.withId('opensearch.testclusters') {
 // This applies to both 'java' and 'java-base' plugins
 ['java', 'java-base'].each { pluginId ->
   plugins.withId(pluginId) {
+    // Test JVMs run in FIPS mode only with OPENSEARCH_FIPS_MODE=true (see OpenSearchTestBasePlugin), so the FIPS variants
+    // are selected by the same condition. crypto.standard=FIPS-140-3 alone runs the baseline tests with BouncyCastle FIPS
+    // on the classpath.
     // Exclude FipsTests and FipsIT source files from compilation when not in FIPS mode
-    if (!BuildParams.isInFipsJvm()) {
+    if (!FipsBuildParams.isFipsModeEnabled()) {
       afterEvaluate {
         sourceSets.matching { it.name == "test" }.configureEach {
           java.exclude '**/*FipsTests.java'
@@ -100,11 +106,8 @@ plugins.withId('opensearch.testclusters') {
     }
 
     tasks.withType(Test).configureEach { testTask ->
-      if (BuildParams.isInFipsJvm()) {
-        testTask.systemProperty 'javax.net.ssl.trustStore', "${project.rootDir}/buildSrc/src/main/resources/opensearch-fips-truststore.bcfks"
-        testTask.systemProperty 'javax.net.ssl.trustStoreType', 'BCFKS'
-        testTask.systemProperty 'javax.net.ssl.trustStoreProvider', 'BCFIPS'
-        testTask.systemProperty 'javax.net.ssl.trustStorePassword', 'changeit'
+      if (FipsBuildParams.isFipsModeEnabled()) {
+        // The trust store comes from OpenSearchTestBasePlugin, like the java.security of the test JVMs.
 
         // Exclude base test classes that have corresponding FipsTests or FipsIT
         // Check if a FipsTests or FipsIT variant exists in the same directory

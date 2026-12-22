@@ -55,20 +55,22 @@ public class QueriesTests extends OpenSearchTestCase {
     }
 
     public void testIsNegativeQuery() {
-        assertFalse(Queries.isNegativeQuery(new MatchAllDocsQuery()));
+        assertFalse(Queries.isNegativeQuery(MatchAllDocsQuery.INSTANCE));
         assertFalse(Queries.isNegativeQuery(new BooleanQuery.Builder().build()));
         assertFalse(Queries.isNegativeQuery(new BooleanQuery.Builder().add(new TermQuery(new Term("foo", "bar")), Occur.MUST).build()));
         assertTrue(Queries.isNegativeQuery(new BooleanQuery.Builder().add(new TermQuery(new Term("foo", "bar")), Occur.MUST_NOT).build()));
         assertFalse(
             Queries.isNegativeQuery(
-                new BooleanQuery.Builder().add(new MatchAllDocsQuery(), Occur.MUST).add(new MatchAllDocsQuery(), Occur.MUST_NOT).build()
+                new BooleanQuery.Builder().add(MatchAllDocsQuery.INSTANCE, Occur.MUST)
+                    .add(MatchAllDocsQuery.INSTANCE, Occur.MUST_NOT)
+                    .build()
             )
         );
     }
 
     public void testFixNegativeQuery() {
         assertEquals(
-            new BooleanQuery.Builder().add(new MatchAllDocsQuery(), Occur.FILTER)
+            new BooleanQuery.Builder().add(MatchAllDocsQuery.INSTANCE, Occur.FILTER)
                 .add(new TermQuery(new Term("foo", "bar")), Occur.MUST_NOT)
                 .build(),
             Queries.fixNegativeQueryIfNeeded(new BooleanQuery.Builder().add(new TermQuery(new Term("foo", "bar")), Occur.MUST_NOT).build())

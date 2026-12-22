@@ -21,6 +21,7 @@ import org.opensearch.action.search.PitTestsUtil;
 import org.opensearch.action.search.SearchContextId;
 import org.opensearch.action.search.SearchPhaseExecutionException;
 import org.opensearch.action.search.SearchResponse;
+import org.opensearch.action.support.ActiveShardCount;
 import org.opensearch.common.Priority;
 import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.Settings;
@@ -50,6 +51,7 @@ import static org.opensearch.index.query.QueryBuilders.termQuery;
 import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertHitCount;
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.Matchers.blankOrNullString;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
 
 /**
@@ -69,6 +71,28 @@ public class CreatePitSingleNodeTests extends OpenSearchSingleNodeTestCase {
             .put(SearchService.KEEPALIVE_INTERVAL_SETTING.getKey(), TimeValue.timeValueMillis(1))
             .put(CreatePitController.PIT_INIT_KEEP_ALIVE.getKey(), TimeValue.timeValueSeconds(1))
             .build();
+    }
+
+    public void testMissingShardErrorSuggestsSettingForRequest() {
+        client().admin()
+            .indices()
+            .prepareCreate("index")
+            .setSettings(Settings.builder().put("index.routing.allocation.enable", "none"))
+            .setWaitForActiveShards(ActiveShardCount.NONE)
+            .get();
+
+        CreatePitRequest request = new CreatePitRequest(TimeValue.timeValueMinutes(1), false, "index");
+        SearchPhaseExecutionException pitFailure = expectThrows(
+            SearchPhaseExecutionException.class,
+            () -> client().execute(CreatePitAction.INSTANCE, request).actionGet()
+        );
+        assertThat(pitFailure.getCause().getMessage(), containsString("`allow_partial_pit_creation`"));
+
+        SearchPhaseExecutionException searchFailure = expectThrows(
+            SearchPhaseExecutionException.class,
+            () -> client().prepareSearch("index").setAllowPartialSearchResults(false).get()
+        );
+        assertThat(searchFailure.getCause().getMessage(), containsString("`allow_partial_search_results`"));
     }
 
     public void testCreatePITSuccess() throws ExecutionException, InterruptedException {

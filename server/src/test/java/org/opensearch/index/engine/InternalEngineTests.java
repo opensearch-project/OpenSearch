@@ -46,6 +46,7 @@ import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.document.StoredField;
 import org.apache.lucene.document.TextField;
+import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.FilterDirectoryReader;
 import org.apache.lucene.index.FilterLeafReader;
@@ -82,6 +83,8 @@ import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TotalHitCountCollector;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.IOContext;
+import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.store.Lock;
 import org.apache.lucene.tests.index.ForceMergePolicy;
 import org.apache.lucene.tests.mockfile.ExtrasFS;
@@ -168,6 +171,7 @@ import org.opensearch.index.translog.TranslogDeletionPolicyFactory;
 import org.opensearch.index.translog.TranslogException;
 import org.opensearch.index.translog.TranslogOperationHelper;
 import org.opensearch.index.translog.listener.TranslogEventListener;
+import org.opensearch.indices.replication.common.ReplicationType;
 import org.opensearch.test.DummyShardLock;
 import org.opensearch.test.IndexSettingsModule;
 import org.opensearch.test.MockLogAppender;
@@ -183,11 +187,13 @@ import java.io.UncheckedIOException;
 import java.nio.charset.Charset;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -197,6 +203,7 @@ import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.BrokenBarrierException;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Phaser;
@@ -243,6 +250,7 @@ import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.in;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
@@ -250,12 +258,527 @@ import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 public class InternalEngineTests extends EngineTestCase {
+
+    public void testRemoteSegrepBatchedTranslogAppendAndRealtimeGet() throws Exception {
+        InternalEngine batchEngine = spy(engine);
+        doReturn(true).when(batchEngine).isTranslogBatchingEligible();
+        Engine.TranslogBatch batch = batchEngine.beginTranslogBatch();
+        assertThat(batch, not(sameInstance(Engine.NO_OP_TRANSLOG_BATCH)));
+
+        ParsedDocument firstDoc = testParsedDocument("batch-1", null, testDocument(), B_1, null);
+        Engine.Index firstOp = indexForDoc(firstDoc);
+        Engine.IndexResult first = batchEngine.index(firstOp);
+        assertThat(first.getTranslogLocation(), nullValue());
+        assertThat(batchEngine.getProcessedLocalCheckpoint(), equalTo(NO_OPS_PERFORMED));
+
+        try (
+            Engine.GetResult get = batchEngine.get(new Engine.Get(true, true, firstDoc.id(), firstOp.uid()), batchEngine::acquireSearcher)
+        ) {
+            assertTrue(get.exists());
+        }
+        assertThat(first.getTranslogLocation(), notNullValue());
+
+        ParsedDocument secondDoc = testParsedDocument("batch-2", null, testDocument(), B_2, null);
+        Engine.IndexResult second = batchEngine.index(indexForDoc(secondDoc));
+        assertThat(second.getTranslogLocation(), nullValue());
+        Translog.Location maxLocation = batch.finish();
+        assertThat(second.getTranslogLocation(), notNullValue());
+        assertThat(maxLocation, equalTo(second.getTranslogLocation()));
+        assertThat(batchEngine.getProcessedLocalCheckpoint(), equalTo(1L));
+    }
+
+    public void testTranslogBatchingIgnoredWithoutRemoteStore() {
+        assertThat(engine.beginTranslogBatch(), sameInstance(Engine.NO_OP_TRANSLOG_BATCH));
+    }
+
+    /**
+     * An update is a second index of the same id inside the batch. Both operations are deferred into the same chunk,
+     * the version map holds the newer pending entry, and a realtime GET sees the update. After finish both have
+     * increasing locations and the translog carries both in request order.
+     */
+    public void testBatchedUpdateOfSameDocumentKeepsOrderAndLatestVersion() throws Exception {
+        InternalEngine batchEngine = spy(engine);
+        doReturn(true).when(batchEngine).isTranslogBatchingEligible();
+        Engine.TranslogBatch batch = batchEngine.beginTranslogBatch();
+
+        ParsedDocument v1 = testParsedDocument("upd", null, testDocument(), B_1, null);
+        ParsedDocument v2 = testParsedDocument("upd", null, testDocument(), B_2, null);
+        Engine.IndexResult first = batchEngine.index(indexForDoc(v1));
+        Engine.IndexResult second = batchEngine.index(indexForDoc(v2));
+        assertThat(first.getResultType(), equalTo(Engine.Result.Type.SUCCESS));
+        assertThat(second.getResultType(), equalTo(Engine.Result.Type.SUCCESS));
+        assertThat(second.getVersion(), equalTo(first.getVersion() + 1));
+        assertThat(first.getTranslogLocation(), nullValue());
+        assertThat(second.getTranslogLocation(), nullValue());
+
+        // Realtime GET resolves the pending location (forcing the chunk) and observes the second version.
+        try (Engine.GetResult get = batchEngine.get(new Engine.Get(true, true, "upd", newUid("upd")), batchEngine::acquireSearcher)) {
+            assertTrue(get.exists());
+            assertThat(get.version(), equalTo(second.getVersion()));
+        }
+        Translog.Location max = batch.finish();
+        assertThat(first.getTranslogLocation(), notNullValue());
+        assertThat(second.getTranslogLocation(), notNullValue());
+        assertThat(first.getTranslogLocation().compareTo(second.getTranslogLocation()), lessThan(0));
+        assertThat(max, equalTo(second.getTranslogLocation()));
+        assertThat(batchEngine.getProcessedLocalCheckpoint(), equalTo(1L));
+
+        try (Translog.Snapshot snapshot = getTranslog(engine).newSnapshot()) {
+            Translog.Operation op1 = snapshot.next();
+            Translog.Operation op2 = snapshot.next();
+            assertThat(snapshot.next(), nullValue());
+            assertThat(op1.seqNo(), equalTo(0L));
+            assertThat(op2.seqNo(), equalTo(1L));
+            assertThat(op1.opType(), equalTo(Translog.Operation.Type.INDEX));
+            assertThat(op2.opType(), equalTo(Translog.Operation.Type.INDEX));
+        }
+    }
+
+    /**
+     * A delete is written inline. When the same thread still holds a pending index of that document in its batch,
+     * the engine must append the pending chunk before the delete, so the translog order is index then delete and a
+     * replay can never resurrect the document. Also checks the realtime GET after the delete and the sync location.
+     */
+    public void testBatchedIndexThenInlineDeleteFlushesPendingChunkFirst() throws Exception {
+        InternalEngine batchEngine = spy(engine);
+        doReturn(true).when(batchEngine).isTranslogBatchingEligible();
+        Engine.TranslogBatch batch = batchEngine.beginTranslogBatch();
+
+        ParsedDocument doc = testParsedDocument("del", null, testDocument(), B_1, null);
+        Engine.IndexResult indexed = batchEngine.index(indexForDoc(doc));
+        assertThat(indexed.getTranslogLocation(), nullValue());
+
+        Engine.DeleteResult deleted = batchEngine.delete(
+            new Engine.Delete(
+                "del",
+                newUid("del"),
+                UNASSIGNED_SEQ_NO,
+                primaryTerm.get(),
+                Versions.MATCH_ANY,
+                VersionType.INTERNAL,
+                Engine.Operation.Origin.PRIMARY,
+                System.nanoTime(),
+                UNASSIGNED_SEQ_NO,
+                0
+            )
+        );
+        assertThat(deleted.getResultType(), equalTo(Engine.Result.Type.SUCCESS));
+        assertTrue(deleted.isFound());
+        // The delete flushed the pending chunk: the index now has a location older than the delete's.
+        assertThat(indexed.getTranslogLocation(), notNullValue());
+        assertThat(indexed.getTranslogLocation().compareTo(deleted.getTranslogLocation()), lessThan(0));
+
+        try (Engine.GetResult get = batchEngine.get(new Engine.Get(true, true, "del", newUid("del")), batchEngine::acquireSearcher)) {
+            assertFalse(get.exists());
+        }
+        // Nothing is pending any more, so finish reports the chunk location, which is older than the delete; the
+        // bulk layer keeps the greater of the two (see BulkPrimaryExecutionContext#mergeLocationToSync).
+        Translog.Location finishLocation = batch.finish();
+        assertThat(finishLocation, equalTo(indexed.getTranslogLocation()));
+        assertThat(batchEngine.getProcessedLocalCheckpoint(), equalTo(1L));
+
+        try (Translog.Snapshot snapshot = getTranslog(engine).newSnapshot()) {
+            Translog.Operation op1 = snapshot.next();
+            Translog.Operation op2 = snapshot.next();
+            assertThat(snapshot.next(), nullValue());
+            assertThat(op1.opType(), equalTo(Translog.Operation.Type.INDEX));
+            assertThat(op2.opType(), equalTo(Translog.Operation.Type.DELETE));
+            assertThat(op1.seqNo(), lessThan(op2.seqNo()));
+        }
+    }
+
+    /**
+     * {@link org.opensearch.index.shard.IndexShard} never calls the engine directly; it goes through
+     * {@link EngineBackedIndexer}. The wrapper must forward the batching decision, otherwise the {@code Indexer}
+     * default returns the no-op batch and every eligible shard silently keeps appending inline.
+     */
+    public void testEngineBackedIndexerForwardsBeginTranslogBatch() throws Exception {
+        InternalEngine batchEngine = spy(engine);
+        doReturn(true).when(batchEngine).isTranslogBatchingEligible();
+        EngineBackedIndexer indexer = new EngineBackedIndexer(batchEngine);
+        Engine.TranslogBatch batch = indexer.beginTranslogBatch();
+        assertThat(batch, not(sameInstance(Engine.NO_OP_TRANSLOG_BATCH)));
+        assertThat(batch.finish(), nullValue());
+
+        assertThat(new EngineBackedIndexer(engine).beginTranslogBatch(), sameInstance(Engine.NO_OP_TRANSLOG_BATCH));
+    }
+
+    /**
+     * Parity with {@code DataFormatAwareEngine}: a realtime GET issued from a <em>different</em> thread for a document
+     * whose translog append is still deferred inside the batch must force that chunk to append synchronously and
+     * observe the document, without hanging. The forcing thread (not the indexing thread) drives the append, which is
+     * exactly how a concurrent realtime GET resolves a pending location in production.
+     */
+    public void testBatchedRealtimeGetFromAnotherThreadForcesAppend() throws Exception {
+        InternalEngine batchEngine = spy(engine);
+        doReturn(true).when(batchEngine).isTranslogBatchingEligible();
+        Engine.TranslogBatch batch = batchEngine.beginTranslogBatch();
+        assertThat(batch, not(sameInstance(Engine.NO_OP_TRANSLOG_BATCH)));
+
+        ParsedDocument doc = testParsedDocument("batch-xthread", null, testDocument(), B_1, null);
+        Engine.Index op = indexForDoc(doc);
+        Engine.IndexResult result = batchEngine.index(op);
+        // Deferred: no location yet and the processed checkpoint has not advanced.
+        assertThat(result.getTranslogLocation(), nullValue());
+        assertThat(batchEngine.getProcessedLocalCheckpoint(), equalTo(NO_OPS_PERFORMED));
+
+        final CountDownLatch done = new CountDownLatch(1);
+        final AtomicBoolean exists = new AtomicBoolean(false);
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread reader = new Thread(() -> {
+            try (Engine.GetResult get = batchEngine.get(new Engine.Get(true, true, doc.id(), op.uid()), batchEngine::acquireSearcher)) {
+                exists.set(get.exists());
+            } catch (Throwable t) {
+                failure.set(t);
+            } finally {
+                done.countDown();
+            }
+        }, "batched-realtime-get");
+        reader.start();
+
+        assertTrue("cross-thread realtime GET must not hang on a pending translog location", done.await(30, TimeUnit.SECONDS));
+        assertThat(failure.get(), nullValue());
+        assertTrue("cross-thread realtime GET must observe the batched document", exists.get());
+        // The GET thread forced the deferred append, so the location is now assigned.
+        assertThat(result.getTranslogLocation(), notNullValue());
+
+        batch.finish();
+    }
+
+    /** Outcome of a refresh that drained another request's batch whose append failed. */
+    private static final class DrainFailureOutcome {
+        final Throwable refreshFailure;
+        final List<String> engineFailureReasons;
+        final List<Exception> engineFailures;
+        final boolean engineClosedAfterwards;
+
+        DrainFailureOutcome(
+            Throwable refreshFailure,
+            List<String> engineFailureReasons,
+            List<Exception> engineFailures,
+            boolean engineClosedAfterwards
+        ) {
+            this.refreshFailure = refreshFailure;
+            this.engineFailureReasons = engineFailureReasons;
+            this.engineFailures = engineFailures;
+            this.engineClosedAfterwards = engineClosedAfterwards;
+        }
+    }
+
+    /**
+     * A bulk thread leaves one deferred op in an open batch; a refresh from an unrelated caller drains that batch and
+     * the drained append fails with {@code failure}, either tragically (translog records it and closes) or not. The
+     * refresh runs on its own thread so a deadlock surfaces as a failed join rather than a hung suite.
+     */
+    private DrainFailureOutcome driveRefreshDrainOfFailedBatchAppend(
+        IOException failure,
+        FailingBatchAppendTranslog.FailureClass failureClass
+    ) throws Exception {
+        final AtomicReference<FailingBatchAppendTranslog.ArmedFailure> armedFailure = new AtomicReference<>();
+        final List<Exception> engineFailures = new CopyOnWriteArrayList<>();
+        final List<String> engineFailureReasons = new CopyOnWriteArrayList<>();
+        final Engine.EventListener listener = new Engine.EventListener() {
+            @Override
+            public void onFailedEngine(String reason, Exception e) {
+                engineFailureReasons.add(reason);
+                engineFailures.add(e);
+            }
+        };
+        try (
+            Store store = createStore();
+            InternalEngine realEngine = createEngine(
+                config(defaultSettings, store, createTempDir(), NoMergePolicy.INSTANCE, null).toBuilder()
+                    .translogFactory(FailingBatchAppendTranslog.factory(armedFailure))
+                    .eventListener(listener)
+                    .build()
+            )
+        ) {
+            final InternalEngine batchEngine = spy(realEngine);
+            doReturn(true).when(batchEngine).isTranslogBatchingEligible();
+
+            // Bulk thread: open a scope and leave one deferred index op pending in it.
+            final Engine.TranslogBatch batch = batchEngine.beginTranslogBatch();
+            assertThat(batch, not(sameInstance(Engine.NO_OP_TRANSLOG_BATCH)));
+            final Engine.IndexResult deferred = batchEngine.index(
+                indexForDoc(testParsedDocument("drain-1", null, testDocument(), B_1, null))
+            );
+            assertThat(deferred.getResultType(), equalTo(Engine.Result.Type.SUCCESS));
+            assertThat("the op must be deferred into the open batch", deferred.getTranslogLocation(), nullValue());
+
+            // Arm the failure for the next batched append, which is the refresh's drain.
+            armedFailure.set(new FailingBatchAppendTranslog.ArmedFailure(failure, failureClass));
+
+            final AtomicReference<Throwable> refreshOutcome = new AtomicReference<>();
+            final Thread refresher = new Thread(() -> {
+                try {
+                    batchEngine.refresh("drain failed batch");
+                } catch (Throwable t) {
+                    refreshOutcome.set(t);
+                }
+            }, "refresh-under-failed-batch-append");
+            refresher.start();
+            refresher.join(TimeValue.timeValueSeconds(30).millis());
+            if (refresher.isAlive()) {
+                final StringBuilder dump = new StringBuilder("refresh did not complete; refresh thread stack:\n");
+                for (StackTraceElement frame : refresher.getStackTrace()) {
+                    dump.append("    at ").append(frame).append('\n');
+                }
+                fail(dump.toString());
+            }
+            final Throwable thrown = refreshOutcome.get();
+            logger.info(
+                "[{}] refresh threw: {}engine failures: {}",
+                failureClass,
+                thrown == null ? "nothing\n" : describeExceptionChain(thrown),
+                engineFailureReasons
+            );
+            armedFailure.set(null);
+
+            // The batch owner is told, and its deferred result never got a location.
+            final RuntimeException ownerFailure = expectThrows(RuntimeException.class, batch::finish);
+            assertThat(rootCause(ownerFailure), sameInstance(failure));
+            assertThat(deferred.getTranslogLocation(), nullValue());
+
+            boolean closed;
+            try {
+                batchEngine.index(indexForDoc(testParsedDocument("drain-2", null, testDocument(), B_1, null)));
+                closed = false;
+            } catch (AlreadyClosedException e) {
+                assertTrue(TransportActions.isShardNotAvailableException(e));
+                closed = true;
+            }
+            return new DrainFailureOutcome(thrown, engineFailureReasons, engineFailures, closed);
+        }
+    }
+
+    /**
+     * The drained append is a TRAGIC translog failure: the refresh completes (no deadlock) and throws an
+     * {@link EngineException} rooted in the tragic exception with nothing from the unwind masking it; the engine is
+     * failed exactly once, with the tragic exception itself as the recorded failure; the engine is closed afterwards.
+     */
+    public void testRefreshDrainOfTragicBatchAppendFailsEngineOnceWithTheTragicException() throws Exception {
+        final IOException tragic = new IOException("simulated tragic translog write failure");
+        final DrainFailureOutcome outcome = driveRefreshDrainOfFailedBatchAppend(tragic, FailingBatchAppendTranslog.FailureClass.TRAGIC);
+
+        assertThat("refresh must fail when the drained append is tragic", outcome.refreshFailure, notNullValue());
+        assertThat(
+            "refresh must keep its EngineException contract, threw " + describeExceptionChain(outcome.refreshFailure),
+            outcome.refreshFailure,
+            instanceOf(EngineException.class)
+        );
+        assertThat(rootCause(outcome.refreshFailure), sameInstance(tragic));
+        for (Throwable suppressed : allSuppressed(outcome.refreshFailure)) {
+            assertThat(
+                "unexpected secondary failure from the refresh unwind: " + describeExceptionChain(suppressed),
+                rootCause(suppressed),
+                sameInstance(tragic)
+            );
+        }
+        assertThat(
+            "engine must be failed exactly once, reasons were " + outcome.engineFailureReasons,
+            outcome.engineFailures.size(),
+            equalTo(1)
+        );
+        assertThat(outcome.engineFailures.get(0), sameInstance(tragic));
+        assertTrue(outcome.engineClosedAfterwards);
+    }
+
+    /**
+     * The drained append is a NON-tragic translog failure (the translog stays open). Parity with the per-operation path
+     * means the engine must NOT be failed and the drainer's refresh must not fail because of another request's append:
+     * the owning bulk fails at {@code finish()}, nobody else does.
+     */
+    public void testRefreshDrainOfNonTragicBatchAppendDoesNotFailEngine() throws Exception {
+        final IOException nonTragic = new IOException("simulated non-tragic batch append failure");
+        final DrainFailureOutcome outcome = driveRefreshDrainOfFailedBatchAppend(
+            nonTragic,
+            FailingBatchAppendTranslog.FailureClass.NON_TRAGIC
+        );
+
+        assertThat(
+            "a non-tragic append failure must not fail the engine, but it was failed with reasons " + outcome.engineFailureReasons,
+            outcome.engineFailures,
+            empty()
+        );
+        assertThat(
+            "the drainer's refresh must not fail because of another request's append, but threw "
+                + (outcome.refreshFailure == null ? "" : describeExceptionChain(outcome.refreshFailure)),
+            outcome.refreshFailure,
+            nullValue()
+        );
+        assertFalse(outcome.engineClosedAfterwards);
+    }
+
+    private static Throwable rootCause(Throwable t) {
+        Throwable current = t;
+        while (current.getCause() != null && current.getCause() != current) {
+            current = current.getCause();
+        }
+        return current;
+    }
+
+    private static List<Throwable> allSuppressed(Throwable t) {
+        final List<Throwable> out = new ArrayList<>();
+        final Deque<Throwable> work = new ArrayDeque<>();
+        work.push(t);
+        while (work.isEmpty() == false) {
+            final Throwable current = work.pop();
+            for (Throwable s : current.getSuppressed()) {
+                out.add(s);
+                work.push(s);
+            }
+            if (current.getCause() != null && current.getCause() != current) {
+                work.push(current.getCause());
+            }
+        }
+        return out;
+    }
+
+    private static String describeExceptionChain(Throwable t) {
+        final StringBuilder sb = new StringBuilder();
+        Throwable current = t;
+        String indent = "";
+        while (current != null) {
+            sb.append(indent).append(current.getClass().getName()).append(": ").append(current.getMessage()).append('\n');
+            for (Throwable s : current.getSuppressed()) {
+                sb.append(indent).append("  suppressed: ").append(s.getClass().getName()).append(": ").append(s.getMessage()).append('\n');
+            }
+            current = current.getCause() == current ? null : current.getCause();
+            indent += "  ";
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Parity with {@code DataFormatAwareEngine}: a refresh must drain every live batch (append its pending chunk and
+     * advance the processed checkpoint) before it publishes new segments, so a document made searchable by the refresh
+     * is guaranteed to already have a durable translog record.
+     */
+    public void testRefreshDrainsPendingBatchBeforeVisibility() throws Exception {
+        InternalEngine batchEngine = spy(engine);
+        doReturn(true).when(batchEngine).isTranslogBatchingEligible();
+        Engine.TranslogBatch batch = batchEngine.beginTranslogBatch();
+        assertThat(batch, not(sameInstance(Engine.NO_OP_TRANSLOG_BATCH)));
+
+        ParsedDocument doc = testParsedDocument("batch-refresh", null, testDocument(), B_1, null);
+        Engine.Index op = indexForDoc(doc);
+        Engine.IndexResult result = batchEngine.index(op);
+        assertThat(result.getTranslogLocation(), nullValue());
+        assertThat(batchEngine.getProcessedLocalCheckpoint(), equalTo(NO_OPS_PERFORMED));
+
+        batchEngine.refresh("test");
+
+        // The refresh drained the batch: the deferred op has a location and the checkpoint advanced before the doc
+        // became searchable.
+        assertThat(result.getTranslogLocation(), notNullValue());
+        assertThat(batchEngine.getProcessedLocalCheckpoint(), equalTo(0L));
+        try (Engine.Searcher searcher = batchEngine.acquireSearcher("test")) {
+            assertEquals(1, searcher.getIndexReader().numDocs());
+        }
+
+        batch.finish();
+    }
+
+    /**
+     * Parity with {@code DataFormatAwareEngine}: a flush must drain every live batch before committing, so the local
+     * checkpoint it persists already covers the batched operations. After the flush the deferred op has a location,
+     * the processed checkpoint has advanced, and the operation is durably present in the translog.
+     */
+    public void testFlushDrainsPendingBatchBeforeCommit() throws Exception {
+        InternalEngine batchEngine = spy(engine);
+        doReturn(true).when(batchEngine).isTranslogBatchingEligible();
+        Engine.TranslogBatch batch = batchEngine.beginTranslogBatch();
+        assertThat(batch, not(sameInstance(Engine.NO_OP_TRANSLOG_BATCH)));
+
+        ParsedDocument doc = testParsedDocument("batch-flush", null, testDocument(), B_1, null);
+        Engine.Index op = indexForDoc(doc);
+        Engine.IndexResult result = batchEngine.index(op);
+        assertThat(result.getTranslogLocation(), nullValue());
+        assertThat(batchEngine.getProcessedLocalCheckpoint(), equalTo(NO_OPS_PERFORMED));
+
+        batchEngine.flush();
+
+        assertThat(result.getTranslogLocation(), notNullValue());
+        assertThat(batchEngine.getProcessedLocalCheckpoint(), equalTo(0L));
+        // The batched op was drained before the commit, so the flush durably persisted its sequence number.
+        assertThat(batchEngine.getPersistedLocalCheckpoint(), equalTo(0L));
+
+        batch.finish();
+    }
+
+    /**
+     * Parity with {@code DataFormatAwareEngine}: the batch is bounded. Indexing exactly {@code MAX_OPERATIONS}
+     * operations trips the operation cap, which appends the accumulated chunk without an explicit flush — so every
+     * result has a location and the processed checkpoint covers all of them before {@code finish()} is ever called.
+     */
+    public void testBatchOperationCapFlushesAtMaxOperations() throws Exception {
+        InternalEngine batchEngine = spy(engine);
+        doReturn(true).when(batchEngine).isTranslogBatchingEligible();
+        Engine.TranslogBatch batch = batchEngine.beginTranslogBatch();
+        assertThat(batch, not(sameInstance(Engine.NO_OP_TRANSLOG_BATCH)));
+
+        final int cap = engine.config().getIndexSettings().getTranslogBatchAppendMaxOperations();
+        assertThat(cap, equalTo(TranslogBatchScope.DEFAULT_MAX_OPERATIONS));
+        List<Engine.IndexResult> results = new ArrayList<>(cap);
+        for (int i = 0; i < cap; i++) {
+            ParsedDocument doc = testParsedDocument("cap-" + i, null, testDocument(), B_1, null);
+            results.add(batchEngine.index(indexForDoc(doc)));
+        }
+
+        // The cap forced an append on the MAX_OPERATIONS-th add, so every result already has a location and the
+        // processed checkpoint spans the whole chunk — no explicit flush was needed.
+        for (int i = 0; i < cap; i++) {
+            assertThat("op " + i + " should have been appended by the operation cap", results.get(i).getTranslogLocation(), notNullValue());
+        }
+        assertThat(batchEngine.getProcessedLocalCheckpoint(), equalTo((long) (cap - 1)));
+
+        batch.finish();
+    }
+
+    /**
+     * Parity with {@code DataFormatAwareEngine}: closing the engine aborts every live batch. A document deferred in a
+     * batch never receives a translog location, and the batch rethrows the close failure on any later flush/finish
+     * instead of leaving a pending location unresolved (which would hang a reader).
+     */
+    public void testCloseAbortsPendingBatch() throws Exception {
+        InternalEngine batchEngine = spy(engine);
+        doReturn(true).when(batchEngine).isTranslogBatchingEligible();
+        Engine.TranslogBatch batch = batchEngine.beginTranslogBatch();
+        assertThat(batch, not(sameInstance(Engine.NO_OP_TRANSLOG_BATCH)));
+
+        ParsedDocument doc = testParsedDocument("batch-close", null, testDocument(), B_1, null);
+        Engine.IndexResult result = batchEngine.index(indexForDoc(doc));
+        assertThat(result.getTranslogLocation(), nullValue());
+
+        batchEngine.close();
+        assertTrue("engine must be closed", batchEngine.isClosed.get());
+
+        // The batch was aborted during close: the deferred op never got a location, and finishing the batch now
+        // rethrows the close failure rather than appending or hanging.
+        assertThat(result.getTranslogLocation(), nullValue());
+        expectThrows(EngineException.class, batch::finish);
+    }
+
+    /**
+     * Opening a scope on a closed engine is refused with the same {@link AlreadyClosedException} its first append would
+     * have produced, so the shard-bulk is retried on the re-promoted primary before any Lucene work is done.
+     */
+    public void testBeginTranslogBatchOnClosedEngineThrowsAlreadyClosed() throws Exception {
+        InternalEngine batchEngine = spy(engine);
+        doReturn(true).when(batchEngine).isTranslogBatchingEligible();
+        batchEngine.close();
+        assertTrue("engine must be closed", batchEngine.isClosed.get());
+
+        AlreadyClosedException closed = expectThrows(AlreadyClosedException.class, batchEngine::beginTranslogBatch);
+        assertTrue(TransportActions.isShardNotAvailableException(closed));
+    }
 
     public void testVersionMapAfterAutoIDDocument() throws IOException {
         engine.refresh("warm_up");
@@ -288,7 +811,7 @@ public class InternalEngineTests extends EngineTestCase {
 
         try (Engine.Searcher searcher = engine.acquireSearcher("test", Engine.SearcherScope.INTERNAL)) {
             assertEquals(1, searcher.getIndexReader().numDocs());
-            TopDocs search = searcher.search(new MatchAllDocsQuery(), 1);
+            TopDocs search = searcher.search(MatchAllDocsQuery.INSTANCE, 1);
             org.apache.lucene.document.Document luceneDoc = searcher.storedFields().document(search.scoreDocs[0].doc);
             assertEquals("test", luceneDoc.get("value"));
         }
@@ -301,7 +824,7 @@ public class InternalEngineTests extends EngineTestCase {
         assertTrue("safe access should be required we carried it over", engine.isSafeAccessRequired());
         try (Engine.Searcher searcher = engine.acquireSearcher("test")) {
             assertEquals(1, searcher.getIndexReader().numDocs());
-            TopDocs search = searcher.search(new MatchAllDocsQuery(), 1);
+            TopDocs search = searcher.search(MatchAllDocsQuery.INSTANCE, 1);
             org.apache.lucene.document.Document luceneDoc = searcher.storedFields().document(search.scoreDocs[0].doc);
             assertEquals("updated", luceneDoc.get("value"));
         }
@@ -460,6 +983,26 @@ public class InternalEngineTests extends EngineTestCase {
                 // we should have had just 1 merge, so last generation should be exact
                 assertEquals(gen2, store.readLastCommittedSegmentsInfo().getLastGeneration());
             }
+        }
+    }
+
+    public void testForceMergeUpgradeComposesWithMaxNumSegments() throws Exception {
+        try (Store store = createStore(); Engine engine = createEngine(defaultSettings, store, createTempDir(), new TieredMergePolicy())) {
+            // Create three separate segments by flushing after each document.
+            for (int i = 0; i < 3; i++) {
+                engine.index(indexForDoc(testParsedDocument(Integer.toString(i), null, testDocument(), B_1, null)));
+                engine.flush();
+            }
+            assertThat(engine.segments(false).size(), equalTo(3));
+
+            // upgrade=true without an explicit max_num_segments (Integer.MAX_VALUE) upgrades segments in
+            // place without consolidating: the segment topology is preserved.
+            engine.forceMerge(true, Integer.MAX_VALUE, false, true, false, UUIDs.randomBase64UUID());
+            assertThat(engine.segments(false).size(), equalTo(3));
+
+            // upgrade=true composed with max_num_segments=1 consolidates down to a single segment.
+            engine.forceMerge(true, 1, false, true, false, UUIDs.randomBase64UUID());
+            assertThat(engine.segments(false).size(), equalTo(1));
         }
     }
 
@@ -1016,7 +1559,7 @@ public class InternalEngineTests extends EngineTestCase {
             recoveringEngine.refresh("test");
             try (Engine.Searcher searcher = recoveringEngine.acquireSearcher("test")) {
                 final TotalHitCountCollector collector = new TotalHitCountCollector();
-                searcher.search(new MatchAllDocsQuery(), collector);
+                searcher.search(MatchAllDocsQuery.INSTANCE, collector);
                 assertThat(collector.getTotalHits(), equalTo(operations.get(operations.size() - 1) instanceof Engine.Delete ? 0 : 1));
             }
         }
@@ -1089,7 +1632,7 @@ public class InternalEngineTests extends EngineTestCase {
                 .recoverFromTranslog(translogHandler, recoveringEngine.getProcessedLocalCheckpoint(), Long.MAX_VALUE);
             recoveringEngine.refresh("test");
             try (Engine.Searcher searcher = recoveringEngine.acquireSearcher("test")) {
-                TopDocs topDocs = searcher.search(new MatchAllDocsQuery(), docs);
+                TopDocs topDocs = searcher.search(MatchAllDocsQuery.INSTANCE, docs);
                 assertEquals(docs, topDocs.totalHits.value());
             }
         } finally {
@@ -1867,7 +2410,7 @@ public class InternalEngineTests extends EngineTestCase {
                     indexWriterConfig.setMergePolicy(
                         new SoftDeletesRetentionMergePolicy(
                             Lucene.SOFT_DELETES_FIELD,
-                            MatchAllDocsQuery::new,
+                            () -> MatchAllDocsQuery.INSTANCE,
                             new PrunePostingsMergePolicy(indexWriterConfig.getMergePolicy(), "_id")
                         )
                     )
@@ -2685,7 +3228,7 @@ public class InternalEngineTests extends EngineTestCase {
         ).v1();
         try (Engine.Searcher searcher = engine.acquireSearcher("test", Engine.SearcherScope.INTERNAL)) {
             final TotalHitCountCollector collector = new TotalHitCountCollector();
-            searcher.search(new MatchAllDocsQuery(), collector);
+            searcher.search(MatchAllDocsQuery.INSTANCE, collector);
             if (collector.getTotalHits() > 0) {
                 // last op wasn't delete
                 assertThat(currentSeqNo, equalTo(finalReplicaSeqNo + opsOnPrimary));
@@ -4198,7 +4741,7 @@ public class InternalEngineTests extends EngineTestCase {
         try (InternalEngine engine = new InternalEngine(config)) {
             engine.translogManager().skipTranslogRecovery();
             try (Engine.Searcher searcher = engine.acquireSearcher("test", Engine.SearcherScope.INTERNAL)) {
-                TopDocs topDocs = searcher.search(new MatchAllDocsQuery(), randomIntBetween(numDocs, numDocs + 10));
+                TopDocs topDocs = searcher.search(MatchAllDocsQuery.INSTANCE, randomIntBetween(numDocs, numDocs + 10));
                 assertThat(topDocs.totalHits.value(), equalTo(0L));
             }
         }
@@ -4289,7 +4832,7 @@ public class InternalEngineTests extends EngineTestCase {
         engine.refresh("test");
         assertThat(result.getVersion(), equalTo(2L));
         try (Engine.Searcher searcher = engine.acquireSearcher("test")) {
-            TopDocs topDocs = searcher.search(new MatchAllDocsQuery(), numDocs + 1);
+            TopDocs topDocs = searcher.search(MatchAllDocsQuery.INSTANCE, numDocs + 1);
             assertThat(topDocs.totalHits.value(), equalTo(numDocs + 1L));
         }
 
@@ -4298,7 +4841,7 @@ public class InternalEngineTests extends EngineTestCase {
         engine = createEngine(store, primaryTranslogDir, inSyncGlobalCheckpointSupplier);
         engine.refresh("warm_up");
         try (Engine.Searcher searcher = engine.acquireSearcher("test")) {
-            TopDocs topDocs = searcher.search(new MatchAllDocsQuery(), numDocs + 1);
+            TopDocs topDocs = searcher.search(MatchAllDocsQuery.INSTANCE, numDocs + 1);
             assertThat(topDocs.totalHits.value(), equalTo(numDocs + 1L));
         }
         assertEquals(flush ? 1 : 2, translogHandler.appliedOperations());
@@ -4309,7 +4852,7 @@ public class InternalEngineTests extends EngineTestCase {
         }
         engine.refresh("test");
         try (Engine.Searcher searcher = engine.acquireSearcher("test")) {
-            TopDocs topDocs = searcher.search(new MatchAllDocsQuery(), numDocs);
+            TopDocs topDocs = searcher.search(MatchAllDocsQuery.INSTANCE, numDocs);
             assertThat(topDocs.totalHits.value(), equalTo((long) numDocs));
         }
     }
@@ -4734,7 +5277,7 @@ public class InternalEngineTests extends EngineTestCase {
 
         engine.refresh("test");
         try (Engine.Searcher searcher = engine.acquireSearcher("test")) {
-            TopDocs topDocs = searcher.search(new MatchAllDocsQuery(), 10);
+            TopDocs topDocs = searcher.search(MatchAllDocsQuery.INSTANCE, 10);
             assertEquals(1, topDocs.totalHits.value());
         }
         operation = appendOnlyPrimary(doc, false, 1, create);
@@ -4769,7 +5312,7 @@ public class InternalEngineTests extends EngineTestCase {
 
         engine.refresh("test");
         try (Engine.Searcher searcher = engine.acquireSearcher("test")) {
-            TopDocs topDocs = searcher.search(new MatchAllDocsQuery(), 10);
+            TopDocs topDocs = searcher.search(MatchAllDocsQuery.INSTANCE, 10);
             assertEquals(1, topDocs.totalHits.value());
         }
     }
@@ -4827,7 +5370,7 @@ public class InternalEngineTests extends EngineTestCase {
 
         engine.refresh("test");
         try (Engine.Searcher searcher = engine.acquireSearcher("test")) {
-            TopDocs topDocs = searcher.search(new MatchAllDocsQuery(), 10);
+            TopDocs topDocs = searcher.search(MatchAllDocsQuery.INSTANCE, 10);
             assertEquals(0, topDocs.totalHits.value());
         }
     }
@@ -4851,7 +5394,7 @@ public class InternalEngineTests extends EngineTestCase {
         // promote to primary: first do refresh
         engine.refresh("test");
         try (Engine.Searcher searcher = engine.acquireSearcher("test")) {
-            TopDocs topDocs = searcher.search(new MatchAllDocsQuery(), 10);
+            TopDocs topDocs = searcher.search(MatchAllDocsQuery.INSTANCE, 10);
             assertEquals(1, topDocs.totalHits.value());
         }
 
@@ -4891,7 +5434,7 @@ public class InternalEngineTests extends EngineTestCase {
 
         engine.refresh("test");
         try (Engine.Searcher searcher = engine.acquireSearcher("test")) {
-            TopDocs topDocs = searcher.search(new MatchAllDocsQuery(), 10);
+            TopDocs topDocs = searcher.search(MatchAllDocsQuery.INSTANCE, 10);
             assertEquals(1, topDocs.totalHits.value());
         }
     }
@@ -4936,12 +5479,12 @@ public class InternalEngineTests extends EngineTestCase {
 
         engine.refresh("test");
         try (Engine.Searcher searcher = engine.acquireSearcher("test")) {
-            TopDocs topDocs = searcher.search(new MatchAllDocsQuery(), 10);
+            TopDocs topDocs = searcher.search(MatchAllDocsQuery.INSTANCE, 10);
             assertEquals(1, topDocs.totalHits.value());
         }
         engine.refresh("test");
         try (Engine.Searcher searcher = engine.acquireSearcher("test")) {
-            TopDocs topDocs = searcher.search(new MatchAllDocsQuery(), 10);
+            TopDocs topDocs = searcher.search(MatchAllDocsQuery.INSTANCE, 10);
             assertEquals(1, topDocs.totalHits.value());
         }
         if (engine.engineConfig.getIndexSettings().isSoftDeleteEnabled()) {
@@ -5016,7 +5559,7 @@ public class InternalEngineTests extends EngineTestCase {
         assertNotEquals(indexResult.getSeqNo(), UNASSIGNED_SEQ_NO);
         engine.refresh("test");
         try (Engine.Searcher searcher = engine.acquireSearcher("test")) {
-            TopDocs topDocs = searcher.search(new MatchAllDocsQuery(), 10);
+            TopDocs topDocs = searcher.search(MatchAllDocsQuery.INSTANCE, 10);
             assertEquals(1, topDocs.totalHits.value());
         }
 
@@ -5038,7 +5581,7 @@ public class InternalEngineTests extends EngineTestCase {
         assertThat(indexResult.getResultType(), equalTo(Engine.Result.Type.SUCCESS));
         replicaEngine.refresh("test");
         try (Engine.Searcher searcher = replicaEngine.acquireSearcher("test")) {
-            TopDocs topDocs = searcher.search(new MatchAllDocsQuery(), 10);
+            TopDocs topDocs = searcher.search(MatchAllDocsQuery.INSTANCE, 10);
             assertEquals(1, topDocs.totalHits.value());
         }
     }
@@ -5108,7 +5651,7 @@ public class InternalEngineTests extends EngineTestCase {
         assertFalse(indexResult.isCreated());
         engine.refresh("test");
         try (Engine.Searcher searcher = engine.acquireSearcher("test")) {
-            TopDocs topDocs = searcher.search(new MatchAllDocsQuery(), 10);
+            TopDocs topDocs = searcher.search(MatchAllDocsQuery.INSTANCE, 10);
             assertEquals(1, topDocs.totalHits.value());
         }
 
@@ -5129,7 +5672,7 @@ public class InternalEngineTests extends EngineTestCase {
         replicaEngine.index(secondIndexRequestReplica);
         replicaEngine.refresh("test");
         try (Engine.Searcher searcher = replicaEngine.acquireSearcher("test")) {
-            TopDocs topDocs = searcher.search(new MatchAllDocsQuery(), 10);
+            TopDocs topDocs = searcher.search(MatchAllDocsQuery.INSTANCE, 10);
             assertEquals(1, topDocs.totalHits.value());
         }
     }
@@ -5233,7 +5776,7 @@ public class InternalEngineTests extends EngineTestCase {
         }
         engine.refresh("test");
         try (Engine.Searcher searcher = engine.acquireSearcher("test")) {
-            int count = searcher.count(new MatchAllDocsQuery());
+            int count = searcher.count(MatchAllDocsQuery.INSTANCE);
             assertEquals(numDocs, count);
         }
         if (create || primary == false) {
@@ -5357,7 +5900,7 @@ public class InternalEngineTests extends EngineTestCase {
 
         engine.refresh("test");
         try (Engine.Searcher searcher = engine.acquireSearcher("test")) {
-            int count = searcher.count(new MatchAllDocsQuery());
+            int count = searcher.count(MatchAllDocsQuery.INSTANCE);
             assertEquals(docs.size(), count);
         }
         assertEquals(0, engine.getNumVersionLookups());
@@ -5882,7 +6425,7 @@ public class InternalEngineTests extends EngineTestCase {
                 engine.config(),
                 new SoftDeletesRetentionMergePolicy(
                     Lucene.SOFT_DELETES_FIELD,
-                    () -> new MatchAllDocsQuery(),
+                    () -> MatchAllDocsQuery.INSTANCE,
                     engine.config().getMergePolicy()
                 )
             );
@@ -6567,7 +7110,7 @@ public class InternalEngineTests extends EngineTestCase {
         thread.join();
         engine.refresh("test", Engine.SearcherScope.INTERNAL, true);
         try (Engine.Searcher searcher = engine.acquireSearcher("test", Engine.SearcherScope.INTERNAL)) {
-            TopDocs search = searcher.search(new MatchAllDocsQuery(), searcher.getIndexReader().numDocs());
+            TopDocs search = searcher.search(MatchAllDocsQuery.INSTANCE, searcher.getIndexReader().numDocs());
             for (int i = 0; i < search.scoreDocs.length; i++) {
                 org.apache.lucene.document.Document luceneDoc = searcher.storedFields().document(search.scoreDocs[i].doc);
                 assertEquals("updated", luceneDoc.get("value"));
@@ -7218,7 +7761,7 @@ public class InternalEngineTests extends EngineTestCase {
         );
         final MergePolicy keepSoftDeleteDocsMP = new SoftDeletesRetentionMergePolicy(
             Lucene.SOFT_DELETES_FIELD,
-            () -> new MatchAllDocsQuery(),
+            () -> MatchAllDocsQuery.INSTANCE,
             engine.config().getMergePolicy()
         );
         Settings.Builder settings = Settings.builder()
@@ -7284,7 +7827,7 @@ public class InternalEngineTests extends EngineTestCase {
     private void assertOperationHistoryInLucene(List<Engine.Operation> operations) throws IOException {
         final MergePolicy keepSoftDeleteDocsMP = new SoftDeletesRetentionMergePolicy(
             Lucene.SOFT_DELETES_FIELD,
-            () -> new MatchAllDocsQuery(),
+            () -> MatchAllDocsQuery.INSTANCE,
             engine.config().getMergePolicy()
         );
         Settings.Builder settings = Settings.builder()
@@ -7463,6 +8006,130 @@ public class InternalEngineTests extends EngineTestCase {
         engine.refresh("test");
         assertThat(engine.currentOngoingRefreshCheckpoint(), greaterThanOrEqualTo(engine.lastRefreshedCheckpoint()));
         assertThat(engine.lastRefreshedCheckpoint(), equalTo(engine.getProcessedLocalCheckpoint()));
+    }
+
+    public void testRefreshNeededWhenRefreshedCheckpointLagsVisibleOps() throws Exception {
+        final AtomicLong blockedSeqNo = new AtomicLong(UNASSIGNED_SEQ_NO);
+        final CountDownLatch addedToLucene = new CountDownLatch(1);
+        final CountDownLatch allowMarkProcessed = new CountDownLatch(1);
+        // the test asserts that the reader is current while the refreshed checkpoint lags, so disable merges: a background
+        // merge completing after the refresh would make the reader non-current and mask what is being tested
+        final BiFunction<Long, Long, LocalCheckpointTracker> trackerSupplier = (maxSeq, localCP) -> new LocalCheckpointTracker(
+            maxSeq,
+            localCP
+        ) {
+            @Override
+            public void markSeqNoAsProcessed(long seqNo) {
+                if (seqNo == blockedSeqNo.get()) {
+                    addedToLucene.countDown();
+                    try {
+                        allowMarkProcessed.await();
+                    } catch (InterruptedException e) {
+                        throw new AssertionError(e);
+                    }
+                }
+                super.markSeqNoAsProcessed(seqNo);
+            }
+        };
+        try (
+            Store store = createStore();
+            InternalEngine engine = createEngine(
+                defaultSettings,
+                store,
+                createTempDir(),
+                NoMergePolicy.INSTANCE,
+                null,
+                trackerSupplier,
+                null
+            )
+        ) {
+            final int numDocs = between(1, 10);
+            for (int i = 0; i < numDocs; i++) {
+                engine.index(indexForDoc(testParsedDocument(Integer.toString(i), null, testDocumentWithTextField(), SOURCE, null)));
+            }
+            engine.refresh("test");
+            final long seqNo = engine.getProcessedLocalCheckpoint() + 1;
+            assertThat(engine.lastRefreshedCheckpoint(), equalTo(seqNo - 1));
+            assertFalse(engine.refreshNeeded());
+
+            // index an op that is added to lucene but blocks before being marked as processed
+            blockedSeqNo.set(seqNo);
+            final Thread indexer = new Thread(() -> {
+                try {
+                    engine.index(indexForDoc(testParsedDocument("blocked", null, testDocumentWithTextField(), SOURCE, null)));
+                } catch (IOException e) {
+                    throw new AssertionError(e);
+                }
+            });
+            indexer.start();
+            addedToLucene.await();
+
+            // this refresh makes the op visible but samples the processed checkpoint before the op is marked as processed
+            engine.refresh("test");
+            allowMarkProcessed.countDown();
+            indexer.join();
+
+            assertThat(engine.getProcessedLocalCheckpoint(), equalTo(seqNo));
+            assertThat(engine.lastRefreshedCheckpoint(), equalTo(seqNo - 1));
+            try (Engine.Searcher searcher = engine.acquireSearcher("test", Engine.SearcherScope.EXTERNAL)) {
+                assertThat(searcher.getIndexReader().numDocs(), equalTo(numDocs + 1));
+                assertTrue(searcher.getDirectoryReader().isCurrent());
+            }
+            assertTrue(engine.refreshNeeded());
+            assertTrue(engine.maybeRefresh("schedule"));
+            assertThat(engine.lastRefreshedCheckpoint(), equalTo(seqNo));
+            assertFalse(engine.refreshNeeded());
+        }
+    }
+
+    public void testRefreshNeededWhenProcessedOpSkipsLucene() throws IOException {
+        final IndexSettings indexSettings = IndexSettingsModule.newIndexSettings(
+            "test",
+            Settings.builder()
+                .put(defaultSettings.getSettings())
+                .put(IndexMetadata.SETTING_REPLICATION_TYPE, ReplicationType.SEGMENT)
+                .build()
+        );
+        try (
+            Store store = createStore();
+            InternalEngine engine = createEngine(
+                config(indexSettings, store, createTempDir(), NoMergePolicy.INSTANCE, null).toBuilder()
+                    .indexReaderWarmer(mock(MergedSegmentWarmer.class))
+                    .build()
+            )
+        ) {
+            final ParsedDocument doc = testParsedDocument("1", null, testDocumentWithTextField(), SOURCE, null);
+            engine.index(replicaIndexForDoc(testParsedDocument("0", null, testDocumentWithTextField(), SOURCE, null), 1, 0, false));
+            engine.advanceMaxSeqNoOfUpdatesOrDeletes(2);
+            engine.index(replicaIndexForDoc(doc, 2, 2, false));
+            engine.refresh("test");
+            assertThat(engine.lastRefreshedCheckpoint(), equalTo(0L));
+
+            // a stale op on a segment replication index fills the gap without touching lucene
+            engine.index(replicaIndexForDoc(doc, 1, 1, false));
+            assertThat(engine.getProcessedLocalCheckpoint(), equalTo(2L));
+            assertThat(engine.lastRefreshedCheckpoint(), equalTo(0L));
+            try (Engine.Searcher searcher = engine.acquireSearcher("test", Engine.SearcherScope.EXTERNAL)) {
+                assertTrue(searcher.getDirectoryReader().isCurrent());
+            }
+            assertTrue(engine.refreshNeeded());
+            assertTrue(engine.maybeRefresh("schedule"));
+            assertThat(engine.lastRefreshedCheckpoint(), equalTo(2L));
+            assertFalse(engine.refreshNeeded());
+        }
+    }
+
+    public void testRefreshNotNeededWhenIdleAndCheckpointCaughtUp() throws IOException {
+        engine.refresh("warm_up");
+        assertFalse(engine.refreshNeeded());
+        final int numDocs = between(1, 10);
+        for (int i = 0; i < numDocs; i++) {
+            engine.index(indexForDoc(testParsedDocument(Integer.toString(i), null, testDocumentWithTextField(), SOURCE, null)));
+        }
+        assertTrue(engine.refreshNeeded());
+        assertTrue(engine.maybeRefresh("schedule"));
+        assertThat(engine.lastRefreshedCheckpoint(), equalTo(engine.getProcessedLocalCheckpoint()));
+        assertFalse(engine.refreshNeeded());
     }
 
     public void testLuceneSnapshotRefreshesOnlyOnce() throws Exception {
@@ -9712,6 +10379,49 @@ public class InternalEngineTests extends EngineTestCase {
             0
         );
         assertNull(fromShardDeprecated.routing());
+    }
+
+    /**
+     * The snapshot path acquires its commit point through {@link Engine#acquireLastCommittedSnapshot(boolean)}, so
+     * that method must read the commit through {@link Store#toCatalogSnapshot(IndexCommit)} rather than Lucene
+     * directly. Reading via Lucene bypasses the store's corruption bookkeeping, which leaves a shard with damaged
+     * segment metadata failing every snapshot attempt without ever being failed and reallocated.
+     */
+    public void testAcquireLastCommittedSnapshotMarksStoreCorruptedOnUnreadableCommit() throws Exception {
+        final Store corruptStore = createStore(INDEX_SETTINGS, newDirectory());
+        InternalEngine corruptEngine = null;
+        try {
+            corruptEngine = createEngine(corruptStore, createTempDir());
+            corruptEngine.index(indexForDoc(createParsedDoc("1", null)));
+            corruptEngine.flush();
+
+            // Truncate the committed segment's .si so that the commit can no longer be parsed. A deleted file
+            // would surface as NoSuchFileException, which is deliberately not treated as corruption.
+            final String siFile = Arrays.stream(corruptStore.directory().listAll())
+                .filter(f -> f.endsWith(".si"))
+                .findAny()
+                .orElseThrow(() -> new AssertionError("expected a .si file in the committed index"));
+            corruptStore.directory().deleteFile(siFile);
+            try (IndexOutput out = corruptStore.directory().createOutput(siFile, IOContext.DEFAULT)) {
+                assertNotNull(out); // left empty on purpose: reading the commit now hits EOF
+            }
+
+            final InternalEngine engineRef = corruptEngine;
+            expectThrows(CorruptIndexException.class, () -> engineRef.acquireLastCommittedSnapshot(false));
+            assertTrue(
+                "an unreadable commit must mark the store corrupted so the shard is failed and reallocated",
+                corruptStore.isMarkedCorrupted()
+            );
+        } finally {
+            IOUtils.closeWhileHandlingException(corruptEngine);
+            // The index is corrupt on purpose; remove it so the directory's close-time check does not trip.
+            try {
+                Lucene.cleanLuceneIndex(corruptStore.directory());
+            } catch (Exception e) {
+                logger.debug("could not clean the deliberately corrupted index", e);
+            }
+            IOUtils.closeWhileHandlingException(corruptStore);
+        }
     }
 
 }

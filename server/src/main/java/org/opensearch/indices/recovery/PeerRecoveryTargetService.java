@@ -186,6 +186,17 @@ public class PeerRecoveryTargetService implements IndexEventListener {
         }
     }
 
+    /**
+     * Cancel any recovery that registered for this shard after {@link #beforeIndexShardClosed} and before the shard closed.
+     * Without a shard nothing was closed: a shard creation failed before it built one, and its id can belong to an open shard.
+     */
+    @Override
+    public void afterIndexShardClosed(ShardId shardId, @Nullable IndexShard indexShard, Settings indexSettings) {
+        if (indexShard != null) {
+            onGoingRecoveries.cancelForShard(shardId, "shard closed");
+        }
+    }
+
     public void startRecovery(final IndexShard indexShard, final DiscoveryNode sourceNode, final RecoveryListener listener) {
         // create a new recovery status, and process...
         final long recoveryId = onGoingRecoveries.start(
@@ -260,11 +271,12 @@ public class PeerRecoveryTargetService implements IndexEventListener {
                             );
                         }
                     }
-                    final boolean hasRemoteTranslog = recoveryTarget.state().getPrimary() == false
+                    // A replica here gets a read only engine, whose translog manager has no IndexWriter to replay into.
+                    final boolean skipLocalTranslogRecovery = recoveryTarget.state().getPrimary() == false
                         && indexShard.indexSettings().isAssignedOnRemoteNode();
                     final boolean hasNoTranslog = indexShard.indexSettings().isRemoteSnapshot();
-                    final boolean verifyTranslog = (hasRemoteTranslog || hasNoTranslog || hasRemoteSegmentStore) == false;
-                    final long startingSeqNo = indexShard.recoverLocallyAndFetchStartSeqNo(!hasRemoteTranslog);
+                    final boolean verifyTranslog = (skipLocalTranslogRecovery || hasNoTranslog || hasRemoteSegmentStore) == false;
+                    final long startingSeqNo = indexShard.recoverLocallyAndFetchStartSeqNo(skipLocalTranslogRecovery == false);
                     assert startingSeqNo == UNASSIGNED_SEQ_NO || recoveryTarget.state().getStage() == RecoveryState.Stage.TRANSLOG
                         : "unexpected recovery stage [" + recoveryTarget.state().getStage() + "] starting seqno [ " + startingSeqNo + "]";
                     startRequest = getStartRecoveryRequest(

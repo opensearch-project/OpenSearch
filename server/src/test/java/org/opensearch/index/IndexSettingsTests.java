@@ -950,6 +950,30 @@ public class IndexSettingsTests extends OpenSearchTestCase {
         );
     }
 
+    /**
+     * index.remote_store.auto_restore.enabled requires fencing: the trigger fires on the cluster manager's view of
+     * node membership while the departed primary may still be alive, and only the fence stops it acknowledging
+     * writes the restored copy will never see.
+     */
+    public void testRemoteStoreAutoRestoreRequiresFencing() {
+        Settings withoutFencing = Settings.builder()
+            .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
+            .put(IndexMetadata.SETTING_REMOTE_STORE_AUTO_RESTORE_ENABLED, true)
+            .build();
+        IllegalArgumentException iae = expectThrows(
+            IllegalArgumentException.class,
+            () -> IndexScopedSettings.DEFAULT_SCOPED_SETTINGS.validate(withoutFencing, true)
+        );
+        assertTrue(iae.getMessage(), iae.getMessage().contains("can only be enabled when"));
+
+        Settings withFencing = Settings.builder()
+            .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
+            .put(IndexMetadata.SETTING_REMOTE_STORE_FENCING_ENABLED, true)
+            .put(IndexMetadata.SETTING_REMOTE_STORE_AUTO_RESTORE_ENABLED, true)
+            .build();
+        IndexScopedSettings.DEFAULT_SCOPED_SETTINGS.validate(withFencing, true); // must not throw
+    }
+
     public void testRemoteTranslogRepoDefaultSetting() {
         IndexMetadata metadata = newIndexMeta(
             "index",
@@ -1270,5 +1294,30 @@ public class IndexSettingsTests extends OpenSearchTestCase {
         );
         IndexSettings settings = newIndexSettings(metadata, Settings.EMPTY);
         assertEquals(100_000, (int) INDEX_CONCURRENT_SEGMENT_SEARCH_PARTITION_MIN_SEGMENT_SIZE.get(settings.getSettings()));
+    }
+
+    /**
+     * The pluggable data format settings must be unmodifiable on restore, not merely
+     * {@link Property#Final}. {@code Final} only blocks the update-settings API on a live index;
+     * restore creates a new index, and RestoreService gates overrides on
+     * {@code isUnmodifiableOnRestoreSetting}. Without this, a restore could pair multi-format data
+     * files with a Lucene-only engine and produce an index that cannot be opened.
+     */
+    public void testPluggableDataFormatSettingsAreUnmodifiableOnRestore() {
+        assertTrue(
+            "index.pluggable.dataformat.enabled must be unmodifiable on restore",
+            IndexScopedSettings.DEFAULT_SCOPED_SETTINGS.isUnmodifiableOnRestoreSetting(
+                IndexSettings.PLUGGABLE_DATAFORMAT_ENABLED_SETTING.getKey()
+            )
+        );
+        assertTrue(
+            "index.pluggable.dataformat must be unmodifiable on restore",
+            IndexScopedSettings.DEFAULT_SCOPED_SETTINGS.isUnmodifiableOnRestoreSetting(
+                IndexSettings.PLUGGABLE_DATAFORMAT_VALUE_SETTING.getKey()
+            )
+        );
+        // Final is retained so the update-settings API on a live index still rejects them.
+        assertTrue(IndexSettings.PLUGGABLE_DATAFORMAT_ENABLED_SETTING.isFinal());
+        assertTrue(IndexSettings.PLUGGABLE_DATAFORMAT_VALUE_SETTING.isFinal());
     }
 }

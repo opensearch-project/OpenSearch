@@ -32,7 +32,6 @@
 package org.opensearch.index.shard;
 
 import org.apache.lucene.index.DirectoryReader;
-import org.apache.lucene.index.IndexCommit;
 import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.store.Directory;
@@ -104,12 +103,14 @@ import org.opensearch.index.engine.NRTReplicationEngineFactory;
 import org.opensearch.index.engine.exec.EngineBackedIndexerFactory;
 import org.opensearch.index.engine.exec.Indexer;
 import org.opensearch.index.engine.exec.IndexerFactory;
+import org.opensearch.index.engine.exec.coord.CatalogSnapshot;
 import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.mapper.SourceToParse;
 import org.opensearch.index.remote.RemoteStoreStatsTrackerFactory;
 import org.opensearch.index.remote.RemoteStoreUtils;
 import org.opensearch.index.remote.RemoteTranslogTransferTracker;
 import org.opensearch.index.replication.TestReplicationSource;
+import org.opensearch.index.security.ReadAccessPolicyProvider;
 import org.opensearch.index.seqno.ReplicationTracker;
 import org.opensearch.index.seqno.RetentionLeaseSyncer;
 import org.opensearch.index.seqno.SequenceNumbers;
@@ -256,6 +257,13 @@ public abstract class IndexShardTestCase extends OpenSearchTestCase {
         primaryTerm = randomIntBetween(1, 100); // use random but fixed term for creating shards
         clusterService = createClusterService(threadPool);
         failOnShardFailures();
+    }
+
+    /**
+     * Returns the read-access policy provider of the shards created by this test case. Unrestricted by default.
+     */
+    protected ReadAccessPolicyProvider readAccessPolicyProvider() {
+        return ReadAccessPolicyProvider.unrestricted();
     }
 
     protected ThreadPool setUpThreadPool() {
@@ -698,12 +706,21 @@ public abstract class IndexShardTestCase extends OpenSearchTestCase {
         Settings nodeSettings = Settings.builder().put("node.name", routing.currentNodeId()).build();
         DiscoveryNodes discoveryNodes = IndexShardTestUtils.getFakeDiscoveryNodes(routing);
         // To simulate that the node is remote backed
-        if (indexMetadata.getSettings().get(IndexMetadata.SETTING_REMOTE_STORE_ENABLED) == "true") {
-            nodeSettings = Settings.builder()
-                .put("node.name", routing.currentNodeId())
-                .put("node.attr.remote_store.translog.repository", "seg_repo")
-                .build();
-            discoveryNodes = DiscoveryNodes.builder().add(IndexShardTestUtils.getFakeRemoteEnabledNode(routing.currentNodeId())).build();
+        if (indexMetadata.getSettings().getAsBoolean(IndexMetadata.SETTING_REMOTE_STORE_ENABLED, false)) {
+            final Settings.Builder builder = Settings.builder().put("node.name", routing.currentNodeId());
+            // A segment repository and no translog repository means segments_only, so the node must match. Giving it
+            // a translog repository anyway would make isTranslogDurableInRemoteStore() true and hide the local translog paths.
+            final boolean segmentsOnly = indexMetadata.getSettings().hasValue(IndexMetadata.SETTING_REMOTE_SEGMENT_STORE_REPOSITORY)
+                && indexMetadata.getSettings().hasValue(IndexMetadata.SETTING_REMOTE_TRANSLOG_STORE_REPOSITORY) == false;
+            builder.put(
+                segmentsOnly ? "node.attr.remote_store.segment.repository" : "node.attr.remote_store.translog.repository",
+                "seg_repo"
+            );
+            nodeSettings = builder.build();
+            final DiscoveryNode node = segmentsOnly
+                ? IndexShardTestUtils.getFakeSegmentsOnlyNode(routing.currentNodeId())
+                : IndexShardTestUtils.getFakeRemoteEnabledNode(routing.currentNodeId());
+            discoveryNodes = DiscoveryNodes.builder().add(node).build();
         }
         final IndexSettings indexSettings = new IndexSettings(indexMetadata, nodeSettings);
         final IndexShard indexShard;
@@ -808,7 +825,8 @@ public abstract class IndexShardTestCase extends OpenSearchTestCase {
                 mergedSegmentPublisher,
                 ReferencedSegmentsPublisher.EMPTY,
                 Collections.emptyMap(),
-                null // TODO
+                null, // TODO
+                readAccessPolicyProvider()
             );
             indexShard.addShardFailureCallback(DEFAULT_SHARD_FAILURE_HANDLER);
             if (remoteStoreStatsTrackerFactory != null) {
@@ -838,12 +856,25 @@ public abstract class IndexShardTestCase extends OpenSearchTestCase {
             protected void assertSnapshotOrGenericThread() {
                 // eliminate thread name check as we create repo manually
             }
+
+            @Override
+            protected BlobStore createBlobStore() throws Exception {
+                return wrapRemoteStoreBlobStore(super.createBlobStore());
+            }
         };
         clusterService.addStateApplier(event -> repository.updateState(event.state()));
         // Apply state once to initialize repo properly like RepositoriesService would
         repository.updateState(clusterService.state());
         repository.start();
         return repository;
+    }
+
+    /**
+     * Hook for tests on the blob store that backs a remote-store shard's segment and translog repository. The default
+     * returns the store unchanged; a test overrides it to interpose, for instance to hold a download until released.
+     */
+    protected BlobStore wrapRemoteStoreBlobStore(BlobStore blobStore) {
+        return blobStore;
     }
 
     private Environment createEnvironment(Path path) {
@@ -1534,13 +1565,13 @@ public abstract class IndexShardTestCase extends OpenSearchTestCase {
         );
         final PlainActionFuture<String> future = PlainActionFuture.newFuture();
         final String shardGen;
-        try (GatedCloseable<IndexCommit> wrappedIndexCommit = shard.acquireLastIndexCommit(true)) {
+        try (GatedCloseable<CatalogSnapshot> wrappedSnapshot = shard.acquireLastCommittedSnapshot(true)) {
             repository.snapshotShard(
                 shard.store(),
                 shard.mapperService(),
                 snapshot.getSnapshotId(),
                 indexId,
-                wrappedIndexCommit.get(),
+                wrappedSnapshot.get(),
                 null,
                 snapshotStatus,
                 Version.CURRENT,

@@ -90,6 +90,7 @@ import org.opensearch.index.query.QueryShardContext;
 import org.opensearch.index.query.SearchIndexNameMatcher;
 import org.opensearch.index.remote.RemoteStoreStatsTrackerFactory;
 import org.opensearch.index.remote.RemoteStoreUtils;
+import org.opensearch.index.security.ReadAccessPolicyProvider;
 import org.opensearch.index.seqno.RetentionLeaseSyncer;
 import org.opensearch.index.shard.IndexEventListener;
 import org.opensearch.index.shard.IndexShard;
@@ -225,6 +226,7 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
     private volatile boolean shardLevelRefreshEnabled;
     private final IndexStorePlugin.StoreFactory storeFactory;
     private final DataFormatRegistry dataFormatRegistry;
+    private final ReadAccessPolicyProvider readAccessPolicyProvider;
 
     @InternalApi
     public IndexService(
@@ -274,7 +276,8 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
         ClusterMergeSchedulerConfig clusterMergeSchedulerConfig,
         DataFormatRegistry dataFormatRegistry,
         DataFormatAwareStoreDirectoryFactory dataFormatAwareStoreDirectoryFactory,
-        NodeCacheService nodeCacheService
+        NodeCacheService nodeCacheService,
+        ReadAccessPolicyProvider readAccessPolicyProvider
     ) {
         super(indexSettings);
         this.storeFactory = storeFactory;
@@ -398,6 +401,7 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
             }
         }
         this.dataFormatRegistry = dataFormatRegistry;
+        this.readAccessPolicyProvider = Objects.requireNonNull(readAccessPolicyProvider, "readAccessPolicyProvider must not be null");
     }
 
     @InternalApi
@@ -489,7 +493,8 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
             clusterMergeSchedulerConfig,
             null,
             null,
-            null
+            null,
+            ReadAccessPolicyProvider.unrestricted()
         );
     }
 
@@ -732,7 +737,7 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
                 if (this.indexSettings.isRemoteStoreEnabled()) {
                     remoteDirectory = remoteDirectoryFactory.newDirectory(this.indexSettings, path);
                 } else {
-                    if (sourceNode == null || sourceNode.isRemoteStoreNode() == false) {
+                    if (sourceNode == null || sourceNode.isRemoteSegmentStoreNode() == false) {
                         if (routing.primary() == false) {
                             throw new IllegalStateException("Can't migrate a remote shard to replica before primary " + routing.shardId());
                         }
@@ -893,7 +898,8 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
                 this.indexSettings.isSegRepEnabledOrRemoteNode() ? mergedSegmentPublisher : null,
                 this.indexSettings.isSegRepEnabledOrRemoteNode() ? referencedSegmentsPublisher : null,
                 checksumStrategies,
-                dataFormatRegistry
+                dataFormatRegistry,
+                readAccessPolicyProvider
             );
             eventListener.indexShardStateChanged(indexShard, null, indexShard.state(), "shard created");
             eventListener.afterIndexShardCreated(indexShard);

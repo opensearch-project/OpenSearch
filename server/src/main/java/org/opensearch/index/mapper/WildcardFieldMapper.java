@@ -14,8 +14,11 @@ import org.apache.lucene.document.Field;
 import org.apache.lucene.document.FieldType;
 import org.apache.lucene.document.SortedSetDocValuesField;
 import org.apache.lucene.index.IndexOptions;
+import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.Term;
+import org.apache.lucene.index.Terms;
+import org.apache.lucene.index.TermsEnum;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.ConstantScoreScorer;
@@ -52,8 +55,8 @@ import org.opensearch.index.fielddata.plain.NonPruningSortedSetOrdinalsIndexFiel
 import org.opensearch.index.query.QueryShardContext;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.aggregations.support.CoreValuesSourceType;
-import org.opensearch.search.lookup.LeafSearchLookup;
 import org.opensearch.search.lookup.SearchLookup;
+import org.opensearch.search.lookup.SourceLookup;
 
 import java.io.IOException;
 import java.io.StringReader;
@@ -61,11 +64,13 @@ import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -342,7 +347,45 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
                 return new DocValueFetcher(DocValueFormat.RAW, searchLookup.doc().getForField(this));
             }
 
-            return new SourceValueFetcher(name(), context, nullValue) {
+            return sourceValueFetcher(context.sourcePath(name()), nullValue, ignoreAbove, normalizer(), name());
+        }
+
+        /**
+         * Returns a supplier of the {@link ValueFetcher} that {@link WildcardMatchingQuery} uses to verify candidate
+         * documents. It fetches the same values {@link #valueFetcher} would for a query-phase lookup, but resolves
+         * everything it needs from {@code context} eagerly so that the returned supplier retains only index-level
+         * state: an {@link IndexFieldData} (itself cached per field by the index) or the set of source paths.
+         * <p>
+         * This matters because a {@link WildcardMatchingQuery} can outlive the request that built it — Lucene's
+         * {@code LRUQueryCache} keeps it alive as a cache key — so it must not hold onto the {@link QueryShardContext}
+         * or its {@link SearchLookup}, which transitively reference the shard's {@code IndexSearcher} and segment
+         * readers. See <a href="https://github.com/opensearch-project/OpenSearch/issues/22419">issue 22419</a>.
+         */
+        Supplier<ValueFetcher> valueFetcherSupplier(QueryShardContext context) {
+            if (hasDocValues()) {
+                final IndexFieldData<?> fieldData = context.getForField(this);
+                return () -> new DocValueFetcher(DocValueFormat.RAW, fieldData);
+            }
+            // Bind every value the fetcher needs to a local so the lambda below captures no reference to this
+            // field type or to the query shard context.
+            final Set<String> sourcePaths = context.sourcePath(name());
+            final String nullValue = this.nullValue;
+            final int ignoreAbove = this.ignoreAbove;
+            final NamedAnalyzer normalizer = normalizer();
+            final String fieldName = name();
+            return () -> sourceValueFetcher(sourcePaths, nullValue, ignoreAbove, normalizer, fieldName);
+        }
+
+        // Copied from KeywordFieldMapper.KeywordFieldType. Static so that the returned fetcher captures only the
+        // arguments handed to it — see valueFetcherSupplier.
+        private static SourceValueFetcher sourceValueFetcher(
+            Set<String> sourcePaths,
+            String nullValue,
+            int ignoreAbove,
+            NamedAnalyzer normalizer,
+            String fieldName
+        ) {
+            return new SourceValueFetcher(sourcePaths, nullValue) {
                 @Override
                 protected String parseSourceValue(Object value) {
                     String keywordValue = value.toString();
@@ -350,13 +393,12 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
                         return null;
                     }
 
-                    NamedAnalyzer normalizer = normalizer();
                     if (normalizer == null) {
                         return keywordValue;
                     }
 
                     try {
-                        return normalizeValue(normalizer, name(), keywordValue);
+                        return normalizeValue(normalizer, fieldName, keywordValue);
                     } catch (IOException e) {
                         throw new UncheckedIOException(e);
                     }
@@ -397,7 +439,13 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
 
         @Override
         public Query prefixQuery(String value, MultiTermQuery.RewriteMethod method, boolean caseInsensitive, QueryShardContext context) {
-            return wildcardQuery(value + "*", method, caseInsensitive, context);
+            // Escape the user's * ? \ so they match as normal characters
+            return wildcardQuery(quoteWildcard(value) + "*", method, caseInsensitive, context);
+        }
+
+        @Override
+        public Query normalizedWildcardQuery(String value, MultiTermQuery.RewriteMethod method, QueryShardContext context) {
+            return wildcardQuery(value, method, false, context);
         }
 
         @Override
@@ -449,9 +497,23 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
                     return existsQuery(context);
                 }
             } else {
-                approximation = matchAllTermsQuery(name(), requiredNGrams, caseInsensitive);
+                // Use a bounded approximation when there are many required n-grams
+                if (RequiredTermsQuery.isConditionRequiredTermsQuery(requiredNGrams.size())) {
+                    approximation = new RequiredTermsQuery(name(), requiredNGrams, caseInsensitive);
+                } else {
+                    approximation = matchAllTermsQuery(name(), requiredNGrams, caseInsensitive);
+                }
             }
-            return new WildcardMatchingQuery(name(), approximation, matchPredicate, value, context, this);
+            return new WildcardMatchingQuery(
+                name(),
+                approximation,
+                matchPredicate,
+                value,
+                0,
+                caseInsensitive ? RegExp.ASCII_CASE_INSENSITIVE : 0,
+                context,
+                this
+            );
         }
 
         // Package-private for testing
@@ -605,7 +667,7 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
             final boolean caseInsensitive = matchFlags == RegExp.ASCII_CASE_INSENSITIVE;
 
             RegExp regExp = new RegExp(finalValue, syntaxFlags, matchFlags);
-            Automaton automaton = Operations.determinize(regExp.toAutomaton(), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT);
+            Automaton automaton = Operations.determinize(regExp.toAutomaton(), maxDeterminizedStates);
             CompiledAutomaton compiledAutomaton = new CompiledAutomaton(automaton);
 
             Predicate<String> regexpPredicate;
@@ -615,11 +677,13 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
                 return new MatchNoDocsQuery("Regular expression matches nothing");
             } else if (compiledAutomaton.type == CompiledAutomaton.AUTOMATON_TYPE.SINGLE) {
                 // when type equals SINGLE, #compiledAutomaton.runAutomaton is null
+                // Compare with the one value the regexp matches, not with the pattern text
+                final String singleValue = compiledAutomaton.term.utf8ToString();
                 regexpPredicate = s -> {
                     if (caseInsensitive) {
                         s = s.toLowerCase(Locale.ROOT);
                     }
-                    return s.equals(performEscape(finalValue, true));
+                    return s.equals(singleValue);
                 };
             } else {
                 regexpPredicate = s -> {
@@ -648,7 +712,16 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
                     }
                 }
             }
-            return new WildcardMatchingQuery(name(), approximation, regexpPredicate, "/" + finalValue + "/", context, this);
+            return new WildcardMatchingQuery(
+                name(),
+                approximation,
+                regexpPredicate,
+                "/" + finalValue + "/",
+                syntaxFlags,
+                matchFlags,
+                context,
+                this
+            );
         }
 
         /**
@@ -678,8 +751,13 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
                 }
                 query = builder.build();
             } else if (regExp.kind == RegExp.Kind.REGEXP_STRING) {
+                Set<String> requiredNGrams = getRequiredNGrams("*" + regExp.s + "*", true);
+                // Defer required-terms selection to rewrite time to limit the number of approximation clauses.
+                if (RequiredTermsQuery.isConditionRequiredTermsQuery(requiredNGrams.size())) {
+                    return new RequiredTermsQuery(fieldName, requiredNGrams, caseInsensitive);
+                }
                 BooleanQuery.Builder builder = new BooleanQuery.Builder();
-                for (String string : getRequiredNGrams("*" + regExp.s + "*", true)) {
+                for (String string : requiredNGrams) {
                     if (string.length() == NGRAM_SIZE) {
                         final Query subQuery;
                         if (caseInsensitive) {
@@ -759,7 +837,7 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
                 }
                 pattern.append(stringVal);
             }
-            return new WildcardMatchingQuery(name(), builder.build(), expectedValues::contains, pattern.toString(), context, this);
+            return new WildcardMatchingQuery(name(), builder.build(), expectedValues::contains, pattern.toString(), 0, 0, context, this);
         }
 
         private static BooleanQuery matchAllTermsQuery(String fieldName, Set<String> terms, boolean caseInsensitive) {
@@ -793,22 +871,35 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
      */
     static class WildcardMatchingQuery extends Query {
         private static final long MATCH_COST_ESTIMATE = 1000L;
+
         private final String fieldName;
         private final Query firstPhaseQuery;
         private final Predicate<String> secondPhaseMatcher;
         private final String patternString; // For toString
+        /**
+         * {@link RegExp} syntax and match flags the {@link #secondPhaseMatcher} was compiled with. They take part in
+         * {@link #equals(Object)} because the matcher itself is a lambda that cannot be compared, and the pattern
+         * alone does not always pin down which documents the matcher accepts: a case-sensitive and a
+         * case-insensitive regexp {@code a|b}, for instance, both approximate with the field's exists query and
+         * share the pattern string, yet match different documents. Treating those two as equal would let the query
+         * cache answer one with the other's documents.
+         */
+        private final int syntaxFlags;
+        private final int matchFlags;
+        /**
+         * Resolved from the {@link QueryShardContext} at construction time and {@code null} when the query was
+         * built without one. Such a query can be compared, hashed and rewritten, but not searched: see
+         * {@link #createWeight(IndexSearcher, ScoreMode, float)}.
+         */
         private final Supplier<ValueFetcher> valueFetcherSupplier;
-        private final SearchLookup searchLookup;
-
-        WildcardMatchingQuery(String fieldName, Query firstPhaseQuery, String patternString) {
-            this(fieldName, firstPhaseQuery, s -> true, patternString, (QueryShardContext) null, null);
-        }
 
         public WildcardMatchingQuery(
             String fieldName,
             Query firstPhaseQuery,
             Predicate<String> secondPhaseMatcher,
             String patternString,
+            int syntaxFlags,
+            int matchFlags,
             QueryShardContext context,
             WildcardFieldType fieldType
         ) {
@@ -816,11 +907,11 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
             this.firstPhaseQuery = Objects.requireNonNull(firstPhaseQuery);
             this.secondPhaseMatcher = Objects.requireNonNull(secondPhaseMatcher);
             this.patternString = Objects.requireNonNull(patternString);
+            this.syntaxFlags = syntaxFlags;
+            this.matchFlags = matchFlags;
             if (context != null) {
-                this.searchLookup = context.lookup();
-                this.valueFetcherSupplier = () -> fieldType.valueFetcher(context, context.lookup(), null);
+                this.valueFetcherSupplier = fieldType.valueFetcherSupplier(context);
             } else {
-                this.searchLookup = null;
                 this.valueFetcherSupplier = null;
             }
         }
@@ -830,15 +921,17 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
             Query firstPhaseQuery,
             Predicate<String> secondPhaseMatcher,
             String patternString,
-            Supplier<ValueFetcher> valueFetcherSupplier,
-            SearchLookup searchLookup
+            int syntaxFlags,
+            int matchFlags,
+            Supplier<ValueFetcher> valueFetcherSupplier
         ) {
             this.fieldName = fieldName;
             this.firstPhaseQuery = firstPhaseQuery;
             this.secondPhaseMatcher = secondPhaseMatcher;
             this.patternString = patternString;
+            this.syntaxFlags = syntaxFlags;
+            this.matchFlags = matchFlags;
             this.valueFetcherSupplier = valueFetcherSupplier;
-            this.searchLookup = searchLookup;
         }
 
         @Override
@@ -856,14 +949,16 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
             if (this == o) return true;
             if (o == null || getClass() != o.getClass()) return false;
             WildcardMatchingQuery that = (WildcardMatchingQuery) o;
-            return Objects.equals(fieldName, that.fieldName)
+            return syntaxFlags == that.syntaxFlags
+                && matchFlags == that.matchFlags
+                && Objects.equals(fieldName, that.fieldName)
                 && Objects.equals(firstPhaseQuery, that.firstPhaseQuery)
                 && Objects.equals(patternString, that.patternString);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(fieldName, firstPhaseQuery, patternString);
+            return Objects.hash(fieldName, firstPhaseQuery, patternString, syntaxFlags, matchFlags);
         }
 
         @Override
@@ -875,8 +970,9 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
                     rewriteFirstPhase,
                     secondPhaseMatcher,
                     patternString,
-                    valueFetcherSupplier,
-                    searchLookup
+                    syntaxFlags,
+                    matchFlags,
+                    valueFetcherSupplier
                 );
             }
             return this;
@@ -884,6 +980,13 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
 
         @Override
         public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) throws IOException {
+            if (valueFetcherSupplier == null) {
+                throw new IllegalStateException(
+                    "Cannot search "
+                        + this
+                        + ": the query was built without a QueryShardContext, so field values cannot be fetched to verify candidates"
+                );
+            }
             Weight firstPhaseWeight = firstPhaseQuery.createWeight(searcher, scoreMode, boost);
             return new ConstantScoreWeight(this, boost) {
                 @Override
@@ -897,17 +1000,17 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
                         public Scorer get(long leadCost) throws IOException {
                             Scorer approximateScorer = firstPhaseSupplier.get(leadCost);
                             DocIdSetIterator approximation = approximateScorer.iterator();
-                            LeafSearchLookup leafSearchLookup = searchLookup.getLeafSearchLookup(context);
-                            // Create a new ValueFetcher per thread.
-                            // ValueFetcher.setNextReader is not thread safe.
+                            // A fresh SourceLookup and ValueFetcher per scorer: ValueFetcher.setNextReader and
+                            // SourceLookup are not thread safe, and a scorer is confined to one slice.
+                            SourceLookup sourceLookup = new SourceLookup();
                             final ValueFetcher valueFetcher = valueFetcherSupplier.get();
                             valueFetcher.setNextReader(context);
 
                             TwoPhaseIterator twoPhaseIterator = new TwoPhaseIterator(approximation) {
                                 @Override
                                 public boolean matches() throws IOException {
-                                    leafSearchLookup.setDocument(approximation.docID());
-                                    List<?> values = valueFetcher.fetchValues(leafSearchLookup.source());
+                                    sourceLookup.setSegmentAndDocument(context, approximation.docID());
+                                    List<?> values = valueFetcher.fetchValues(sourceLookup);
                                     for (Object value : values) {
                                         if (secondPhaseMatcher.test(value.toString())) {
                                             return true;
@@ -937,12 +1040,19 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
 
                 @Override
                 public boolean isCacheable(LeafReaderContext leafReaderContext) {
+                    // Safe because the query holds no request- or shard-scoped state: the value fetcher supplier
+                    // resolves index-level data up front (see WildcardFieldType#valueFetcherSupplier), and equal
+                    // queries select the same documents on a given segment (see #equals). Segments are immutable, so
+                    // a cached bitset stays valid for the life of the cache entry.
                     return true;
                 }
             };
         }
 
-        // Visible for testing
+        // ---------------------------------------------------------------------------------------------
+        // Visible for testing only. Nothing below is used by production code.
+        // ---------------------------------------------------------------------------------------------
+
         Predicate<String> getSecondPhaseMatcher() {
             return secondPhaseMatcher;
         }
@@ -1007,5 +1117,150 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
                 return FieldValueType.DOC_VALUES;
             }
         };
+    }
+
+    /**
+     * An approximation query for wildcard and regular expression patterns
+     * that selects a bounded set of required terms during rewriting
+     */
+    static final class RequiredTermsQuery extends Query {
+
+        private static final int MAX_REQUIRED_TERMS = 16;
+        private static final Comparator<Candidate> BEST_FIRST = Comparator.comparingLong((Candidate candidate) -> candidate.frequency)
+            .thenComparing(candidate -> candidate.text);
+
+        private final String fieldName;
+        private final Set<String> requiredTerms;
+        private final boolean caseInsensitive;
+
+        public RequiredTermsQuery(String fieldName, Set<String> requiredTerms, boolean caseInsensitive) {
+            this.fieldName = fieldName;
+            this.requiredTerms = requiredTerms;
+            this.caseInsensitive = caseInsensitive;
+
+            if (this.requiredTerms == null || this.requiredTerms.isEmpty()) {
+                throw new IllegalArgumentException("RequiredTermsQuery needs at least one term");
+            }
+        }
+
+        static boolean isConditionRequiredTermsQuery(int size) {
+            return Math.min(MAX_REQUIRED_TERMS, IndexSearcher.getMaxClauseCount()) <= size;
+        }
+
+        @Override
+        public String toString(String field) {
+            return "RequiredTermsQuery(" + fieldName + ":\"" + requiredTerms + "\")";
+        }
+
+        // TODO: Evaluate per-segment term selection in ScorerSupplier in a follow-up PR.
+        @Override
+        public Query rewrite(IndexSearcher indexSearcher) throws IOException {
+            IndexReader indexReader = indexSearcher.getIndexReader();
+            int limit = Math.min(MAX_REQUIRED_TERMS, IndexSearcher.getMaxClauseCount());
+            List<Terms> segmentTerms = new ArrayList<>();
+            for (LeafReaderContext leaf : indexReader.leaves()) {
+                Terms terms = leaf.reader().terms(fieldName);
+                if (terms != null) {
+                    segmentTerms.add(terms);
+                }
+            }
+
+            PriorityQueue<Candidate> queue = new PriorityQueue<>(limit, BEST_FIRST.reversed());
+            for (String requiredTerm : requiredTerms) {
+                long maxFrequency = queue.size() < limit ? Long.MAX_VALUE : queue.peek().frequency;
+                long frequency;
+                if (caseInsensitive) {
+                    frequency = caseInsensitiveFrequency(segmentTerms, requiredTerm, maxFrequency);
+                } else {
+                    frequency = caseSensitiveFrequency(indexReader, segmentTerms, requiredTerm, maxFrequency);
+                }
+                if (frequency > maxFrequency) continue;
+                Candidate candidate = new Candidate(requiredTerm, frequency);
+                if (frequency == 0) {
+                    queue.clear();
+                    queue.add(candidate);
+                    return buildQuery(queue);
+                }
+                queue.add(candidate);
+                if (queue.size() > limit) {
+                    queue.poll();
+                }
+            }
+            return buildQuery(queue);
+        }
+
+        @Override
+        public void visit(QueryVisitor visitor) {
+            visitor.visitLeaf(this);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (o == null || getClass() != o.getClass()) return false;
+            RequiredTermsQuery that = (RequiredTermsQuery) o;
+            return fieldName.equals(that.fieldName)
+                && requiredTerms.equals(that.requiredTerms)
+                && Objects.equals(caseInsensitive, that.caseInsensitive);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(classHash(), fieldName, requiredTerms, caseInsensitive);
+        }
+
+        private Query buildQuery(PriorityQueue<Candidate> queue) {
+            BooleanQuery.Builder builder = new BooleanQuery.Builder();
+            while (!queue.isEmpty()) {
+                Candidate candidate = queue.poll();
+                Term term = new Term(fieldName, candidate.text);
+                Query query;
+                if (candidate.text.length() < NGRAM_SIZE) {
+                    query = caseInsensitive ? AutomatonQueries.caseInsensitivePrefixQuery(term) : new PrefixQuery(term);
+                } else {
+                    query = caseInsensitive ? AutomatonQueries.caseInsensitiveTermQuery(term) : new TermQuery(term);
+                }
+                builder.add(query, BooleanClause.Occur.FILTER);
+            }
+            return builder.build();
+        }
+
+        private static long caseInsensitiveFrequency(List<Terms> segmentTerms, String text, long maxFrequency) throws IOException {
+            Automaton automaton;
+            if (text.length() < NGRAM_SIZE) {
+                automaton = AutomatonQueries.caseInsensitivePrefix(text);
+            } else {
+                automaton = AutomatonQueries.toCaseInsensitiveString(text);
+            }
+            return matchingFrequency(segmentTerms, new CompiledAutomaton(automaton), maxFrequency);
+        }
+
+        private long caseSensitiveFrequency(IndexReader reader, List<Terms> segmentTerms, String text, long maxFrequency)
+            throws IOException {
+            if (text.length() == NGRAM_SIZE) {
+                return reader.docFreq(new Term(fieldName, text));
+            }
+            CompiledAutomaton automaton = new CompiledAutomaton(PrefixQuery.toAutomaton(new BytesRef(text)), false, true, true);
+            return matchingFrequency(segmentTerms, automaton, maxFrequency);
+        }
+
+        private static long matchingFrequency(List<Terms> segmentTerms, CompiledAutomaton compiledAutomaton, long maxFrequency)
+            throws IOException {
+            long frequency = 0;
+            for (Terms segmentTerm : segmentTerms) {
+                TermsEnum matchedTermEnum = compiledAutomaton.getTermsEnum(segmentTerm);
+                while (matchedTermEnum.next() != null) {
+                    frequency += matchedTermEnum.docFreq();
+                    // This candidate can no longer improve the selected set.
+                    if (frequency > maxFrequency) {
+                        return frequency;
+                    }
+                }
+            }
+            return frequency;
+        }
+
+        private record Candidate(String text, long frequency) {
+        }
     }
 }

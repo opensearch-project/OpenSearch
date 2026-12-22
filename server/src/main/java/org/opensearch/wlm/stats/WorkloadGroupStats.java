@@ -14,6 +14,8 @@ import org.opensearch.core.common.io.stream.Writeable;
 import org.opensearch.core.xcontent.ToXContentObject;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.wlm.ResourceType;
+import org.opensearch.wlm.WorkloadGroupQueueSettings;
+import org.opensearch.wlm.WorkloadGroupThrottleSettings;
 import org.opensearch.wlm.stats.WorkloadGroupState.ResourceTypeState;
 
 import java.io.IOException;
@@ -95,10 +97,25 @@ public class WorkloadGroupStats implements ToXContentObject, Writeable {
         public static final String REJECTIONS = "total_rejections";
         public static final String TOTAL_CANCELLATIONS = "total_cancellations";
         public static final String FAILURES = "failures";
+        public static final String TOTAL_THROTTLED = "total_throttled";
+        public static final String TOTAL_WOULD_THROTTLE = "total_would_throttle";
+        public static final String QUEUE = "queue";
+        public static final String QUEUE_CURRENT = "current";
+        public static final String QUEUE_REJECTIONS = "rejections";
+        public static final String QUEUE_COMPLETIONS = "completions";
+        public static final String QUEUE_WAIT_TIME_IN_MILLIS = "wait_time_in_millis";
         private long completions;
         private long rejections;
         private long failures;
         private long cancellations;
+        private long throttled;
+        private long wouldThrottle;
+        // queueCompletions counts the waits that have ended (admitted or cancelled) and queueWaitTimeMillis sums
+        // their parked time, so the mean wait of the requests that left the queue is queueWaitTimeMillis / queueCompletions.
+        private long queueCurrent;
+        private long queueRejections;
+        private long queueCompletions;
+        private long queueWaitTimeMillis;
         private Map<ResourceType, ResourceStats> resourceStats;
 
         // this is needed to support the factory method
@@ -109,12 +126,36 @@ public class WorkloadGroupStats implements ToXContentObject, Writeable {
             long rejections,
             long failures,
             long cancellations,
+            long throttled,
+            long wouldThrottle,
+            Map<ResourceType, ResourceStats> resourceStats
+        ) {
+            this(completions, rejections, failures, cancellations, throttled, wouldThrottle, 0, 0, 0, 0, resourceStats);
+        }
+
+        public WorkloadGroupStatsHolder(
+            long completions,
+            long rejections,
+            long failures,
+            long cancellations,
+            long throttled,
+            long wouldThrottle,
+            long queueCurrent,
+            long queueRejections,
+            long queueCompletions,
+            long queueWaitTimeMillis,
             Map<ResourceType, ResourceStats> resourceStats
         ) {
             this.completions = completions;
             this.rejections = rejections;
             this.failures = failures;
             this.cancellations = cancellations;
+            this.throttled = throttled;
+            this.wouldThrottle = wouldThrottle;
+            this.queueCurrent = queueCurrent;
+            this.queueRejections = queueRejections;
+            this.queueCompletions = queueCompletions;
+            this.queueWaitTimeMillis = queueWaitTimeMillis;
             this.resourceStats = resourceStats;
         }
 
@@ -123,6 +164,18 @@ public class WorkloadGroupStats implements ToXContentObject, Writeable {
             this.rejections = in.readVLong();
             this.failures = in.readVLong();
             this.cancellations = in.readVLong();
+            // Gated on the throttling version, not the older gate: an older peer never writes it, and reading it would desync
+            // the stream. The queue stats trail wouldThrottle under their own, later gate.
+            if (in.getVersion().onOrAfter(WorkloadGroupThrottleSettings.MIN_SUPPORTED_VERSION)) {
+                this.throttled = in.readVLong();
+                this.wouldThrottle = in.readVLong();
+            }
+            if (in.getVersion().onOrAfter(WorkloadGroupQueueSettings.MIN_SUPPORTED_VERSION)) {
+                this.queueCurrent = in.readVLong();
+                this.queueRejections = in.readVLong();
+                this.queueCompletions = in.readVLong();
+                this.queueWaitTimeMillis = in.readVLong();
+            }
             this.resourceStats = in.readMap((i) -> ResourceType.fromName(i.readString()), ResourceStats::new);
         }
 
@@ -134,8 +187,36 @@ public class WorkloadGroupStats implements ToXContentObject, Writeable {
             return rejections;
         }
 
+        public long getFailures() {
+            return failures;
+        }
+
         public long getCancellations() {
             return cancellations;
+        }
+
+        public long getThrottled() {
+            return throttled;
+        }
+
+        public long getWouldThrottle() {
+            return wouldThrottle;
+        }
+
+        public long getQueueCurrent() {
+            return queueCurrent;
+        }
+
+        public long getQueueRejections() {
+            return queueRejections;
+        }
+
+        public long getQueueCompletions() {
+            return queueCompletions;
+        }
+
+        public long getQueueWaitTimeMillis() {
+            return queueWaitTimeMillis;
         }
 
         public Map<ResourceType, ResourceStats> getResourceStats() {
@@ -143,11 +224,13 @@ public class WorkloadGroupStats implements ToXContentObject, Writeable {
         }
 
         /**
-         * static factory method to convert {@link WorkloadGroupState} into {@link WorkloadGroupStatsHolder}
+         * static factory method to convert {@link WorkloadGroupState} into {@link WorkloadGroupStatsHolder}, including the
+         * current number of waiting requests, which lives in the queue service.
          * @param workloadGroupState which needs to be converted
+         * @param queueCurrent current number of waiting requests for this group
          * @return WorkloadGroupStatsHolder object
          */
-        public static WorkloadGroupStatsHolder from(WorkloadGroupState workloadGroupState) {
+        public static WorkloadGroupStatsHolder from(WorkloadGroupState workloadGroupState, long queueCurrent) {
             final WorkloadGroupStatsHolder statsHolder = new WorkloadGroupStatsHolder();
 
             Map<ResourceType, ResourceStats> resourceStatsMap = new HashMap<>();
@@ -160,6 +243,12 @@ public class WorkloadGroupStats implements ToXContentObject, Writeable {
             statsHolder.rejections = workloadGroupState.getTotalRejections();
             statsHolder.failures = workloadGroupState.getFailures();
             statsHolder.cancellations = workloadGroupState.getTotalCancellations();
+            statsHolder.throttled = workloadGroupState.getTotalThrottled();
+            statsHolder.wouldThrottle = workloadGroupState.getTotalWouldThrottle();
+            statsHolder.queueCurrent = queueCurrent;
+            statsHolder.queueRejections = workloadGroupState.getQueueRejections();
+            statsHolder.queueCompletions = workloadGroupState.getQueueCompletions();
+            statsHolder.queueWaitTimeMillis = workloadGroupState.getQueueWaitTimeMillis();
             statsHolder.resourceStats = resourceStatsMap;
             return statsHolder;
         }
@@ -175,6 +264,17 @@ public class WorkloadGroupStats implements ToXContentObject, Writeable {
             out.writeVLong(statsHolder.rejections);
             out.writeVLong(statsHolder.failures);
             out.writeVLong(statsHolder.cancellations);
+            // version-gated to match the StreamInput ctor; read/write gates and order must stay in sync.
+            if (out.getVersion().onOrAfter(WorkloadGroupThrottleSettings.MIN_SUPPORTED_VERSION)) {
+                out.writeVLong(statsHolder.throttled);
+                out.writeVLong(statsHolder.wouldThrottle);
+            }
+            if (out.getVersion().onOrAfter(WorkloadGroupQueueSettings.MIN_SUPPORTED_VERSION)) {
+                out.writeVLong(statsHolder.queueCurrent);
+                out.writeVLong(statsHolder.queueRejections);
+                out.writeVLong(statsHolder.queueCompletions);
+                out.writeVLong(statsHolder.queueWaitTimeMillis);
+            }
             out.writeMap(statsHolder.resourceStats, (o, val) -> o.writeString(val.getName()), ResourceStats::writeTo);
         }
 
@@ -190,6 +290,14 @@ public class WorkloadGroupStats implements ToXContentObject, Writeable {
             builder.field(REJECTIONS, rejections);
             // builder.field(FAILURES, failures);
             builder.field(TOTAL_CANCELLATIONS, cancellations);
+            builder.field(TOTAL_THROTTLED, throttled);
+            builder.field(TOTAL_WOULD_THROTTLE, wouldThrottle);
+            builder.startObject(QUEUE);
+            builder.field(QUEUE_CURRENT, queueCurrent);
+            builder.field(QUEUE_REJECTIONS, queueRejections);
+            builder.field(QUEUE_COMPLETIONS, queueCompletions);
+            builder.field(QUEUE_WAIT_TIME_IN_MILLIS, queueWaitTimeMillis);
+            builder.endObject();
 
             for (ResourceType resourceType : ResourceType.getSortedValues()) {
                 ResourceStats resourceStats1 = resourceStats.get(resourceType);
@@ -210,12 +318,30 @@ public class WorkloadGroupStats implements ToXContentObject, Writeable {
                 && rejections == that.rejections
                 && Objects.equals(resourceStats, that.resourceStats)
                 && failures == that.failures
-                && cancellations == that.cancellations;
+                && cancellations == that.cancellations
+                && throttled == that.throttled
+                && wouldThrottle == that.wouldThrottle
+                && queueCurrent == that.queueCurrent
+                && queueRejections == that.queueRejections
+                && queueCompletions == that.queueCompletions
+                && queueWaitTimeMillis == that.queueWaitTimeMillis;
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(completions, rejections, cancellations, failures, resourceStats);
+            return Objects.hash(
+                completions,
+                rejections,
+                cancellations,
+                failures,
+                throttled,
+                wouldThrottle,
+                queueCurrent,
+                queueRejections,
+                queueCompletions,
+                queueWaitTimeMillis,
+                resourceStats
+            );
         }
     }
 

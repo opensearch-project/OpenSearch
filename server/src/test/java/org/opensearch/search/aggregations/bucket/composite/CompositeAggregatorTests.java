@@ -89,7 +89,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             )
         );
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")),
             dataset,
             () -> new CompositeAggregationBuilder("name", Arrays.asList(new TermsValuesSourceBuilder("unmapped").field("unmapped"))),
             (result) -> {
@@ -98,7 +98,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
 
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -113,7 +113,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
 
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -125,7 +125,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
 
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -140,7 +140,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
 
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -177,7 +177,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
         // just unmapped = no results
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery(mappedFieldName)),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery(mappedFieldName)),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -187,7 +187,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
         // unmapped missing bucket = one result
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery(mappedFieldName)),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery(mappedFieldName)),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -203,7 +203,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
         // field + unmapped, no missing bucket = no results
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery(mappedFieldName)),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery(mappedFieldName)),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -217,7 +217,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
         // field + unmapped with missing bucket = multiple results
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery(mappedFieldName)),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery(mappedFieldName)),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -253,7 +253,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
         // just unmapped = no results
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery(mappedFieldName)),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery(mappedFieldName)),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -265,7 +265,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
         // unmapped missing bucket = one result
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery(mappedFieldName)),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery(mappedFieldName)),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -285,7 +285,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
         // field + unmapped, no missing bucket = no results
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery(mappedFieldName)),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery(mappedFieldName)),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -299,7 +299,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
         // field + unmapped with missing bucket = multiple results
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery(mappedFieldName)),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery(mappedFieldName)),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -335,7 +335,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
                 createDocument("keyword", "c")
             )
         );
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword");
             return new CompositeAggregationBuilder("name", Collections.singletonList(terms));
         }, (result) -> {
@@ -349,7 +349,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             assertEquals(1L, result.getBuckets().get(2).getDocCount());
         });
 
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword");
             return new CompositeAggregationBuilder("name", Collections.singletonList(terms)).aggregateAfter(
                 Collections.singletonMap("keyword", "a")
@@ -379,7 +379,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
 
         // sort ascending, null bucket is first
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery()), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword").missingBucket(true);
             return new CompositeAggregationBuilder("name", Collections.singletonList(terms));
         }, (result) -> {
@@ -396,7 +396,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         });
 
         // sort descending, null bucket is last
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery()), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword")
                 .missingBucket(true)
                 .order(SortOrder.DESC);
@@ -414,7 +414,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             assertEquals(1L, result.getBuckets().get(0).getDocCount());
         });
 
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword").missingBucket(true);
             return new CompositeAggregationBuilder("name", Collections.singletonList(terms)).aggregateAfter(
                 Collections.singletonMap("keyword", null)
@@ -430,7 +430,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             assertEquals(1L, result.getBuckets().get(2).getDocCount());
         });
 
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword")
                 .missingBucket(true)
                 .order(SortOrder.DESC);
@@ -443,7 +443,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         });
 
         // sort ascending, null bucket is first, same as default.
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery()), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword")
                 .missingBucket(true)
                 .missingOrder(MissingOrder.FIRST);
@@ -462,7 +462,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         });
 
         // sort ascending, null bucket is last.
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery()), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword")
                 .missingBucket(true)
                 .missingOrder(MissingOrder.LAST);
@@ -481,7 +481,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         });
 
         // sort descending, null bucket is last, same as default
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery()), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword")
                 .missingBucket(true)
                 .missingOrder(MissingOrder.LAST)
@@ -501,7 +501,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         });
 
         // sort descending, null bucket is first
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery()), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword")
                 .missingBucket(true)
                 .missingOrder(MissingOrder.FIRST)
@@ -533,7 +533,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
                 createDocument("keyword", "delta")
             )
         );
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword");
             return new CompositeAggregationBuilder("name", Collections.singletonList(terms));
         }, (result) -> {
@@ -549,7 +549,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             assertEquals(1L, result.getBuckets().get(3).getDocCount());
         });
 
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword");
             return new CompositeAggregationBuilder("name", Collections.singletonList(terms)).aggregateAfter(
                 Collections.singletonMap("keyword", "car")
@@ -565,7 +565,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             assertEquals(1L, result.getBuckets().get(2).getDocCount());
         });
 
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword").order(SortOrder.DESC);
             return new CompositeAggregationBuilder("name", Collections.singletonList(terms)).aggregateAfter(
                 Collections.singletonMap("keyword", "mar")
@@ -593,7 +593,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
                 createDocument("keyword", "c")
             )
         );
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword").order(SortOrder.DESC);
             return new CompositeAggregationBuilder("name", Collections.singletonList(terms));
         }, (result) -> {
@@ -607,7 +607,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             assertEquals(1L, result.getBuckets().get(0).getDocCount());
         });
 
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword").order(SortOrder.DESC);
             return new CompositeAggregationBuilder("name", Collections.singletonList(terms)).aggregateAfter(
                 Collections.singletonMap("keyword", "c")
@@ -634,7 +634,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             )
         );
 
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword");
             return new CompositeAggregationBuilder("name", Collections.singletonList(terms));
 
@@ -653,7 +653,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             assertEquals(1L, result.getBuckets().get(4).getDocCount());
         });
 
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword");
             return new CompositeAggregationBuilder("name", Collections.singletonList(terms)).aggregateAfter(
                 Collections.singletonMap("keyword", "b")
@@ -683,7 +683,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             )
         );
 
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword").order(SortOrder.DESC);
             return new CompositeAggregationBuilder("name", Collections.singletonList(terms));
 
@@ -702,7 +702,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             assertEquals(1L, result.getBuckets().get(0).getDocCount());
         });
 
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword").order(SortOrder.DESC);
             return new CompositeAggregationBuilder("name", Collections.singletonList(terms)).aggregateAfter(
                 Collections.singletonMap("keyword", "c")
@@ -732,7 +732,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             )
         );
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -753,7 +753,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
 
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -784,7 +784,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             )
         );
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -808,7 +808,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
 
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -846,7 +846,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             )
         );
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery()),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -876,7 +876,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
 
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -897,7 +897,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
         // keyword null bucket is last, long null bucket is last
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("double")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("double")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -918,7 +918,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
         // keyword null bucket is last, long null bucket is first
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("double")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("double")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -939,7 +939,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
         // asc, null bucket is last, search after non null value
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("double")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("double")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -957,7 +957,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
         // desc, null bucket is last, search after non null value
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("double")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("double")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -980,7 +980,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
         // keyword null bucket is last, long null bucket is last
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("double")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("double")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -1016,7 +1016,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
 
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -1049,7 +1049,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
 
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -1088,7 +1088,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
 
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -1124,7 +1124,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
 
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -1165,7 +1165,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
 
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -1202,7 +1202,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
 
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -1239,7 +1239,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
 
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -1269,7 +1269,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
         testSearchCase(
             Arrays.asList(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 new FieldExistsQuery("date"),
                 LongPoint.newRangeQuery("date", asLong("2016-09-20T09:00:34"), asLong("2017-10-20T06:09:24"))
             ),
@@ -1301,7 +1301,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
         testSearchCase(
             Arrays.asList(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 new FieldExistsQuery("date"),
                 LongPoint.newRangeQuery("date", asLong("2016-09-20T09:00:34"), asLong("2017-10-20T06:09:24"))
             ),
@@ -1338,7 +1338,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
         testSearchCase(
             Arrays.asList(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 new FieldExistsQuery("date"),
                 LongPoint.newRangeQuery("date", asLong("2016-09-20T09:00:34"), asLong("2017-10-20T06:09:24"))
             ),
@@ -1362,7 +1362,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
         testSearchCase(
             Arrays.asList(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 new FieldExistsQuery("date"),
                 LongPoint.newRangeQuery("date", asLong("2016-09-20T11:34:00"), asLong("2017-10-20T06:09:24"))
             ),
@@ -1390,7 +1390,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
          */
         testSearchCase(
             Arrays.asList(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 new FieldExistsQuery("date"),
                 LongPoint.newRangeQuery("date", asLong("2016-09-20T09:00:34"), asLong("2017-10-20T06:09:24"))
             ),
@@ -1422,7 +1422,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
          */
         testSearchCase(
             Arrays.asList(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 new FieldExistsQuery("date"),
                 LongPoint.newRangeQuery("date", asLong("2016-09-20T09:00:34"), asLong("2017-10-20T06:09:24"))
             ),
@@ -1454,7 +1454,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
          */
         testSearchCase(
             Arrays.asList(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 new FieldExistsQuery("date"),
                 LongPoint.newRangeQuery("date", asLong("2016-09-20T09:00:34"), asLong("2017-10-20T06:09:24"))
             ),
@@ -1496,7 +1496,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
         testSearchCase(
             Arrays.asList(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 new FieldExistsQuery("date"),
                 LongPoint.newRangeQuery("date", asLong("2016-09-20T09:00:34"), asLong("2017-10-20T06:09:24"))
             ),
@@ -1535,7 +1535,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
                 createDocument("long", 4L)
             )
         );
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("date")), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("date")), dataset, () -> {
             DateHistogramValuesSourceBuilder histo = new DateHistogramValuesSourceBuilder("date").field("date")
                 .dateHistogramInterval(DateHistogramInterval.days(1))
                 .format("yyyy-MM-dd");
@@ -1551,7 +1551,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             assertEquals(2L, result.getBuckets().get(2).getDocCount());
         });
 
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("date")), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("date")), dataset, () -> {
             DateHistogramValuesSourceBuilder histo = new DateHistogramValuesSourceBuilder("date").field("date")
                 .dateHistogramInterval(DateHistogramInterval.days(1))
                 .format("yyyy-MM-dd");
@@ -1574,7 +1574,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
     public void testThatDateHistogramFailsFormatAfter() throws IOException {
         OpenSearchParseException exc = expectThrows(
             OpenSearchParseException.class,
-            () -> testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("date")), Collections.emptyList(), () -> {
+            () -> testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("date")), Collections.emptyList(), () -> {
                 DateHistogramValuesSourceBuilder histo = new DateHistogramValuesSourceBuilder("date").field("date")
                     .dateHistogramInterval(DateHistogramInterval.days(1))
                     .format("yyyy-MM-dd");
@@ -1588,7 +1588,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
         exc = expectThrows(
             OpenSearchParseException.class,
-            () -> testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("date")), Collections.emptyList(), () -> {
+            () -> testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("date")), Collections.emptyList(), () -> {
                 DateHistogramValuesSourceBuilder histo = new DateHistogramValuesSourceBuilder("date").field("date")
                     .dateHistogramInterval(DateHistogramInterval.days(1))
                     .format("yyyy-MM-dd");
@@ -1615,7 +1615,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
         testSearchCase(
             Arrays.asList(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 new FieldExistsQuery("date"),
                 LongPoint.newRangeQuery("date", asLong("2016-09-20T09:00:34"), asLong("2017-10-20T06:09:24"))
             ),
@@ -1649,7 +1649,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
         testSearchCase(
             Arrays.asList(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 new FieldExistsQuery("date"),
                 LongPoint.newRangeQuery("date", asLong("2016-09-20T11:34:00"), asLong("2017-10-20T06:09:24"))
             ),
@@ -1689,7 +1689,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             )
         );
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("price")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("price")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -1719,7 +1719,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
 
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("price")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("price")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -1761,7 +1761,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             )
         );
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("double")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("double")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -1793,7 +1793,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
 
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("double")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("double")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -1829,7 +1829,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
         // asc, null bucket is first
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery()),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -1856,7 +1856,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
         // asc, null bucket is first, after 50.0
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery()),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -1877,7 +1877,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
         // asc, null bucket is first, after null
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery()),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -1902,7 +1902,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
         // asc, null bucket is last
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery()),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -1929,7 +1929,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
         // asc, null bucket is last, after 70.0
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery()),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -1950,7 +1950,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
         // desc, null bucket is first
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery()),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -1978,7 +1978,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
         // desc, null bucket is first, after 60.0
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery()),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -2000,7 +2000,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
         // desc, null bucket is last
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery()),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -2028,7 +2028,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
         // desc, null bucket is last, after 50.0
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery()),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -2062,7 +2062,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             )
         );
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -2092,7 +2092,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         );
 
         testSearchCase(
-            Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")),
+            Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")),
             dataset,
             () -> new CompositeAggregationBuilder(
                 "name",
@@ -2129,7 +2129,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
                 createDocument("keyword", "c")
             )
         );
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword");
             return new CompositeAggregationBuilder("name", Collections.singletonList(terms)).subAggregation(
                 new TopHitsAggregationBuilder("top_hits").storedField("_none_")
@@ -2156,7 +2156,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             assertEquals(topHits.getHits().getTotalHits().value(), 1L);
         });
 
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword");
             return new CompositeAggregationBuilder("name", Collections.singletonList(terms)).aggregateAfter(
                 Collections.singletonMap("keyword", "a")
@@ -2182,7 +2182,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         // test with no bucket
         for (Aggregator.SubAggCollectionMode mode : Aggregator.SubAggCollectionMode.values()) {
             testSearchCase(
-                Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")),
+                Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")),
                 Collections.singletonList(createDocument()),
                 () -> {
                     TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword");
@@ -2208,7 +2208,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             )
         );
         for (Aggregator.SubAggCollectionMode mode : Aggregator.SubAggCollectionMode.values()) {
-            testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("keyword")), dataset, () -> {
+            testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("keyword")), dataset, () -> {
                 TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("keyword").field("keyword");
                 return new CompositeAggregationBuilder("name", Collections.singletonList(terms)).subAggregation(
                     new TermsAggregationBuilder("terms").userValueTypeHint(ValueType.STRING)
@@ -2329,7 +2329,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
         AtomicBoolean finish = new AtomicBoolean(false);
         int size = randomIntBetween(1, expected.size());
         while (finish.get() == false) {
-            testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery(field)), dataset, () -> {
+            testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery(field)), dataset, () -> {
                 Map<String, Object> afterKey = null;
                 if (seen.size() > 0) {
                     afterKey = Collections.singletonMap(field, seen.get(seen.size() - 1));
@@ -2363,7 +2363,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
                 createDocument("ip", InetAddress.getByName("192.168.0.1"))
             )
         );
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("ip")), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("ip")), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("ip").field("ip");
             return new CompositeAggregationBuilder("name", Collections.singletonList(terms));
         }, (result) -> {
@@ -2377,7 +2377,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             assertEquals(2L, result.getBuckets().get(2).getDocCount());
         });
 
-        testSearchCase(Arrays.asList(new MatchAllDocsQuery(), new FieldExistsQuery("ip")), dataset, () -> {
+        testSearchCase(Arrays.asList(MatchAllDocsQuery.INSTANCE, new FieldExistsQuery("ip")), dataset, () -> {
             TermsValuesSourceBuilder terms = new TermsValuesSourceBuilder("ip").field("ip");
             return new CompositeAggregationBuilder("name", Collections.singletonList(terms)).aggregateAfter(
                 Collections.singletonMap("ip", "::1")
@@ -2471,7 +2471,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             executeTestCase(
                 false,
                 true,
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 dataset,
                 () -> new CompositeAggregationBuilder(
                     "name",
@@ -2497,7 +2497,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
             executeTestCase(
                 false,
                 true,
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 dataset,
                 () -> new CompositeAggregationBuilder(
                     "name",
@@ -2523,7 +2523,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
     }
 
     public void testUnderFilterAggregator() throws IOException {
-        executeTestCase(false, false, new MatchAllDocsQuery(), Collections.emptyList(), () -> {
+        executeTestCase(false, false, MatchAllDocsQuery.INSTANCE, Collections.emptyList(), () -> {
             FilterAggregationBuilder filterAggregatorBuilder = new FilterAggregationBuilder(
                 "filter_mcmilterface",
                 new MatchAllQueryBuilder()
@@ -2540,7 +2540,7 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
 
     public void testUnderBucketAggregator() throws IOException {
         try {
-            executeTestCase(false, false, new MatchAllDocsQuery(), Collections.emptyList(), () -> {
+            executeTestCase(false, false, MatchAllDocsQuery.INSTANCE, Collections.emptyList(), () -> {
                 TermsAggregationBuilder termsAggregationBuilder = AggregationBuilders.terms("terms").field("keyword");
                 termsAggregationBuilder.subAggregation(
                     new CompositeAggregationBuilder(

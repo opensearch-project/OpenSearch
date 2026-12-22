@@ -244,8 +244,8 @@ public class CandidateQueryTests extends OpenSearchSingleNodeTestCase {
         MappedFieldType intFieldType = mapperService.fieldType("int_field");
 
         List<Supplier<Query>> queryFunctions = new ArrayList<>();
-        queryFunctions.add(MatchNoDocsQuery::new);
-        queryFunctions.add(MatchAllDocsQuery::new);
+        queryFunctions.add(() -> MatchNoDocsQuery.INSTANCE);
+        queryFunctions.add(() -> MatchAllDocsQuery.INSTANCE);
         queryFunctions.add(() -> new TermQuery(new Term("unknown_field", "value")));
         String field1 = randomFrom(stringFields);
         queryFunctions.add(() -> new TermQuery(new Term(field1, randomFrom(stringContent.get(field1)))));
@@ -422,10 +422,10 @@ public class CandidateQueryTests extends OpenSearchSingleNodeTestCase {
             }
         }
         {
-            addQuery(new MatchNoDocsQuery(), documents);
+            addQuery(MatchNoDocsQuery.INSTANCE, documents);
         }
         {
-            addQuery(new MatchAllDocsQuery(), documents);
+            addQuery(MatchAllDocsQuery.INSTANCE, documents);
         }
 
         indexWriter.addDocuments(documents);
@@ -534,32 +534,32 @@ public class CandidateQueryTests extends OpenSearchSingleNodeTestCase {
         });
         queryFunctions.add((id) -> {
             BooleanQuery.Builder builder = new BooleanQuery.Builder();
-            builder.add(new MatchAllDocsQuery(), Occur.MUST);
-            builder.add(new MatchAllDocsQuery(), Occur.MUST);
+            builder.add(MatchAllDocsQuery.INSTANCE, Occur.MUST);
+            builder.add(MatchAllDocsQuery.INSTANCE, Occur.MUST);
             if (randomBoolean()) {
                 builder.add(new MatchNoDocsQuery("no reason"), Occur.MUST_NOT);
             } else if (randomBoolean()) {
-                builder.add(new MatchAllDocsQuery(), Occur.MUST_NOT);
+                builder.add(MatchAllDocsQuery.INSTANCE, Occur.MUST_NOT);
             }
             return builder.build();
         });
         queryFunctions.add((id) -> {
             BooleanQuery.Builder builder = new BooleanQuery.Builder();
-            builder.add(new MatchAllDocsQuery(), Occur.SHOULD);
-            builder.add(new MatchAllDocsQuery(), Occur.SHOULD);
+            builder.add(MatchAllDocsQuery.INSTANCE, Occur.SHOULD);
+            builder.add(MatchAllDocsQuery.INSTANCE, Occur.SHOULD);
             if (randomBoolean()) {
                 builder.add(new MatchNoDocsQuery("no reason"), Occur.MUST_NOT);
             } else if (randomBoolean()) {
-                builder.add(new MatchAllDocsQuery(), Occur.MUST_NOT);
+                builder.add(MatchAllDocsQuery.INSTANCE, Occur.MUST_NOT);
             }
             return builder.build();
         });
         queryFunctions.add((id) -> {
             BooleanQuery.Builder builder = new BooleanQuery.Builder();
-            builder.add(new MatchAllDocsQuery(), Occur.SHOULD);
+            builder.add(MatchAllDocsQuery.INSTANCE, Occur.SHOULD);
             builder.add(new TermQuery(new Term("field", id)), Occur.SHOULD);
             if (randomBoolean()) {
-                builder.add(new MatchAllDocsQuery(), Occur.SHOULD);
+                builder.add(MatchAllDocsQuery.INSTANCE, Occur.SHOULD);
             }
             if (randomBoolean()) {
                 builder.setMinimumNumberShouldMatch(2);
@@ -573,7 +573,7 @@ public class CandidateQueryTests extends OpenSearchSingleNodeTestCase {
             builder.add(new CustomQuery(new Term("field", id)), Occur.SHOULD);
             return builder.build();
         });
-        queryFunctions.add((id) -> new MatchAllDocsQuery());
+        queryFunctions.add((id) -> MatchAllDocsQuery.INSTANCE);
         queryFunctions.add((id) -> new MatchNoDocsQuery("no reason at all"));
 
         int numDocs = randomIntBetween(queryFunctions.size(), queryFunctions.size() * 3);
@@ -835,23 +835,23 @@ public class CandidateQueryTests extends OpenSearchSingleNodeTestCase {
 
     public void testPercolateMatchAll() throws Exception {
         List<ParseContext.Document> docs = new ArrayList<>();
-        addQuery(new MatchAllDocsQuery(), docs);
+        addQuery(MatchAllDocsQuery.INSTANCE, docs);
         BooleanQuery.Builder builder = new BooleanQuery.Builder();
         builder.add(new TermQuery(new Term("field", "value1")), Occur.MUST);
-        builder.add(new MatchAllDocsQuery(), Occur.MUST);
+        builder.add(MatchAllDocsQuery.INSTANCE, Occur.MUST);
         addQuery(builder.build(), docs);
         builder = new BooleanQuery.Builder();
         builder.add(new TermQuery(new Term("field", "value2")), Occur.MUST);
-        builder.add(new MatchAllDocsQuery(), Occur.MUST);
-        builder.add(new MatchAllDocsQuery(), Occur.MUST);
+        builder.add(MatchAllDocsQuery.INSTANCE, Occur.MUST);
+        builder.add(MatchAllDocsQuery.INSTANCE, Occur.MUST);
         addQuery(builder.build(), docs);
         builder = new BooleanQuery.Builder();
-        builder.add(new MatchAllDocsQuery(), Occur.MUST);
-        builder.add(new MatchAllDocsQuery(), Occur.MUST_NOT);
+        builder.add(MatchAllDocsQuery.INSTANCE, Occur.MUST);
+        builder.add(MatchAllDocsQuery.INSTANCE, Occur.MUST_NOT);
         addQuery(builder.build(), docs);
         builder = new BooleanQuery.Builder();
         builder.add(new TermQuery(new Term("field", "value2")), Occur.SHOULD);
-        builder.add(new MatchAllDocsQuery(), Occur.SHOULD);
+        builder.add(MatchAllDocsQuery.INSTANCE, Occur.SHOULD);
         addQuery(builder.build(), docs);
         indexWriter.addDocuments(docs);
         indexWriter.close();
@@ -889,8 +889,8 @@ public class CandidateQueryTests extends OpenSearchSingleNodeTestCase {
         List<ParseContext.Document> docs = new ArrayList<>();
         addQuery(new FunctionScoreQuery(new TermQuery(new Term("field", "value")), null, 1f), docs);
         addQuery(new FunctionScoreQuery(new TermQuery(new Term("field", "value")), 10f, 1f), docs);
-        addQuery(new FunctionScoreQuery(new MatchAllDocsQuery(), null, 1f), docs);
-        addQuery(new FunctionScoreQuery(new MatchAllDocsQuery(), 10F, 1f), docs);
+        addQuery(new FunctionScoreQuery(MatchAllDocsQuery.INSTANCE, null, 1f), docs);
+        addQuery(new FunctionScoreQuery(MatchAllDocsQuery.INSTANCE, 10F, 1f), docs);
 
         indexWriter.addDocuments(docs);
         indexWriter.close();

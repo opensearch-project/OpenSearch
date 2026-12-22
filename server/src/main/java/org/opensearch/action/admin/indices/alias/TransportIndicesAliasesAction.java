@@ -242,15 +242,14 @@ public class TransportIndicesAliasesAction extends TransportClusterManagerNodeAc
                     case ADD:
                         for (String alias : concreteAliases(action, state.metadata(), index)) {
                             result.add(
-                                new AliasAction.Add(
-                                    index,
-                                    alias,
-                                    action.filter(),
-                                    action.indexRouting(),
-                                    action.searchRouting(),
-                                    action.writeIndex(),
-                                    action.isHidden()
-                                )
+                                AliasAction.Add.builder(index, alias)
+                                    .filter(action.filter())
+                                    .indexRouting(action.indexRouting())
+                                    .searchRouting(action.searchRouting())
+                                    .writeIndex(action.writeIndex())
+                                    .isHidden(action.isHidden())
+                                    .scoringMode(action.scoringMode())
+                                    .build()
                             );
                         }
                         break;

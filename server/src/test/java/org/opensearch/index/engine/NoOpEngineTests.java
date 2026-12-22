@@ -43,6 +43,7 @@ import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.cluster.routing.ShardRoutingState;
 import org.opensearch.cluster.routing.TestShardRouting;
 import org.opensearch.common.concurrent.GatedCloseable;
+import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.io.IOUtils;
@@ -74,6 +75,16 @@ public class NoOpEngineTests extends EngineTestCase {
         assertThat(engine.refreshNeeded(), equalTo(false));
         assertThat(engine.shouldPeriodicallyFlush(), equalTo(false));
         engine.close();
+    }
+
+    public void testNoOpTranslogManagerSyncAndDrainForRelocation() throws IOException {
+        engine.close();
+        try (
+            NoOpEngine noOpEngine = new NoOpEngine(noOpConfig(INDEX_SETTINGS, store, primaryTranslogDir));
+            Releasable ignored = noOpEngine.translogManager().syncAndDrainForRelocation()
+        ) {
+            assertFalse(noOpEngine.translogManager().isTranslogSyncNeeded());
+        }
     }
 
     public void testTwoNoopEngines() throws IOException {

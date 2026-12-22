@@ -139,13 +139,13 @@ public class RareTermsAggregatorTests extends AggregatorTestCase {
 
     public void testMatchNoDocs() throws IOException {
         testSearchCase(
-            new MatchNoDocsQuery(),
+            MatchNoDocsQuery.INSTANCE,
             dataset,
             aggregation -> aggregation.field(KEYWORD_FIELD).maxDocCount(1),
             agg -> assertEquals(0, agg.getBuckets().size())
         );
         testSearchCaseIndexString(
-            new MatchNoDocsQuery(),
+            MatchNoDocsQuery.INSTANCE,
             dataset,
             aggregation -> aggregation.field(KEYWORD_FIELD).maxDocCount(1),
             agg -> assertEquals(0, agg.getBuckets().size()),
@@ -153,7 +153,7 @@ public class RareTermsAggregatorTests extends AggregatorTestCase {
             0
         );
         testSearchCase(
-            new MatchNoDocsQuery(),
+            MatchNoDocsQuery.INSTANCE,
             dataset,
             aggregation -> aggregation.field(LONG_FIELD).maxDocCount(1),
             agg -> assertEquals(0, agg.getBuckets().size())
@@ -161,7 +161,7 @@ public class RareTermsAggregatorTests extends AggregatorTestCase {
     }
 
     public void testMatchAllDocs() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
 
         testSearchCase(query, dataset, aggregation -> aggregation.field(LONG_FIELD).maxDocCount(1), agg -> {
             assertEquals(1, agg.getBuckets().size());
@@ -184,7 +184,7 @@ public class RareTermsAggregatorTests extends AggregatorTestCase {
     }
 
     public void testManyDocsOneRare() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
 
         List<Long> d = new ArrayList<>(500);
         for (int i = 1; i < 500; i++) {
@@ -216,7 +216,7 @@ public class RareTermsAggregatorTests extends AggregatorTestCase {
     }
 
     public void testIncludeExclude() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
 
         testSearchCase(
             query,
@@ -262,7 +262,7 @@ public class RareTermsAggregatorTests extends AggregatorTestCase {
     }
 
     public void testEmbeddedMaxAgg() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
 
         testSearchCase(query, dataset, aggregation -> {
             MaxAggregationBuilder max = new MaxAggregationBuilder("the_max").field(LONG_FIELD);
@@ -309,7 +309,7 @@ public class RareTermsAggregatorTests extends AggregatorTestCase {
     }
 
     public void testEmpty() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
 
         testSearchCase(
             query,
@@ -363,7 +363,7 @@ public class RareTermsAggregatorTests extends AggregatorTestCase {
                         RareTermsAggregationBuilder aggregationBuilder = new RareTermsAggregationBuilder("_name").field(fieldNames[i]);
                         Aggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType1, fieldType2);
                         aggregator.preCollection();
-                        indexSearcher.search(new MatchAllDocsQuery(), aggregator);
+                        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
                         aggregator.postCollection();
                         RareTerms result = (RareTerms) aggregator.buildTopLevel();
                         assertEquals("_name", result.getName());
@@ -401,7 +401,7 @@ public class RareTermsAggregatorTests extends AggregatorTestCase {
     }
 
     public void testNestedTerms() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
 
         testSearchCase(query, dataset, aggregation -> {
             TermsAggregationBuilder terms = new TermsAggregationBuilder("the_terms").field(KEYWORD_FIELD);
@@ -440,7 +440,7 @@ public class RareTermsAggregatorTests extends AggregatorTestCase {
         for (String field : new String[] { KEYWORD_FIELD, LONG_FIELD }) {
             AggregationBuilder builder = new TermsAggregationBuilder("terms").field("even_odd")
                 .subAggregation(new RareTermsAggregationBuilder("rare").field(field).maxDocCount(2));
-            StringTerms terms = executeTestCase(new MatchAllDocsQuery(), dataset, builder);
+            StringTerms terms = executeTestCase(MatchAllDocsQuery.INSTANCE, dataset, builder);
 
             StringTerms.Bucket even = terms.getBucketByKey("even");
             InternalRareTerms<?, ?> evenRare = even.getAggregations().get("rare");
@@ -478,7 +478,7 @@ public class RareTermsAggregatorTests extends AggregatorTestCase {
 
                     MappedFieldType fieldType = new KeywordFieldMapper.KeywordFieldType("keyword");
 
-                    InternalGlobal result = searchAndReduce(indexSearcher, new MatchAllDocsQuery(), globalBuilder, fieldType);
+                    InternalGlobal result = searchAndReduce(indexSearcher, MatchAllDocsQuery.INSTANCE, globalBuilder, fieldType);
                     InternalMultiBucketAggregation<?, ?> terms = result.getAggregations().get("terms");
                     assertThat(terms.getBuckets().size(), equalTo(3));
                     for (MultiBucketsAggregation.Bucket bucket : terms.getBuckets()) {
@@ -629,7 +629,7 @@ public class RareTermsAggregatorTests extends AggregatorTestCase {
                         StringRareTermsAggregator rareTermsAggregator = (StringRareTermsAggregator) aggregator;
 
                         rareTermsAggregator.preCollection();
-                        indexSearcher.search(new MatchAllDocsQuery(), rareTermsAggregator);
+                        indexSearcher.search(MatchAllDocsQuery.INSTANCE, rareTermsAggregator);
                         rareTermsAggregator.postCollection();
                         StringRareTerms result = reduce(rareTermsAggregator);
                         assertEquals(3, result.getBuckets().size());
@@ -673,7 +673,7 @@ public class RareTermsAggregatorTests extends AggregatorTestCase {
                         assertThat(aggregator, instanceOf(GlobalOrdinalsStringTermsAggregator.class));
 
                         aggregator.preCollection();
-                        indexSearcher.search(new MatchAllDocsQuery(), aggregator);
+                        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
                         aggregator.postCollection();
                         Terms result = reduce(aggregator);
                         assertEquals(3, result.getBuckets().size());

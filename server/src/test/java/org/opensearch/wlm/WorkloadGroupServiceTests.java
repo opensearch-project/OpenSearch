@@ -8,34 +8,63 @@
 
 package org.opensearch.wlm;
 
+import org.opensearch.Version;
+import org.opensearch.action.ActionRequest;
+import org.opensearch.action.search.SearchAction;
+import org.opensearch.action.search.SearchExecutionGate;
+import org.opensearch.action.search.SearchRequest;
+import org.opensearch.action.search.SearchScrollAction;
+import org.opensearch.action.search.SearchScrollRequest;
 import org.opensearch.action.search.SearchTask;
 import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.metadata.WorkloadGroup;
+import org.opensearch.cluster.metadata.WorkloadGroupMetadata;
+import org.opensearch.cluster.node.DiscoveryNode;
+import org.opensearch.cluster.node.DiscoveryNodeRole;
+import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.io.stream.BytesStreamOutput;
+import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.util.concurrent.OpenSearchExecutors;
 import org.opensearch.common.util.concurrent.ThreadContext;
+import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
+import org.opensearch.core.tasks.TaskId;
 import org.opensearch.search.backpressure.trackers.NodeDuressTrackers;
+import org.opensearch.search.builder.PointInTimeBuilder;
+import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.tasks.Task;
+import org.opensearch.tasks.TaskManager;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.Scheduler;
 import org.opensearch.threadpool.TestThreadPool;
 import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.transport.TransportService;
 import org.opensearch.wlm.cancellation.TaskSelectionStrategy;
 import org.opensearch.wlm.cancellation.WorkloadGroupTaskCancellationService;
 import org.opensearch.wlm.stats.WorkloadGroupState;
 import org.opensearch.wlm.tracker.WorkloadGroupResourceUsageTrackerService;
 
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
@@ -65,6 +94,10 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         super.setUp();
         mockClusterService = Mockito.mock(ClusterService.class);
         mockThreadPool = Mockito.mock(ThreadPool.class);
+        // The queue wraps queued listeners to restore the caller's thread context, so the mock needs a real one.
+        when(mockThreadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
+        // A config change that releases queued searches submits that release to GENERIC.
+        when(mockThreadPool.executor(ThreadPool.Names.GENERIC)).thenReturn(OpenSearchExecutors.newDirectExecutorService());
         mockScheduledFuture = Mockito.mock(Scheduler.Cancellable.class);
         mockWorkloadManagementSettings = Mockito.mock(WorkloadManagementSettings.class);
         mockWorkloadGroupStateMap = new HashMap<>();
@@ -88,6 +121,100 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
     public void tearDown() throws Exception {
         super.tearDown();
         mockThreadPool.shutdown();
+    }
+
+    public void testInitialGroupsSetTheAdmissionFlags() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        WorkloadGroupService service = new WorkloadGroupService(
+            mockCancellationService,
+            mockClusterService,
+            mockThreadPool,
+            mockWorkloadManagementSettings,
+            mockNodeDuressTrackers,
+            mockWorkloadGroupsStateAccessor,
+            new HashSet<>(Set.of(throttledGroup("wg-1", Settings.builder().put("node_limit", 1).build()))),
+            new HashSet<>()
+        );
+        // Without waiting for a cluster state to be applied.
+        assertTrue(service.isThrottlingActive());
+        assertTrue(service.isResourceLimitCheckActive());
+    }
+
+    public void testIsThrottlingActiveFollowsGroupThrottlingAndWlmMode() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        assertFalse("no cluster state applied yet", workloadGroupService.isThrottlingActive());
+
+        WorkloadGroup unthrottled = throttledGroup("wg-1", Settings.EMPTY);
+        WorkloadGroup throttled = throttledGroup("wg-1", Settings.builder().put("node_limit", 1).build());
+        applyWorkloadGroups(Map.of(), Map.of("wg-1", unthrottled));
+        assertFalse("no group configures throttling", workloadGroupService.isThrottlingActive());
+
+        applyWorkloadGroups(Map.of("wg-1", unthrottled), Map.of("wg-1", throttled));
+        assertTrue(workloadGroupService.isThrottlingActive());
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.MONITOR_ONLY);
+        assertFalse("throttling only applies in enabled mode", workloadGroupService.isThrottlingActive());
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.DISABLED);
+        assertFalse(workloadGroupService.isThrottlingActive());
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        assertTrue(workloadGroupService.isThrottlingActive());
+
+        applyWorkloadGroups(Map.of("wg-1", throttled), Map.of());
+        assertFalse("the throttled group was deleted", workloadGroupService.isThrottlingActive());
+    }
+
+    public void testIsResourceLimitCheckActiveFollowsWorkloadGroupsAndWlmMode() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        assertFalse("no cluster state applied yet", workloadGroupService.isResourceLimitCheckActive());
+
+        WorkloadGroup unthrottled = throttledGroup("wg-1", Settings.EMPTY);
+        applyWorkloadGroups(Map.of(), Map.of("wg-1", unthrottled));
+        assertTrue("a group without throttling can still reject on resource limits", workloadGroupService.isResourceLimitCheckActive());
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.MONITOR_ONLY);
+        assertFalse("rejection only applies in enabled mode", workloadGroupService.isResourceLimitCheckActive());
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.DISABLED);
+        assertFalse(workloadGroupService.isResourceLimitCheckActive());
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        assertTrue(workloadGroupService.isResourceLimitCheckActive());
+
+        applyWorkloadGroups(Map.of("wg-1", unthrottled), Map.of());
+        assertFalse("the last group was deleted", workloadGroupService.isResourceLimitCheckActive());
+    }
+
+    private void applyWorkloadGroups(Map<String, WorkloadGroup> previous, Map<String, WorkloadGroup> current) {
+        applyWorkloadGroups(previous, current, Set.of(WorkloadGroupMetadata.TYPE));
+    }
+
+    // changedCustomMetadataTypes is what the event reports as changed, normally the workload group metadata type.
+    private void applyWorkloadGroups(
+        Map<String, WorkloadGroup> previous,
+        Map<String, WorkloadGroup> current,
+        Set<String> changedCustomMetadataTypes
+    ) {
+        ClusterChangedEvent event = Mockito.mock(ClusterChangedEvent.class);
+        ClusterState previousState = Mockito.mock(ClusterState.class);
+        ClusterState currentState = Mockito.mock(ClusterState.class);
+        Metadata previousMetadata = Mockito.mock(Metadata.class);
+        Metadata currentMetadata = Mockito.mock(Metadata.class);
+        when(event.previousState()).thenReturn(previousState);
+        when(event.state()).thenReturn(currentState);
+        when(previousState.metadata()).thenReturn(previousMetadata);
+        when(currentState.metadata()).thenReturn(currentMetadata);
+        when(previousMetadata.workloadGroups()).thenReturn(previous);
+        when(currentMetadata.workloadGroups()).thenReturn(current);
+        when(event.changedCustomMetadataSet()).thenReturn(changedCustomMetadataTypes);
+        // ClusterApplierService makes the new state visible before it calls listeners, so the queue sweep reads it.
+        ClusterState liveState = mockClusterService.state();
+        if (liveState == null) {
+            liveState = Mockito.mock(ClusterState.class);
+            when(mockClusterService.state()).thenReturn(liveState);
+        }
+        Metadata liveMetadata = liveState.metadata();
+        if (liveMetadata == null) {
+            liveMetadata = Mockito.mock(Metadata.class);
+            when(liveState.metadata()).thenReturn(liveMetadata);
+        }
+        when(liveMetadata.workloadGroups()).thenReturn(current);
+        workloadGroupService.clusterChanged(event);
     }
 
     public void testClusterChanged() {
@@ -119,6 +246,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         when(mockClusterState.metadata()).thenReturn(mockMetadata);
         when(mockPreviousMetadata.workloadGroups()).thenReturn(previousWorkloadGroups);
         when(mockMetadata.workloadGroups()).thenReturn(currentWorkloadGroups);
+        when(mockClusterChangedEvent.changedCustomMetadataSet()).thenReturn(Set.of(WorkloadGroupMetadata.TYPE));
         workloadGroupService.clusterChanged(mockClusterChangedEvent);
 
         Set<WorkloadGroup> currentWorkloadGroupsExpected = Set.of(currentWorkloadGroups.get("4241"));
@@ -126,6 +254,15 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
 
         assertEquals(currentWorkloadGroupsExpected, workloadGroupService.getActiveWorkloadGroups());
         assertEquals(previousWorkloadGroupsExpected, workloadGroupService.getDeletedWorkloadGroups());
+    }
+
+    public void testClusterChangeThatLeavesWorkloadGroupMetadataAloneIsIgnored() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        WorkloadGroup throttled = throttledGroup("wg-1", Settings.builder().put("node_limit", 1).build());
+
+        applyWorkloadGroups(Map.of(), Map.of("wg-1", throttled), Set.of());
+
+        assertFalse(workloadGroupService.isThrottlingActive());
     }
 
     public void testDoStart_SchedulesTask() {
@@ -266,6 +403,70 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         workloadGroupService.rejectIfNeeded("workloadGroupId1");
 
         verify(spyState, never()).getResourceState();
+    }
+
+    public void testRejectIfNeeded_whenWorkloadGroupIsMonitorMode() {
+        Set<WorkloadGroup> activeWorkloadGroups = getActiveWorkloadGroups(
+            "testWorkloadGroup",
+            WORKLOAD_GROUP_ID,
+            MutableWorkloadGroupFragment.ResiliencyMode.MONITOR,
+            Map.of(ResourceType.CPU, 0.10)
+        );
+        mockWorkloadGroupStateMap = new HashMap<>();
+        WorkloadGroupState workloadGroupState = new WorkloadGroupState();
+        workloadGroupState.getResourceState().get(ResourceType.CPU).setLastRecordedUsage(0.18);
+        mockWorkloadGroupStateMap.put(WORKLOAD_GROUP_ID, workloadGroupState);
+        mockWorkloadGroupsStateAccessor = new WorkloadGroupsStateAccessor(mockWorkloadGroupStateMap);
+
+        workloadGroupService = new WorkloadGroupService(
+            mockCancellationService,
+            mockClusterService,
+            mockThreadPool,
+            mockWorkloadManagementSettings,
+            mockNodeDuressTrackers,
+            mockWorkloadGroupsStateAccessor,
+            activeWorkloadGroups,
+            new HashSet<>()
+        );
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        when(mockWorkloadManagementSettings.getNodeLevelCpuRejectionThreshold()).thenReturn(0.8);
+        when(mockNodeDuressTrackers.isNodeInDuress()).thenReturn(true);
+
+        workloadGroupService.rejectIfNeeded(WORKLOAD_GROUP_ID);
+
+        assertEquals(0, workloadGroupState.getResourceState().get(ResourceType.CPU).rejections.count());
+        assertEquals(0, workloadGroupState.totalRejections.count());
+    }
+
+    public void testRejectIfNeeded_whenWorkloadGroupIsAbsentFromActiveWorkloadGroups() {
+        Set<WorkloadGroup> activeWorkloadGroups = getActiveWorkloadGroups(
+            "otherWorkloadGroup",
+            "otherWorkloadGroupId",
+            MutableWorkloadGroupFragment.ResiliencyMode.ENFORCED,
+            Map.of(ResourceType.CPU, 0.10)
+        );
+        mockWorkloadGroupStateMap = new HashMap<>();
+        WorkloadGroupState workloadGroupState = new WorkloadGroupState();
+        workloadGroupState.getResourceState().get(ResourceType.CPU).setLastRecordedUsage(0.18);
+        mockWorkloadGroupStateMap.put(WORKLOAD_GROUP_ID, workloadGroupState);
+        mockWorkloadGroupsStateAccessor = new WorkloadGroupsStateAccessor(mockWorkloadGroupStateMap);
+
+        workloadGroupService = new WorkloadGroupService(
+            mockCancellationService,
+            mockClusterService,
+            mockThreadPool,
+            mockWorkloadManagementSettings,
+            mockNodeDuressTrackers,
+            mockWorkloadGroupsStateAccessor,
+            activeWorkloadGroups,
+            new HashSet<>()
+        );
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+
+        workloadGroupService.rejectIfNeeded(WORKLOAD_GROUP_ID);
+
+        assertEquals(0, workloadGroupState.getResourceState().get(ResourceType.CPU).rejections.count());
+        assertEquals(0, workloadGroupState.totalRejections.count());
     }
 
     public void testRejectIfNeeded_whenWorkloadGroupIsEnforcedMode_andNotBreaching() {
@@ -433,6 +634,13 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
 
         assertEquals(1, workloadGroupState.totalCompletions.count());
 
+        // A task refused by search admission never ran, so it is not a completion.
+        WorkloadGroupTask rejected = new SearchTask(13, "", "", () -> "", null, null);
+        rejected.setWorkloadGroupId(mockThreadPool.getThreadContext());
+        rejected.markAdmissionRejected();
+        workloadGroupService.onTaskCompleted(rejected);
+        assertEquals(1, workloadGroupState.totalCompletions.count());
+
         // test non WorkloadGroupTask
         task = new Task(1, "simple", "test", "mock task", null, null);
         workloadGroupService.onTaskCompleted(task);
@@ -477,6 +685,1964 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         when(clusterState.metadata()).thenReturn(metadata);
         when(metadata.workloadGroups()).thenReturn(Collections.emptyMap());
         assertNull(workloadGroupService.getCurrentWorkloadGroup());
+    }
+
+    private void stubClusterStateWithGroup(WorkloadGroup wg) {
+        ClusterState clusterState = Mockito.mock(ClusterState.class);
+        Metadata metadata = Mockito.mock(Metadata.class);
+        String workloadGroupId = wg.get_id();
+        when(mockClusterService.state()).thenReturn(clusterState);
+        when(clusterState.metadata()).thenReturn(metadata);
+        when(metadata.workloadGroups()).thenReturn(Map.of(workloadGroupId, wg));
+    }
+
+    // Stubs the group and applies it as the current cluster state, so the search gate sees throttling configured and
+    // admission sees the group's queue size.
+    private void stubAndApplyGroup(WorkloadGroup wg) {
+        stubClusterStateWithGroup(wg);
+        applyWorkloadGroups(Map.of(wg.get_id(), wg), Map.of(wg.get_id(), wg));
+    }
+
+    private void stubLocalSharedService(WorkloadGroup workloadGroup) {
+        stubLocalSharedService(workloadGroup, Set.of(DiscoveryNodeRole.DATA_ROLE));
+    }
+
+    // A local node without the data role leaves the ring with no eligible owner.
+    private void stubLocalSharedService(WorkloadGroup workloadGroup, Set<DiscoveryNodeRole> localRoles) {
+        DiscoveryNode localNode = new DiscoveryNode(
+            "local",
+            "local",
+            buildNewFakeTransportAddress(),
+            Collections.emptyMap(),
+            localRoles,
+            Version.CURRENT
+        );
+        DiscoveryNodes nodes = DiscoveryNodes.builder().add(localNode).localNodeId(localNode.getId()).build();
+        stubAndApplyGroup(workloadGroup);
+        ClusterState clusterState = mockClusterService.state();
+        when(clusterState.nodes()).thenReturn(nodes);
+        when(mockClusterService.localNode()).thenReturn(localNode);
+        when(mockClusterService.getSettings()).thenReturn(Settings.EMPTY);
+        WorkloadGroupSharedThrottleService sharedService = new WorkloadGroupSharedThrottleService(
+            mockClusterService,
+            mockThreadPool,
+            Mockito.mock(TransportService.class)
+        );
+        ClusterState previous = Mockito.mock(ClusterState.class);
+        when(previous.nodes()).thenReturn(DiscoveryNodes.EMPTY_NODES);
+        sharedService.clusterChanged(new ClusterChangedEvent("test", clusterState, previous));
+        workloadGroupService.setSharedThrottleService(sharedService);
+    }
+
+    private Releasable acquireThrottlePermitSync(WorkloadGroupTask task, BooleanSupplier parentAlreadyCounted) {
+        return acquireThrottlePermitSync(workloadGroupService, task, parentAlreadyCounted);
+    }
+
+    // Admits a fresh top-level task carrying the given principal, exercising bucket resolution and the limit directly.
+    private Releasable acquireThrottle(String workloadGroupId, String principal) {
+        return acquireThrottle(workloadGroupService, workloadGroupId, principal);
+    }
+
+    private Releasable acquireThrottle(WorkloadGroupService service, String workloadGroupId, String principal) {
+        WorkloadGroupTask task = throttleTask(workloadGroupId);
+        task.setThrottlePrincipal(principal);
+        return acquireThrottlePermitSync(service, task, () -> false);
+    }
+
+    private static Releasable acquireThrottlePermitSync(
+        WorkloadGroupService service,
+        WorkloadGroupTask task,
+        BooleanSupplier parentAlreadyCounted
+    ) {
+        AtomicReference<Releasable> permit = new AtomicReference<>();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        AtomicBoolean completed = new AtomicBoolean(false);
+        service.acquireThrottlePermit(task, parentAlreadyCounted, ActionListener.wrap(grantedPermit -> {
+            permit.set(grantedPermit);
+            completed.set(true);
+        }, exception -> {
+            failure.set(exception);
+            completed.set(true);
+        }));
+        assertTrue("local-owner admission must complete inline", completed.get());
+        if (failure.get() instanceof RuntimeException exception) {
+            throw exception;
+        }
+        if (failure.get() != null) {
+            throw new AssertionError(failure.get());
+        }
+        return permit.get();
+    }
+
+    private WorkloadGroup throttledGroup(String id, Settings throttling) {
+        return throttledGroup(id, throttling, MutableWorkloadGroupFragment.ResiliencyMode.ENFORCED);
+    }
+
+    private WorkloadGroup throttledGroup(String id, Settings throttling, MutableWorkloadGroupFragment.ResiliencyMode mode) {
+        return new WorkloadGroup(
+            id + "-name",
+            id,
+            new MutableWorkloadGroupFragment(mode, Map.of(ResourceType.MEMORY, 0.5), Settings.EMPTY, throttling),
+            1L
+        );
+    }
+
+    private WorkloadGroup deserializedThrottledGroup(String id, Settings throttling) throws IOException {
+        return deserializedThrottledGroup(id, throttling, Settings.EMPTY);
+    }
+
+    // Built without validation and read back from the wire, which accepts a config this node considers invalid.
+    private WorkloadGroup deserializedThrottledGroup(String id, Settings throttling, Settings queue) throws IOException {
+        BytesStreamOutput out = new BytesStreamOutput();
+        out.writeString(id + "-name");
+        out.writeString(id);
+        new MutableWorkloadGroupFragment(
+            MutableWorkloadGroupFragment.ResiliencyMode.ENFORCED,
+            Map.of(ResourceType.MEMORY, 0.5),
+            Settings.EMPTY,
+            throttling,
+            queue,
+            false
+        ).writeTo(out);
+        out.writeLong(1L);
+
+        StreamInput in = out.bytes().streamInput();
+        return new WorkloadGroup(in);
+    }
+
+    public void testAcquireThrottleAdmitsNestedRequestWithoutASecondPermit() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings throttling = Settings.builder().put("node_limit", 1).build();
+        stubClusterStateWithGroup(throttledGroup("wg-1", throttling));
+
+        // The outer request takes the group's only permit and is marked as counted.
+        WorkloadGroupTask outer = throttleTask("wg-1");
+        Releasable outerPermit = acquireThrottlePermitSync(outer, () -> false);
+        assertNotNull(outerPermit);
+        assertTrue("a successful acquire must mark the task as counted", outer.isThrottleCounted());
+
+        // A nested rewrite search has a counted parent, so it's admitted without a permit (null = nothing to release).
+        WorkloadGroupTask nested = throttleTask("wg-1");
+        assertNull(acquireThrottlePermitSync(nested, () -> true));
+        // Exempt but still marked counted, so a grandchild search doesn't take a fresh permit.
+        assertTrue("an exempt request must be marked as counted, so the accounting propagates transitively", nested.isThrottleCounted());
+        assertEquals(
+            "an exemption is not a throttle",
+            0,
+            mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled()
+        );
+
+        // An independent request still hits the limit.
+        WorkloadGroupTask independent = throttleTask("wg-1");
+        expectThrows(OpenSearchRejectedExecutionException.class, () -> acquireThrottlePermitSync(independent, () -> false));
+
+        outerPermit.close();
+    }
+
+    public void testAcquireThrottleChargesASearchWhoseParentWasNotCounted() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings throttling = Settings.builder().put("node_limit", 1).build();
+        stubClusterStateWithGroup(throttledGroup("wg-1", throttling));
+
+        // An _msearch parent never goes through admission, so each sub-search is charged.
+        WorkloadGroupTask firstSubSearch = throttleTask("wg-1");
+        Releasable firstPermit = acquireThrottlePermitSync(firstSubSearch, () -> false);
+        assertNotNull("the first sub-search of an _msearch must take its own permit", firstPermit);
+        assertTrue(firstSubSearch.isThrottleCounted());
+
+        WorkloadGroupTask secondSubSearch = throttleTask("wg-1");
+        expectThrows(OpenSearchRejectedExecutionException.class, () -> acquireThrottlePermitSync(secondSubSearch, () -> false));
+        assertFalse("a rejected request must not be marked as counted", secondSubSearch.isThrottleCounted());
+        assertEquals(
+            "an _msearch sub-search rejected by the limit is a real throttle",
+            1,
+            mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled()
+        );
+
+        firstPermit.close();
+    }
+
+    public void testAcquireThrottleExemptionIsTransitiveAcrossTwoLevelsOfNesting() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings throttling = Settings.builder().put("node_limit", 1).build();
+        stubClusterStateWithGroup(throttledGroup("wg-1", throttling));
+
+        // Two levels of nesting: root A pays, and B and C ride on that one permit.
+        WorkloadGroupTask rootA = throttleTask("wg-1");
+        Releasable rootPermit = acquireThrottlePermitSync(rootA, () -> false);
+        assertNotNull(rootPermit);
+        assertTrue(rootA.isThrottleCounted());
+
+        WorkloadGroupTask nestedB = throttleTask("wg-1");
+        assertNull(acquireThrottlePermitSync(nestedB, () -> rootA.isThrottleCounted()));
+
+        // C reads only B; if exempt B recorded nothing, C would take a fresh permit and self-reject.
+        WorkloadGroupTask grandchildC = throttleTask("wg-1");
+        assertNull(
+            "a second level of nesting must inherit the accounting through the exempt middle task",
+            acquireThrottlePermitSync(grandchildC, () -> nestedB.isThrottleCounted())
+        );
+        assertEquals(
+            "no level of a single request's own nesting may be counted as a throttle",
+            0,
+            mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled()
+        );
+
+        // The accounting must not leak into unrelated requests: the group is still at its limit for anyone else.
+        WorkloadGroupTask independent = throttleTask("wg-1");
+        expectThrows(OpenSearchRejectedExecutionException.class, () -> acquireThrottlePermitSync(independent, () -> false));
+
+        rootPermit.close();
+    }
+
+    private WorkloadGroupTask throttleTask(String workloadGroupId) {
+        return throttleTask(workloadGroupId, 1L);
+    }
+
+    private WorkloadGroupTask throttleTask(String workloadGroupId, long taskId) {
+        WorkloadGroupTask task = new WorkloadGroupTask(taskId, "transport", "Search", "test task", TaskId.EMPTY_TASK_ID, Map.of());
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        threadContext.putHeader(WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER, workloadGroupId);
+        task.setWorkloadGroupId(threadContext);
+        return task;
+    }
+
+    // --- queueing ---------------------------------------------------------------------------------------------------
+
+    // Whole-group bucket key, as WorkloadGroupService builds it.
+    private static String groupBucket(String groupId) {
+        return groupId + ":group:group";
+    }
+
+    // Same as throttledGroup but with a queue bag, so a throttle denial can park instead of rejecting.
+    private WorkloadGroup queueingGroup(String id, Settings throttling, Settings queue) {
+        return queueingGroup(id, throttling, queue, MutableWorkloadGroupFragment.ResiliencyMode.ENFORCED);
+    }
+
+    private WorkloadGroup queueingGroup(String id, Settings throttling, Settings queue, MutableWorkloadGroupFragment.ResiliencyMode mode) {
+        return new WorkloadGroup(
+            id + "-name",
+            id,
+            new MutableWorkloadGroupFragment(mode, Map.of(ResourceType.MEMORY, 0.5), Settings.EMPTY, throttling, queue),
+            1L
+        );
+    }
+
+    private static Settings queueOf(int sizePerBucket) {
+        return Settings.builder().put("size_per_bucket", sizePerBucket).build();
+    }
+
+    // Rebuilds the service around a real queue service the test can inspect.
+    private WorkloadGroupQueueService newDirectQueueService() {
+        WorkloadGroupQueueService queueService = new WorkloadGroupQueueService(mockThreadPool, mockWorkloadGroupsStateAccessor);
+        useQueueService(queueService);
+        return queueService;
+    }
+
+    // Rebuilds the service under test around queueService, so call it before any other setup of the service.
+    private void useQueueService(WorkloadGroupQueueService queueService) {
+        workloadGroupService = new WorkloadGroupService(
+            mockCancellationService,
+            mockClusterService,
+            mockThreadPool,
+            mockWorkloadManagementSettings,
+            mockNodeDuressTrackers,
+            mockWorkloadGroupsStateAccessor,
+            new HashSet<>(),
+            new HashSet<>(),
+            queueService
+        );
+    }
+
+    private void enqueueWaitingRequest(WorkloadGroupQueueService queueService, String groupId, String bucketKey, AtomicInteger admissions) {
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup(groupId);
+        assertTrue(queueService.tryEnqueue(groupId, bucketKey, throttleTask(groupId), 10, ActionListener.wrap(permit -> {
+            admissions.incrementAndGet();
+            permit.close();
+        }, e -> { throw new AssertionError("queue-release request failed instead of being admitted", e); })));
+    }
+
+    /** What one admission attempt produced. A parked request is neither admitted nor failed (yet). */
+    private static final class Admission {
+        final WorkloadGroupTask task;
+        final AtomicReference<Releasable> permit = new AtomicReference<>();
+        final AtomicReference<Exception> failure = new AtomicReference<>();
+        final AtomicBoolean completed = new AtomicBoolean();
+
+        Admission(WorkloadGroupTask task) {
+            this.task = task;
+        }
+    }
+
+    private Admission admitOrPark(String workloadGroupId) {
+        return admitOrPark(workloadGroupId, null);
+    }
+
+    private Admission admitOrPark(String workloadGroupId, String principal) {
+        WorkloadGroupTask task = throttleTask(workloadGroupId);
+        task.setThrottlePrincipal(principal);
+        return admitOrPark(task);
+    }
+
+    private Admission admitOrPark(WorkloadGroupTask task) {
+        Admission admission = new Admission(task);
+        workloadGroupService.acquireThrottlePermit(admission.task, () -> false, ActionListener.wrap(p -> {
+            admission.permit.set(p);
+            admission.completed.set(true);
+        }, e -> {
+            admission.failure.set(e);
+            admission.completed.set(true);
+        }));
+        return admission;
+    }
+
+    public void testNodeTierBreachParksAndHandsTheCompletingPermitToTheQueue() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
+
+        Admission holder = admitOrPark("wg-1");
+        assertNotNull(holder.permit.get());
+        Admission parked = admitOrPark("wg-1");
+        assertFalse("a node-tier breach with queue room parks the request", parked.completed.get());
+        assertEquals(1, queueService.waitingDepth("wg-1"));
+        assertEquals("parking is not a rejection", 0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+        assertEquals("its wait has not ended yet", 0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getQueueCompletions());
+
+        holder.permit.get().close();
+        assertNotNull("the completing request's slot goes to the parked one", parked.permit.get());
+        assertTrue("a handed-off admission carries the throttle charge", parked.task.isThrottleCounted());
+        assertEquals(
+            "the hand-off ends its wait once",
+            1,
+            mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getQueueCompletions()
+        );
+        parked.permit.get().close();
+        assertNotNull("the slot is released once the queue is empty", admitOrPark("wg-1").permit.get());
+    }
+
+    public void testNodeTierQueueFullRejectsWithTheQueueFullMessage() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(1)));
+
+        assertNotNull(admitOrPark("wg-1").permit.get());
+        assertFalse(admitOrPark("wg-1").completed.get());
+        Admission rejected = admitOrPark("wg-1");
+        assertTrue(rejected.failure.get() instanceof OpenSearchRejectedExecutionException);
+        assertEquals(
+            "Request throttled: workload group [wg-1-name] reached its per-node limit of 1 concurrent requests, "
+                + "and its request queue is full.",
+            rejected.failure.get().getMessage()
+        );
+        assertEquals(1, queueService.waitingDepth("wg-1"));
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getQueueRejections());
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+    }
+
+    public void testQueueSizeChangeTakesEffectWhenTheClusterStateIsApplied() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        Settings throttling = Settings.builder().put("node_limit", 1).build();
+        WorkloadGroup previous = queueingGroup("wg-1", throttling, queueOf(1));
+        stubAndApplyGroup(previous);
+        assertNotNull(admitOrPark("wg-1").permit.get());
+        assertFalse(admitOrPark("wg-1").completed.get());
+
+        WorkloadGroup current = queueingGroup("wg-1", throttling, queueOf(2));
+        stubClusterStateWithGroup(current);
+        applyWorkloadGroups(Map.of("wg-1", previous), Map.of("wg-1", current));
+
+        assertFalse("the larger queue takes a second waiter", admitOrPark("wg-1").completed.get());
+        assertEquals(2, queueService.waitingDepth("wg-1"));
+        assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getQueueRejections());
+    }
+
+    public void testIsQueuedIsTrueOnlyWhileANodeTierDeniedSearchIsParked() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        newDirectQueueService();
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
+
+        Admission holder = admitOrPark(throttleTask("wg-1", 1L));
+        assertNotNull(holder.permit.get());
+        assertFalse("a running request is not queued", workloadGroupService.isQueued("wg-1", 1L));
+        Admission parked = admitOrPark(throttleTask("wg-1", 2L));
+        assertFalse(parked.completed.get());
+        assertTrue("a node-tier-denied search that parked is queued", workloadGroupService.isQueued("wg-1", 2L));
+        assertFalse("the wrong group id is not asked", workloadGroupService.isQueued("wg-2", 2L));
+        assertFalse("a task with no group id is not queued", workloadGroupService.isQueued(null, 2L));
+
+        holder.permit.get().close();
+        assertNotNull("the freed permit admits the parked request", parked.permit.get());
+        assertFalse("an admitted request is no longer queued", workloadGroupService.isQueued("wg-1", 2L));
+        parked.permit.get().close();
+    }
+
+    // No admission code looks at a PIT, so this pins the decision that PIT searches queue like any search.
+    public void testPointInTimeSearchParksAndIsAdmittedWhenASlotFrees() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
+        Admission holder = admitOrPark("wg-1");
+        assertNotNull(holder.permit.get());
+
+        SearchRequest pitSearch = new SearchRequest().source(
+            new SearchSourceBuilder().pointInTimeBuilder(new PointInTimeBuilder("pit-id"))
+        );
+        GatedRequest gated = executeThroughSearchGate(searchTaskFor("wg-1", SearchAction.NAME), pitSearch);
+        assertNull("a request at the limit must wait, not run", gated.running.get());
+        assertNull("nor be rejected", gated.failure.get());
+        assertEquals(1, queueService.waitingDepth("wg-1"));
+        assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+
+        holder.permit.get().close();
+        assertNotNull("the freed slot admits the parked request", gated.running.get());
+        assertTrue("it runs on the handed-off permit", gated.task.isThrottleCounted());
+        assertEquals(0, queueService.waitingDepth("wg-1"));
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getQueueCompletions());
+        gated.running.get().onResponse("done");
+        assertEquals("done", gated.response.get());
+        Admission next = admitOrPark("wg-1");
+        assertNotNull("the request returned its slot when it completed", next.permit.get());
+        next.permit.get().close();
+    }
+
+    // A search that waited in the queue is checked against its group's resource limits again before it runs, so it gets
+    // the rejection a search arriving now would get. Each rejection frees the slot for the next waiter, checked the same way.
+    public void testParkedSearchesAreRejectedWhenTheirGroupBreachesAResourceLimitBeforeTheyRun() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
+        Admission holder = admitOrPark("wg-1");
+        GatedRequest first = executeThroughSearchGate(searchTaskFor("wg-1", SearchAction.NAME), new SearchRequest());
+        GatedRequest second = executeThroughSearchGate(searchTaskFor("wg-1", SearchAction.NAME), new SearchRequest());
+        assertEquals("both passed the arrival check and parked", 2, queueService.waitingDepth("wg-1"));
+
+        WorkloadGroupState state = mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1");
+        state.getResourceState().get(ResourceType.MEMORY).setLastRecordedUsage(0.99);
+        holder.permit.get().close();
+
+        for (GatedRequest parked : List.of(first, second)) {
+            assertNull("a parked search over the limit never runs", parked.running.get());
+            assertTrue(parked.failure.get() instanceof OpenSearchRejectedExecutionException);
+            assertTrue(parked.failure.get().getMessage(), parked.failure.get().getMessage().contains("is already contended"));
+        }
+        assertEquals(0, queueService.waitingDepth("wg-1"));
+        assertEquals("both left the queue", 2, state.getQueueCompletions());
+        assertEquals("both count as resource-limit rejections", 2, state.getTotalRejections());
+        Admission next = admitOrPark("wg-1");
+        assertNotNull("the rejected searches returned the slot", next.permit.get());
+        next.permit.get().close();
+    }
+
+    // A scroll page is not queued, because it is not cancelled when its client disconnects. At the limit it gets the 429.
+    public void testScrollPageAtTheLimitIsRejectedNotQueued() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
+        Admission holder = admitOrPark("wg-1");
+        GatedRequest page = executeThroughSearchGate(searchTaskFor("wg-1", SearchScrollAction.NAME), new SearchScrollRequest("scroll-id"));
+        assertNull(page.running.get());
+        assertTrue(page.failure.get() instanceof OpenSearchRejectedExecutionException);
+        assertEquals(
+            "Request throttled: workload group [wg-1-name] reached its per-node limit of 1 concurrent requests.",
+            page.failure.get().getMessage()
+        );
+        assertEquals(0, queueService.waitingDepth("wg-1"));
+        assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getQueueRejections());
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+        holder.permit.get().close();
+    }
+
+    /** One request run through the search gate, with the listener its body got once admitted and the request's outcome. */
+    private static final class GatedRequest {
+        final SearchTask task;
+        final AtomicReference<ActionListener<String>> running = new AtomicReference<>();
+        final AtomicReference<String> response = new AtomicReference<>();
+        final AtomicReference<Exception> failure = new AtomicReference<>();
+
+        GatedRequest(SearchTask task) {
+            this.task = task;
+        }
+    }
+
+    private GatedRequest executeThroughSearchGate(SearchTask task, ActionRequest request) {
+        GatedRequest gated = new GatedRequest(task);
+        activeSearchGate().execute(task, request, ActionListener.<String>wrap(gated.response::set, gated.failure::set), gated.running::set);
+        return gated;
+    }
+
+    // A search task for `action`, tagged to the workload group the way the search actions tag it.
+    private static SearchTask searchTaskFor(String workloadGroupId, String action) {
+        SearchTask task = new SearchTask(1L, "transport", action, () -> "test", TaskId.EMPTY_TASK_ID, Map.of());
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        threadContext.putHeader(WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER, workloadGroupId);
+        task.setWorkloadGroupId(threadContext);
+        return task;
+    }
+
+    public void testCountedParentIsExemptBeforeTheQueue() {
+        // The nested-search exemption runs before any enqueue, so a search whose parent already holds the charge must not
+        // park behind (or deadlock with) that parent.
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
+
+        WorkloadGroupTask root = throttleTask("wg-1");
+        Releasable rootPermit = acquireThrottlePermitSync(root, () -> false);
+        assertNotNull(rootPermit);
+        WorkloadGroupTask nested = throttleTask("wg-1");
+        assertNull(acquireThrottlePermitSync(nested, root::isThrottleCounted));
+        assertEquals("an exempt nested search never parks", 0, queueService.waitingDepth("wg-1"));
+        rootPermit.close();
+    }
+
+    public void testRemovingFinalThrottleTierSchedulesQueuedBacklogRelease() {
+        // Removing the final tier leaves parked requests with no permit source, so the config callback must run them all
+        // untracked instead of waiting for the periodic service loop.
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        WorkloadGroup throttled = queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5));
+        stubAndApplyGroup(throttled);
+
+        assertNotNull(admitOrPark("wg-1").permit.get());
+        Admission parkedA = admitOrPark("wg-1");
+        Admission parkedB = admitOrPark("wg-1");
+        assertEquals("two requests should be parked", 2, queueService.waitingDepth("wg-1"));
+
+        // Queue settings may remain configured, but queueing becomes inert. The backlog queued under the old admission
+        // policy must run without waiting for the periodic service sweep.
+        WorkloadGroup unthrottled = queueingGroup("wg-1", Settings.EMPTY, queueOf(5));
+        applyWorkloadGroups(Map.of("wg-1", throttled), Map.of("wg-1", unthrottled));
+
+        assertEquals("the scheduled release must empty the whole backlog", 0, queueService.waitingDepth("wg-1"));
+        for (Admission parked : List.of(parkedA, parkedB)) {
+            assertNull(parked.failure.get());
+            assertNotNull("released with an untracked no-op permit", parked.permit.get());
+            assertFalse("an untracked release holds no permit, so it is not charged", parked.task.isThrottleCounted());
+        }
+    }
+
+    public void testDeletingGroupReleasesQueuedRequests() {
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        AtomicInteger admissions = new AtomicInteger();
+        enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), admissions);
+        enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), admissions);
+        assertEquals(2, queueService.waitingDepth("wg-1"));
+
+        WorkloadGroup group = queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(10));
+        applyWorkloadGroups(Map.of("wg-1", group), Map.of());
+
+        assertEquals(0, queueService.waitingDepth("wg-1"));
+        assertEquals(2, admissions.get());
+    }
+
+    // End to end, a numeric change keeps queued searches and admits them with permits. testCanWaitIn covers the predicate.
+    public void testNumericLimitChangeDoesNotReleaseQueue() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        WorkloadGroup previous = queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(10));
+        stubAndApplyGroup(previous);
+        Admission holder = admitOrPark("wg-1");
+        assertNotNull(holder.permit.get());
+        Admission parked = admitOrPark("wg-1");
+        assertEquals(1, queueService.waitingDepth("wg-1"));
+
+        WorkloadGroup current = queueingGroup("wg-1", Settings.builder().put("node_limit", 2).build(), queueOf(10));
+        applyWorkloadGroups(Map.of("wg-1", previous), Map.of("wg-1", current));
+
+        assertNotNull("the raised limit admits the queued search at once", parked.permit.get());
+        assertTrue("with a permit, not released untracked", parked.task.isThrottleCounted());
+    }
+
+    public void testCanWaitIn() {
+        Settings nodeLimit = Settings.builder().put("node_limit", 1).build();
+        String bucket = groupBucket("wg-1");
+        assertTrue("same config", WorkloadGroupNodeThrottleService.canWaitIn(queueingGroup("wg-1", nodeLimit, queueOf(10)), bucket));
+        assertFalse("group deleted", WorkloadGroupNodeThrottleService.canWaitIn(null, bucket));
+        WorkloadGroup byUser = queueingGroup("wg-1", Settings.builder().put("by", "username").put("node_limit", 1).build(), queueOf(10));
+        assertFalse("by change", WorkloadGroupNodeThrottleService.canWaitIn(byUser, bucket));
+        assertTrue("a bucket of the new dimension", WorkloadGroupNodeThrottleService.canWaitIn(byUser, "wg-1:username:alice"));
+        assertFalse(
+            "node tier removed",
+            WorkloadGroupNodeThrottleService.canWaitIn(
+                queueingGroup("wg-1", Settings.builder().put("shared_limit", 1).build(), queueOf(10)),
+                bucket
+            )
+        );
+        assertFalse(
+            "a node_limit below 1 turns the tier off",
+            WorkloadGroupNodeThrottleService.canWaitIn(
+                queueingGroup("wg-1", Settings.builder().put("node_limit", 0).put("shared_limit", 2).build(), queueOf(10)),
+                bucket
+            )
+        );
+        assertFalse(
+            "entering MONITOR",
+            WorkloadGroupNodeThrottleService.canWaitIn(
+                queueingGroup("wg-1", nodeLimit, queueOf(10), MutableWorkloadGroupFragment.ResiliencyMode.MONITOR),
+                bucket
+            )
+        );
+        // Waiters only wait on node permits of their own bucket, so these changes keep it.
+        assertTrue(
+            "shared tier added",
+            WorkloadGroupNodeThrottleService.canWaitIn(
+                queueingGroup("wg-1", Settings.builder().put("node_limit", 1).put("shared_limit", 1).build(), queueOf(10)),
+                bucket
+            )
+        );
+        assertTrue(
+            "numeric change",
+            WorkloadGroupNodeThrottleService.canWaitIn(
+                queueingGroup("wg-1", Settings.builder().put("node_limit", 3).build(), queueOf(10)),
+                bucket
+            )
+        );
+        assertTrue("queue resize", WorkloadGroupNodeThrottleService.canWaitIn(queueingGroup("wg-1", nodeLimit, queueOf(20)), bucket));
+        assertTrue(
+            "SOFT",
+            WorkloadGroupNodeThrottleService.canWaitIn(
+                queueingGroup("wg-1", nodeLimit, queueOf(20), MutableWorkloadGroupFragment.ResiliencyMode.SOFT),
+                bucket
+            )
+        );
+    }
+
+    public void testConfigChangeReleasesOnlyBucketsTheNewConfigNoLongerQueuesIn() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        WorkloadGroup byGroup = queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(10));
+        stubAndApplyGroup(byGroup);
+        assertNotNull(admitOrPark("wg-1").permit.get());
+        Admission oldConfig = admitOrPark("wg-1");
+
+        // The new state is visible, and alice's search parks under it before the listener runs.
+        WorkloadGroup byUser = queueingGroup("wg-1", Settings.builder().put("by", "username").put("node_limit", 1).build(), queueOf(10));
+        stubClusterStateWithGroup(byUser);
+        assertNotNull(admitOrPark("wg-1", "username|alice").permit.get());
+        Admission newConfig = admitOrPark("wg-1", "username|alice");
+        applyWorkloadGroups(Map.of("wg-1", byGroup), Map.of("wg-1", byUser));
+
+        assertNotNull("the search queued under the old config is released", oldConfig.permit.get());
+        assertFalse("released untracked", oldConfig.task.isThrottleCounted());
+        assertFalse("the search queued under the new config keeps waiting", newConfig.completed.get());
+        assertEquals(1, queueService.waitingDepth("wg-1"));
+    }
+
+    public void testSearchQueuedUnderAnOldConfigIsReleasedByTheSweep() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        Settings nodeLimit = Settings.builder().put("node_limit", 1).build();
+        WorkloadGroup enforced = queueingGroup("wg-1", nodeLimit, queueOf(10));
+        stubAndApplyGroup(enforced);
+        assertNotNull(admitOrPark("wg-1").permit.get());
+        WorkloadGroup monitor = queueingGroup("wg-1", nodeLimit, queueOf(10), MutableWorkloadGroupFragment.ResiliencyMode.MONITOR);
+        applyWorkloadGroups(Map.of("wg-1", enforced), Map.of("wg-1", monitor));
+
+        // It read the ENFORCED config just before the change and parks just after the listener settled the queue.
+        AtomicInteger admissions = new AtomicInteger();
+        enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), admissions);
+        workloadGroupService.doRun();
+
+        assertEquals("MONITOR never queues, so the sweep releases it", 1, admissions.get());
+    }
+
+    public void testSearchThatReadItsPlanBeforeAChangeIsReleasedByItsOwnPostParkDrain() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroup byGroup = queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(10));
+        WorkloadGroup byUser = queueingGroup("wg-1", Settings.builder().put("by", "username").put("node_limit", 1).build(), queueOf(10));
+        AtomicBoolean changeConfig = new AtomicBoolean();
+        WorkloadGroupQueueService queueService = new WorkloadGroupQueueService(mockThreadPool, mockWorkloadGroupsStateAccessor) {
+            @Override
+            boolean tryEnqueue(
+                String groupId,
+                String bucketKey,
+                WorkloadGroupTask task,
+                int sizePerBucket,
+                ActionListener<Releasable> listener
+            ) {
+                // The new state becomes visible after this search read its plan and before it parks.
+                if (changeConfig.compareAndSet(true, false)) {
+                    stubClusterStateWithGroup(byUser);
+                }
+                return super.tryEnqueue(groupId, bucketKey, task, sizePerBucket, listener);
+            }
+        };
+        useQueueService(queueService);
+        stubAndApplyGroup(byGroup);
+        assertNotNull(admitOrPark("wg-1").permit.get());
+
+        changeConfig.set(true);
+        Admission stale = admitOrPark("wg-1");
+
+        assertNotNull("its own post-park drain releases it at once", stale.permit.get());
+        assertFalse("released untracked", stale.task.isThrottleCounted());
+        assertEquals(0, queueService.waitingDepth("wg-1"));
+    }
+
+    public void testReleaseRechecksTheLiveConfigUnderTheBucketLock() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        Settings nodeLimit = Settings.builder().put("node_limit", 1).build();
+        WorkloadGroup enforced = queueingGroup("wg-1", nodeLimit, queueOf(10));
+        stubAndApplyGroup(enforced);
+        assertNotNull(admitOrPark("wg-1").permit.get());
+        Admission parked = admitOrPark("wg-1");
+
+        // The sweep reads MONITOR, and by the time it holds the bucket lock the config is back to ENFORCED.
+        WorkloadGroup monitor = queueingGroup("wg-1", nodeLimit, queueOf(10), MutableWorkloadGroupFragment.ResiliencyMode.MONITOR);
+        ClusterState state = Mockito.mock(ClusterState.class);
+        Metadata metadata = Mockito.mock(Metadata.class);
+        when(mockClusterService.state()).thenReturn(state);
+        when(state.metadata()).thenReturn(metadata);
+        when(metadata.workloadGroups()).thenReturn(Map.of("wg-1", monitor), Map.of("wg-1", enforced));
+        workloadGroupService.doRun();
+
+        assertFalse("a search that may wait under the live config stays", parked.completed.get());
+        assertEquals(1, queueService.waitingDepth("wg-1"));
+    }
+
+    public void testPlanUsesTheQueueSizeOfTheGroupItRead() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        Settings nodeLimit = Settings.builder().put("node_limit", 1).build();
+        stubAndApplyGroup(queueingGroup("wg-1", nodeLimit, queueOf(1)));
+
+        // The new state is visible, and the listener has not refreshed the cached queue size yet.
+        stubClusterStateWithGroup(queueingGroup("wg-1", nodeLimit, queueOf(2)));
+        assertNotNull(admitOrPark("wg-1").permit.get());
+        assertFalse(admitOrPark("wg-1").completed.get());
+
+        assertFalse("the new size takes a second waiter", admitOrPark("wg-1").completed.get());
+        assertEquals(2, queueService.waitingDepth("wg-1"));
+    }
+
+    public void testConfigChangeDispatchesQueueReleaseOffTheClusterApplierThread() {
+        ExecutorService delayedExecutor = Mockito.mock(ExecutorService.class);
+        when(mockThreadPool.executor(ThreadPool.Names.GENERIC)).thenReturn(delayedExecutor);
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        AtomicInteger admissions = new AtomicInteger();
+        enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), admissions);
+
+        Settings throttling = Settings.builder().put("node_limit", 1).build();
+        WorkloadGroup enforced = queueingGroup("wg-1", throttling, queueOf(10));
+        WorkloadGroup monitor = queueingGroup("wg-1", throttling, queueOf(10), MutableWorkloadGroupFragment.ResiliencyMode.MONITOR);
+        applyWorkloadGroups(Map.of("wg-1", enforced), Map.of("wg-1", monitor));
+
+        ArgumentCaptor<Runnable> releaseTask = ArgumentCaptor.forClass(Runnable.class);
+        verify(delayedExecutor).execute(releaseTask.capture());
+        assertEquals("the cluster-applier callback must only schedule the release", 1, queueService.waitingDepth("wg-1"));
+        assertEquals(0, admissions.get());
+
+        when(mockThreadPool.executor(ThreadPool.Names.GENERIC)).thenReturn(OpenSearchExecutors.newDirectExecutorService());
+        releaseTask.getValue().run();
+
+        assertEquals(0, queueService.waitingDepth("wg-1"));
+        assertEquals(1, admissions.get());
+    }
+
+    public void testServiceLoopReleasesQueuedRequestsWhileDisabled() {
+        assertServiceLoopReleasesQueuedRequests(WlmMode.DISABLED);
+        Mockito.verifyNoInteractions(mockCancellationService); // the enforcement work DISABLED skips still never runs
+    }
+
+    public void testServiceLoopReleasesQueuedRequestsInMonitorOnlyMode() {
+        assertServiceLoopReleasesQueuedRequests(WlmMode.MONITOR_ONLY);
+        // Unlike DISABLED, MONITOR_ONLY still runs the enforcement work after the release.
+        verify(mockCancellationService).cancelTasks(any(), any(), any());
+        verify(mockCancellationService).pruneDeletedWorkloadGroups(any());
+    }
+
+    // While WLM is not ENABLED, queued requests would still wait for node permits under limits WLM no longer enforces,
+    // so the next run of the service loop releases them untracked.
+    private void assertServiceLoopReleasesQueuedRequests(WlmMode notEnabled) {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
+        Admission holder = admitOrPark("wg-1");
+        assertNotNull(holder.permit.get());
+        Admission parked = admitOrPark("wg-1");
+        assertFalse(parked.completed.get());
+        assertEquals(1, queueService.waitingDepth("wg-1"));
+
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(notEnabled);
+        workloadGroupService.doRun();
+
+        assertTrue("the service loop must release the queued request", parked.completed.get());
+        assertNull(parked.failure.get());
+        assertNotNull("released with an untracked no-op permit", parked.permit.get());
+        assertFalse("an untracked release holds no throttle slot", parked.task.isThrottleCounted());
+        assertEquals(0, queueService.waitingDepth("wg-1"));
+        holder.permit.get().close();
+    }
+
+    public void testServiceLoopRunsNothingWhileDisabledWithAnEmptyQueue() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.DISABLED);
+        WorkloadGroupQueueService queueService = spy(new WorkloadGroupQueueService(mockThreadPool, mockWorkloadGroupsStateAccessor));
+        useQueueService(queueService);
+        // A group that held a request keeps its emptied queue object, and that must not cost the loop anything either.
+        AtomicInteger admissions = new AtomicInteger();
+        enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), admissions);
+        assertEquals(1, queueService.releaseAllUntracked("wg-1"));
+        assertEquals(1, admissions.get());
+        Mockito.clearInvocations(queueService, mockThreadPool);
+
+        workloadGroupService.doRun();
+
+        verify(queueService).hasWaitingRequests();
+        Mockito.verifyNoMoreInteractions(queueService);
+        Mockito.verifyNoInteractions(mockCancellationService, mockThreadPool);
+    }
+
+    public void testNodePermitCompletionHandsSlotToQueueBeforeRacingArrival() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+
+        AtomicBoolean injectedRacingArrival = new AtomicBoolean(false);
+        AtomicReference<Admission> racingArrival = new AtomicReference<>();
+        WorkloadGroupQueueService queueService = new WorkloadGroupQueueService(mockThreadPool, mockWorkloadGroupsStateAccessor) {
+            @Override
+            boolean handoffNodePermit(String groupId, String bucketKey, Releasable permit) {
+                if (injectedRacingArrival.compareAndSet(false, true)) {
+                    // Run a new arrival at the exact point where a release-then-reacquire implementation would already have
+                    // freed the raw tracker slot. The handoff still owns that slot, so this request must queue instead of
+                    // barging ahead.
+                    racingArrival.set(admitOrPark("wg-1"));
+                    assertFalse("the racing request must not acquire the queued request's slot", racingArrival.get().completed.get());
+                    assertEquals("oldest waiter plus racing arrival", 2, waitingDepth("wg-1"));
+                }
+                return super.handoffNodePermit(groupId, bucketKey, permit);
+            }
+        };
+        useQueueService(queueService);
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
+
+        Admission holder = admitOrPark("wg-1");
+        assertNotNull(holder.permit.get());
+        AtomicReference<Releasable> oldestQueuedPermit = new AtomicReference<>();
+        assertTrue(
+            queueService.tryEnqueue(
+                "wg-1",
+                groupBucket("wg-1"),
+                throttleTask("wg-1"),
+                5,
+                ActionListener.wrap(oldestQueuedPermit::set, e -> fail("oldest queued request failed: " + e))
+            )
+        );
+
+        holder.permit.get().close();
+        holder.permit.get().close(); // the wrapper is one-shot, so a duplicate completion hands off nothing
+
+        assertTrue(injectedRacingArrival.get());
+        assertNotNull("the oldest queued request receives the still-held node slot", oldestQueuedPermit.get());
+        assertNull("the racing request remains queued behind it", racingArrival.get().permit.get());
+        assertEquals(1, queueService.waitingDepth("wg-1"));
+
+        oldestQueuedPermit.get().close();
+        assertNotNull("the same underlying slot chains to the next queued request", racingArrival.get().permit.get());
+        assertEquals(0, queueService.waitingDepth("wg-1"));
+        racingArrival.get().permit.get().close();
+
+        Admission afterDrain = admitOrPark("wg-1");
+        assertNotNull("the underlying tracker slot must be released when the queue empties", afterDrain.permit.get());
+        afterDrain.permit.get().close();
+    }
+
+    public void testCompletionDrainHonoursALiveNodeLimitDecrease() {
+        // The node-tier drain chain must re-read node_limit from cluster state on every hop instead of reusing the value
+        // captured when the chain started. Otherwise a busy bucket keeps admitting above a lowered limit.
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 2).build(), queueOf(5)));
+
+        Admission first = admitOrPark("wg-1");
+        Admission second = admitOrPark("wg-1");
+        assertNotNull(first.permit.get());
+        assertNotNull(second.permit.get());
+        Admission third = admitOrPark("wg-1");
+        assertFalse("third request should be parked, not admitted", third.completed.get());
+        assertEquals(1, queueService.waitingDepth("wg-1"));
+
+        // Operator lowers node_limit to 1 while the bucket is busy with a backlog.
+        stubClusterStateWithGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
+
+        // Completing one request drops in-flight to 1, already AT the new limit, so the drain must not admit.
+        first.permit.get().close();
+        assertEquals("drain must respect the lowered node_limit, leaving the request parked", 1, queueService.waitingDepth("wg-1"));
+
+        // Completing the second leaves room under the new limit -> the parked request drains.
+        second.permit.get().close();
+        assertEquals("a slot under the new limit must still drain the backlog", 0, queueService.waitingDepth("wg-1"));
+        assertNotNull(third.permit.get());
+    }
+
+    // A request that resolved the old plan parks just after the one-shot live-config release (modeled by changing the
+    // applied config without delivering clusterChanged, as if that release had already run against an empty queue). With no
+    // tier left nothing can ever admit it, so the backstop releases it untracked, as the release would.
+    public void testQueueBackstopReleasesARequestParkedAfterTheFinalTierWasRemoved() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
+        Admission holder = admitOrPark("wg-1");
+        assertNotNull(holder.permit.get());
+        Admission parked = admitOrPark("wg-1");
+        assertEquals(1, queueService.waitingDepth("wg-1"));
+
+        stubClusterStateWithGroup(queueingGroup("wg-1", Settings.EMPTY, queueOf(5)));
+        holder.permit.get().close();
+        assertFalse("with no tier left the completion has no slot to hand off", parked.completed.get());
+
+        workloadGroupService.doRun();
+
+        assertTrue("the backstop must release the stranded request", parked.completed.get());
+        assertNull(parked.failure.get());
+        assertNotNull("released with an untracked no-op permit", parked.permit.get());
+        assertFalse("an untracked release holds no throttle slot", parked.task.isThrottleCounted());
+        assertEquals(0, queueService.waitingDepth("wg-1"));
+    }
+
+    public void testBackstopSweepFillsNodeSlotsAddedByALimitIncrease() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
+        Admission holder = admitOrPark("wg-1");
+        assertNotNull(holder.permit.get());
+        Admission[] parked = new Admission[3];
+        for (int i = 0; i < parked.length; i++) {
+            parked[i] = admitOrPark("wg-1");
+        }
+        assertEquals(3, queueService.waitingDepth("wg-1"));
+
+        // A numeric node_limit increase is not a queue release (see canWaitIn), and no completion hands the
+        // added slots to the backlog.
+        stubClusterStateWithGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 4).build(), queueOf(5)));
+        workloadGroupService.doRun();
+
+        assertEquals("one backstop pass must fill every added slot", 0, queueService.waitingDepth("wg-1"));
+        for (Admission admission : parked) {
+            assertNotNull(admission.permit.get());
+        }
+        Admission next = admitOrPark("wg-1");
+        assertFalse("the bucket is at its new limit", next.completed.get());
+        holder.permit.get().close();
+        assertNotNull("a freed slot goes to the next waiter", next.permit.get());
+        next.permit.get().close();
+        for (Admission admission : parked) {
+            admission.permit.get().close();
+        }
+    }
+
+    public void testNewRequestWaitsBehindTheQueueAfterANodeLimitIncrease() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
+        Admission holder = admitOrPark("wg-1");
+        assertNotNull(holder.permit.get());
+        Admission first = admitOrPark("wg-1");
+        Admission second = admitOrPark("wg-1");
+        assertEquals(2, queueService.waitingDepth("wg-1"));
+
+        // No backstop sweep runs here, so only the new request can give the added slots to the queue.
+        stubClusterStateWithGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 3).build(), queueOf(5)));
+        Admission arrival = admitOrPark("wg-1");
+
+        assertNotNull("the queued requests take the added slots", first.permit.get());
+        assertNotNull(second.permit.get());
+        assertFalse("the new request waits behind them", arrival.completed.get());
+        assertEquals(1, queueService.waitingDepth("wg-1"));
+        holder.permit.get().close();
+        assertNotNull(arrival.permit.get());
+    }
+
+    public void testNodeTierParkRecoversASlotFreedBeforeItWasQueued() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        AtomicReference<Releasable> completesBeforeEnqueue = new AtomicReference<>();
+        WorkloadGroupQueueService queueService = new WorkloadGroupQueueService(mockThreadPool, mockWorkloadGroupsStateAccessor) {
+            @Override
+            boolean tryEnqueue(
+                String groupId,
+                String bucketKey,
+                WorkloadGroupTask task,
+                int sizePerBucket,
+                ActionListener<Releasable> listener
+            ) {
+                // The bucket's only in-flight request completes after this arrival's acquire failed but before it is
+                // queued. Its close sees an empty queue and releases the slot to nobody.
+                Releasable completing = completesBeforeEnqueue.getAndSet(null);
+                if (completing != null) {
+                    completing.close();
+                }
+                return super.tryEnqueue(groupId, bucketKey, task, sizePerBucket, listener);
+            }
+        };
+        useQueueService(queueService);
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(5)));
+
+        Admission holder = admitOrPark("wg-1");
+        assertNotNull(holder.permit.get());
+        completesBeforeEnqueue.set(holder.permit.get());
+        Admission parked = admitOrPark("wg-1");
+        assertNotNull("a slot freed while the request was being parked must admit it at once", parked.permit.get());
+        assertEquals(0, queueService.waitingDepth("wg-1"));
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getQueueCompletions());
+
+        // The recovered slot is a real one. node_limit=1 still holds and the slot chains to the next waiter.
+        Admission next = admitOrPark("wg-1");
+        assertFalse(next.completed.get());
+        parked.permit.get().close();
+        assertNotNull(next.permit.get());
+        next.permit.get().close();
+        Admission afterDrain = admitOrPark("wg-1");
+        assertNotNull("the tracker slot is released once the queue empties", afterDrain.permit.get());
+        afterDrain.permit.get().close();
+    }
+
+    public void testNodePermitReleaseSkipsQueueWorkWhenOnlyAnotherBucketIsBacklogged() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        List<String> queueWork = new ArrayList<>();
+        WorkloadGroupQueueService queueService = new WorkloadGroupQueueService(mockThreadPool, mockWorkloadGroupsStateAccessor) {
+            @Override
+            boolean handoffNodePermit(String groupId, String bucketKey, Releasable permit) {
+                queueWork.add(bucketKey);
+                return super.handoffNodePermit(groupId, bucketKey, permit);
+            }
+
+            @Override
+            boolean drainNode(String groupId, String bucketKey, Supplier<Releasable> nodeAcquire) {
+                queueWork.add(bucketKey);
+                return super.drainNode(groupId, bucketKey, nodeAcquire);
+            }
+        };
+        useQueueService(queueService);
+        stubAndApplyGroup(queueingGroup("wg-1", Settings.builder().put("by", "username").put("node_limit", 1).build(), queueOf(5)));
+
+        Admission alice = admitOrPark("wg-1", "username|alice");
+        assertNotNull(alice.permit.get());
+        Admission aliceQueued = admitOrPark("wg-1", "username|alice");
+        assertFalse(aliceQueued.completed.get());
+        Admission bob = admitOrPark("wg-1", "username|bob");
+        assertNotNull(bob.permit.get());
+        queueWork.clear(); // the park's own drain attempt is not what this test measures
+
+        bob.permit.get().close();
+        assertEquals("a release in a bucket with no backlog does no queue work", List.of(), queueWork);
+
+        alice.permit.get().close();
+        assertEquals(List.of("wg-1:username:alice"), queueWork);
+        assertNotNull("alice's freed slot goes to her parked request", aliceQueued.permit.get());
+        aliceQueued.permit.get().close();
+        Admission fresh = admitOrPark("wg-1", "username|alice");
+        assertNotNull("the slot is released once alice's queue empties", fresh.permit.get());
+        fresh.permit.get().close();
+    }
+
+    public void testMonitorModeNeverParksEvenWhenQueueingIsEnabled() {
+        // MONITOR observes and always admits, so it must never park a request because that would turn a dry run into a hang.
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        stubAndApplyGroup(
+            queueingGroup(
+                "wg-1",
+                Settings.builder().put("node_limit", 1).build(),
+                queueOf(5),
+                MutableWorkloadGroupFragment.ResiliencyMode.MONITOR
+            )
+        );
+
+        assertNotNull(admitOrPark("wg-1").permit.get());
+        Admission observed = admitOrPark("wg-1");
+        assertTrue("MONITOR admits immediately", observed.completed.get());
+        assertNull(observed.permit.get());
+        assertEquals("a monitor-mode request must never be parked", 0, queueService.waitingDepth("wg-1"));
+        assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalWouldThrottle());
+        assertEquals(
+            "MONITOR never queues, so the queue stats stay 0",
+            0,
+            mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getQueueCompletions()
+        );
+        assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getQueueRejections());
+    }
+
+    public void testSharedTierDenialIsNotQueued() {
+        // Only a node_limit denial queues for now. A shared_limit denial gets the 429 it gets without a queue.
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        stubLocalSharedService(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).put("shared_limit", 1).build(), queueOf(5)));
+
+        assertNotNull(admitOrPark("wg-1").permit.get()); // the local slot
+        assertNotNull(admitOrPark("wg-1").permit.get()); // the shared slot
+        Admission rejected = admitOrPark("wg-1");
+        assertTrue(rejected.failure.get() instanceof OpenSearchRejectedExecutionException);
+        assertEquals(
+            "Request throttled: workload group [wg-1-name] reached its per-node limit of 1 and shared limit of 1 concurrent requests.",
+            rejected.failure.get().getMessage()
+        );
+        assertEquals(0, queueService.waitingDepth("wg-1"));
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+        assertEquals("not a queue rejection", 0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getQueueRejections());
+    }
+
+    public void testInvalidQueueConfigDisablesQueueingButKeepsThrottling() throws IOException {
+        // The wire read accepts a queue config this node rejects (timeout is unknown here). It must turn queueing off and
+        // keep throttling on, not fail open.
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        Settings invalidQueue = Settings.builder().put("size_per_bucket", 5).put("timeout", "30s").build();
+        stubAndApplyGroup(deserializedThrottledGroup("wg-1", Settings.builder().put("node_limit", 1).build(), invalidQueue));
+
+        assertNotNull(admitOrPark("wg-1").permit.get());
+        Admission rejected = admitOrPark("wg-1");
+        assertTrue(rejected.failure.get() instanceof OpenSearchRejectedExecutionException);
+        assertEquals(
+            "Request throttled: workload group [wg-1-name] reached its per-node limit of 1 concurrent requests.",
+            rejected.failure.get().getMessage()
+        );
+        assertEquals(0, queueService.waitingDepth("wg-1"));
+        assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getQueueRejections());
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+    }
+
+    public void testAcquireThrottleReturnsNullWhenNodeLimitUnset() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        stubClusterStateWithGroup(throttledGroup("wg-1", Settings.EMPTY)); // throttling not configured
+        assertNull(acquireThrottle("wg-1", null));
+    }
+
+    public void testAcquireThrottleReturnsNullWhenNodeLimitIsZero() throws IOException {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings throttling = Settings.builder().put("node_limit", 0).build();
+        // Deserialization can keep a zero limit; admission must treat it as disabled before reaching the tracker.
+        stubClusterStateWithGroup(deserializedThrottledGroup("wg-1", throttling));
+
+        assertNull(acquireThrottle("wg-1", null));
+        assertNull(acquireThrottle("wg-1", null));
+        assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+    }
+
+    public void testAcquireThrottleFailsOpenForUnsupportedThrottlingSchema() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        Map<String, Settings> unsupportedConfigs = Map.of(
+            "explicit-group",
+            Settings.builder().put("by", "group").put("node_limit", 1).build(),
+            "legacy-attribute",
+            Settings.builder().put("attribute", "username").put("node_limit", 1).build()
+        );
+
+        for (Map.Entry<String, Settings> entry : unsupportedConfigs.entrySet()) {
+            WorkloadGroup workloadGroup = Mockito.mock(WorkloadGroup.class);
+            MutableWorkloadGroupFragment fragment = Mockito.mock(MutableWorkloadGroupFragment.class);
+            when(workloadGroup.get_id()).thenReturn(entry.getKey());
+            when(workloadGroup.getMutableWorkloadGroupFragment()).thenReturn(fragment);
+            when(fragment.getThrottling()).thenReturn(entry.getValue());
+            stubClusterStateWithGroup(workloadGroup);
+
+            assertNull(acquireThrottle(entry.getKey(), "username|alice"));
+            assertNull(acquireThrottle(entry.getKey(), "username|alice"));
+        }
+    }
+
+    public void testAcquireThrottleReturnsNullWhenWlmDisabled() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.DISABLED);
+        assertNull(acquireThrottle("wg-1", null));
+    }
+
+    public void testAcquireThrottleRejectsAtLimitAndIncrementsStat() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings throttling = Settings.builder().put("node_limit", 1).build();
+        stubClusterStateWithGroup(throttledGroup("wg-1", throttling));
+
+        Releasable permit = acquireThrottle("wg-1", null); // first admit succeeds
+        assertNotNull(permit);
+        // second admit hits node_limit of 1 -> 429 + total_throttled incremented. With no queue configured, the message has
+        // no queue wording and no queue rejection is counted.
+        OpenSearchRejectedExecutionException e = expectThrows(
+            OpenSearchRejectedExecutionException.class,
+            () -> acquireThrottle("wg-1", null)
+        );
+        assertEquals("Request throttled: workload group [wg-1-name] reached its per-node limit of 1 concurrent requests.", e.getMessage());
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+        assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getQueueRejections());
+
+        // releasing the first permit frees the slot so a subsequent acquire succeeds
+        permit.close();
+        assertNotNull(acquireThrottle("wg-1", null));
+    }
+
+    public void testSearchGateReleasesPermitBeforeNotifying() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroup throttled = throttledGroup("wg-1", Settings.builder().put("node_limit", 1).build());
+        stubClusterStateWithGroup(throttled);
+        // Apply the group so the throttle policy is active.
+        applyWorkloadGroups(Map.of(), Map.of("wg-1", throttled));
+
+        AtomicReference<ActionListener<String>> admittedListener = new AtomicReference<>();
+        AtomicReference<Releasable> admittedFromCompletion = new AtomicReference<>();
+        activeSearchGate().execute(
+            throttleTask("wg-1"),
+            new SearchRequest(),
+            ActionListener.<String>wrap(response -> admittedFromCompletion.set(acquireThrottle("wg-1", null)), e -> {
+                throw new AssertionError("unexpected failure", e);
+            }),
+            admittedListener::set
+        );
+        assertNotNull("an admitted request must run", admittedListener.get());
+        // The running request holds the only slot.
+        expectThrows(OpenSearchRejectedExecutionException.class, () -> acquireThrottle("wg-1", null));
+
+        admittedListener.get().onResponse("done");
+        // Work started from the completion listener (an _msearch's next sub-search) finds the slot already free.
+        assertNotNull(admittedFromCompletion.get());
+        admittedFromCompletion.get().close();
+    }
+
+    public void testSearchGateRejectsAGroupOverItsResourceLimit() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        when(mockWorkloadManagementSettings.getNodeLevelMemoryRejectionThreshold()).thenReturn(0.8);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroup group = throttledGroup("wg-1", Settings.EMPTY); // memory limit 0.5, no throttling
+        stubClusterStateWithGroup(group);
+        applyWorkloadGroups(Map.of(), Map.of("wg-1", group));
+        WorkloadGroupState state = mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1");
+        // Above the normalised threshold of 0.5 * 0.8 = 0.4.
+        state.getResourceState().get(ResourceType.MEMORY).setLastRecordedUsage(0.9);
+
+        WorkloadGroupTask task = throttleTask("wg-1");
+        AtomicBoolean ran = new AtomicBoolean();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        activeSearchGate().execute(
+            task,
+            new SearchRequest(),
+            ActionListener.<String>wrap(response -> fail("must not succeed"), e -> assertTrue(failure.compareAndSet(null, e))),
+            listener -> ran.set(true)
+        );
+        workloadGroupService.onTaskCompleted(task);
+
+        assertFalse("a rejected request must not run", ran.get());
+        assertTrue(failure.get() instanceof OpenSearchRejectedExecutionException);
+        assertEquals(1, state.getTotalRejections());
+        assertEquals("a rejected task is not a completion", 0, state.getTotalCompletions());
+    }
+
+    public void testEnforcesResourceLimitsAndConfiguresThrottling() {
+        WorkloadGroup throttled = throttledGroup("wg-1", Settings.builder().put("node_limit", 1).build());
+        stubClusterStateWithGroup(throttled);
+        assertTrue(workloadGroupService.enforcesResourceLimits("wg-1"));
+        assertTrue(workloadGroupService.configuresThrottling("wg-1"));
+        assertFalse("no such group", workloadGroupService.enforcesResourceLimits("missing"));
+        assertFalse(workloadGroupService.configuresThrottling("missing"));
+        assertFalse(workloadGroupService.enforcesResourceLimits(null));
+        assertFalse(workloadGroupService.configuresThrottling(WorkloadGroupTask.DEFAULT_WORKLOAD_GROUP_ID_SUPPLIER.get()));
+
+        stubClusterStateWithGroup(throttledGroup("wg-1", Settings.EMPTY, MutableWorkloadGroupFragment.ResiliencyMode.SOFT));
+        assertTrue("a SOFT group can reject under node duress", workloadGroupService.enforcesResourceLimits("wg-1"));
+        assertFalse(workloadGroupService.configuresThrottling("wg-1"));
+
+        stubClusterStateWithGroup(throttledGroup("wg-1", Settings.EMPTY, MutableWorkloadGroupFragment.ResiliencyMode.MONITOR));
+        assertFalse("a MONITOR group never rejects", workloadGroupService.enforcesResourceLimits("wg-1"));
+        assertFalse(workloadGroupService.configuresThrottling("wg-1"));
+    }
+
+    public void testSearchGateRejectsWithoutRunningTheRequest() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroup throttled = throttledGroup("wg-1", Settings.builder().put("node_limit", 1).build());
+        stubClusterStateWithGroup(throttled);
+        // Apply the group so the throttle policy is active.
+        applyWorkloadGroups(Map.of(), Map.of("wg-1", throttled));
+        Releasable held = acquireThrottle("wg-1", null);
+
+        AtomicBoolean ran = new AtomicBoolean();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        activeSearchGate().execute(
+            throttleTask("wg-1"),
+            new SearchRequest(),
+            ActionListener.<String>wrap(
+                response -> fail("must not succeed"),
+                e -> assertTrue("notified more than once", failure.compareAndSet(null, e))
+            ),
+            listener -> ran.set(true)
+        );
+        assertFalse("a throttled request must not run", ran.get());
+        assertTrue(failure.get() instanceof OpenSearchRejectedExecutionException);
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+        held.close();
+    }
+
+    public void testSearchGateRunsWithoutAChargeWhenNotThrottled() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroup unthrottled = throttledGroup("wg-1", Settings.EMPTY);
+        stubClusterStateWithGroup(unthrottled);
+        // The resource-limit policy runs; the throttle is skipped because no group configures throttling.
+        applyWorkloadGroups(Map.of(), Map.of("wg-1", unthrottled));
+        assertFalse(workloadGroupService.isThrottlingActive());
+        AtomicReference<String> response = new AtomicReference<>();
+        activeSearchGate().execute(throttleTask("wg-1"), new SearchRequest(), ActionListener.<String>wrap(response::set, e -> {
+            throw new AssertionError("unexpected failure", e);
+        }), listener -> listener.onResponse("done"));
+        assertEquals("done", response.get());
+        assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+    }
+
+    public void testSearchGateRunsTheRequestDirectlyWhileWlmIsDisabled() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.DISABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroup group = throttledGroup("wg-1", Settings.builder().put("node_limit", 1).build());
+        stubClusterStateWithGroup(group);
+        applyWorkloadGroups(Map.of(), Map.of("wg-1", group));
+        mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getResourceState().get(ResourceType.MEMORY).setLastRecordedUsage(0.9);
+        AtomicReference<String> response = new AtomicReference<>();
+        activeSearchGate().execute(throttleTask("wg-1"), new SearchRequest(), ActionListener.<String>wrap(response::set, e -> {
+            throw new AssertionError("unexpected failure", e);
+        }), listener -> listener.onResponse("done"));
+        assertEquals("done", response.get());
+        WorkloadGroupState state = mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1");
+        assertEquals("over its limit, but WLM is disabled", 0, state.getTotalRejections());
+        assertEquals(0, state.getTotalThrottled());
+    }
+
+    private SearchExecutionGate activeSearchGate() {
+        return new SearchExecutionGate(new WorkloadGroupSearchAdmission(workloadGroupService, Mockito.mock(TaskManager.class)));
+    }
+
+    public void testAcquireThrottleMonitorModeObservesWithoutRejecting() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings throttling = Settings.builder().put("node_limit", 1).build();
+        stubClusterStateWithGroup(throttledGroup("wg-1", throttling, MutableWorkloadGroupFragment.ResiliencyMode.MONITOR));
+
+        assertNotNull(acquireThrottle("wg-1", null)); // first admit takes the only slot
+        // MONITOR admits over-limit requests and counts them in total_would_throttle, not total_throttled.
+        assertNull(acquireThrottle("wg-1", null));
+        assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalWouldThrottle());
+    }
+
+    public void testAcquireThrottleMonitorModeDoesNotDoubleCountNestedSearch() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings throttling = Settings.builder().put("node_limit", 1).build();
+        stubClusterStateWithGroup(throttledGroup("wg-1", throttling, MutableWorkloadGroupFragment.ResiliencyMode.MONITOR));
+
+        try (Releasable occupyingPermit = acquireThrottlePermitSync(throttleTask("wg-1"), () -> false)) {
+            assertNotNull(occupyingPermit);
+            WorkloadGroupTask outer = throttleTask("wg-1");
+            assertNull(acquireThrottlePermitSync(outer, () -> false));
+            assertTrue(outer.isThrottleCounted());
+
+            WorkloadGroupTask nested = throttleTask("wg-1");
+            assertNull(acquireThrottlePermitSync(nested, outer::isThrottleCounted));
+            assertTrue(nested.isThrottleCounted());
+            assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalWouldThrottle());
+            assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+
+            WorkloadGroupTask independent = throttleTask("wg-1");
+            assertNull(acquireThrottlePermitSync(independent, () -> false));
+            assertEquals(2, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalWouldThrottle());
+        }
+    }
+
+    public void testAcquireThrottleEnforcedModeDoesNotCountWouldThrottle() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings throttling = Settings.builder().put("node_limit", 1).build();
+        stubClusterStateWithGroup(throttledGroup("wg-1", throttling, MutableWorkloadGroupFragment.ResiliencyMode.ENFORCED));
+
+        assertNotNull(acquireThrottle("wg-1", null));
+        // total_would_throttle is exclusive to MONITOR.
+        expectThrows(OpenSearchRejectedExecutionException.class, () -> acquireThrottle("wg-1", null));
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+        assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalWouldThrottle());
+    }
+
+    public void testAcquireThrottleSoftModeStillRejects() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings throttling = Settings.builder().put("node_limit", 1).build();
+        stubClusterStateWithGroup(throttledGroup("wg-1", throttling, MutableWorkloadGroupFragment.ResiliencyMode.SOFT));
+
+        assertNotNull(acquireThrottle("wg-1", null));
+        // Only MONITOR is observe-only; SOFT enforces the throttle like ENFORCED does.
+        expectThrows(OpenSearchRejectedExecutionException.class, () -> acquireThrottle("wg-1", null));
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+    }
+
+    public void testAcquireThrottleUsernameKeepsPerUserBuckets() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings throttling = Settings.builder().put("by", "username").put("node_limit", 1).build();
+        stubClusterStateWithGroup(throttledGroup("wg-1", throttling));
+
+        // alice takes her single slot; a second alice request is rejected.
+        Releasable alice = acquireThrottle("wg-1", "username|alice");
+        assertNotNull(alice);
+        expectThrows(OpenSearchRejectedExecutionException.class, () -> acquireThrottle("wg-1", "username|alice"));
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+
+        // bob is a different bucket, so he is admitted even while alice is at her limit.
+        Releasable bob = acquireThrottle("wg-1", "username|bob");
+        assertNotNull(bob);
+
+        // releasing alice frees her bucket
+        alice.close();
+        assertNotNull(acquireThrottle("wg-1", "username|alice"));
+    }
+
+    public void testAcquireThrottleUsernameWithCommaDoesNotCollide() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings throttling = Settings.builder().put("by", "username").put("node_limit", 1).build();
+        stubClusterStateWithGroup(throttledGroup("wg-1", throttling));
+
+        String delim = WorkloadGroupTask.WORKLOAD_GROUP_PRINCIPAL_VALUE_DELIMITER;
+        // principal for user "a,b" with a role token appended
+        String userAB = "username|a,b" + delim + "role|admin";
+        // user "a" is a genuinely different principal
+        String userA = "username|a";
+
+        Releasable ab = acquireThrottle("wg-1", userAB); // fills "a,b" bucket
+        assertNotNull(ab);
+        // user "a" must NOT be treated as the same bucket as "a,b" -> still admitted
+        assertNotNull(acquireThrottle("wg-1", userA));
+        // a second "a,b" request hits the "a,b" bucket limit -> rejected
+        expectThrows(OpenSearchRejectedExecutionException.class, () -> acquireThrottle("wg-1", userAB));
+    }
+
+    public void testAcquireThrottleRolePicksMatchingSubfieldFromMultiTokenPrincipal() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings throttling = Settings.builder().put("by", "role").put("node_limit", 1).build();
+        stubClusterStateWithGroup(throttledGroup("wg-1", throttling));
+
+        // A principal header may carry both subfields; the role bucket must key off the role token only.
+        String delim = WorkloadGroupTask.WORKLOAD_GROUP_PRINCIPAL_VALUE_DELIMITER;
+        assertNotNull(acquireThrottle("wg-1", "username|alice" + delim + "role|admin"));
+        expectThrows(OpenSearchRejectedExecutionException.class, () -> acquireThrottle("wg-1", "username|bob" + delim + "role|admin"));
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+    }
+
+    public void testAcquireThrottleRoleBucketIsStableAcrossTokenOrder() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings throttling = Settings.builder().put("by", "role").put("node_limit", 1).build();
+        stubClusterStateWithGroup(throttledGroup("wg-1", throttling));
+
+        // The same roles in any order must land in the same bucket.
+        String delim = WorkloadGroupTask.WORKLOAD_GROUP_PRINCIPAL_VALUE_DELIMITER;
+        assertNotNull(acquireThrottle("wg-1", "role|admin" + delim + "role|analyst"));
+        expectThrows(OpenSearchRejectedExecutionException.class, () -> acquireThrottle("wg-1", "role|analyst" + delim + "role|admin"));
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+    }
+
+    public void testAcquireThrottleRoleKeepsPerRoleBuckets() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings throttling = Settings.builder().put("by", "role").put("node_limit", 1).build();
+        stubClusterStateWithGroup(throttledGroup("wg-1", throttling));
+
+        String delim = WorkloadGroupTask.WORKLOAD_GROUP_PRINCIPAL_VALUE_DELIMITER;
+        Releasable analyst = acquireThrottle("wg-1", "username|alice" + delim + "role|analyst");
+        assertNotNull(analyst);
+        expectThrows(OpenSearchRejectedExecutionException.class, () -> acquireThrottle("wg-1", "username|bob" + delim + "role|analyst"));
+
+        assertNotNull(acquireThrottle("wg-1", "username|carol" + delim + "role|admin"));
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+
+        analyst.close();
+        assertNotNull(acquireThrottle("wg-1", "username|bob" + delim + "role|analyst"));
+    }
+
+    /** {@code by: role} charges only the smallest role, so it does not cap a role (documented limitation). */
+    public void testAcquireThrottleRoleChargesOnlySmallestRole() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings throttling = Settings.builder().put("by", "role").put("node_limit", 1).build();
+        stubClusterStateWithGroup(throttledGroup("wg-1", throttling));
+
+        String delim = WorkloadGroupTask.WORKLOAD_GROUP_PRINCIPAL_VALUE_DELIMITER;
+        // Charged to all_access, not readall.
+        assertNotNull(acquireThrottle("wg-1", "role|all_access" + delim + "role|readall"));
+        // readall's bucket is still empty.
+        assertNotNull(acquireThrottle("wg-1", "role|readall"));
+        expectThrows(OpenSearchRejectedExecutionException.class, () -> acquireThrottle("wg-1", "role|all_access" + delim + "role|zzz"));
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+    }
+
+    public void testAcquireThrottleFailsOpenWhenPrincipalMissingForRole() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings throttling = Settings.builder().put("by", "role").put("node_limit", 1).build();
+        stubClusterStateWithGroup(throttledGroup("wg-1", throttling));
+
+        assertNull(acquireThrottle("wg-1", null));
+        assertNull(acquireThrottle("wg-1", ""));
+        assertNull(acquireThrottle("wg-1", "username|alice")); // no role token
+        assertNull(acquireThrottle("wg-1", "role|")); // empty role value
+        assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+
+        // Control: proves the nulls above are fail-open, not throttling being off.
+        assertNotNull(acquireThrottle("wg-1", "role|admin"));
+        expectThrows(OpenSearchRejectedExecutionException.class, () -> acquireThrottle("wg-1", "role|admin"));
+    }
+
+    public void testThrottleRejectionNamesGroupAndByValue() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings throttling = Settings.builder().put("by", "username").put("node_limit", 1).build();
+        stubClusterStateWithGroup(throttledGroup("wg-1", throttling));
+
+        assertNotNull(acquireThrottle("wg-1", "username|alice"));
+        OpenSearchRejectedExecutionException e = expectThrows(
+            OpenSearchRejectedExecutionException.class,
+            () -> acquireThrottle("wg-1", "username|alice")
+        );
+        // The operator (and the caller) must be able to tell which group and which principal was throttled.
+        assertTrue(e.getMessage(), e.getMessage().contains("workload group [wg-1-name]"));
+        assertTrue(e.getMessage(), e.getMessage().contains("username [alice]"));
+        assertTrue(e.getMessage(), e.getMessage().contains("per-node limit of 1"));
+    }
+
+    public void testThrottleRejectionForWholeGroupOmitsByClause() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings throttling = Settings.builder().put("node_limit", 1).build();
+        stubClusterStateWithGroup(throttledGroup("wg-1", throttling));
+
+        assertNotNull(acquireThrottle("wg-1", null));
+        OpenSearchRejectedExecutionException e = expectThrows(
+            OpenSearchRejectedExecutionException.class,
+            () -> acquireThrottle("wg-1", null)
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("workload group [wg-1-name]"));
+        assertFalse(e.getMessage(), e.getMessage().contains(" for group "));
+    }
+
+    public void testIncrementFailuresForUntaggedRequestDoesNotThrow() {
+        // The failure listener passes null for an untagged request, and ConcurrentHashMap rejects null keys.
+        workloadGroupService.incrementFailuresFor(null);
+        assertEquals(
+            1,
+            mockWorkloadGroupsStateAccessor.getWorkloadGroupState(WorkloadGroupTask.DEFAULT_WORKLOAD_GROUP_ID_SUPPLIER.get()).getFailures()
+        );
+    }
+
+    public void testAcquireThrottleFailsOpenWhenPrincipalMissingForUsername() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings throttling = Settings.builder().put("by", "username").put("node_limit", 1).build();
+        stubClusterStateWithGroup(throttledGroup("wg-1", throttling));
+
+        // No principal (e.g. security plugin not installed) or no matching subfield -> not throttled (fail open).
+        assertNull(acquireThrottle("wg-1", null));
+        assertNull(acquireThrottle("wg-1", ""));
+        assertNull(acquireThrottle("wg-1", "role|admin")); // no username token
+        assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+    }
+
+    /**
+     * A failure while recording the total_throttled stat must NOT swallow the rejection and admit the over-limit
+     * request. Whether the state map lookup returns null (group not yet registered / just deleted) or throws, the
+     * 429 must still propagate.
+     */
+    public void testAcquireThrottleStillRejectsWhenStatUpdateFails() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        Settings throttling = Settings.builder().put("node_limit", 1).build();
+        stubClusterStateWithGroup(throttledGroup("wg-1", throttling));
+
+        // state map with no entry for wg-1 (as during the state-registration lag) -> raw get(id) returns null
+        WorkloadGroupsStateAccessor emptyMapAccessor = Mockito.mock(WorkloadGroupsStateAccessor.class);
+        when(emptyMapAccessor.getWorkloadGroupStateMap()).thenReturn(new HashMap<>());
+        WorkloadGroupService serviceWithNullState = new WorkloadGroupService(
+            mockCancellationService,
+            mockClusterService,
+            mockThreadPool,
+            mockWorkloadManagementSettings,
+            mockNodeDuressTrackers,
+            emptyMapAccessor,
+            new HashSet<>(),
+            new HashSet<>()
+        );
+
+        assertNotNull(acquireThrottle(serviceWithNullState, "wg-1", null)); // first admit fills the single slot
+        // second acquire is over the limit; a null state must not let the stat update swallow the 429
+        expectThrows(OpenSearchRejectedExecutionException.class, () -> acquireThrottle(serviceWithNullState, "wg-1", null));
+
+        // accessor whose state-map lookup throws must also still propagate the 429
+        WorkloadGroupsStateAccessor throwingStateAccessor = Mockito.mock(WorkloadGroupsStateAccessor.class);
+        when(throwingStateAccessor.getWorkloadGroupStateMap()).thenThrow(new RuntimeException("state map race"));
+        WorkloadGroupService serviceWithThrowingState = new WorkloadGroupService(
+            mockCancellationService,
+            mockClusterService,
+            mockThreadPool,
+            mockWorkloadManagementSettings,
+            mockNodeDuressTrackers,
+            throwingStateAccessor,
+            new HashSet<>(),
+            new HashSet<>()
+        );
+
+        assertNotNull(acquireThrottle(serviceWithThrowingState, "wg-1", null)); // fills the single slot
+        expectThrows(OpenSearchRejectedExecutionException.class, () -> acquireThrottle(serviceWithThrowingState, "wg-1", null));
+    }
+
+    /**
+     * During the state-registration lag a node can enforce a new group's limit before its clusterChanged() registers
+     * the state. The rejection stat must not be misattributed to the DEFAULT group in that window.
+     */
+    public void testAcquireThrottleDoesNotMisattributeToDefaultDuringRegistrationLag() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        Settings throttling = Settings.builder().put("node_limit", 1).build();
+        stubClusterStateWithGroup(throttledGroup("wg-1", throttling));
+
+        // DEFAULT group state exists, but wg-1 is NOT yet registered (registration lag).
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup(WorkloadGroupTask.DEFAULT_WORKLOAD_GROUP_ID_SUPPLIER.get());
+
+        assertNotNull(acquireThrottle("wg-1", null)); // fills the single slot
+        expectThrows(OpenSearchRejectedExecutionException.class, () -> acquireThrottle("wg-1", null));
+
+        // the rejection must NOT have landed on the DEFAULT group
+        assertEquals(
+            0,
+            mockWorkloadGroupsStateAccessor.getWorkloadGroupState(WorkloadGroupTask.DEFAULT_WORKLOAD_GROUP_ID_SUPPLIER.get())
+                .getTotalThrottled()
+        );
+    }
+
+    public void testSharedTierOverflowEnforcesClusterLimit() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings throttling = Settings.builder().put("node_limit", 1).put("shared_limit", 1).build();
+        stubLocalSharedService(throttledGroup("wg-1", throttling));
+
+        WorkloadGroupTask firstTask = throttleTask("wg-1");
+        Releasable localPermit = acquireThrottlePermitSync(firstTask, () -> false);
+        assertNotNull(localPermit);
+        assertTrue(firstTask.isThrottleCounted());
+
+        WorkloadGroupTask secondTask = throttleTask("wg-1");
+        Releasable sharedPermit = acquireThrottlePermitSync(secondTask, () -> false);
+        assertNotNull(sharedPermit);
+        assertTrue(secondTask.isThrottleCounted());
+
+        WorkloadGroupTask thirdTask = throttleTask("wg-1");
+        OpenSearchRejectedExecutionException rejection = expectThrows(
+            OpenSearchRejectedExecutionException.class,
+            () -> acquireThrottlePermitSync(thirdTask, () -> false)
+        );
+        assertEquals(
+            "Request throttled: workload group [wg-1-name] reached its per-node limit of 1 and shared limit of 1 concurrent requests.",
+            rejection.getMessage()
+        );
+        assertFalse(thirdTask.isThrottleCounted());
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+
+        sharedPermit.close();
+        Releasable replacement = acquireThrottlePermitSync(throttleTask("wg-1"), () -> false);
+        assertNotNull(replacement);
+        replacement.close();
+        localPermit.close();
+    }
+
+    public void testSharedTierSupportsSharedOnlyAndZeroNodeLimit() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        for (Settings throttling : new Settings[] {
+            Settings.builder().put("shared_limit", 1).build(),
+            Settings.builder().put("node_limit", 0).put("shared_limit", 1).build() }) {
+            stubLocalSharedService(throttledGroup("wg-1", throttling));
+            Releasable permit = acquireThrottlePermitSync(throttleTask("wg-1"), () -> false);
+            assertNotNull(permit);
+            expectThrows(OpenSearchRejectedExecutionException.class, () -> acquireThrottlePermitSync(throttleTask("wg-1"), () -> false));
+            permit.close();
+        }
+    }
+
+    public void testSharedTierInheritsParentCharge() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        stubLocalSharedService(throttledGroup("wg-1", Settings.builder().put("shared_limit", 1).build()));
+
+        WorkloadGroupTask root = throttleTask("wg-1");
+        Releasable rootPermit = acquireThrottlePermitSync(root, () -> false);
+        assertNotNull(rootPermit);
+        WorkloadGroupTask nested = throttleTask("wg-1");
+        assertNull(acquireThrottlePermitSync(nested, root::isThrottleCounted));
+        assertTrue(nested.isThrottleCounted());
+        WorkloadGroupTask grandchild = throttleTask("wg-1");
+        assertNull(acquireThrottlePermitSync(grandchild, nested::isThrottleCounted));
+        assertTrue(grandchild.isThrottleCounted());
+        expectThrows(OpenSearchRejectedExecutionException.class, () -> acquireThrottlePermitSync(throttleTask("wg-1"), () -> false));
+        rootPermit.close();
+    }
+
+    public void testSharedOnlyGroupIsNotThrottledWithoutAnEligibleOwner() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        stubLocalSharedService(
+            throttledGroup("wg-1", Settings.builder().put("shared_limit", 1).build()),
+            Set.of(DiscoveryNodeRole.CLUSTER_MANAGER_ROLE)
+        );
+
+        // No node counts shared_limit, so the group acts as if it had none: every request runs, uncounted.
+        for (int i = 0; i < 3; i++) {
+            WorkloadGroupTask task = throttleTask("wg-1");
+            assertNull(acquireThrottlePermitSync(task, () -> false));
+            assertFalse(task.isThrottleCounted());
+        }
+        assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+    }
+
+    public void testNodeLimitAloneDecidesWithoutAnEligibleOwner() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        stubLocalSharedService(
+            throttledGroup("wg-1", Settings.builder().put("node_limit", 1).put("shared_limit", 5).build()),
+            Set.of(DiscoveryNodeRole.CLUSTER_MANAGER_ROLE)
+        );
+
+        Releasable nodePermit = acquireThrottlePermitSync(throttleTask("wg-1"), () -> false);
+        assertNotNull(nodePermit);
+        // Rejected by node_limit alone, as if shared_limit were unset, rather than reported as an unavailable shared tier.
+        OpenSearchRejectedExecutionException rejection = expectThrows(
+            OpenSearchRejectedExecutionException.class,
+            () -> acquireThrottlePermitSync(throttleTask("wg-1"), () -> false)
+        );
+        assertEquals(
+            "Request throttled: workload group [wg-1-name] reached its per-node limit of 1 concurrent requests.",
+            rejection.getMessage()
+        );
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+        nodePermit.close();
+        Releasable next = acquireThrottlePermitSync(throttleTask("wg-1"), () -> false);
+        assertNotNull("the freed node permit admits the next request", next);
+        next.close();
+    }
+
+    public void testNodeLimitBreachParksWithoutAnEligibleOwner() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        stubLocalSharedService(
+            queueingGroup("wg-1", Settings.builder().put("node_limit", 1).put("shared_limit", 5).build(), queueOf(5)),
+            Set.of(DiscoveryNodeRole.CLUSTER_MANAGER_ROLE)
+        );
+
+        Admission holder = admitOrPark("wg-1");
+        assertNotNull(holder.permit.get());
+        // No node can own the shared bucket, so node_limit alone decides and its breach parks the request.
+        Admission parked = admitOrPark("wg-1");
+        assertFalse(parked.completed.get());
+        assertEquals(1, queueService.waitingDepth("wg-1"));
+        assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+
+        holder.permit.get().close();
+        parked.permit.get().close();
+    }
+
+    public void testSearchPoolRejectionOfSharedHandOffIsNotCountedAsThrottle() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        stubClusterStateWithGroup(throttledGroup("wg-1", Settings.builder().put("shared_limit", 1).build()));
+        // The shared service delivers a search-pool rejection (not its denial marker) when the hand-off is rejected.
+        WorkloadGroupSharedThrottleService sharedService = Mockito.mock(WorkloadGroupSharedThrottleService.class);
+        Mockito.when(sharedService.hasEligibleOwner()).thenReturn(true);
+        OpenSearchRejectedExecutionException poolRejection = new OpenSearchRejectedExecutionException("search pool full");
+        Mockito.doAnswer(invocation -> {
+            ActionListener<Releasable> listener = invocation.getArgument(4);
+            listener.onFailure(poolRejection);
+            return null;
+        }).when(sharedService).acquireAsync(any(), Mockito.anyInt(), Mockito.anyLong(), Mockito.anyBoolean(), any());
+        workloadGroupService.setSharedThrottleService(sharedService);
+
+        WorkloadGroupTask task = throttleTask("wg-1");
+        OpenSearchRejectedExecutionException rejection = expectThrows(
+            OpenSearchRejectedExecutionException.class,
+            () -> acquireThrottlePermitSync(task, () -> false)
+        );
+        assertSame("the pool rejection must pass through unchanged", poolRejection, rejection);
+        assertEquals(
+            "a pool rejection is not a throttle breach",
+            0,
+            mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled()
+        );
+    }
+
+    public void testMonitorNeverRejectsOnSharedHandOffRejection() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        stubClusterStateWithGroup(
+            throttledGroup("wg-1", Settings.builder().put("shared_limit", 1).build(), MutableWorkloadGroupFragment.ResiliencyMode.MONITOR)
+        );
+        WorkloadGroupSharedThrottleService sharedService = Mockito.mock(WorkloadGroupSharedThrottleService.class);
+        Mockito.when(sharedService.hasEligibleOwner()).thenReturn(true);
+        AtomicBoolean proceedsOnDenial = new AtomicBoolean();
+        Mockito.doAnswer(invocation -> {
+            proceedsOnDenial.set(invocation.getArgument(3));
+            ActionListener<Releasable> listener = invocation.getArgument(4);
+            // The shared service never does this for MONITOR; the caller must still not turn it into a 429.
+            listener.onFailure(new OpenSearchRejectedExecutionException("search pool full"));
+            return null;
+        }).when(sharedService).acquireAsync(any(), Mockito.anyInt(), Mockito.anyLong(), Mockito.anyBoolean(), any());
+        workloadGroupService.setSharedThrottleService(sharedService);
+
+        WorkloadGroupTask task = throttleTask("wg-1");
+        assertNull("MONITOR never rejects", acquireThrottlePermitSync(task, () -> false));
+        assertTrue("MONITOR must ask the shared tier to deliver denials where the search continues", proceedsOnDenial.get());
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalWouldThrottle());
+        assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+    }
+
+    public void testSharedTierUsesTaskPrincipalForBuckets() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings throttling = Settings.builder().put("by", "username").put("shared_limit", 1).build();
+        stubLocalSharedService(throttledGroup("wg-1", throttling));
+
+        WorkloadGroupTask alice = throttleTask("wg-1");
+        alice.setThrottlePrincipal("username|alice");
+        Releasable alicePermit = acquireThrottlePermitSync(alice, () -> false);
+        assertNotNull(alicePermit);
+
+        WorkloadGroupTask secondAlice = throttleTask("wg-1");
+        secondAlice.setThrottlePrincipal("username|alice");
+        OpenSearchRejectedExecutionException rejection = expectThrows(
+            OpenSearchRejectedExecutionException.class,
+            () -> acquireThrottlePermitSync(secondAlice, () -> false)
+        );
+        assertEquals(
+            "Request throttled: workload group [wg-1-name] for username [alice] reached its shared limit of 1 concurrent requests.",
+            rejection.getMessage()
+        );
+
+        WorkloadGroupTask bob = throttleTask("wg-1");
+        bob.setThrottlePrincipal("username|bob");
+        Releasable bobPermit = acquireThrottlePermitSync(bob, () -> false);
+        assertNotNull(bobPermit);
+        bobPermit.close();
+        alicePermit.close();
+    }
+
+    public void testSharedTierFailsClosedWhenUnavailable() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        // No shared service wired: the shared tier cannot answer, exactly like an unreachable owner.
+        stubClusterStateWithGroup(throttledGroup("wg-1", Settings.builder().put("shared_limit", 1).build()));
+
+        WorkloadGroupTask task = throttleTask("wg-1");
+        OpenSearchRejectedExecutionException rejection = expectThrows(
+            OpenSearchRejectedExecutionException.class,
+            () -> acquireThrottlePermitSync(task, () -> false)
+        );
+        assertEquals(
+            "Request throttled: workload group [wg-1-name] could not check its shared limit of 1 concurrent requests "
+                + "(cluster-wide throttle unavailable).",
+            rejection.getMessage()
+        );
+        assertFalse(task.isThrottleCounted());
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+    }
+
+    public void testSharedTierUnavailableStillAdmitsWithinNodeLimit() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        stubClusterStateWithGroup(throttledGroup("wg-1", Settings.builder().put("node_limit", 1).put("shared_limit", 1).build()));
+
+        Releasable local = acquireThrottlePermitSync(throttleTask("wg-1"), () -> false);
+        assertNotNull("the node tier is unaffected by the shared tier being unavailable", local);
+        OpenSearchRejectedExecutionException rejection = expectThrows(
+            OpenSearchRejectedExecutionException.class,
+            () -> acquireThrottlePermitSync(throttleTask("wg-1"), () -> false)
+        );
+        assertEquals(
+            "Request throttled: workload group [wg-1-name] reached its per-node limit of 1 concurrent requests and could not "
+                + "check its shared limit of 1 concurrent requests (cluster-wide throttle unavailable).",
+            rejection.getMessage()
+        );
+        local.close();
+    }
+
+    public void testSharedTierUnavailableInMonitorAdmitsAndCountsWouldThrottle() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        stubClusterStateWithGroup(
+            throttledGroup("wg-1", Settings.builder().put("shared_limit", 1).build(), MutableWorkloadGroupFragment.ResiliencyMode.MONITOR)
+        );
+
+        WorkloadGroupTask task = throttleTask("wg-1");
+        assertNull("MONITOR never rejects", acquireThrottlePermitSync(task, () -> false));
+        assertTrue(task.isThrottleCounted());
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalWouldThrottle());
+        assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+    }
+
+    public void testUnexpectedSharedTierErrorFailsClosed() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        stubClusterStateWithGroup(throttledGroup("wg-1", Settings.builder().put("shared_limit", 1).build()));
+        WorkloadGroupSharedThrottleService sharedService = Mockito.mock(WorkloadGroupSharedThrottleService.class);
+        Mockito.when(sharedService.hasEligibleOwner()).thenReturn(true);
+        Mockito.doAnswer(invocation -> {
+            ActionListener<Releasable> listener = invocation.getArgument(4);
+            listener.onFailure(new IllegalStateException("boom"));
+            return null;
+        }).when(sharedService).acquireAsync(any(), Mockito.anyInt(), Mockito.anyLong(), Mockito.anyBoolean(), any());
+        workloadGroupService.setSharedThrottleService(sharedService);
+
+        OpenSearchRejectedExecutionException rejection = expectThrows(
+            OpenSearchRejectedExecutionException.class,
+            () -> acquireThrottlePermitSync(throttleTask("wg-1"), () -> false)
+        );
+        assertTrue(rejection.getMessage(), rejection.getMessage().contains("cluster-wide throttle unavailable"));
+    }
+
+    public void testSharedMonitorDenialAdmitsAndCountsWouldThrottle() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings throttling = Settings.builder().put("shared_limit", 1).build();
+        stubLocalSharedService(throttledGroup("wg-1", throttling, MutableWorkloadGroupFragment.ResiliencyMode.MONITOR));
+
+        Releasable permit = acquireThrottlePermitSync(throttleTask("wg-1"), () -> false);
+        assertNotNull(permit);
+        WorkloadGroupTask second = throttleTask("wg-1");
+        assertNull("MONITOR never rejects", acquireThrottlePermitSync(second, () -> false));
+        assertTrue(second.isThrottleCounted());
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalWouldThrottle());
+        assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+        permit.close();
     }
 
     public void testShouldSBPHandle() {

@@ -49,6 +49,7 @@ import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.MediaType;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
+import org.opensearch.http.HttpChunk;
 import org.opensearch.http.HttpInfo;
 import org.opensearch.http.HttpRequest;
 import org.opensearch.http.HttpResponse;
@@ -65,6 +66,7 @@ import org.junit.After;
 import org.junit.Before;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -73,15 +75,22 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
+
+import org.reactivestreams.Subscriber;
+import reactor.core.publisher.Mono;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.not;
 import static org.mockito.Mockito.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
@@ -238,6 +247,187 @@ public class RestControllerTests extends OpenSearchTestCase {
         assertTrue(channel.getSendResponseCalled());
     }
 
+    public void testDeclaredPathParameterWithGlobalAndIndexedRoutes() {
+        RestParameter<String> index = RestParameter.simpleString("index", RestParameter.Property.Path, RestParameter.Property.Required);
+        List<String> requestedIndices = new ArrayList<>();
+        restController.registerHandler(new BaseRestHandler() {
+            @Override
+            public List<Route> routes() {
+                return List.of(
+                    new Route(RestRequest.Method.GET, "/_search"),
+                    new Route(RestRequest.Method.GET, "/{index}/_search", List.of(index))
+                );
+            }
+
+            @Override
+            protected RestChannelConsumer prepareRequest(RestRequest request, NodeClient client) {
+                requestedIndices.add(request.param(index));
+                return channel -> channel.sendResponse(new BytesRestResponse(RestStatus.OK, ""));
+            }
+
+            @Override
+            public String getName() {
+                return "test_optional_index_route";
+            }
+        });
+
+        RestRequest globalRequest = new FakeRestRequest.Builder(xContentRegistry()).withPath("/_search").build();
+        AssertingChannel globalChannel = new AssertingChannel(globalRequest, false, RestStatus.OK);
+        ThreadContext threadContext = client.threadPool().getThreadContext();
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            restController.dispatchRequest(globalRequest, globalChannel, threadContext);
+        }
+        assertTrue(globalChannel.getSendResponseCalled());
+        assertEquals(Collections.singletonList(null), requestedIndices);
+
+        RestRequest indexedRequest = new FakeRestRequest.Builder(xContentRegistry()).withPath("/logs/_search").build();
+        AssertingChannel indexedChannel = new AssertingChannel(indexedRequest, false, RestStatus.OK);
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            restController.dispatchRequest(indexedRequest, indexedChannel, threadContext);
+        }
+        assertTrue(indexedChannel.getSendResponseCalled());
+        assertEquals(Arrays.asList(null, "logs"), requestedIndices);
+    }
+
+    public void testRouteSpecificParameters() {
+        var id = RestParameter.simpleString("id", RestParameter.Property.Required, RestParameter.Property.Path);
+        var revision = RestParameter.intParam("revision", RestParameter.Property.Required);
+        var consumed = new ArrayList<String>();
+        BaseRestHandler handler = new BaseRestHandler() {
+            @Override
+            public List<Route> routes() {
+                return List.of(
+                    new Route(RestRequest.Method.POST, "/detectors"),
+                    new Route(RestRequest.Method.PUT, "/detectors/{id}", List.of(id, revision)),
+                    new Route(RestRequest.Method.POST, "/detectors/{id}/_update", List.of(id, revision)),
+                    new Route(RestRequest.Method.PUT, "/detectors", List.of(revision))
+                );
+            }
+
+            @Override
+            protected RestChannelConsumer prepareRequest(RestRequest request, NodeClient client) {
+                consumed.add(request.param(id));
+                request.param(revision);
+                return channel -> channel.sendResponse(new BytesRestResponse(RestStatus.OK, ""));
+            }
+
+            @Override
+            public String getName() {
+                return "route_specific_parameters";
+            }
+        };
+        // The metadata is also available without a live request, for API specification checks.
+        assertEquals(List.of(), handler.routes().get(0).parameters());
+        assertEquals(List.of(id, revision), handler.routes().get(1).parameters());
+        restController.registerHandler(new RestHandler.Wrapper(new BaseRestHandler.Wrapper(handler)));
+        ThreadContext context = client.threadPool().getThreadContext();
+        for (var route : handler.routes()) {
+            boolean required = route.getMethod() == RestRequest.Method.PUT || route.getPath().contains("{id}");
+            for (boolean supplyRevision : List.of(false, true)) {
+                RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withMethod(route.getMethod())
+                    .withPath(route.getPath().replace("{id}", "detector-1"))
+                    .withParams(new HashMap<>(supplyRevision ? Map.of("revision", "1") : Map.of()))
+                    .build();
+                RestStatus status = required && supplyRevision == false ? RestStatus.BAD_REQUEST : RestStatus.OK;
+                AssertingChannel channel = new AssertingChannel(request, true, status);
+                int before = consumed.size();
+                try (ThreadContext.StoredContext ignored = context.stashContext()) {
+                    restController.dispatchRequest(request, channel, context);
+                }
+                assertTrue(channel.getSendResponseCalled());
+                assertNull(request.matchedRoute());
+                assertEquals(before + (status == RestStatus.OK ? 1 : 0), consumed.size());
+                if (status == RestStatus.BAD_REQUEST) {
+                    assertThat(
+                        channel.getRestResponse().content().utf8ToString(),
+                        containsString("missing required parameters: [revision]")
+                    );
+                }
+            }
+        }
+    }
+
+    public void testDeprecatedRouteUsesItsOwnParameterDeclarations() {
+        var revision = RestParameter.intParam("revision", RestParameter.Property.Required);
+        BaseRestHandler handler = new BaseRestHandler() {
+            @Override
+            public List<DeprecatedRoute> deprecatedRoutes() {
+                return List.of(new DeprecatedRoute(RestRequest.Method.PUT, "/legacy/{id}", "Use the new route", List.of(revision)));
+            }
+
+            @Override
+            protected RestChannelConsumer prepareRequest(RestRequest request, NodeClient client) {
+                fail("missing required parameter should be rejected before prepareRequest");
+                return channel -> {};
+            }
+
+            @Override
+            public String getName() {
+                return "deprecated_route_parameters";
+            }
+        };
+        restController.registerHandler(handler);
+        RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withMethod(RestRequest.Method.PUT)
+            .withPath("/legacy/1")
+            .build();
+        AssertingChannel channel = new AssertingChannel(request, true, RestStatus.BAD_REQUEST);
+        ThreadContext context = client.threadPool().getThreadContext();
+        try (ThreadContext.StoredContext ignored = context.stashContext()) {
+            restController.dispatchRequest(request, channel, context);
+        }
+        assertTrue(channel.getSendResponseCalled());
+        assertThat(channel.getRestResponse().content().utf8ToString(), containsString("missing required parameters: [revision]"));
+        assertWarnings("Use the new route");
+    }
+
+    public void testReplacedRoutesPreserveParameterDeclarations() {
+        var revision = RestParameter.intParam("revision", RestParameter.Property.Required);
+        BaseRestHandler handler = new BaseRestHandler() {
+            @Override
+            public List<ReplacedRoute> replacedRoutes() {
+                return RestHandler.replaceRoutes(
+                    List.of(new Route(RestRequest.Method.GET, "/item", List.of(revision), Route.Property.ADMINISTRATIVE)),
+                    "/new",
+                    "/old"
+                );
+            }
+
+            @Override
+            protected RestChannelConsumer prepareRequest(RestRequest request, NodeClient client) {
+                assertEquals(List.of(revision), request.matchedRoute().parameters());
+                assertEquals(Integer.valueOf(1), request.param(revision));
+                return channel -> channel.sendResponse(new BytesRestResponse(RestStatus.OK, ""));
+            }
+
+            @Override
+            public String getName() {
+                return "replaced_route_parameters";
+            }
+        };
+        assertTrue(handler.replacedRoutes().get(0).hasProperty(RestHandler.Route.Property.ADMINISTRATIVE));
+        restController.registerHandler(new RestHandler.Wrapper(new BaseRestHandler.Wrapper(handler)));
+        ThreadContext context = client.threadPool().getThreadContext();
+        for (String path : List.of("/new/item", "/old/item")) {
+            for (boolean supplied : List.of(false, true)) {
+                RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withPath(path)
+                    .withParams(new HashMap<>(supplied ? Map.of("revision", "1") : Map.of()))
+                    .build();
+                AssertingChannel channel = new AssertingChannel(request, true, supplied ? RestStatus.OK : RestStatus.BAD_REQUEST);
+                try (ThreadContext.StoredContext ignored = context.stashContext()) {
+                    restController.dispatchRequest(request, channel, context);
+                }
+                assertTrue(channel.getSendResponseCalled());
+                if (supplied == false) {
+                    assertThat(
+                        channel.getRestResponse().content().utf8ToString(),
+                        containsString("missing required parameters: [revision]")
+                    );
+                }
+            }
+        }
+        assertWarnings("[GET /old/item] is deprecated! Use [GET /new/item] instead.");
+    }
+
     public void testRegisterAsDeprecatedHandler() {
         RestController controller = mock(RestController.class);
 
@@ -251,7 +441,10 @@ public class RestControllerTests extends OpenSearchTestCase {
 
         controller.registerAsDeprecatedHandler(method, path, handler, deprecationMessage);
 
-        verify(controller).registerHandler(eq(method), eq(path), any(DeprecationRestHandler.class));
+        verify(controller).registerHandler(
+            eq(new RestHandler.DeprecatedRoute(method, path, deprecationMessage)),
+            any(DeprecationRestHandler.class)
+        );
     }
 
     public void testRegisterWithDeprecatedHandler() {
@@ -278,8 +471,11 @@ public class RestControllerTests extends OpenSearchTestCase {
 
         controller.registerWithDeprecatedHandler(method, path, handler, deprecatedMethod, deprecatedPath);
 
-        verify(controller).registerHandler(method, path, handler);
-        verify(controller).registerAsDeprecatedHandler(deprecatedMethod, deprecatedPath, handler, deprecationMessage);
+        verify(controller).registerHandler(eq(new RestHandler.ReplacedRoute(method, path, deprecatedMethod, deprecatedPath)), eq(handler));
+        verify(controller).registerHandler(
+            eq(new RestHandler.DeprecatedRoute(deprecatedMethod, deprecatedPath, deprecationMessage)),
+            any(DeprecationRestHandler.class)
+        );
     }
 
     public void testRegisterSecondMethodWithDifferentNamedWildcard() {
@@ -356,6 +552,173 @@ public class RestControllerTests extends OpenSearchTestCase {
 
         assertEquals(0, inFlightRequestsBreaker.getTrippedCount());
         assertEquals(0, inFlightRequestsBreaker.getUsed());
+    }
+
+    /**
+     * When the first send fails inside the downstream channel, nothing has reached the client yet. The failure response
+     * must therefore still be delivered over the same channel even though the breaker reservation was already released.
+     */
+    public void testFailureResponseIsSentWhenFirstSendResponseFails() {
+        restController.registerHandler(RestRequest.Method.GET, "/failing-send", (request, channel, client) -> {
+            // The channel rejects the first response, standing in for a body that cannot be serialized.
+            expectThrows(
+                IllegalStateException.class,
+                () -> channel.sendResponse(new BytesRestResponse(RestStatus.OK, BytesRestResponse.TEXT_CONTENT_TYPE, BytesArray.EMPTY))
+            );
+            try {
+                channel.sendResponse(
+                    new BytesRestResponse(RestStatus.INTERNAL_SERVER_ERROR, BytesRestResponse.TEXT_CONTENT_TYPE, BytesArray.EMPTY)
+                );
+            } catch (IllegalStateException e) {
+                // Reported as an Error on purpose. RestController catches Exception and would otherwise resend over the
+                // raw channel, hiding the fact that this channel rejected the failure response.
+                throw new AssertionError("failure response was rejected after the first send failed", e);
+            }
+        });
+        RestRequest request = testRestRequest("/failing-send", breakerFillingContent(), MediaTypeRegistry.JSON);
+        AssertingChannel channel = new AssertingChannel(request, true, RestStatus.INTERNAL_SERVER_ERROR, true);
+
+        restController.dispatchRequest(request, channel, client.threadPool().getThreadContext());
+
+        assertEquals(2, channel.getAttemptCount());
+        assertEquals(1, channel.getAcceptedCount());
+        assertEquals(RestStatus.INTERNAL_SERVER_ERROR, channel.getLastStatus());
+        assertEquals(0, inFlightRequestsBreaker.getUsed());
+    }
+
+    /**
+     * A second {@link RestChannel#sendResponse} after one the delegate accepted is a handler bug, so it must still fail
+     * loudly instead of writing two responses onto the same connection.
+     */
+    public void testSendResponseAfterSuccessfulSendIsRejected() {
+        AtomicReference<IllegalStateException> rejection = new AtomicReference<>();
+        restController.registerHandler(RestRequest.Method.GET, "/double-send", (request, channel, client) -> {
+            channel.sendResponse(new BytesRestResponse(RestStatus.OK, BytesRestResponse.TEXT_CONTENT_TYPE, BytesArray.EMPTY));
+            rejection.set(
+                expectThrows(
+                    IllegalStateException.class,
+                    () -> channel.sendResponse(
+                        new BytesRestResponse(RestStatus.ACCEPTED, BytesRestResponse.TEXT_CONTENT_TYPE, BytesArray.EMPTY)
+                    )
+                )
+            );
+        });
+        RestRequest request = testRestRequest("/double-send", breakerFillingContent(), MediaTypeRegistry.JSON);
+        AssertingChannel channel = new AssertingChannel(request, true, RestStatus.OK);
+
+        restController.dispatchRequest(request, channel, client.threadPool().getThreadContext());
+
+        assertNotNull(rejection.get());
+        assertThat(rejection.get().getMessage(), containsString("already sent"));
+        assertEquals(1, channel.getAttemptCount());
+        assertEquals(1, channel.getAcceptedCount());
+        assertEquals(RestStatus.OK, channel.getLastStatus());
+        assertEquals(0, inFlightRequestsBreaker.getUsed());
+    }
+
+    public void testConcurrentSendResponseIsRejected() {
+        RestRequest request = testRestRequest("/concurrent-send", breakerFillingContent(), MediaTypeRegistry.JSON);
+        CountDownLatch firstSendEntered = new CountDownLatch(1);
+        CountDownLatch releaseFirstSend = new CountDownLatch(1);
+        AtomicBoolean blockFirstSend = new AtomicBoolean(true);
+        AssertingChannel delegate = spy(new AssertingChannel(request, true, RestStatus.OK));
+        doAnswer(invocation -> {
+            if (blockFirstSend.compareAndSet(true, false)) {
+                firstSendEntered.countDown();
+                if (releaseFirstSend.await(10, TimeUnit.SECONDS) == false) {
+                    throw new AssertionError("timed out waiting to release the first send");
+                }
+            }
+            return invocation.callRealMethod();
+        }).when(delegate).sendResponse(any(RestResponse.class));
+
+        AtomicReference<Throwable> firstFailure = new AtomicReference<>();
+        AtomicReference<Throwable> secondFailure = new AtomicReference<>();
+        restController.registerHandler(RestRequest.Method.GET, "/concurrent-send", (restRequest, channel, client) -> {
+            RestResponse response = new BytesRestResponse(RestStatus.OK, BytesRestResponse.TEXT_CONTENT_TYPE, BytesArray.EMPTY);
+            Thread firstSend = sendResponseOnNewThread(channel, response, firstFailure);
+            Thread secondSend = sendResponseOnNewThread(channel, response, secondFailure);
+
+            firstSend.start();
+            try {
+                assertTrue("first send did not reach the delegate", firstSendEntered.await(10, TimeUnit.SECONDS));
+                secondSend.start();
+                secondSend.join(10_000L);
+                assertFalse("concurrent send did not finish", secondSend.isAlive());
+            } finally {
+                releaseFirstSend.countDown();
+            }
+            firstSend.join(10_000L);
+            assertFalse("first send did not finish", firstSend.isAlive());
+        });
+
+        restController.dispatchRequest(request, delegate, client.threadPool().getThreadContext());
+
+        assertNull(firstFailure.get());
+        assertTrue(secondFailure.get() instanceof IllegalStateException);
+        assertThat(secondFailure.get().getMessage(), containsString("already sent"));
+        assertEquals(1, delegate.getAttemptCount());
+        assertEquals(1, delegate.getAcceptedCount());
+        assertEquals(RestStatus.OK, delegate.getLastStatus());
+        assertEquals(0, inFlightRequestsBreaker.getUsed());
+    }
+
+    public void testStreamingFailureResponseIsSentAndSubsequentSendIsRejected() {
+        AtomicReference<IllegalStateException> rejection = new AtomicReference<>();
+        restController.registerHandler(RestRequest.Method.GET, "/streaming-failing-send", new RestHandler() {
+            @Override
+            public boolean supportsStreaming() {
+                return true;
+            }
+
+            @Override
+            public void handleRequest(RestRequest request, RestChannel channel, NodeClient client) {
+                expectThrows(
+                    IllegalStateException.class,
+                    () -> channel.sendResponse(new BytesRestResponse(RestStatus.OK, BytesRestResponse.TEXT_CONTENT_TYPE, BytesArray.EMPTY))
+                );
+                channel.sendResponse(
+                    new BytesRestResponse(RestStatus.INTERNAL_SERVER_ERROR, BytesRestResponse.TEXT_CONTENT_TYPE, BytesArray.EMPTY)
+                );
+                rejection.set(
+                    expectThrows(
+                        IllegalStateException.class,
+                        () -> channel.sendResponse(
+                            new BytesRestResponse(RestStatus.ACCEPTED, BytesRestResponse.TEXT_CONTENT_TYPE, BytesArray.EMPTY)
+                        )
+                    )
+                );
+            }
+        });
+        RestRequest request = testRestRequest("/streaming-failing-send", breakerFillingContent(), MediaTypeRegistry.JSON);
+        AssertingStreamingChannel channel = new AssertingStreamingChannel(request, true, RestStatus.INTERNAL_SERVER_ERROR, true);
+
+        restController.dispatchRequest(request, channel, client.threadPool().getThreadContext());
+
+        assertNotNull(rejection.get());
+        assertThat(rejection.get().getMessage(), containsString("already sent"));
+        assertEquals(1, channel.getAttemptCount());
+        assertEquals(1, channel.getAcceptedCount());
+        assertEquals(RestStatus.INTERNAL_SERVER_ERROR, channel.getLastStatus());
+        assertEquals(0, inFlightRequestsBreaker.getUsed());
+    }
+
+    private static Thread sendResponseOnNewThread(RestChannel channel, RestResponse response, AtomicReference<Throwable> failure) {
+        return new Thread(() -> {
+            try {
+                channel.sendResponse(response);
+            } catch (Throwable t) {
+                failure.set(t);
+            }
+        });
+    }
+
+    /**
+     * Content sized to reserve the whole breaker limit, so that a missed release would be visible.
+     */
+    private String breakerFillingContent() {
+        int contentLength = BREAKER_LIMIT.bytesAsInt();
+        return randomAlphaOfLength((int) Math.round(contentLength / inFlightRequestsBreaker.getOverhead()));
     }
 
     public void testDispatchRequestLimitsBytes() {
@@ -779,19 +1142,32 @@ public class RestControllerTests extends OpenSearchTestCase {
         }
     }
 
-    public static final class AssertingChannel extends AbstractRestChannel {
+    public static class AssertingChannel extends AbstractRestChannel {
 
         private final RestStatus expectedStatus;
         private final AtomicReference<RestResponse> responseReference = new AtomicReference<>();
+        private final boolean failFirstSend;
+        private final AtomicInteger attemptCount = new AtomicInteger();
+        private final AtomicInteger acceptedCount = new AtomicInteger();
 
         public AssertingChannel(RestRequest request, boolean detailedErrorsEnabled, RestStatus expectedStatus) {
+            this(request, detailedErrorsEnabled, expectedStatus, false);
+        }
+
+        public AssertingChannel(RestRequest request, boolean detailedErrorsEnabled, RestStatus expectedStatus, boolean failFirstSend) {
             super(request, detailedErrorsEnabled);
             this.expectedStatus = expectedStatus;
+            this.failFirstSend = failFirstSend;
         }
 
         @Override
         public void sendResponse(RestResponse response) {
+            int attempt = attemptCount.incrementAndGet();
+            if (failFirstSend && attempt == 1) {
+                throw new IllegalStateException("response body could not be serialized");
+            }
             assertEquals(expectedStatus, response.status());
+            acceptedCount.incrementAndGet();
             responseReference.set(response);
         }
 
@@ -803,6 +1179,59 @@ public class RestControllerTests extends OpenSearchTestCase {
             return getRestResponse() != null;
         }
 
+        int getAttemptCount() {
+            return attemptCount.get();
+        }
+
+        int getAcceptedCount() {
+            return acceptedCount.get();
+        }
+
+        RestStatus getLastStatus() {
+            RestResponse response = getRestResponse();
+            return response == null ? null : response.status();
+        }
+    }
+
+    private static final class AssertingStreamingChannel extends AssertingChannel implements StreamingRestChannel {
+        private final AtomicBoolean failFirstPrepare;
+
+        private AssertingStreamingChannel(
+            RestRequest request,
+            boolean detailedErrorsEnabled,
+            RestStatus expectedStatus,
+            boolean failFirstPrepare
+        ) {
+            super(request, detailedErrorsEnabled, expectedStatus);
+            this.failFirstPrepare = new AtomicBoolean(failFirstPrepare);
+        }
+
+        @Override
+        public void sendChunk(HttpChunk chunk) {
+            throw new AssertionError("sendChunk is not expected in this test");
+        }
+
+        @Override
+        public void prepareResponse(RestStatus status, Map<String, List<String>> headers) {
+            if (failFirstPrepare.compareAndSet(true, false)) {
+                throw new IllegalStateException("response headers could not be prepared");
+            }
+        }
+
+        @Override
+        public boolean isReadable() {
+            return true;
+        }
+
+        @Override
+        public boolean isWritable() {
+            return true;
+        }
+
+        @Override
+        public void subscribe(Subscriber<? super HttpChunk> subscriber) {
+            Mono.<HttpChunk>empty().subscribe(subscriber);
+        }
     }
 
     private static final class ExceptionThrowingChannel extends AbstractRestChannel {

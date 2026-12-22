@@ -88,6 +88,7 @@ import io.netty.handler.codec.compression.ZstdEncoder;
 import io.netty.handler.codec.http.HttpContentCompressor;
 import io.netty.handler.codec.http.HttpContentDecompressor;
 import io.netty.handler.codec.http.HttpContentEncoder;
+import io.netty.handler.codec.http.HttpDecoderConfig;
 import io.netty.handler.codec.http.HttpMessage;
 import io.netty.handler.codec.http.HttpObjectAggregator;
 import io.netty.handler.codec.http.HttpRequestDecoder;
@@ -361,6 +362,15 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
     }
 
     @Override
+    protected int[] eventLoopPendingTasks() {
+        SharedGroupFactory.SharedGroup group = sharedGroup;
+        if (group == null) {
+            return null;
+        }
+        return Netty4Utils.collectPendingTasks(group.getLowLevelGroup());
+    }
+
+    @Override
     public void onException(HttpChannel channel, Exception cause) {
         if (cause instanceof ReadTimeoutException) {
             super.onException(channel, new HttpReadTimeoutException(readTimeoutMillis, cause));
@@ -440,12 +450,12 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
                 }
             };
 
-            final HttpServerCodec sourceCodec = new HttpServerCodec(
-                handlingSettings.getMaxInitialLineLength(),
-                handlingSettings.getMaxHeaderSize(),
-                handlingSettings.getMaxChunkSize()
-            );
+            final HttpDecoderConfig config = new HttpDecoderConfig();
+            config.setMaxInitialLineLength(handlingSettings.getMaxInitialLineLength());
+            config.setMaxHeaderSize(handlingSettings.getMaxHeaderSize());
+            config.setMaxChunkSize(handlingSettings.getMaxChunkSize());
 
+            final HttpServerCodec sourceCodec = new HttpServerCodec(config, transport.pipelineMaxDepth);
             final HttpServerUpgradeHandler upgradeHandler = new HttpServerUpgradeHandler(
                 sourceCodec,
                 upgradeCodecFactory,

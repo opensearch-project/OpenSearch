@@ -58,6 +58,7 @@ import org.opensearch.common.logging.DeprecationLogger;
 import org.opensearch.common.network.InetAddresses;
 import org.opensearch.common.network.NetworkAddress;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.index.IndexSettings;
 import org.opensearch.index.compositeindex.datacube.DimensionType;
 import org.opensearch.index.engine.dataformat.FieldTypeCapabilities;
 import org.opensearch.index.fielddata.IndexFieldData;
@@ -249,6 +250,12 @@ public class IpFieldMapper extends ParametrizedFieldMapper {
             return FieldTypeCapabilities.Capability.POINT_RANGE;
         }
 
+        /** Still searchable from doc values when the index uses a pluggable data format. */
+        @Override
+        public boolean isSearchableViaDocValues(IndexSettings indexSettings) {
+            return isSearchable() || (indexSettings != null && indexSettings.isPluggableDataFormatEnabled() && hasDocValues());
+        }
+
         private static InetAddress parse(Object value) {
             if (value instanceof InetAddress) {
                 return (InetAddress) value;
@@ -385,7 +392,7 @@ public class IpFieldMapper extends ParametrizedFieldMapper {
 
         private Query combineQueries(List<Query> queries) {
             return switch (queries.size()) {
-                case 0 -> new MatchNoDocsQuery();
+                case 0 -> MatchNoDocsQuery.INSTANCE;
                 case 1 -> queries.getFirst();
                 default -> new ConstantScoreQuery(union(queries));
             };
@@ -395,7 +402,7 @@ public class IpFieldMapper extends ParametrizedFieldMapper {
             List<BytesRef> ipsBytes = concreteIPs.stream().map(addr -> new BytesRef(InetAddressPoint.encode(addr))).toList();
 
             if (ipsBytes.isEmpty() && masks.isEmpty()) {
-                return new MatchNoDocsQuery();
+                return MatchNoDocsQuery.INSTANCE;
             }
             if (masks.isEmpty()) {
                 if (ipsBytes.size() == 1) {
@@ -472,7 +479,7 @@ public class IpFieldMapper extends ParametrizedFieldMapper {
                 lower = parse(lowerTerm);
                 if (includeLower == false) {
                     if (lower.equals(InetAddressPoint.MAX_VALUE)) {
-                        return new MatchNoDocsQuery();
+                        return MatchNoDocsQuery.INSTANCE;
                     }
                     lower = InetAddressPoint.nextUp(lower);
                 }
@@ -485,7 +492,7 @@ public class IpFieldMapper extends ParametrizedFieldMapper {
                 upper = parse(upperTerm);
                 if (includeUpper == false) {
                     if (upper.equals(InetAddressPoint.MIN_VALUE)) {
-                        return new MatchNoDocsQuery();
+                        return MatchNoDocsQuery.INSTANCE;
                     }
                     upper = InetAddressPoint.nextDown(upper);
                 }

@@ -24,14 +24,19 @@ import org.opensearch.common.io.VersionedCodecStreamWrapper;
 import org.opensearch.common.io.stream.BytesStreamOutput;
 import org.opensearch.common.logging.Loggers;
 import org.opensearch.common.lucene.store.ByteArrayIndexInput;
+import org.opensearch.common.util.concurrent.CountDown;
+import org.opensearch.common.util.concurrent.RunOnce;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.remote.RemoteStoreUtils;
 import org.opensearch.index.remote.RemoteTranslogTransferTracker;
 import org.opensearch.index.translog.Translog;
+import org.opensearch.index.translog.TranslogCorruptedException;
+import org.opensearch.index.translog.TranslogFooter;
 import org.opensearch.index.translog.TranslogReader;
 import org.opensearch.index.translog.transfer.FileSnapshot.TransferFileSnapshot;
+import org.opensearch.index.translog.transfer.FileSnapshot.TranslogFileSnapshot;
 import org.opensearch.index.translog.transfer.listener.TranslogTransferListener;
 import org.opensearch.indices.RemoteStoreSettings;
 import org.opensearch.threadpool.ThreadPool;
@@ -365,6 +370,74 @@ public class TranslogTransferManager {
         remoteTranslogTransferTracker.incrementTotalUploadsFailed();
     }
 
+    /**
+     * Makes generation {@code generation} available at {@code location}, downloading it only when the local copy
+     * cannot be proven identical to the remote one (see {@link #isLocalGenerationCurrent}). A reused local copy is
+     * registered with the file transfer tracker exactly as a downloaded one would be, so it is neither re-uploaded
+     * on the next sync nor fetched again. This is the only path that marks a file as present without downloading
+     * it: the verification and the tracker update are deliberately kept in one place so that the tracker can never
+     * be told about a generation whose content has not been checked.
+     *
+     * @param expectedChecksum the content checksum the remote metadata advertises for the generation, or
+     *                         {@code null} if it advertises none (in which case the generation is always downloaded)
+     * @return {@code true} if the generation was downloaded, {@code false} if the local copy was reused
+     */
+    public boolean downloadTranslogIfChanged(String primaryTerm, String generation, Path location, @Nullable String expectedChecksum)
+        throws IOException {
+        long gen = Long.parseLong(generation);
+        if (isLocalGenerationCurrent(location, gen, expectedChecksum)) {
+            // Mirror what downloadToFS / recoverCkpFileUsingMetadata register for a real download: the checkpoint
+            // file is only tracked as a remote object when it is uploaded as one.
+            fileTransferTracker.add(Translog.getFilename(gen), true);
+            if (isTranslogMetadataEnabled == false) {
+                fileTransferTracker.add(Translog.getCommitCheckpointFileName(gen), true);
+            }
+            return false;
+        }
+        downloadTranslog(primaryTerm, generation, location);
+        return true;
+    }
+
+    /**
+     * Decides whether generation {@code generation} can be served from the local translog directory instead of
+     * being downloaded again. The local copy is reused only when all of the following hold:
+     * <ul>
+     *   <li>the remote metadata advertises a content checksum for the generation (older uploads do not)</li>
+     *   <li>both the {@code .tlog} and the {@code .ckp} file are present locally</li>
+     *   <li>the local checkpoint passes its own CRC and belongs to this generation</li>
+     *   <li>the local translog carries a {@link TranslogFooter} whose checksum equals the advertised one</li>
+     * </ul>
+     * Any failure to establish this - including a truncated file, a missing footer or an I/O error - falls back to
+     * downloading, which is exactly what happens today.
+     */
+    // Visible for testing
+    boolean isLocalGenerationCurrent(Path location, long generation, @Nullable String expectedChecksum) {
+        if (expectedChecksum == null) {
+            return false;
+        }
+        try {
+            Long localChecksum = TranslogFooter.readGenerationChecksum(location, generation);
+            boolean current = localChecksum != null && localChecksum.longValue() == Long.parseLong(expectedChecksum);
+            if (current) {
+                logger.debug("local translog generation {} matches remote checksum {}; skipping download", generation, expectedChecksum);
+            } else {
+                logger.debug(
+                    "local translog generation {} has checksum {} but remote advertises {}; downloading",
+                    generation,
+                    localChecksum,
+                    expectedChecksum
+                );
+            }
+            return current;
+        } catch (IOException | TranslogCorruptedException | NumberFormatException e) {
+            // TranslogCorruptedException is unchecked and is what Checkpoint.read throws for a checkpoint that fails
+            // its own CRC; a corrupt local checkpoint must fall back to a download like any other doubt. The
+            // download path deletes the local files before writing, so nothing stale survives it.
+            logger.debug(() -> new ParameterizedMessage("unable to reconcile local translog generation {}; downloading", generation), e);
+            return false;
+        }
+    }
+
     public boolean downloadTranslog(String primaryTerm, String generation, Path location) throws IOException {
         logger.trace(
             "Downloading translog files with: Primary Term = {}, Generation = {}, Location = {}",
@@ -374,6 +447,14 @@ public class TranslogTransferManager {
         );
         String ckpFileName = Translog.getCommitCheckpointFileName(Long.parseLong(generation));
         String translogFilename = Translog.getFilename(Long.parseLong(generation));
+        // Remove any local copy of this generation before the first byte is fetched. Each download below deletes the
+        // file it is about to write, but the two files are written one after the other, so a crash in between could
+        // otherwise leave a fresh translog beside a stale checkpoint of the same generation. That pair is what
+        // isLocalGenerationCurrent reconciles on the next attempt, and a stale checkpoint whose offset happens to
+        // equal the new one would locate the new footer and pass. Deleting the checkpoint first turns every partial
+        // outcome into "checkpoint missing", which is never trusted.
+        deleteFileIfExists(location.resolve(ckpFileName));
+        deleteFileIfExists(location.resolve(translogFilename));
         if (isTranslogMetadataEnabled == false) {
             // Download Checkpoint file, translog file from remote to local FS
             downloadToFS(ckpFileName, location, primaryTerm, false);
@@ -415,8 +496,8 @@ public class TranslogTransferManager {
 
     private Map<String, String> downloadToFS(String fileName, Path location, String primaryTerm, boolean withMetadata) throws IOException {
         Path filePath = location.resolve(fileName);
-        // Here, we always override the existing file if present.
-        // We need to change this logic when we introduce incremental download
+        // downloadToFS method will be called only when we want to download the file.
+        // Therefore, we delete the file if it exists.
         deleteFileIfExists(filePath);
 
         Map<String, String> metadata = null;
@@ -571,8 +652,24 @@ public class TranslogTransferManager {
                     snapshot -> String.valueOf(snapshot.getPrimaryTerm())
                 )
             );
+
+        // Advertise the content checksum of every generation that carries a footer, so a downloader holding the
+        // same bytes locally can skip fetching them. Footer-less generations are simply absent from the map.
+        Map<String, String> generationChecksumMap = transferSnapshot.getTranslogFileSnapshots()
+            .stream()
+            .filter(snapshot -> snapshot instanceof TranslogFileSnapshot)
+            .map(snapshot -> (TranslogFileSnapshot) snapshot)
+            .filter(snapshot -> snapshot.getTranslogContentChecksum() != null)
+            .collect(
+                Collectors.toMap(
+                    snapshot -> String.valueOf(snapshot.getGeneration()),
+                    snapshot -> String.valueOf(snapshot.getTranslogContentChecksum())
+                )
+            );
+
         TranslogTransferMetadata translogTransferMetadata = transferSnapshot.getTranslogTransferMetadata();
         translogTransferMetadata.setGenerationToPrimaryTermMapper(new HashMap<>(generationPrimaryTermMap));
+        translogTransferMetadata.setGenerationToChecksumMapper(new HashMap<>(generationChecksumMap));
 
         return new TransferFileSnapshot(
             translogTransferMetadata.getFileName(),
@@ -644,7 +741,21 @@ public class TranslogTransferManager {
      * @param minPrimaryTermToKeep all primary terms below this primary term are deleted.
      */
     public void deletePrimaryTermsAsync(long minPrimaryTermToKeep) {
+        deletePrimaryTermsAsync(minPrimaryTermToKeep, () -> {});
+    }
+
+    /**
+     * Same as {@link #deletePrimaryTermsAsync(long)}, additionally running {@code onCompletion} once the listing and
+     * every resulting primary term deletion have finished, regardless of success or failure. {@code onCompletion} is
+     * not run if this method itself throws.
+     *
+     * @param minPrimaryTermToKeep all primary terms below this primary term are deleted.
+     * @param onCompletion runnable to run once all deletions have completed.
+     */
+    public void deletePrimaryTermsAsync(long minPrimaryTermToKeep, Runnable onCompletion) {
         logger.info("Deleting primary terms from remote store lesser than {}", minPrimaryTermToKeep);
+        // Guard against a double completion if a per-term deletion fails to schedule after others already have.
+        final Runnable completion = new RunOnce(onCompletion);
         transferService.listFoldersAsync(ThreadPool.Names.REMOTE_PURGE, remoteDataTransferPath, new ActionListener<>() {
             @Override
             public void onResponse(Set<String> folders) {
@@ -660,12 +771,32 @@ public class TranslogTransferManager {
                 Set<Long> primaryTermsToDelete = primaryTermsInRemote.stream()
                     .filter(term -> term < minPrimaryTermToKeep)
                     .collect(Collectors.toSet());
-                primaryTermsToDelete.forEach(term -> deletePrimaryTermAsync(term));
+                if (primaryTermsToDelete.isEmpty()) {
+                    completion.run();
+                    return;
+                }
+                CountDown remaining = new CountDown(primaryTermsToDelete.size());
+                Runnable onTermDone = () -> {
+                    if (remaining.countDown()) {
+                        completion.run();
+                    }
+                };
+                for (long term : primaryTermsToDelete) {
+                    try {
+                        deletePrimaryTermAsync(term, onTermDone);
+                    } catch (Exception e) {
+                        // The submission was rejected, so its listener will never fire. Count it as finished, otherwise
+                        // completion would never be reported even after the accepted deletions have finished.
+                        logger.error(new ParameterizedMessage("Failed to schedule deletion of primary term {}", term), e);
+                        onTermDone.run();
+                    }
+                }
             }
 
             @Override
             public void onFailure(Exception e) {
                 logger.error("Exception occurred while getting primary terms from remote store", e);
+                completion.run();
             }
         });
     }
@@ -683,7 +814,7 @@ public class TranslogTransferManager {
      *
      * @param primaryTerm primary term.
      */
-    private void deletePrimaryTermAsync(long primaryTerm) {
+    private void deletePrimaryTermAsync(long primaryTerm, Runnable onCompletion) {
         transferService.deleteAsync(
             ThreadPool.Names.REMOTE_PURGE,
             remoteDataTransferPath.add(String.valueOf(primaryTerm)),
@@ -691,11 +822,13 @@ public class TranslogTransferManager {
                 @Override
                 public void onResponse(Void unused) {
                     logger.info("Deleted primary term {}", primaryTerm);
+                    onCompletion.run();
                 }
 
                 @Override
                 public void onFailure(Exception e) {
                     logger.error(new ParameterizedMessage("Exception occurred while deleting primary term {}", primaryTerm), e);
+                    onCompletion.run();
                 }
             }
         );
@@ -705,23 +838,51 @@ public class TranslogTransferManager {
      * Deletes all the translog content related to the underlying shard.
      */
     public void delete() {
-        // Delete the translog data content from the remote store.
-        delete(remoteDataTransferPath);
-        // Delete the translog metadata content from the remote store.
-        delete(remoteMetadataTransferPath);
+        delete(() -> {});
     }
 
-    private void delete(BlobPath path) {
+    /**
+     * Deletes all the translog content related to the underlying shard, running {@code onCompletion} once both the
+     * data and the metadata deletion have finished, regardless of success or failure.
+     *
+     * @param onCompletion runnable to run once both deletions have completed.
+     */
+    public void delete(Runnable onCompletion) {
+        CountDown remaining = new CountDown(2);
+        Runnable onPathDeleted = () -> {
+            if (remaining.countDown()) {
+                onCompletion.run();
+            }
+        };
+        // Delete the translog data content from the remote store.
+        delete(remoteDataTransferPath, onPathDeleted);
+        // Delete the translog metadata content from the remote store.
+        delete(remoteMetadataTransferPath, onPathDeleted);
+    }
+
+    private void delete(BlobPath path, Runnable onCompletion) {
+        try {
+            deleteAsync(path, onCompletion);
+        } catch (Exception e) {
+            // Rejected before it could be scheduled, so the listener will never fire; count it as finished.
+            logger.error(new ParameterizedMessage("Failed to schedule cleanup of translog at path={}", path), e);
+            onCompletion.run();
+        }
+    }
+
+    private void deleteAsync(BlobPath path, Runnable onCompletion) {
         // cleans up all the translog contents in async fashion for the given path
         transferService.deleteAsync(ThreadPool.Names.REMOTE_PURGE, path, new ActionListener<>() {
             @Override
             public void onResponse(Void unused) {
                 logger.info("Deleted all remote translog data at path={}", path);
+                onCompletion.run();
             }
 
             @Override
             public void onFailure(Exception e) {
                 logger.error(new ParameterizedMessage("Exception occurred while cleaning translog at path={}", path), e);
+                onCompletion.run();
             }
         });
     }
@@ -848,11 +1009,9 @@ public class TranslogTransferManager {
         }
         for (TranslogReader reader : readers) {
             long generation = reader.getGeneration();
-            String tlogFilename = Translog.getFilename(generation);
-            fileTransferTracker.add(tlogFilename, true);
-            if (isTranslogMetadataEnabled) {
-                String ckpFilename = Translog.getCommitCheckpointFileName(generation);
-                fileTransferTracker.add(ckpFilename, true);
+            fileTransferTracker.add(Translog.getFilename(generation), true);
+            if (isTranslogMetadataEnabled == false) {
+                fileTransferTracker.add(Translog.getCommitCheckpointFileName(generation), true);
             }
         }
     }

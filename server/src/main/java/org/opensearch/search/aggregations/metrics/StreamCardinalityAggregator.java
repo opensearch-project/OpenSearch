@@ -11,6 +11,7 @@ package org.opensearch.search.aggregations.metrics;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SortedSetDocValues;
 import org.opensearch.search.aggregations.Aggregator;
+import org.opensearch.search.aggregations.CardinalityUpperBound;
 import org.opensearch.search.aggregations.LeafBucketCollector;
 import org.opensearch.search.aggregations.support.ValuesSource;
 import org.opensearch.search.aggregations.support.ValuesSourceConfig;
@@ -38,7 +39,20 @@ public class StreamCardinalityAggregator extends CardinalityAggregator {
         Map<String, Object> metadata,
         CardinalityAggregatorFactory.ExecutionMode executionMode
     ) throws IOException {
-        super(name, valuesSourceConfig, precision, context, parent, metadata, executionMode);
+        this(name, valuesSourceConfig, precision, context, parent, CardinalityUpperBound.ONE, metadata, executionMode);
+    }
+
+    public StreamCardinalityAggregator(
+        String name,
+        ValuesSourceConfig valuesSourceConfig,
+        int precision,
+        SearchContext context,
+        Aggregator parent,
+        CardinalityUpperBound cardinality,
+        Map<String, Object> metadata,
+        CardinalityAggregatorFactory.ExecutionMode executionMode
+    ) throws IOException {
+        super(name, valuesSourceConfig, precision, context, parent, cardinality, metadata, executionMode);
     }
 
     @Override
@@ -65,15 +79,14 @@ public class StreamCardinalityAggregator extends CardinalityAggregator {
             throw new IllegalStateException("StreamCardinalityAggregator only supports ordinal value sources");
         }
 
-        // Handle ordinal value sources - always use OrdinalsCollector
-        final SortedSetDocValues ordinalValues = ((ValuesSource.Bytes.WithOrdinals) valuesSource).ordinalsValues(ctx);
-        final long maxOrd = ordinalValues.getValueCount();
-        if (maxOrd == 0) {
+        // Every collector hashes into counts, which is recreated for each batch
+        final ValuesSource.Bytes.WithOrdinals source = (ValuesSource.Bytes.WithOrdinals) valuesSource;
+        final SortedSetDocValues ordinalValues = source.ordinalsValues(ctx);
+        if (ordinalValues.getValueCount() == 0) {
             emptyCollectorsUsed++;
             streamCollector = new EmptyCollector();
         } else {
-            ordinalsCollectorsUsed++;
-            streamCollector = new OrdinalsCollector(counts, ordinalValues, context.bigArrays());
+            streamCollector = ordinalsCollector(source, ordinalValues, ctx);
         }
         return streamCollector;
     }
@@ -90,7 +103,8 @@ public class StreamCardinalityAggregator extends CardinalityAggregator {
         // HyperLogLog doesn't have a public reset method, so we need to recreate it
         if (counts != null) {
             counts.close();
-            counts = valuesSource == null ? null : new HyperLogLogPlusPlus(precision, context.bigArrays(), 1);
+            counts = null;
+            counts = newCounts();
         }
     }
 

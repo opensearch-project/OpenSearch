@@ -433,6 +433,12 @@ public final class KeywordFieldMapper extends ParametrizedFieldMapper {
             return CONTENT_TYPE;
         }
 
+        /** Still searchable from doc values when the index uses a pluggable data format. */
+        @Override
+        public boolean isSearchableViaDocValues(IndexSettings indexSettings) {
+            return isSearchable() || (indexSettings != null && indexSettings.isPluggableDataFormatEnabled() && hasDocValues());
+        }
+
         NamedAnalyzer normalizer() {
             return indexAnalyzer();
         }
@@ -1033,6 +1039,10 @@ public final class KeywordFieldMapper extends ParametrizedFieldMapper {
     }
 
     static String normalizeValue(NamedAnalyzer normalizer, String field, String value) throws IOException {
+        if (normalizer == Lucene.KEYWORD_ANALYZER) {
+            // the default normalizer is a single KeywordTokenizer with no filters, so it always returns the input unchanged
+            return value;
+        }
         try (TokenStream ts = normalizer.tokenStream(field, value)) {
             final CharTermAttribute termAtt = ts.addAttribute(CharTermAttribute.class);
             ts.reset();

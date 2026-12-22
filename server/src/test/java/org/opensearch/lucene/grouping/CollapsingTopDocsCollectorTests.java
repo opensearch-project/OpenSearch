@@ -37,9 +37,18 @@ import org.apache.lucene.document.SortedDocValuesField;
 import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.document.SortedSetDocValuesField;
 import org.apache.lucene.index.CompositeReaderContext;
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.FilterDirectoryReader;
+import org.apache.lucene.index.FilterLeafReader;
+import org.apache.lucene.index.FilterSortedDocValues;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexReaderContext;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.NoMergePolicy;
+import org.apache.lucene.index.SortedDocValues;
 import org.apache.lucene.search.Collector;
 import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.IndexSearcher;
@@ -63,8 +72,14 @@ import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.tests.search.CheckHits;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.NumericUtils;
+import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.MockBigArrays;
+import org.opensearch.common.util.MockPageCacheRecycler;
+import org.opensearch.core.indices.breaker.NoneCircuitBreakerService;
+import org.opensearch.index.mapper.KeywordFieldMapper;
 import org.opensearch.index.mapper.MappedFieldType;
 import org.opensearch.index.mapper.MockFieldMapper;
+import org.opensearch.search.collapse.CollapseContext;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.io.IOException;
@@ -73,6 +88,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class CollapsingTopDocsCollectorTests extends OpenSearchTestCase {
     private static class SegmentSearcher extends IndexSearcher {
@@ -153,7 +169,7 @@ public class CollapsingTopDocsCollectorTests extends OpenSearchTestCase {
         }
 
         TopFieldCollector topFieldCollector = new TopFieldCollectorManager(sort, totalHits, null, Integer.MAX_VALUE, false).newCollector();
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
         searcher.search(query, collapsingCollector);
         searcher.search(query, topFieldCollector);
         CollapseTopFieldDocs collapseTopFieldDocs = collapsingCollector.getTopDocs();
@@ -213,7 +229,7 @@ public class CollapsingTopDocsCollectorTests extends OpenSearchTestCase {
         }
 
         final CollapseTopFieldDocs[] shardHits = new CollapseTopFieldDocs[subSearchers.length];
-        final Weight weight = searcher.createWeight(searcher.rewrite(new MatchAllDocsQuery()), ScoreMode.COMPLETE, 1f);
+        final Weight weight = searcher.createWeight(searcher.rewrite(MatchAllDocsQuery.INSTANCE), ScoreMode.COMPLETE, 1f);
         for (int shardIDX = 0; shardIDX < subSearchers.length; shardIDX++) {
             final SegmentSearcher subSearcher = subSearchers[shardIDX];
             final CollapsingTopDocsCollector<?> c;
@@ -405,7 +421,7 @@ public class CollapsingTopDocsCollectorTests extends OpenSearchTestCase {
         Sort sort = new Sort(sortField);
 
         final CollapsingTopDocsCollector<?> collapsingCollector = CollapsingTopDocsCollector.createNumeric("group", fieldType, sort, 10);
-        searcher.search(new MatchAllDocsQuery(), collapsingCollector);
+        searcher.search(MatchAllDocsQuery.INSTANCE, collapsingCollector);
         CollapseTopFieldDocs collapseTopFieldDocs = collapsingCollector.getTopDocs();
         assertEquals(4, collapseTopFieldDocs.scoreDocs.length);
         assertEquals(4, collapseTopFieldDocs.collapseValues.length);
@@ -444,7 +460,7 @@ public class CollapsingTopDocsCollectorTests extends OpenSearchTestCase {
         Sort sort = new Sort(new SortField("group", SortField.Type.STRING));
 
         final CollapsingTopDocsCollector<?> collapsingCollector = CollapsingTopDocsCollector.createKeyword("group", fieldType, sort, 10);
-        searcher.search(new MatchAllDocsQuery(), collapsingCollector);
+        searcher.search(MatchAllDocsQuery.INSTANCE, collapsingCollector);
         CollapseTopFieldDocs collapseTopFieldDocs = collapsingCollector.getTopDocs();
         assertEquals(4, collapseTopFieldDocs.scoreDocs.length);
         assertEquals(4, collapseTopFieldDocs.collapseValues.length);
@@ -533,6 +549,24 @@ public class CollapsingTopDocsCollectorTests extends OpenSearchTestCase {
             CollapsingTopDocsCollector.createKeyword("tag", keywordFieldType, keywordMultiSort, 10, keywordAfter);
         });
         assertEquals("The after parameter can only be used when the sort is based on the collapse field", exception.getMessage());
+
+        // SCORE and DOC sorts use a null field name and must not NPE
+        Sort[] nullFieldSorts = new Sort[] {
+            new Sort(SortField.FIELD_SCORE),
+            new Sort(SortField.FIELD_DOC),
+            Sort.RELEVANCE,
+            new Sort(new SortField(null, SortField.Type.SCORE, true)) };
+        FieldDoc nullFieldAfter = new FieldDoc(0, Float.NaN, new Object[] { 1.0f });
+        for (Sort nullFieldSort : nullFieldSorts) {
+            exception = expectThrows(IllegalArgumentException.class, () -> {
+                CollapsingTopDocsCollector.createNumeric("category", fieldType, nullFieldSort, 10, nullFieldAfter);
+            });
+            assertEquals("The after parameter can only be used when the sort is based on the collapse field", exception.getMessage());
+            exception = expectThrows(IllegalArgumentException.class, () -> {
+                CollapsingTopDocsCollector.createKeyword("tag", keywordFieldType, nullFieldSort, 10, nullFieldAfter);
+            });
+            assertEquals("The after parameter can only be used when the sort is based on the collapse field", exception.getMessage());
+        }
     }
 
     public void testSearchAfterWithNumericCollapse() throws IOException {
@@ -570,7 +604,7 @@ public class CollapsingTopDocsCollectorTests extends OpenSearchTestCase {
             ? CollapsingTopDocsCollector.createNumeric(collapseField.getField(), fieldType, sort, 5, null)
             : CollapsingTopDocsCollector.createKeyword(collapseField.getField(), fieldType, sort, 5, null);
 
-        searcher.search(new MatchAllDocsQuery(), collector1);
+        searcher.search(MatchAllDocsQuery.INSTANCE, collector1);
         CollapseTopFieldDocs results1 = collector1.getTopDocs();
 
         assertTrue("Should have results", results1.scoreDocs.length > 0);
@@ -583,7 +617,7 @@ public class CollapsingTopDocsCollectorTests extends OpenSearchTestCase {
             ? CollapsingTopDocsCollector.createNumeric(collapseField.getField(), fieldType, sort, 5, after)
             : CollapsingTopDocsCollector.createKeyword(collapseField.getField(), fieldType, sort, 5, after);
 
-        searcher.search(new MatchAllDocsQuery(), collector2);
+        searcher.search(MatchAllDocsQuery.INSTANCE, collector2);
         CollapseTopFieldDocs results2 = collector2.getTopDocs();
 
         // Verify no overlap between pages
@@ -624,7 +658,7 @@ public class CollapsingTopDocsCollectorTests extends OpenSearchTestCase {
 
         CollapsingTopDocsCollector<?> collector = CollapsingTopDocsCollector.createNumeric("group", fieldType, sort, 10, after);
 
-        searcher.search(new MatchAllDocsQuery(), collector);
+        searcher.search(MatchAllDocsQuery.INSTANCE, collector);
         CollapseTopFieldDocs results = collector.getTopDocs();
 
         assertEquals("Should have no results after last document", 0, results.scoreDocs.length);
@@ -633,6 +667,142 @@ public class CollapsingTopDocsCollectorTests extends OpenSearchTestCase {
         w.close();
         reader.close();
         dir.close();
+    }
+
+    /**
+     * Keyword collapse must resolve each segment ordinal once per leaf, not on every hit.
+     * {@code lookupOrd} decompresses the terms dictionary; repeating it is the hot path in #18861.
+     */
+    public void testKeywordLookupOrdIsCachedPerLeaf() throws IOException {
+        final int uniqueGroups = 8;
+        final int docsPerSegment = 200;
+        final int segments = 2;
+        final Directory dir = newDirectory();
+        IndexWriterConfig iwc = newIndexWriterConfig();
+        iwc.setMergePolicy(NoMergePolicy.INSTANCE);
+        iwc.setMaxBufferedDocs(IndexWriterConfig.DISABLE_AUTO_FLUSH);
+        iwc.setRAMBufferSizeMB(256);
+
+        try (IndexWriter w = new IndexWriter(dir, iwc)) {
+            for (int segment = 0; segment < segments; segment++) {
+                for (int i = 0; i < docsPerSegment; i++) {
+                    Document doc = new Document();
+                    doc.add(new SortedDocValuesField("group", new BytesRef("g" + (i % uniqueGroups))));
+                    doc.add(new NumericDocValuesField("sort", i));
+                    w.addDocument(doc);
+                }
+                w.commit();
+            }
+        }
+
+        final DirectoryReader rawReader = DirectoryReader.open(dir);
+        assertEquals(segments, rawReader.leaves().size());
+        final AtomicInteger lookupOrdCalls = new AtomicInteger();
+        final DirectoryReader countingReader = new CountingLookupOrdDirectoryReader(rawReader, lookupOrdCalls, "group");
+        // Avoid Lucene's asserting wrappers, which can call lookupOrd themselves.
+        final IndexSearcher searcher = new IndexSearcher(countingReader);
+
+        // topN > unique groups so the grouping heap never fills and every hit calls currentValue()
+        Sort sort = new Sort(new SortField("sort", SortField.Type.INT));
+        MappedFieldType fieldType = new MockFieldMapper.FakeFieldType("group");
+        final int topN = uniqueGroups + 10;
+        final int totalDocs = docsPerSegment * segments;
+
+        CollapsingTopDocsCollector<?> collector = CollapsingTopDocsCollector.createKeyword("group", fieldType, sort, topN);
+        searcher.search(MatchAllDocsQuery.INSTANCE, collector);
+        CollapseTopFieldDocs topDocs = collector.getTopDocs();
+
+        assertEquals(uniqueGroups, topDocs.scoreDocs.length);
+        assertEquals((long) totalDocs, topDocs.totalHits.value());
+        assertEquals("lookupOrd once per unique segment ordinal, not per hit", uniqueGroups * segments, lookupOrdCalls.get());
+
+        countingReader.close();
+        dir.close();
+    }
+
+    public void testKeywordCollapseReleasesOrdCache() throws IOException {
+        final Directory dir = newDirectory();
+        try (IndexWriter w = new IndexWriter(dir, newIndexWriterConfig())) {
+            for (int i = 0; i < 20; i++) {
+                Document doc = new Document();
+                doc.add(new SortedDocValuesField("group", new BytesRef("g" + (i % 4))));
+                doc.add(new NumericDocValuesField("sort", i));
+                w.addDocument(doc);
+            }
+        }
+
+        try (DirectoryReader reader = DirectoryReader.open(dir)) {
+            IndexSearcher searcher = newSearcher(reader);
+            Sort sort = new Sort(new SortField("sort", SortField.Type.INT));
+            MappedFieldType fieldType = new KeywordFieldMapper.KeywordFieldType("group");
+            CollapseContext collapseContext = new CollapseContext("group", fieldType, Collections.emptyList());
+
+            collapseContext.createTopDocs(sort, 5).close();
+            collapseContext.createTopDocs(sort, 5, null).close();
+
+            MockBigArrays bigArrays = new MockBigArrays(new MockPageCacheRecycler(Settings.EMPTY), new NoneCircuitBreakerService());
+            try (CollapsingTopDocsCollector<?> collector = collapseContext.createTopDocs(sort, 5, null, bigArrays)) {
+                searcher.search(MatchAllDocsQuery.INSTANCE, collector);
+                CollapseTopFieldDocs topDocs = collector.getTopDocs();
+                assertEquals(4, topDocs.scoreDocs.length);
+            }
+        }
+        dir.close();
+    }
+
+    /**
+     * Counts {@link SortedDocValues#lookupOrd(int)} on a single field. Used to prove keyword
+     * collapse does not decompress the terms dictionary on every collected document.
+     */
+    private static final class CountingLookupOrdDirectoryReader extends FilterDirectoryReader {
+        private final AtomicInteger lookupOrdCalls;
+        private final String field;
+
+        CountingLookupOrdDirectoryReader(DirectoryReader in, AtomicInteger lookupOrdCalls, String field) throws IOException {
+            super(in, new SubReaderWrapper() {
+                @Override
+                public LeafReader wrap(LeafReader reader) {
+                    return new FilterLeafReader(reader) {
+                        @Override
+                        public SortedDocValues getSortedDocValues(String fieldName) throws IOException {
+                            SortedDocValues dv = super.getSortedDocValues(fieldName);
+                            if (dv == null || field.equals(fieldName) == false) {
+                                return dv;
+                            }
+                            return new FilterSortedDocValues(dv) {
+                                @Override
+                                public BytesRef lookupOrd(int ord) throws IOException {
+                                    lookupOrdCalls.incrementAndGet();
+                                    return super.lookupOrd(ord);
+                                }
+                            };
+                        }
+
+                        @Override
+                        public CacheHelper getCoreCacheHelper() {
+                            return in.getCoreCacheHelper();
+                        }
+
+                        @Override
+                        public CacheHelper getReaderCacheHelper() {
+                            return in.getReaderCacheHelper();
+                        }
+                    };
+                }
+            });
+            this.lookupOrdCalls = lookupOrdCalls;
+            this.field = field;
+        }
+
+        @Override
+        protected DirectoryReader doWrapDirectoryReader(DirectoryReader in) throws IOException {
+            return new CountingLookupOrdDirectoryReader(in, lookupOrdCalls, field);
+        }
+
+        @Override
+        public CacheHelper getReaderCacheHelper() {
+            return in.getReaderCacheHelper();
+        }
     }
 
     // Helper classes for test data

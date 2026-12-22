@@ -84,7 +84,7 @@ public class RangeHistogramAggregatorTests extends AggregatorTestCase {
                 IndexSearcher searcher = new IndexSearcher(reader);
                 InternalHistogram histogram = searchAndReduce(
                     searcher,
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     aggBuilder,
                     rangeField("field", rangeType)
                 );
@@ -135,7 +135,7 @@ public class RangeHistogramAggregatorTests extends AggregatorTestCase {
                 IndexSearcher searcher = new IndexSearcher(reader);
                 InternalHistogram histogram = searchAndReduce(
                     searcher,
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     aggBuilder,
                     rangeField("field", rangeType)
                 );
@@ -184,7 +184,7 @@ public class RangeHistogramAggregatorTests extends AggregatorTestCase {
                 IndexSearcher searcher = new IndexSearcher(reader);
                 InternalHistogram histogram = searchAndReduce(
                     searcher,
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     aggBuilder,
                     rangeField("field", rangeType)
                 );
@@ -234,7 +234,7 @@ public class RangeHistogramAggregatorTests extends AggregatorTestCase {
                 IndexSearcher searcher = new IndexSearcher(reader);
                 InternalHistogram histogram = searchAndReduce(
                     searcher,
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     aggBuilder,
                     rangeField("field", rangeType)
                 );
@@ -273,7 +273,7 @@ public class RangeHistogramAggregatorTests extends AggregatorTestCase {
                 IndexSearcher searcher = new IndexSearcher(reader);
                 InternalHistogram histogram = searchAndReduce(
                     searcher,
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     aggBuilder,
                     rangeField("field", rangeType)
                 );
@@ -321,7 +321,7 @@ public class RangeHistogramAggregatorTests extends AggregatorTestCase {
                 IndexSearcher searcher = new IndexSearcher(reader);
                 InternalHistogram histogram = searchAndReduce(
                     searcher,
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     aggBuilder,
                     rangeField("field", rangeType)
                 );
@@ -357,7 +357,7 @@ public class RangeHistogramAggregatorTests extends AggregatorTestCase {
                 IndexSearcher searcher = new IndexSearcher(reader);
                 InternalHistogram histogram = searchAndReduce(
                     searcher,
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     aggBuilder,
                     rangeField("field", rangeType)
                 );
@@ -419,7 +419,7 @@ public class RangeHistogramAggregatorTests extends AggregatorTestCase {
                 IndexSearcher searcher = new IndexSearcher(reader);
                 InternalHistogram histogram = searchAndReduce(
                     searcher,
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     aggBuilder,
                     rangeField("field", rangeType)
                 );
@@ -473,7 +473,7 @@ public class RangeHistogramAggregatorTests extends AggregatorTestCase {
                 IndexSearcher searcher = new IndexSearcher(reader);
                 Exception e = expectThrows(
                     IllegalArgumentException.class,
-                    () -> searchAndReduce(searcher, new MatchAllDocsQuery(), aggBuilder, rangeField("field", rangeType))
+                    () -> searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, aggBuilder, rangeField("field", rangeType))
                 );
                 assertThat(e.getMessage(), equalTo("Expected numeric range type but found non-numeric range [ip_range]"));
             }
@@ -527,7 +527,7 @@ public class RangeHistogramAggregatorTests extends AggregatorTestCase {
         };
         testCase(
             request,
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             buildIndex,
             verify,
             rangeField("outer", RangeType.LONG),

@@ -172,9 +172,12 @@ public class RestController implements HttpServerTransport.Dispatcher {
      * @param deprecationMessage The message to log and send as a header in the response
      */
     protected void registerAsDeprecatedHandler(RestRequest.Method method, String path, RestHandler handler, String deprecationMessage) {
-        assert (handler instanceof DeprecationRestHandler) == false;
+        registerAsDeprecatedHandler(new RestHandler.DeprecatedRoute(method, path, deprecationMessage), handler);
+    }
 
-        registerHandler(method, path, new DeprecationRestHandler(handler, deprecationMessage, deprecationLogger));
+    private void registerAsDeprecatedHandler(RestHandler.DeprecatedRoute route, RestHandler handler) {
+        assert (handler instanceof DeprecationRestHandler) == false;
+        registerHandler(route, new DeprecationRestHandler(handler, route.getDeprecationMessage(), deprecationLogger));
     }
 
     /**
@@ -208,19 +211,24 @@ public class RestController implements HttpServerTransport.Dispatcher {
         RestRequest.Method deprecatedMethod,
         String deprecatedPath
     ) {
-        // e.g., [POST /_optimize] is deprecated! Use [POST /_forcemerge] instead.
-        final String deprecationMessage = "["
-            + deprecatedMethod.name()
-            + " "
-            + deprecatedPath
-            + "] is deprecated! Use ["
-            + method.name()
-            + " "
-            + path
-            + "] instead.";
+        registerWithDeprecatedHandler(new RestHandler.ReplacedRoute(method, path, deprecatedMethod, deprecatedPath), handler);
+    }
 
-        registerHandler(method, path, handler);
-        registerAsDeprecatedHandler(deprecatedMethod, deprecatedPath, handler, deprecationMessage);
+    private void registerWithDeprecatedHandler(RestHandler.ReplacedRoute route, RestHandler handler) {
+        final String deprecationMessage = "["
+            + route.getDeprecatedMethod().name()
+            + " "
+            + route.getDeprecatedPath()
+            + "] is deprecated! Use ["
+            + route.getMethod().name()
+            + " "
+            + route.getPath()
+            + "] instead.";
+        registerHandler(route, handler);
+        registerAsDeprecatedHandler(
+            new RestHandler.DeprecatedRoute(route.getDeprecatedMethod(), route.getDeprecatedPath(), deprecationMessage, route.parameters()),
+            handler
+        );
     }
 
     /**
@@ -231,17 +239,25 @@ public class RestController implements HttpServerTransport.Dispatcher {
      * @param method GET, POST, etc.
      */
     protected void registerHandler(RestRequest.Method method, String path, RestHandler handler) {
+        registerHandler(new RestHandler.Route(method, path), handler);
+    }
+
+    void registerHandler(RestHandler.Route route, RestHandler handler) {
         if (handler instanceof BaseRestHandler baseRestHandler) {
             usageService.addRestHandler(baseRestHandler);
         }
-        registerHandlerNoWrap(method, path, handlerWrapper.apply(handler));
+        registerHandlerNoWrap(route, handlerWrapper.apply(handler));
     }
 
     private void registerHandlerNoWrap(RestRequest.Method method, String path, RestHandler maybeWrappedHandler) {
+        registerHandlerNoWrap(new RestHandler.Route(method, path), maybeWrappedHandler);
+    }
+
+    private void registerHandlerNoWrap(RestHandler.Route route, RestHandler maybeWrappedHandler) {
         handlers.insertOrUpdate(
-            path,
-            new RestMethodHandlers(path, maybeWrappedHandler, method),
-            (mHandlers, newMHandler) -> mHandlers.addMethods(maybeWrappedHandler, method)
+            route.getPath(),
+            new RestMethodHandlers(route, maybeWrappedHandler),
+            (mHandlers, newMHandler) -> mHandlers.addRoute(route, maybeWrappedHandler)
         );
     }
 
@@ -250,19 +266,9 @@ public class RestController implements HttpServerTransport.Dispatcher {
      * and {@code path} combinations.
      */
     public void registerHandler(final RestHandler restHandler) {
-        restHandler.routes().forEach(route -> registerHandler(route.getMethod(), route.getPath(), restHandler));
-        restHandler.deprecatedRoutes()
-            .forEach(route -> registerAsDeprecatedHandler(route.getMethod(), route.getPath(), restHandler, route.getDeprecationMessage()));
-        restHandler.replacedRoutes()
-            .forEach(
-                route -> registerWithDeprecatedHandler(
-                    route.getMethod(),
-                    route.getPath(),
-                    restHandler,
-                    route.getDeprecatedMethod(),
-                    route.getDeprecatedPath()
-                )
-            );
+        restHandler.routes().forEach(route -> registerHandler(route, restHandler));
+        restHandler.deprecatedRoutes().forEach(route -> registerAsDeprecatedHandler(route, restHandler));
+        restHandler.replacedRoutes().forEach(route -> registerWithDeprecatedHandler(route, restHandler));
     }
 
     @Override
@@ -326,7 +332,8 @@ public class RestController implements HttpServerTransport.Dispatcher {
         }
     }
 
-    private void dispatchRequest(RestRequest request, RestChannel channel, RestHandler handler) throws Exception {
+    private void dispatchRequest(RestRequest request, RestChannel channel, RestMethodHandlers.RegisteredRoute match) throws Exception {
+        RestHandler handler = match.handler();
         final int contentLength = request.content().length();
         final MediaType mediaType = request.getMediaType();
         if (contentLength > 0) {
@@ -388,7 +395,8 @@ public class RestController implements HttpServerTransport.Dispatcher {
                 client.threadPool().getThreadContext().putHeader(SYSTEM_INDEX_ACCESS_CONTROL_HEADER_KEY, Boolean.FALSE.toString());
             }
 
-            handler.handleRequest(request, responseChannel, client);
+            RestRequest routed = match.route().parameters().isEmpty() ? request : new RestRequest(request, match.route());
+            handler.handleRequest(routed, responseChannel, client);
         } catch (Exception e) {
             responseChannel.sendResponse(new BytesRestResponse(responseChannel, e));
         }
@@ -466,19 +474,14 @@ public class RestController implements HttpServerTransport.Dispatcher {
             // Loop through all possible handlers, attempting to dispatch the request
             Iterator<RestMethodHandlers> allHandlers = getAllRestMethodHandlers(request.params(), rawPath);
             while (allHandlers.hasNext()) {
-                final RestHandler handler;
                 final RestMethodHandlers handlers = allHandlers.next();
-                if (handlers == null) {
-                    handler = null;
-                } else {
-                    handler = handlers.getHandler(requestMethod);
-                }
-                if (handler == null) {
+                final var match = handlers == null ? null : handlers.getRegisteredRoute(requestMethod);
+                if (match == null) {
                     if (handleNoHandlerFound(rawPath, requestMethod, uri, channel)) {
                         return;
                     }
                 } else {
-                    dispatchRequest(request, channel, handler);
+                    dispatchRequest(request, channel, match);
                     return;
                 }
             }
@@ -607,7 +610,10 @@ public class RestController implements HttpServerTransport.Dispatcher {
         private final RestChannel delegate;
         private final CircuitBreakerService circuitBreakerService;
         private final int contentLength;
-        private final AtomicBoolean closed = new AtomicBoolean();
+        /** Guards the in-flight-requests breaker release, which must happen exactly once. */
+        private final AtomicBoolean released = new AtomicBoolean();
+        /** Guards the response handoff. Claimed atomically and reset if the delegate rejects the response. */
+        private final AtomicBoolean responseSent = new AtomicBoolean();
 
         ResourceHandlingHttpChannel(RestChannel delegate, CircuitBreakerService circuitBreakerService, int contentLength) {
             this.delegate = delegate;
@@ -657,16 +663,26 @@ public class RestController implements HttpServerTransport.Dispatcher {
 
         @Override
         public void sendResponse(RestResponse response) {
-            close();
-            delegate.sendResponse(response);
+            if (responseSent.compareAndSet(false, true) == false) {
+                throw new IllegalStateException("A response was already sent on this channel");
+            }
+            boolean accepted = false;
+            try {
+                releaseRequestBytes();
+                delegate.sendResponse(response);
+                accepted = true;
+            } finally {
+                if (accepted == false) {
+                    // Nothing reached the client, so the failure response must still be allowed through this channel.
+                    responseSent.set(false);
+                }
+            }
         }
 
-        private void close() {
-            // attempt to close once atomically
-            if (closed.compareAndSet(false, true) == false) {
-                throw new IllegalStateException("Channel is already closed");
+        private void releaseRequestBytes() {
+            if (released.compareAndSet(false, true)) {
+                inFlightRequestsBreaker(circuitBreakerService).addWithoutBreaking(-contentLength);
             }
-            inFlightRequestsBreaker(circuitBreakerService).addWithoutBreaking(-contentLength);
         }
     }
 
@@ -674,7 +690,10 @@ public class RestController implements HttpServerTransport.Dispatcher {
         private final StreamingRestChannel delegate;
         private final CircuitBreakerService circuitBreakerService;
         private final int contentLength;
-        private final AtomicBoolean closed = new AtomicBoolean();
+        /** Guards the in-flight-requests breaker release, which must happen exactly once. */
+        private final AtomicBoolean released = new AtomicBoolean();
+        /** Guards the response handoff. Claimed atomically and reset if subscription setup rejects the response. */
+        private final AtomicBoolean responseSent = new AtomicBoolean();
         private final AtomicBoolean subscribed = new AtomicBoolean();
 
         StreamHandlingHttpChannel(StreamingRestChannel delegate, CircuitBreakerService circuitBreakerService, int contentLength) {
@@ -725,15 +744,28 @@ public class RestController implements HttpServerTransport.Dispatcher {
 
         @Override
         public void sendResponse(RestResponse response) {
-            close();
-
-            // Check if subscribe() is already called, the headers and status are going to be sent
-            // over so we need to populate those **before** that, if possible.
-            if (subscribed.get() == false) {
-                prepareResponse(response.status(), Map.of("Content-Type", List.of(response.contentType())));
+            if (responseSent.compareAndSet(false, true) == false) {
+                throw new IllegalStateException("A response was already sent on this channel");
             }
+            boolean handedOff = false;
+            try {
+                releaseRequestBytes();
 
-            Mono.from(this).ignoreElement().then(Mono.just(response)).subscribe(delegate::sendResponse);
+                // Check if subscribe() is already called, the headers and status are going to be sent
+                // over so we need to populate those **before** that, if possible.
+                if (subscribed.get() == false) {
+                    prepareResponse(response.status(), Map.of("Content-Type", List.of(response.contentType())));
+                }
+
+                Mono.from(this).ignoreElement().then(Mono.just(response)).subscribe(delegate::sendResponse);
+                // The delegate is invoked from the subscription above rather than inline, so a later failure is not
+                // observable here. Handing the response to the subscription is the strongest signal available.
+                handedOff = true;
+            } finally {
+                if (handedOff == false) {
+                    responseSent.set(false);
+                }
+            }
         }
 
         @Override
@@ -752,12 +784,10 @@ public class RestController implements HttpServerTransport.Dispatcher {
             delegate.subscribe(subscriber);
         }
 
-        private void close() {
-            // attempt to close once atomically
-            if (closed.compareAndSet(false, true) == false) {
-                throw new IllegalStateException("Channel is already closed");
+        private void releaseRequestBytes() {
+            if (released.compareAndSet(false, true)) {
+                inFlightRequestsBreaker(circuitBreakerService).addWithoutBreaking(-contentLength);
             }
-            inFlightRequestsBreaker(circuitBreakerService).addWithoutBreaking(-contentLength);
         }
 
         @Override

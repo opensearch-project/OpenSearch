@@ -158,15 +158,15 @@ public class SearchCancellationTests extends OpenSearchTestCase {
             searchContext
         );
 
-        searcher.search(new MatchAllDocsQuery(), collector1);
+        searcher.search(MatchAllDocsQuery.INSTANCE, collector1);
         assertThat(collector1.getTotalHits(), equalTo(reader.numDocs()));
 
         searcher.addQueryCancellation(cancellation);
-        expectThrows(TaskCancelledException.class, () -> searcher.search(new MatchAllDocsQuery(), collector1));
+        expectThrows(TaskCancelledException.class, () -> searcher.search(MatchAllDocsQuery.INSTANCE, collector1));
 
         searcher.removeQueryCancellation(cancellation);
         TotalHitCountCollector collector2 = new TotalHitCountCollector();
-        searcher.search(new MatchAllDocsQuery(), collector2);
+        searcher.search(MatchAllDocsQuery.INSTANCE, collector2);
         assertThat(collector2.getTotalHits(), equalTo(reader.numDocs()));
     }
 
@@ -265,7 +265,7 @@ public class SearchCancellationTests extends OpenSearchTestCase {
         assertNotEquals(DocIdSetIterator.NO_MORE_DOCS, postingsEnum.nextDoc());
 
         // Cancel and get a fresh PostingsEnum — first nextDoc() should throw
-        // because ExitablePostingsEnum checks on calls == 0 (first call)
+        // because ExitablePostingsEnum checks before its first operation
         cancelled.set(true);
         PostingsEnum postingsEnum2 = termsEnum.postings(null, PostingsEnum.NONE);
         expectThrows(TaskCancelledException.class, postingsEnum2::nextDoc);

@@ -182,7 +182,7 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
 
     public void testNumbers() throws IOException {
         testAggregation(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             fieldConfigs(asList(INT_FIELD, LONG_FIELD, FLOAT_FIELD, DOUBLE_FIELD)),
             NONE_DECORATOR,
             iw -> {
@@ -285,7 +285,7 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
     }
 
     public void testMixNumberAndKeyword() throws IOException {
-        testAggregation(new MatchAllDocsQuery(), fieldConfigs(asList(KEYWORD_FIELD, INT_FIELD, FLOAT_FIELD)), NONE_DECORATOR, iw -> {
+        testAggregation(MatchAllDocsQuery.INSTANCE, fieldConfigs(asList(KEYWORD_FIELD, INT_FIELD, FLOAT_FIELD)), NONE_DECORATOR, iw -> {
             iw.addDocument(
                 asList(
                     new SortedDocValuesField(KEYWORD_FIELD, new BytesRef("a")),
@@ -326,7 +326,7 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
     }
 
     public void testMultiValuesField() throws IOException {
-        testAggregation(new MatchAllDocsQuery(), fieldConfigs(asList(KEYWORD_FIELD, INT_FIELD)), NONE_DECORATOR, iw -> {
+        testAggregation(MatchAllDocsQuery.INSTANCE, fieldConfigs(asList(KEYWORD_FIELD, INT_FIELD)), NONE_DECORATOR, iw -> {
             iw.addDocument(
                 asList(
                     new SortedSetDocValuesField(KEYWORD_FIELD, new BytesRef("a")),
@@ -350,7 +350,7 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
             MatcherAssert.assertThat(h.getBuckets().get(2).getKey(), contains(equalTo("b"), equalTo(1L)));
         });
 
-        testAggregation(new MatchAllDocsQuery(), fieldConfigs(asList(KEYWORD_FIELD, INT_FIELD)), NONE_DECORATOR, iw -> {
+        testAggregation(MatchAllDocsQuery.INSTANCE, fieldConfigs(asList(KEYWORD_FIELD, INT_FIELD)), NONE_DECORATOR, iw -> {
             iw.addDocument(
                 asList(
                     new SortedSetDocValuesField(KEYWORD_FIELD, new BytesRef("a")),
@@ -388,7 +388,7 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
 
     public void testScripts() throws IOException {
         testAggregation(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             asList(
                 new MultiTermsValuesSourceConfig.Builder().setFieldName(KEYWORD_FIELD).build(),
                 new MultiTermsValuesSourceConfig.Builder().setScript(
@@ -424,7 +424,7 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
 
     public void testScriptsWithoutValueTypeHint() throws IOException {
         testAggregation(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             asList(
                 new MultiTermsValuesSourceConfig.Builder().setFieldName(KEYWORD_FIELD).build(),
                 new MultiTermsValuesSourceConfig.Builder().setScript(
@@ -460,7 +460,7 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
 
     public void testValueScripts() throws IOException {
         testAggregation(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             asList(
                 new MultiTermsValuesSourceConfig.Builder().setFieldName(KEYWORD_FIELD).build(),
                 new MultiTermsValuesSourceConfig.Builder().setFieldName(FIELD_NAME)
@@ -495,7 +495,7 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
     }
 
     public void testOrderByMetrics() throws IOException {
-        testAggregation(new MatchAllDocsQuery(), fieldConfigs(asList(KEYWORD_FIELD, INT_FIELD)), b -> {
+        testAggregation(MatchAllDocsQuery.INSTANCE, fieldConfigs(asList(KEYWORD_FIELD, INT_FIELD)), b -> {
             b.order(BucketOrder.aggregation("max", false));
             b.subAggregation(new MaxAggregationBuilder("max").field(FLOAT_FIELD));
         }, iw -> {
@@ -557,7 +557,7 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
 
     public void testNumberFieldFormat() throws IOException {
         testAggregation(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             asList(term(KEYWORD_FIELD), new MultiTermsValuesSourceConfig.Builder().setFieldName(DOUBLE_FIELD).setFormat("00.00").build()),
             null,
             iw -> {
@@ -588,7 +588,7 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
 
     public void testDates() throws IOException {
         testAggregation(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             asList(new MultiTermsValuesSourceConfig.Builder().setFieldName(DATE_FIELD).build(), term(KEYWORD_FIELD)),
             null,
             iw -> {
@@ -639,7 +639,7 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
 
     public void testDatesFieldFormat() throws IOException {
         testAggregation(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             asList(
                 new MultiTermsValuesSourceConfig.Builder().setFieldName(DATE_FIELD).setFormat("yyyy/MM/dd").build(),
                 term(KEYWORD_FIELD)
@@ -732,7 +732,7 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
 
     private void ipAndKeywordTest(Consumer<MultiTermsAggregationBuilder> builderDecorator, Consumer<InternalMultiTerms> verify)
         throws IOException {
-        testAggregation(new MatchAllDocsQuery(), fieldConfigs(asList(KEYWORD_FIELD, IP_FIELD)), builderDecorator, iw -> {
+        testAggregation(MatchAllDocsQuery.INSTANCE, fieldConfigs(asList(KEYWORD_FIELD, IP_FIELD)), builderDecorator, iw -> {
             iw.addDocument(
                 asList(
                     new SortedDocValuesField(KEYWORD_FIELD, new BytesRef("a")),
@@ -761,14 +761,14 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
     }
 
     public void testEmpty() throws IOException {
-        testAggregation(new MatchAllDocsQuery(), fieldConfigs(asList(KEYWORD_FIELD, INT_FIELD)), NONE_DECORATOR, iw -> {}, h -> {
+        testAggregation(MatchAllDocsQuery.INSTANCE, fieldConfigs(asList(KEYWORD_FIELD, INT_FIELD)), NONE_DECORATOR, iw -> {}, h -> {
             MatcherAssert.assertThat(h.getName(), equalTo(AGG_NAME));
             MatcherAssert.assertThat(h.getBuckets(), hasSize(0));
         });
     }
 
     public void testNull() throws IOException {
-        testAggregation(new MatchAllDocsQuery(), fieldConfigs(asList(KEYWORD_FIELD, INT_FIELD, FLOAT_FIELD)), NONE_DECORATOR, iw -> {
+        testAggregation(MatchAllDocsQuery.INSTANCE, fieldConfigs(asList(KEYWORD_FIELD, INT_FIELD, FLOAT_FIELD)), NONE_DECORATOR, iw -> {
             iw.addDocument(
                 asList(
                     new SortedDocValuesField(KEYWORD_FIELD, new BytesRef("a")),
@@ -797,7 +797,7 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
 
     public void testMissing() throws IOException {
         testAggregation(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             asList(
                 new MultiTermsValuesSourceConfig.Builder().setFieldName(KEYWORD_FIELD).setMissing("a").build(),
                 new MultiTermsValuesSourceConfig.Builder().setFieldName(INT_FIELD).setMissing(1).build(),
@@ -846,7 +846,7 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
     }
 
     public void testMixKeywordAndBoolean() throws IOException {
-        testAggregation(new MatchAllDocsQuery(), fieldConfigs(asList(KEYWORD_FIELD, BOOL_FIELD)), NONE_DECORATOR, iw -> {
+        testAggregation(MatchAllDocsQuery.INSTANCE, fieldConfigs(asList(KEYWORD_FIELD, BOOL_FIELD)), NONE_DECORATOR, iw -> {
             iw.addDocument(asList(new SortedDocValuesField(KEYWORD_FIELD, new BytesRef("a")), new NumericDocValuesField(BOOL_FIELD, 1)));
             iw.addDocument(asList(new SortedDocValuesField(KEYWORD_FIELD, new BytesRef("a")), new NumericDocValuesField(BOOL_FIELD, 0)));
             iw.addDocument(asList(new SortedDocValuesField(KEYWORD_FIELD, new BytesRef("b")), new NumericDocValuesField(BOOL_FIELD, 0)));
@@ -872,7 +872,7 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
         assertThrows(
             IllegalArgumentException.class,
             () -> testAggregation(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 asList(term(KEYWORD_FIELD), term(GEO_POINT_FIELD)),
                 NONE_DECORATOR,
                 iw -> {},
@@ -882,7 +882,7 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
     }
 
     public void testMinDocCount() throws IOException {
-        testAggregation(new MatchAllDocsQuery(), fieldConfigs(asList(KEYWORD_FIELD, INT_FIELD)), b -> b.minDocCount(2), iw -> {
+        testAggregation(MatchAllDocsQuery.INSTANCE, fieldConfigs(asList(KEYWORD_FIELD, INT_FIELD)), b -> b.minDocCount(2), iw -> {
             iw.addDocument(asList(new SortedDocValuesField(KEYWORD_FIELD, new BytesRef("a")), new NumericDocValuesField(INT_FIELD, 1)));
             iw.addDocument(asList(new SortedDocValuesField(KEYWORD_FIELD, new BytesRef("a")), new NumericDocValuesField(INT_FIELD, 1)));
             iw.addDocument(asList(new SortedDocValuesField(KEYWORD_FIELD, new BytesRef("a")), new NumericDocValuesField(INT_FIELD, 2)));
@@ -897,7 +897,7 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
 
     public void testIncludeExclude() throws IOException {
         testAggregation(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             asList(
                 new MultiTermsValuesSourceConfig.Builder().setFieldName(KEYWORD_FIELD)
                     .setIncludeExclude(new IncludeExclude("a", null))
@@ -958,7 +958,8 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
             context,
             parent,
             cardinality,
-            metadata
+            metadata,
+            null
         );
         InternalAggregation emptyAgg = mAgg.buildEmptyAggregation();
 

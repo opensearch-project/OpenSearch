@@ -60,6 +60,7 @@ import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.core.xcontent.XContentParser;
 import org.opensearch.core.xcontent.XContentParser.Token;
+import org.opensearch.index.IndexSettings;
 import org.opensearch.index.compositeindex.datacube.DimensionType;
 import org.opensearch.index.document.SortedUnsignedLongDocValuesRangeQuery;
 import org.opensearch.index.document.SortedUnsignedLongDocValuesSetQuery;
@@ -1202,7 +1203,7 @@ public class NumberFieldMapper extends ParametrizedFieldMapper {
                     boolean lowerTermHasDecimalPart = hasDecimalPart(lowerTerm);
                     if ((lowerTermHasDecimalPart == false && includeLower == false) || (lowerTermHasDecimalPart && signum(lowerTerm) > 0)) {
                         if (l == Integer.MAX_VALUE) {
-                            return new MatchNoDocsQuery();
+                            return MatchNoDocsQuery.INSTANCE;
                         }
                         ++l;
                     }
@@ -1212,7 +1213,7 @@ public class NumberFieldMapper extends ParametrizedFieldMapper {
                     boolean upperTermHasDecimalPart = hasDecimalPart(upperTerm);
                     if ((upperTermHasDecimalPart == false && includeUpper == false) || (upperTermHasDecimalPart && signum(upperTerm) < 0)) {
                         if (u == Integer.MIN_VALUE) {
-                            return new MatchNoDocsQuery();
+                            return MatchNoDocsQuery.INSTANCE;
                         }
                         --u;
                     }
@@ -1857,7 +1858,7 @@ public class NumberFieldMapper extends ParametrizedFieldMapper {
                 boolean lowerTermHasDecimalPart = hasDecimalPart(lowerTerm);
                 if ((lowerTermHasDecimalPart == false && includeLower == false) || (lowerTermHasDecimalPart && signum(lowerTerm) > 0)) {
                     if (l == Long.MAX_VALUE) {
-                        return new MatchNoDocsQuery();
+                        return MatchNoDocsQuery.INSTANCE;
                     }
                     ++l;
                 }
@@ -1867,7 +1868,7 @@ public class NumberFieldMapper extends ParametrizedFieldMapper {
                 boolean upperTermHasDecimalPart = hasDecimalPart(upperTerm);
                 if ((upperTermHasDecimalPart == false && includeUpper == false) || (upperTermHasDecimalPart && signum(upperTerm) < 0)) {
                     if (u == Long.MIN_VALUE) {
-                        return new MatchNoDocsQuery();
+                        return MatchNoDocsQuery.INSTANCE;
                     }
                     --u;
                 }
@@ -1898,7 +1899,7 @@ public class NumberFieldMapper extends ParametrizedFieldMapper {
                 boolean lowerTermHasDecimalPart = hasDecimalPart(lowerTerm);
                 if ((lowerTermHasDecimalPart == false && includeLower == false) || (lowerTermHasDecimalPart && signum(lowerTerm) > 0)) {
                     if (l.compareTo(Numbers.MAX_UNSIGNED_LONG_VALUE) == 0) {
-                        return new MatchNoDocsQuery();
+                        return MatchNoDocsQuery.INSTANCE;
                     }
                     l = l.add(BigInteger.ONE);
                 }
@@ -1908,13 +1909,13 @@ public class NumberFieldMapper extends ParametrizedFieldMapper {
                 boolean upperTermHasDecimalPart = hasDecimalPart(upperTerm);
                 if ((upperTermHasDecimalPart == false && includeUpper == false) || (upperTermHasDecimalPart && signum(upperTerm) < 0)) {
                     if (u.compareTo(Numbers.MAX_UNSIGNED_LONG_VALUE) == 0) {
-                        return new MatchNoDocsQuery();
+                        return MatchNoDocsQuery.INSTANCE;
                     }
                     u = u.subtract(BigInteger.ONE);
                 }
             }
             if (l.compareTo(u) > 0) {
-                return new MatchNoDocsQuery();
+                return MatchNoDocsQuery.INSTANCE;
             }
             return builder.apply(l, u);
         }
@@ -1977,6 +1978,12 @@ public class NumberFieldMapper extends ParametrizedFieldMapper {
         @Override
         protected FieldTypeCapabilities.Capability searchCapability() {
             return FieldTypeCapabilities.Capability.POINT_RANGE;
+        }
+
+        /** Still searchable from doc values when the index uses a pluggable data format. */
+        @Override
+        public boolean isSearchableViaDocValues(IndexSettings indexSettings) {
+            return isSearchable() || (indexSettings != null && indexSettings.isPluggableDataFormatEnabled() && hasDocValues());
         }
 
         public NumberType numberType() {

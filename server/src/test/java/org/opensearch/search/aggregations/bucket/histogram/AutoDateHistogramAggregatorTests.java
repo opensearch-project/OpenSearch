@@ -119,11 +119,11 @@ public class AutoDateHistogramAggregatorTests extends DateHistogramAggregatorTes
         ZonedDateTime.of(2017, 12, 12, 22, 55, 46, 0, ZoneOffset.UTC)
     );
 
-    private static final Query DEFAULT_QUERY = new MatchAllDocsQuery();
+    private static final Query DEFAULT_QUERY = MatchAllDocsQuery.INSTANCE;
 
     public void testMatchNoDocs() throws IOException {
         testSearchCase(
-            new MatchNoDocsQuery(),
+            MatchNoDocsQuery.INSTANCE,
             DATES_WITH_TIME,
             aggregation -> aggregation.setNumBuckets(10).field(DATE_FIELD),
             histogram -> {
@@ -1372,7 +1372,7 @@ public class AutoDateHistogramAggregatorTests extends DateHistogramAggregatorTes
                 AggregatorFactories factories = AggregatorFactories.builder()
                     .addAggregator(builder)
                     .build(
-                        createSearchContext(searcher, createIndexSettings(), new MatchAllDocsQuery(), null, dft, nft)
+                        createSearchContext(searcher, createIndexSettings(), MatchAllDocsQuery.INSTANCE, null, dft, nft)
                             .getQueryShardContext(),
                         null
                     );

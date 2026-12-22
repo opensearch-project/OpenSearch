@@ -34,6 +34,7 @@ package org.opensearch.common.blobstore;
 
 import org.apache.logging.log4j.LogManager;
 import org.opensearch.cluster.metadata.CryptoMetadata;
+import org.opensearch.common.CheckedFunction;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.core.action.ActionListener;
@@ -69,6 +70,26 @@ public interface BlobContainer {
      * @return  {@code true} if a blob exists in the {@link BlobContainer} with the given name, and {@code false} otherwise.
      */
     boolean blobExists(String blobName) throws IOException;
+
+    /**
+     * Returns metadata for one exact blob name.
+     *
+     * <p>This method guarantees exact-name resolution, not a native object-properties request or listing-free lookup.
+     * For compatibility, the default implementation uses prefix listing and verifies the returned name matches exactly.
+     * Providers should override this method when they expose a native object-properties operation to avoid prefix listing.
+     *
+     * @param blobName The exact blob name.
+     * @return Metadata for the requested blob.
+     * @throws NoSuchFileException if the blob does not exist.
+     * @throws IOException if the metadata cannot be read.
+     */
+    default BlobMetadata getBlobMetadata(String blobName) throws IOException {
+        final List<BlobMetadata> metadata = listBlobsByPrefixInSortedOrder(blobName, 1, BlobNameSortOrder.LEXICOGRAPHIC);
+        if (metadata.size() == 1 && metadata.get(0).name().equals(blobName)) {
+            return metadata.get(0);
+        }
+        throw new NoSuchFileException(blobName);
+    }
 
     /**
      * Creates a new {@link InputStream} for the given blob name.
@@ -418,5 +439,26 @@ public interface BlobContainer {
         List<BlobMetadata> blobNames = new ArrayList<>(listBlobsByPrefix(blobNamePrefix).values());
         blobNames.sort(blobNameSortOrder.comparator());
         return blobNames.subList(0, Math.min(blobNames.size(), limit));
+    }
+
+    /**
+     * Lists the blobs that match the prefix in sorted order, one page at a time, without holding the whole listing. Pages come
+     * in order and are never empty. The listing stops when the consumer returns false or after the last page. Consumer
+     * exceptions propagate unchanged, and a failed listing may already have delivered pages. The default lists nothing.
+     *
+     * @param blobNamePrefix    the prefix to match against blob names in the container
+     * @param startAfter        list only blobs whose names sort after this name, or null to start from the first blob
+     * @param blobNameSortOrder the order to list blobs in
+     * @param pageConsumer      receives each page; returns false to stop the listing
+     * @return false, without calling {@code pageConsumer}, if this container cannot list page by page in this order
+     * @throws IOException if the listing fails
+     */
+    default boolean listBlobsByPrefixInSortedOrderByPage(
+        String blobNamePrefix,
+        @Nullable String startAfter,
+        BlobNameSortOrder blobNameSortOrder,
+        CheckedFunction<List<BlobMetadata>, Boolean, IOException> pageConsumer
+    ) throws IOException {
+        return false;
     }
 }

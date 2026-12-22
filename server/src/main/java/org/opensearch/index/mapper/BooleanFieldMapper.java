@@ -48,6 +48,7 @@ import org.opensearch.common.Nullable;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.xcontent.support.XContentMapValues;
 import org.opensearch.core.xcontent.XContentParser;
+import org.opensearch.index.IndexSettings;
 import org.opensearch.index.engine.dataformat.FieldTypeCapabilities;
 import org.opensearch.index.fielddata.IndexFieldData;
 import org.opensearch.index.fielddata.IndexNumericFieldData.NumericType;
@@ -196,6 +197,12 @@ public class BooleanFieldMapper extends ParametrizedFieldMapper {
             return CONTENT_TYPE;
         }
 
+        /** Still searchable from doc values when the index uses a pluggable data format. */
+        @Override
+        public boolean isSearchableViaDocValues(IndexSettings indexSettings) {
+            return isSearchable() || (indexSettings != null && indexSettings.isPluggableDataFormatEnabled() && hasDocValues());
+        }
+
         @Override
         public ValueFetcher valueFetcher(QueryShardContext context, SearchLookup searchLookup, String format) {
             if (format != null) {
@@ -330,16 +337,16 @@ public class BooleanFieldMapper extends ParametrizedFieldMapper {
 
             if (lowerTerm == upperTerm) {
                 if (!includeLower || !includeUpper) {
-                    return new MatchNoDocsQuery();
+                    return MatchNoDocsQuery.INSTANCE;
                 }
                 return termQuery(lowerTerm.equals(Values.TRUE), context);
             }
 
             if (lowerTerm.equals(Values.TRUE)) {
-                return new MatchNoDocsQuery();
+                return MatchNoDocsQuery.INSTANCE;
             }
             if (!includeLower && !includeUpper) {
-                return new MatchNoDocsQuery();
+                return MatchNoDocsQuery.INSTANCE;
             } else if (!includeLower) {
                 return termQuery(true, context);
             } else if (!includeUpper) {
