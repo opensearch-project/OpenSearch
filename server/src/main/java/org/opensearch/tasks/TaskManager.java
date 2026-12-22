@@ -178,12 +178,13 @@ public class TaskManager implements ClusterStateApplier {
         }
 
         /**
-         * Invoked after a task's response has been handed to the delegate listener (for a REST
-         * request, after the response was sent). Fires exactly once per completed top-level transport
-         * action, including when the delegate listener itself throws, strictly after
-         * {@link #onTaskCompleted(Task, TaskOutcome)} and after the task is unregistered. Unlike
-         * completion, this runs off the request's critical path. It is not reached by overriding
-         * {@link TaskManager#unregister(Task, TaskOutcome)}; override this method to observe delivery.
+         * Invoked after the listener passed to {@code TransportAction#execute(Request, ActionListener)} or its
+         * {@code TaskListener} variant has returned, including when it threw. Runs on that same thread, after the
+         * task is unregistered and after {@link #onTaskCompleted(Task, TaskOutcome)}. Fires once per such
+         * {@code execute} call, so actions executed through a node client from inside another action fire it too;
+         * filter on {@link Task#getAction()} or the parent task id. Tasks registered by a transport request handler
+         * do not fire it. If the listener forks or chains further calls, the response may not have been sent yet.
+         * It is not reached by overriding {@link TaskManager#unregister(Task, TaskOutcome)}.
          *
          * @opensearch.experimental
          */
@@ -375,9 +376,9 @@ public class TaskManager implements ClusterStateApplier {
     }
 
     /**
-     * Notify listeners that a task's response has been handed to its delegate listener. Runs after the
-     * task is unregistered and off the request's critical path, so a listener exception is logged and
-     * swallowed rather than surfaced to the caller.
+     * Notify listeners that the listener passed to {@code TransportAction#execute} has returned. Runs on the
+     * caller's thread after the task is unregistered; a listener exception is logged and swallowed rather than
+     * surfaced to the caller.
      */
     public void onTaskResponseDelivered(Task task) {
         for (TaskEventListeners taskEventListener : taskEventListeners) {
