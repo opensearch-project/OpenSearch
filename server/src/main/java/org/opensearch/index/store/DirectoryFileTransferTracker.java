@@ -81,23 +81,33 @@ public class DirectoryFileTransferTracker {
         return transferredBytesFailed.get();
     }
 
+    /** Records a failure for callers that supply a wall-clock start time in epoch milliseconds. */
     public void addTransferredBytesFailed(long size, long startTimeInMs) {
+        recordFailedTransfer(size, System.currentTimeMillis() - startTimeInMs);
+    }
+
+    void recordFailedTransfer(long size, long elapsedMillis) {
         transferredBytesFailed.getAndAdd(size);
-        addTotalTransferTimeInMs(Math.max(1, System.currentTimeMillis() - startTimeInMs));
+        addTotalTransferTimeInMs(Math.max(1, elapsedMillis));
     }
 
     public long getTransferredBytesSucceeded() {
         return transferredBytesSucceeded.get();
     }
 
+    /** Records a success for callers that supply a wall-clock start time in epoch milliseconds. */
     public void addTransferredBytesSucceeded(long size, long startTimeInMs) {
+        long currentTimeInMs = System.currentTimeMillis();
+        recordSuccessfulTransfer(size, currentTimeInMs - startTimeInMs, currentTimeInMs);
+    }
+
+    void recordSuccessfulTransfer(long size, long elapsedMillis, long completionTimeMillis) {
         transferredBytesSucceeded.getAndAdd(size);
         updateSuccessfulTransferSize(size);
-        long currentTimeInMs = System.currentTimeMillis();
-        updateLastTransferTimestampMs(currentTimeInMs);
-        long timeTakenInMS = Math.max(1, currentTimeInMs - startTimeInMs);
-        addTotalTransferTimeInMs(timeTakenInMS);
-        addTransferredBytesPerSec((size * 1_000L) / timeTakenInMS);
+        updateLastTransferTimestampMs(completionTimeMillis);
+        long durationMillis = Math.max(1, elapsedMillis);
+        addTotalTransferTimeInMs(durationMillis);
+        addTransferredBytesPerSec((size * 1_000L) / durationMillis);
     }
 
     public boolean isTransferredBytesPerSecAverageReady() {

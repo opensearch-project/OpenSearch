@@ -89,7 +89,6 @@ import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.env.NodeEnvironment;
 import org.opensearch.env.ShardLock;
 import org.opensearch.env.ShardLockObtainFailedException;
-import org.opensearch.index.BucketedCompositeDirectory;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.index.engine.CombinedDeletionPolicy;
 import org.opensearch.index.engine.Engine;
@@ -128,11 +127,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.zip.CRC32;
 import java.util.zip.Checksum;
 
 import static java.util.Collections.emptyMap;
 import static java.util.Collections.unmodifiableMap;
+import static org.opensearch.index.BucketedCompositeDirectory.CHILD_DIRECTORY_PREFIX;
 import static org.opensearch.index.seqno.SequenceNumbers.LOCAL_CHECKPOINT_KEY;
 import static org.opensearch.index.store.FsDirectoryFactory.INDEX_LOCK_FACTOR_SETTING;
 import static org.opensearch.index.store.Store.MetadataSnapshot.loadMetadata;
@@ -1124,12 +1125,18 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
      */
     static final class StoreDirectory extends FilterDirectory {
         private final Logger deletesLogger;
+        private final LongSupplier nanoTime;
 
         public final DirectoryFileTransferTracker directoryFileTransferTracker;
 
         StoreDirectory(ByteSizeCachingDirectory delegateDirectory, Logger deletesLogger) {
+            this(delegateDirectory, deletesLogger, System::nanoTime);
+        }
+
+        StoreDirectory(ByteSizeCachingDirectory delegateDirectory, Logger deletesLogger, LongSupplier nanoTime) {
             super(delegateDirectory);
             this.deletesLogger = deletesLogger;
+            this.nanoTime = nanoTime;
             this.directoryFileTransferTracker = new DirectoryFileTransferTracker();
         }
 
@@ -1175,53 +1182,30 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
 
         @Override
         public void copyFrom(Directory from, String src, String dest, IOContext context) throws IOException {
-            long fileSize = from.fileLength(src);
-            boolean isCopyingFromRemoteDirectory = !((from instanceof FSDirectory)
-                && ((((FSDirectory) from).getDirectory().toString().contains(BucketedCompositeDirectory.CHILD_DIRECTORY_PREFIX))));
-            if (isCopyingFromRemoteDirectory) {
-                // Update the stats only when we are copying from remote to local directory. As this function gets called
-                // from addIndexes as well when data from child level writer is synced from parent level writer.
-                beforeDownload(fileSize);
+            // addIndexes copies from local child writers. Neither successful nor failed copies are remote downloads.
+            Path sourceName = from instanceof FSDirectory fs ? fs.getDirectory().getFileName() : null;
+            if (sourceName != null && sourceName.toString().startsWith(CHILD_DIRECTORY_PREFIX)) {
+                super.copyFrom(from, src, dest, context);
+                return;
             }
 
+            long fileSize = from.fileLength(src);
+            directoryFileTransferTracker.addTransferredBytesStarted(fileSize);
             boolean success = false;
-            long startTime = System.currentTimeMillis();
+            long startNanos = nanoTime.getAsLong();
             try {
                 super.copyFrom(from, src, dest, context);
                 success = true;
-                if (isCopyingFromRemoteDirectory) {
-                    afterDownload(fileSize, startTime);
-                }
+                directoryFileTransferTracker.recordSuccessfulTransfer(fileSize, elapsedMillis(startNanos), System.currentTimeMillis());
             } finally {
-                if (!success) {
-                    downloadFailed(fileSize, startTime);
+                if (success == false) {
+                    directoryFileTransferTracker.recordFailedTransfer(fileSize, elapsedMillis(startNanos));
                 }
             }
         }
 
-        /**
-         * Updates the amount of bytes attempted for download
-         */
-        private void beforeDownload(long fileSize) {
-            directoryFileTransferTracker.addTransferredBytesStarted(fileSize);
-        }
-
-        /**
-         * Updates
-         * - The amount of bytes that has been successfully downloaded from the source store
-         * - The last successful download completion timestamp
-         * - The last successfully downloaded file
-         * - Download speed (in bytes/sec)
-         */
-        private void afterDownload(long fileSize, long startTimeInMs) {
-            directoryFileTransferTracker.addTransferredBytesSucceeded(fileSize, startTimeInMs);
-        }
-
-        /**
-         * Updates the amount of bytes failed in download
-         */
-        private void downloadFailed(long fileSize, long startTimeInMs) {
-            directoryFileTransferTracker.addTransferredBytesFailed(fileSize, startTimeInMs);
+        private long elapsedMillis(long startNanos) {
+            return TimeUnit.NANOSECONDS.toMillis(nanoTime.getAsLong() - startNanos);
         }
     }
 
