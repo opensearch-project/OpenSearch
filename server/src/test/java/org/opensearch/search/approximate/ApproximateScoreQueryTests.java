@@ -12,6 +12,7 @@ import org.apache.lucene.analysis.core.WhitespaceAnalyzer;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.index.MultiReader;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.PointRangeQuery;
 import org.apache.lucene.search.Query;
@@ -20,6 +21,7 @@ import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
+import org.opensearch.index.query.DateRangeIncludingNowQuery;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.io.IOException;
@@ -100,6 +102,33 @@ public class ApproximateScoreQueryTests extends OpenSearchTestCase {
                 }
             }
         }
+    }
+
+    // Concurrent segment search slices rewrite the same filter aggregation query; see #23104
+    public void testRewriteIsNotUndoneBySetContextOnSharedQuery() throws IOException {
+        Query original = new DateRangeIncludingNowQuery(LongPoint.newRangeQuery("ts", 0L, 10L));
+        ApproximateScoreQuery shared = new ApproximateScoreQuery(original, approximateRange("ts", 0L, 10L));
+        IndexSearcher searcher = new IndexSearcher(new MultiReader());
+
+        shared.setContext(null);
+        Query rewritten = searcher.rewrite(shared);
+        // another slice starting its rewrite of the shared query
+        shared.setContext(null);
+
+        assertNotNull(searcher.createWeight(rewritten, ScoreMode.COMPLETE_NO_SCORES, 1f));
+    }
+
+    public void testRewriteIsIdempotentWhenContextIsSetAgain() throws IOException {
+        Query original = new DateRangeIncludingNowQuery(LongPoint.newRangeQuery("ts", 0L, 10L));
+        ApproximateScoreQuery query = new ApproximateScoreQuery(original, approximateRange("ts", 0L, 10L));
+        IndexSearcher searcher = new IndexSearcher(new MultiReader());
+
+        query.setContext(null);
+        Query rewritten = searcher.rewrite(query);
+        // ContextIndexSearcher sets the context on every rewrite, including QueryPhase's already-rewritten assertion
+        ((ApproximateScoreQuery) rewritten).setContext(null);
+
+        assertSame(rewritten, searcher.rewrite(rewritten));
     }
 
     private static ApproximateQuery approximateRange(String field, long lower, long upper) {

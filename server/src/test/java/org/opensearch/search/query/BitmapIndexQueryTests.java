@@ -290,7 +290,7 @@ public class BitmapIndexQueryTests extends OpenSearchTestCase {
     public void testRewrite() throws IOException {
         RoaringBitmap bitmap = new RoaringBitmap();
         BitmapIndexQuery query = new BitmapIndexQuery("product_id", bitmap);
-        assertEquals(new MatchNoDocsQuery(), query.rewrite(searcher));
+        assertEquals(MatchNoDocsQuery.INSTANCE, query.rewrite(searcher));
     }
 
     private static List<Integer> getMatchingValues(Scorer scorer, LeafReaderContext leaf) throws IOException {

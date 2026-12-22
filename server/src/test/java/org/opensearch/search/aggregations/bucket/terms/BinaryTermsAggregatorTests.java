@@ -72,7 +72,7 @@ public class BinaryTermsAggregatorTests extends AggregatorTestCase {
 
     public void testMatchNoDocs() throws IOException {
         testSearchCase(
-            new MatchNoDocsQuery(),
+            MatchNoDocsQuery.INSTANCE,
             dataset,
             aggregation -> aggregation.field(BINARY_FIELD),
             agg -> assertEquals(0, agg.getBuckets().size()),
@@ -81,7 +81,7 @@ public class BinaryTermsAggregatorTests extends AggregatorTestCase {
     }
 
     public void testMatchAllDocs() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
 
         testSearchCase(query, dataset, aggregation -> aggregation.field(BINARY_FIELD), agg -> {
             assertEquals(9, agg.getBuckets().size());
@@ -102,7 +102,7 @@ public class BinaryTermsAggregatorTests extends AggregatorTestCase {
         AggregationExecutionException e = expectThrows(
             AggregationExecutionException.class,
             () -> testSearchCase(
-                new MatchNoDocsQuery(),
+                MatchNoDocsQuery.INSTANCE,
                 dataset,
                 aggregation -> aggregation.field(BINARY_FIELD).includeExclude(includeExclude).format("yyyy-MM-dd"),
                 agg -> fail("test should have failed with exception"),
@@ -120,7 +120,7 @@ public class BinaryTermsAggregatorTests extends AggregatorTestCase {
         e = expectThrows(
             AggregationExecutionException.class,
             () -> testSearchCase(
-                new MatchNoDocsQuery(),
+                MatchNoDocsQuery.INSTANCE,
                 dataset,
                 aggregation -> aggregation.field(BINARY_FIELD).includeExclude(includeExclude).format("yyyy-MM-dd"),
                 agg -> fail("test should have failed with exception"),
@@ -140,7 +140,7 @@ public class BinaryTermsAggregatorTests extends AggregatorTestCase {
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
             () -> testSearchCase(
-                new MatchNoDocsQuery(),
+                MatchNoDocsQuery.INSTANCE,
                 dataset,
                 aggregation -> aggregation.field(BINARY_FIELD),
                 agg -> fail("test should have failed with exception"),

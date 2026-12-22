@@ -51,6 +51,8 @@ import org.opensearch.cluster.RestoreInProgress.ShardRestoreStatus;
 import org.opensearch.cluster.SnapshotDeletionsInProgress;
 import org.opensearch.cluster.block.ClusterBlocks;
 import org.opensearch.cluster.metadata.AliasMetadata;
+import org.opensearch.cluster.metadata.ComponentTemplate;
+import org.opensearch.cluster.metadata.ComposableIndexTemplate;
 import org.opensearch.cluster.metadata.DataStream;
 import org.opensearch.cluster.metadata.DataStreamMetadata;
 import org.opensearch.cluster.metadata.IndexMetadata;
@@ -100,6 +102,7 @@ import org.opensearch.repositories.IndexId;
 import org.opensearch.repositories.RepositoriesService;
 import org.opensearch.repositories.Repository;
 import org.opensearch.repositories.RepositoryData;
+import org.opensearch.search.internal.AliasFilter;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.util.ArrayList;
@@ -449,6 +452,10 @@ public class RestoreService implements ClusterStateApplier {
 
                     @Override
                     public ClusterState execute(ClusterState currentState) {
+                        final Supplier<Version> minNodeVersion = () -> currentState.nodes().getMinNodeVersion();
+                        if (request.includeGlobalState()) {
+                            ensureTemplateScoringModesSupported(metadata, minNodeVersion);
+                        }
                         // Check if the snapshot to restore is currently being deleted
                         SnapshotDeletionsInProgress deletionsInProgress = currentState.custom(
                             SnapshotDeletionsInProgress.TYPE,
@@ -566,10 +573,14 @@ public class RestoreService implements ClusterStateApplier {
                                     IndexMetadata.Builder indexMdBuilder = IndexMetadata.builder(snapshotIndexMetadata)
                                         .state(IndexMetadata.State.OPEN)
                                         .index(renamedIndexName);
+                                    // preserve_index_uuid keeps the snapshot's index UUID, otherwise a fresh one is generated
+                                    final String restoredIndexUuid = request.preserveIndexUuid()
+                                        ? validatePreservedIndexUuid(snapshotIndexMetadata, renamedIndexName, currentState)
+                                        : UUIDs.randomBase64UUID();
                                     indexMdBuilder.settings(
                                         Settings.builder()
                                             .put(snapshotIndexMetadata.getSettings())
-                                            .put(IndexMetadata.SETTING_INDEX_UUID, UUIDs.randomBase64UUID())
+                                            .put(IndexMetadata.SETTING_INDEX_UUID, restoredIndexUuid)
                                     );
                                     createIndexService.addRemoteStoreCustomMetadata(indexMdBuilder, false, currentState);
                                     shardLimitValidator.validateShardLimit(
@@ -581,7 +592,13 @@ public class RestoreService implements ClusterStateApplier {
                                         // Remove all aliases - they shouldn't be restored
                                         indexMdBuilder.removeAllAliases();
                                     } else {
-                                        applyAliasesWithRename(snapshotIndexMetadata.getAliases(), request, indexMdBuilder, aliases);
+                                        applyAliasesWithRename(
+                                            snapshotIndexMetadata.getAliases(),
+                                            request,
+                                            indexMdBuilder,
+                                            aliases,
+                                            minNodeVersion
+                                        );
                                     }
                                     IndexMetadata updatedIndexMetadata = indexMdBuilder.build();
                                     if (partial) {
@@ -626,7 +643,13 @@ public class RestoreService implements ClusterStateApplier {
                                             indexMdBuilder.putAlias(alias);
                                         }
                                     } else {
-                                        applyAliasesWithRename(snapshotIndexMetadata.getAliases(), request, indexMdBuilder, aliases);
+                                        applyAliasesWithRename(
+                                            snapshotIndexMetadata.getAliases(),
+                                            request,
+                                            indexMdBuilder,
+                                            aliases,
+                                            minNodeVersion
+                                        );
                                     }
                                     final Settings.Builder indexSettingsBuilder = Settings.builder()
                                         .put(snapshotIndexMetadata.getSettings())
@@ -763,8 +786,10 @@ public class RestoreService implements ClusterStateApplier {
                         Map<String, AliasMetadata> snapshotAliases,
                         RestoreSnapshotRequest request,
                         IndexMetadata.Builder indexMdBuilder,
-                        Set<String> aliases
+                        Set<String> aliases,
+                        Supplier<Version> minNodeVersion
                     ) {
+                        AliasFilter.ensureScoringModesSupported(snapshotAliases, minNodeVersion);
                         if (request.renameAliasPattern() == null || request.renameAliasReplacement() == null) {
                             for (final Map.Entry<String, AliasMetadata> alias : snapshotAliases.entrySet()) {
                                 AliasMetadata transformedAlias = applyAliasWriteIndexPolicy(
@@ -823,6 +848,53 @@ public class RestoreService implements ClusterStateApplier {
                             String.join(",", request.indices())
                         );
                         return settingsBuilder.build();
+                    }
+
+                    private String validatePreservedIndexUuid(
+                        IndexMetadata snapshotIndexMetadata,
+                        String renamedIndexName,
+                        ClusterState currentState
+                    ) {
+                        // remote segment and translog paths are keyed by index uuid, so reusing one can collide with old remote data
+                        if (isRemoteStoreBackedRestore(snapshotIndexMetadata, currentState)) {
+                            throw new SnapshotRestoreException(
+                                snapshot,
+                                "cannot restore index ["
+                                    + renamedIndexName
+                                    + "] with preserve_index_uuid: not supported for remote-store backed indices"
+                            );
+                        }
+                        final String indexUuid = snapshotIndexMetadata.getIndexUUID();
+                        if (indexUuid == null || IndexMetadata.INDEX_UUID_NA_VALUE.equals(indexUuid)) {
+                            throw new SnapshotRestoreException(
+                                snapshot,
+                                "cannot restore index ["
+                                    + renamedIndexName
+                                    + "] with preserve_index_uuid because the snapshot has no index uuid"
+                            );
+                        }
+                        for (final IndexMetadata existing : currentState.metadata().indices().values()) {
+                            if (indexUuid.equals(existing.getIndexUUID())) {
+                                throw new SnapshotRestoreException(
+                                    snapshot,
+                                    "cannot restore index ["
+                                        + renamedIndexName
+                                        + "] with preserve_index_uuid because index uuid ["
+                                        + indexUuid
+                                        + "] is already used by index ["
+                                        + existing.getIndex().getName()
+                                        + "]"
+                                );
+                            }
+                        }
+                        return indexUuid;
+                    }
+
+                    private boolean isRemoteStoreBackedRestore(IndexMetadata snapshotIndexMetadata, ClusterState currentState) {
+                        return snapshotIndexMetadata.getSettings().getAsBoolean(SETTING_REMOTE_STORE_ENABLED, false)
+                            || RemoteStoreNodeAttribute.isRemoteDataAttributePresent(clusterService.getSettings())
+                            || currentState.nodes().getNodes().values().stream().anyMatch(DiscoveryNode::isRemoteSegmentStoreNode)
+                            || RemoteStoreNodeService.isMigratingToRemoteStore(clusterSettings);
                     }
 
                     private void populateIgnoredShards(String index, final Set<Integer> ignoreShards) {
@@ -1536,6 +1608,25 @@ public class RestoreService implements ClusterStateApplier {
     }
 
     /**
+     * Rejects restoring templates whose aliases set a scoring mode that a node in the cluster cannot read.
+     * Package-private for testing.
+     *
+     * @param metadata the global metadata of the snapshot
+     * @param minNodeVersion the oldest node in the cluster
+     */
+    static void ensureTemplateScoringModesSupported(Metadata metadata, Supplier<Version> minNodeVersion) {
+        for (IndexTemplateMetadata template : metadata.templates().values()) {
+            AliasFilter.ensureScoringModesSupported(template.aliases(), minNodeVersion);
+        }
+        for (ComponentTemplate template : metadata.componentTemplates().values()) {
+            AliasFilter.ensureScoringModesSupported(template.template(), minNodeVersion);
+        }
+        for (ComposableIndexTemplate template : metadata.templatesV2().values()) {
+            AliasFilter.ensureScoringModesSupported(template.template(), minNodeVersion);
+        }
+    }
+
+    /**
      * Apply alias write index policy to transform alias metadata during restore.
      * Package-private for testing.
      */
@@ -1546,6 +1637,7 @@ public class RestoreService implements ClusterStateApplier {
                 .indexRouting(aliasMd.indexRouting())
                 .searchRouting(aliasMd.searchRouting())
                 .isHidden(aliasMd.isHidden())
+                .scoringMode(aliasMd.scoringMode())
                 .writeIndex(false)
                 .build();
         }

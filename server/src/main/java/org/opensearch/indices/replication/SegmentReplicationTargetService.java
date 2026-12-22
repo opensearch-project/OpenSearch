@@ -227,6 +227,17 @@ public class SegmentReplicationTargetService extends AbstractLifecycleComponent 
     }
 
     /**
+     * Cancel any replication that registered for this shard after {@link #beforeIndexShardClosed} and before the shard closed.
+     * Without a shard nothing was closed: a shard creation failed before it built one, and its id can belong to an open shard.
+     */
+    @Override
+    public void afterIndexShardClosed(ShardId shardId, @Nullable IndexShard indexShard, Settings indexSettings) {
+        if (indexShard != null) {
+            replicator.cancel(shardId, "Shard closed");
+        }
+    }
+
+    /**
      * Replay any received checkpoint while replica was recovering.  This does not need to happen
      * for primary relocations because they recover from translog.
      */

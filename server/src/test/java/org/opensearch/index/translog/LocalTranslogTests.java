@@ -57,6 +57,7 @@ import org.opensearch.common.UUIDs;
 import org.opensearch.common.bytes.ReleasableBytesReference;
 import org.opensearch.common.collect.Tuple;
 import org.opensearch.common.io.stream.BytesStreamOutput;
+import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.AbstractRunnable;
 import org.opensearch.common.util.concurrent.ConcurrentCollections;
@@ -1399,6 +1400,15 @@ public class LocalTranslogTests extends OpenSearchTestCase {
             throw e;
         }
         logger.info("--> test done. total ops written [{}]", writtenOps.size());
+    }
+
+    public void testSyncAndDrainForRelocationUsesLocalSyncAndDrain() throws IOException {
+        translog.add(new Translog.NoOp(0, primaryTerm.get(), "test"));
+        assertTrue(translog.syncNeeded());
+
+        try (Releasable ignored = translog.syncAndDrainForRelocation()) {
+            assertFalse(translog.syncNeeded());
+        }
     }
 
     public void testSyncUpTo() throws IOException {

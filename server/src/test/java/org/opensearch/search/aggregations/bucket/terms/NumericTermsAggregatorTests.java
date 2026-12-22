@@ -80,7 +80,7 @@ public class NumericTermsAggregatorTests extends AggregatorTestCase {
     public void testMatchNoDocs() throws IOException {
 
         testSearchCase(
-            new MatchNoDocsQuery(),
+            MatchNoDocsQuery.INSTANCE,
             dataset,
             aggregation -> aggregation.field(LONG_FIELD),
             agg -> assertEquals(0, agg.getBuckets().size()),
@@ -88,7 +88,7 @@ public class NumericTermsAggregatorTests extends AggregatorTestCase {
         );
 
         testSearchCase(
-            new MatchNoDocsQuery(),
+            MatchNoDocsQuery.INSTANCE,
             dataset,
             aggregation -> aggregation.field(LONG_FIELD),
             agg -> assertEquals(0, agg.getBuckets().size()),
@@ -97,7 +97,7 @@ public class NumericTermsAggregatorTests extends AggregatorTestCase {
     }
 
     public void testMatchAllDocs() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
 
         testSearchCase(query, dataset, aggregation -> aggregation.field(LONG_FIELD), agg -> {
             assertEquals(9, agg.getBuckets().size());
@@ -130,7 +130,7 @@ public class NumericTermsAggregatorTests extends AggregatorTestCase {
         AggregationExecutionException e = expectThrows(
             AggregationExecutionException.class,
             () -> testSearchCase(
-                new MatchNoDocsQuery(),
+                MatchNoDocsQuery.INSTANCE,
                 dataset,
                 aggregation -> aggregation.field(LONG_FIELD).includeExclude(includeExclude).format("yyyy-MM-dd"),
                 agg -> fail("test should have failed with exception"),
@@ -149,7 +149,7 @@ public class NumericTermsAggregatorTests extends AggregatorTestCase {
         e = expectThrows(
             AggregationExecutionException.class,
             () -> testSearchCase(
-                new MatchNoDocsQuery(),
+                MatchNoDocsQuery.INSTANCE,
                 dataset,
                 aggregation -> aggregation.field(LONG_FIELD).includeExclude(includeExclude).format("yyyy-MM-dd"),
                 agg -> fail("test should have failed with exception"),
@@ -193,7 +193,7 @@ public class NumericTermsAggregatorTests extends AggregatorTestCase {
                 aggregationBuilder1.userValueTypeHint(ValueType.NUMERIC);
                 aggregationBuilder1.order(org.opensearch.search.aggregations.BucketOrder.count(false)); // count desc
                 NumericTermsAggregator aggregator1 = createAggregatorWithCustomizableSearchContext(
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     aggregationBuilder1,
                     indexSearcher,
                     createIndexSettings(),
@@ -213,7 +213,7 @@ public class NumericTermsAggregatorTests extends AggregatorTestCase {
                 aggregationBuilder2.userValueTypeHint(ValueType.NUMERIC);
                 aggregationBuilder2.order(org.opensearch.search.aggregations.BucketOrder.count(false)); // count desc
                 NumericTermsAggregator aggregator2 = createAggregatorWithCustomizableSearchContext(
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     aggregationBuilder2,
                     indexSearcher,
                     createIndexSettings(),
@@ -233,7 +233,7 @@ public class NumericTermsAggregatorTests extends AggregatorTestCase {
                 aggregationBuilder3.userValueTypeHint(ValueType.NUMERIC);
                 aggregationBuilder3.order(org.opensearch.search.aggregations.BucketOrder.count(false)); // count desc
                 NumericTermsAggregator aggregator3 = createAggregatorWithCustomizableSearchContext(
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     aggregationBuilder3,
                     indexSearcher,
                     createIndexSettings(),

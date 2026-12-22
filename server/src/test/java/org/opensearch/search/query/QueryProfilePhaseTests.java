@@ -99,6 +99,7 @@ import java.util.function.Consumer;
 
 import static org.hamcrest.CoreMatchers.not;
 import static org.hamcrest.CoreMatchers.nullValue;
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -106,6 +107,7 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -161,7 +163,7 @@ public class QueryProfilePhaseTests extends IndexShardTestCase {
 
         TestSearchContext context = new TestSearchContext(null, indexShard, newEarlyTerminationContextSearcher(reader, 0, executor));
         context.setTask(new SearchShardTask(123L, "", "", "", null, Collections.emptyMap()));
-        context.parsedQuery(new ParsedQuery(new MatchAllDocsQuery()));
+        context.parsedQuery(new ParsedQuery(MatchAllDocsQuery.INSTANCE));
 
         QueryPhase.executeInternal(context.withCleanQueryResult().withProfilers(), queryPhaseSearcher);
         assertEquals(1, context.queryResult().topDocs().topDocs.totalHits.value());
@@ -187,7 +189,7 @@ public class QueryProfilePhaseTests extends IndexShardTestCase {
         });
 
         context.setSearcher(newContextSearcher(reader, executor));
-        context.parsedPostFilter(new ParsedQuery(new MatchNoDocsQuery()));
+        context.parsedPostFilter(new ParsedQuery(MatchNoDocsQuery.INSTANCE));
         QueryPhase.executeInternal(context.withCleanQueryResult().withProfilers(), queryPhaseSearcher);
         assertEquals(0, context.queryResult().topDocs().topDocs.totalHits.value());
         assertProfileData(context, collector -> {
@@ -249,7 +251,7 @@ public class QueryProfilePhaseTests extends IndexShardTestCase {
         TestSearchContext context = new TestSearchContext(null, indexShard, newContextSearcher(reader, executor));
         context.setTask(new SearchShardTask(123L, "", "", "", null, Collections.emptyMap()));
 
-        context.parsedQuery(new ParsedQuery(new MatchAllDocsQuery()));
+        context.parsedQuery(new ParsedQuery(MatchAllDocsQuery.INSTANCE));
         context.terminateAfter(1);
         context.setSize(10);
         for (int i = 0; i < 10; i++) {
@@ -318,7 +320,7 @@ public class QueryProfilePhaseTests extends IndexShardTestCase {
 
         IndexReader reader = DirectoryReader.open(dir);
         TestSearchContext context = new TestSearchContext(null, indexShard, newEarlyTerminationContextSearcher(reader, 0, executor));
-        context.parsedQuery(new ParsedQuery(new MatchAllDocsQuery()));
+        context.parsedQuery(new ParsedQuery(MatchAllDocsQuery.INSTANCE));
         context.setSize(0);
         context.setTask(new SearchShardTask(123L, "", "", "", null, Collections.emptyMap()));
         QueryPhase.executeInternal(context.withCleanQueryResult().withProfilers(), queryPhaseSearcher);
@@ -406,7 +408,7 @@ public class QueryProfilePhaseTests extends IndexShardTestCase {
         IndexReader reader = DirectoryReader.open(dir);
         ScrollContext scrollContext = new ScrollContext();
         TestSearchContext context = new TestSearchContext(null, indexShard, newContextSearcher(reader, executor), scrollContext);
-        context.parsedQuery(new ParsedQuery(new MatchAllDocsQuery()));
+        context.parsedQuery(new ParsedQuery(MatchAllDocsQuery.INSTANCE));
         context.sort(new SortAndFormats(sort, new DocValueFormat[] { DocValueFormat.RAW }));
         scrollContext.lastEmittedDoc = null;
         scrollContext.maxScore = Float.NaN;
@@ -491,7 +493,7 @@ public class QueryProfilePhaseTests extends IndexShardTestCase {
         final IndexReader reader = DirectoryReader.open(dir);
         TestSearchContext context = new TestSearchContext(null, indexShard, newContextSearcher(reader, executor));
         context.setTask(new SearchShardTask(123L, "", "", "", null, Collections.emptyMap()));
-        context.parsedQuery(new ParsedQuery(new MatchAllDocsQuery()));
+        context.parsedQuery(new ParsedQuery(MatchAllDocsQuery.INSTANCE));
 
         context.terminateAfter(1);
         {
@@ -536,10 +538,16 @@ public class QueryProfilePhaseTests extends IndexShardTestCase {
                 assertThat(collector.getProfiledChildren().get(0).getSliceCount(), greaterThanOrEqualTo(1));
             });
 
+            // Do not expect an exact match when terminate_after is used in conjunction to size = 0 as an optimization introduced by
+            // https://issues.apache.org/jira/browse/LUCENE-10620 can produce a total hit count >= terminated_after, because
+            // TotalHitCountCollector is used in this case as part of Weight#count() optimization
             context.setSize(0);
             QueryPhase.executeInternal(context.withCleanQueryResult().withProfilers(), queryPhaseSearcher);
             assertTrue(context.queryResult().terminatedEarly());
-            assertThat(context.queryResult().topDocs().topDocs.totalHits.value(), equalTo(1L));
+            assertThat(
+                context.queryResult().topDocs().topDocs.totalHits.value(),
+                allOf(greaterThanOrEqualTo(1L), lessThanOrEqualTo((long) numDocs))
+            );
             assertThat(context.queryResult().topDocs().topDocs.scoreDocs.length, equalTo(0));
             // IndexSearcher#rewrite optimizes by rewriting non-scoring queries to ConstantScoreQuery
             // see: https://github.com/apache/lucene/pull/672
@@ -861,7 +869,7 @@ public class QueryProfilePhaseTests extends IndexShardTestCase {
 
         final IndexReader reader = DirectoryReader.open(dir);
         TestSearchContext context = new TestSearchContext(null, indexShard, newContextSearcher(reader, executor));
-        context.parsedQuery(new ParsedQuery(new MatchAllDocsQuery()));
+        context.parsedQuery(new ParsedQuery(MatchAllDocsQuery.INSTANCE));
         context.setSize(1);
         context.setTask(new SearchShardTask(123L, "", "", "", null, Collections.emptyMap()));
         context.sort(new SortAndFormats(sort, new DocValueFormat[] { DocValueFormat.RAW }));
@@ -1026,7 +1034,7 @@ public class QueryProfilePhaseTests extends IndexShardTestCase {
         for (SortAndFormats searchSortAndFormat : searchSortAndFormats) {
             ScrollContext scrollContext = new ScrollContext();
             TestSearchContext context = new TestSearchContext(null, indexShard, newContextSearcher(reader, executor), scrollContext);
-            context.parsedQuery(new ParsedQuery(new MatchAllDocsQuery()));
+            context.parsedQuery(new ParsedQuery(MatchAllDocsQuery.INSTANCE));
             scrollContext.lastEmittedDoc = null;
             scrollContext.maxScore = Float.NaN;
             scrollContext.totalHits = null;
@@ -1642,7 +1650,7 @@ public class QueryProfilePhaseTests extends IndexShardTestCase {
     ) throws IOException {
         assertThat(context.getProfilers(), not(nullValue()));
 
-        final ProfileShardResult result = SearchProfileShardResults.buildShardResults(context.getProfilers(), null);
+        final ProfileShardResult result = SearchProfileShardResults.buildShardResults(context.getProfilers(), null, -1L);
         if (debug) {
             final SearchProfileShardResults results = new SearchProfileShardResults(
                 Collections.singletonMap(indexShard.shardId().toString(), result)

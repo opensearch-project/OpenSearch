@@ -105,15 +105,8 @@ public class OnDemandBlockSnapshotIndexInput extends AbstractBlockIndexInput {
         super(builder);
         this.transferManager = transferManager;
         this.fileInfo = fileInfo;
-        if (fileInfo.partSize() != null) {
-            this.partSize = fileInfo.partSize().getBytes();
-        } else {
-            // Repository implementations can define a size at which to split files
-            // into multiple objects in the repository. If partSize() is null, then
-            // no splitting happens, so default to Long.MAX_VALUE here to have the
-            // same effect. See {@code BlobStoreRepository#chunkSize()}.
-            this.partSize = Long.MAX_VALUE;
-        }
+        // FileInfo treats missing and nonpositive part sizes as a single blob.
+        this.partSize = fileInfo.numberOfParts() > 1 ? fileInfo.partBytes(0) : Long.MAX_VALUE;
         this.fileName = fileInfo.physicalName();
         this.directory = directory;
         this.originalFileSize = fileInfo.length();

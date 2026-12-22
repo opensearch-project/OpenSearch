@@ -152,7 +152,7 @@ public class AggregatorBaseTests extends OpenSearchSingleNodeTestCase {
 
             for (NumberFieldMapper.NumberType type : NumberFieldMapper.NumberType.values()) {
                 assertNotNull(
-                    pointReaderShim(mockSearchContext(new MatchAllDocsQuery()), null, getVSConfig("number", type, true, context))
+                    pointReaderShim(mockSearchContext(MatchAllDocsQuery.INSTANCE), null, getVSConfig("number", type, true, context))
                 );
                 assertNotNull(pointReaderShim(mockSearchContext(null), null, getVSConfig("number", type, true, context)));
                 assertNull(pointReaderShim(mockSearchContext(null), mockAggregator(), getVSConfig("number", type, true, context)));
@@ -169,7 +169,7 @@ public class AggregatorBaseTests extends OpenSearchSingleNodeTestCase {
             for (DateFieldMapper.Resolution resolution : DateFieldMapper.Resolution.values()) {
                 assertNull(
                     pointReaderShim(
-                        mockSearchContext(new MatchAllDocsQuery()),
+                        mockSearchContext(MatchAllDocsQuery.INSTANCE),
                         mockAggregator(),
                         getVSConfig("number", resolution, true, context)
                     )
@@ -190,7 +190,7 @@ public class AggregatorBaseTests extends OpenSearchSingleNodeTestCase {
             LongPoint.encodeDimension(DateFieldMapper.Resolution.MILLISECONDS.convert(expected), scratch, 0);
             assertThat(
                 pointReaderShim(
-                    mockSearchContext(new MatchAllDocsQuery()),
+                    mockSearchContext(MatchAllDocsQuery.INSTANCE),
                     null,
                     getVSConfig("number", DateFieldMapper.Resolution.MILLISECONDS, true, context)
                 ).apply(scratch),
@@ -199,7 +199,7 @@ public class AggregatorBaseTests extends OpenSearchSingleNodeTestCase {
             LongPoint.encodeDimension(DateFieldMapper.Resolution.NANOSECONDS.convert(expected), scratch, 0);
             assertThat(
                 pointReaderShim(
-                    mockSearchContext(new MatchAllDocsQuery()),
+                    mockSearchContext(MatchAllDocsQuery.INSTANCE),
                     null,
                     getVSConfig("number", DateFieldMapper.Resolution.NANOSECONDS, true, context)
                 ).apply(scratch),

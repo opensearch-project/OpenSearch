@@ -33,6 +33,7 @@ import org.opensearch.index.translog.transfer.TranslogCheckpointTransferSnapshot
 import org.opensearch.index.translog.transfer.TranslogFencedException;
 import org.opensearch.index.translog.transfer.TranslogTransferManager;
 import org.opensearch.index.translog.transfer.TranslogTransferMetadata;
+import org.opensearch.index.translog.transfer.TranslogUploadFailedException;
 import org.opensearch.index.translog.transfer.listener.TranslogTransferListener;
 import org.opensearch.indices.RemoteStoreSettings;
 import org.opensearch.repositories.Repository;
@@ -601,6 +602,14 @@ public class RemoteFsTranslog extends Translog implements RemoteStoreFenceOwners
             // NO-OP
             return false;
         }
+        try {
+            return prepareAndUploadWithPermit(primaryTerm, generation);
+        } finally {
+            syncPermit.release(SYNC_PERMIT);
+        }
+    }
+
+    private boolean prepareAndUploadWithPermit(Long primaryTerm, Long generation) throws IOException {
         long maxSeqNo = -1;
         try (Releasable ignored = writeLock.acquire()) {
             if (generation == null || generation == current.getGeneration()) {
@@ -610,7 +619,14 @@ public class RemoteFsTranslog extends Translog implements RemoteStoreFenceOwners
                     }
                     final TranslogReader reader = current.closeIntoReader();
                     readers.add(reader);
-                    copyCheckpointTo(location.resolve(getCommitCheckpointFileName(current.getGeneration())));
+                    // Remote-backed: skip the commit-checkpoint fsync. It otherwise runs under the exclusive
+                    // writeLock and its directory fsync forces a filesystem journal commit that blocks every
+                    // Translog#add (readLock), producing a rotating node-wide write stall under load. It is also
+                    // redundant - the referenced generation data is not fsynced locally for remote translog.
+                    copyCheckpointTo(
+                        location.resolve(getCommitCheckpointFileName(current.getGeneration())),
+                        indexSettings().isTranslogDurableInRemoteStore() == false
+                    );
                     if (closed.get() == false) {
                         logger.trace("Creating new writer for gen: [{}]", current.getGeneration() + 1);
                         current = createWriter(current.getGeneration() + 1);
@@ -681,10 +697,7 @@ public class RemoteFsTranslog extends Translog implements RemoteStoreFenceOwners
             // the read lock held around this call has been released.
             tragedy.setTragicException(ex);
             throw ex;
-        } finally {
-            syncPermit.release(SYNC_PERMIT);
         }
-
     }
 
     // Visible for testing
@@ -784,6 +797,57 @@ public class RemoteFsTranslog extends Translog implements RemoteStoreFenceOwners
     }
 
     @Override
+    Releasable syncAndDrainForRelocation() throws IOException {
+        try {
+            if (syncPermit.tryAcquire(SYNC_PERMIT, 1, TimeUnit.MINUTES) == false) {
+                throw new TranslogUploadFailedException("Timed out waiting for an in-flight translog upload before relocation");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new TranslogUploadFailedException("Interrupted while waiting for an in-flight translog upload before relocation", e);
+        }
+
+        boolean drained = false;
+        try {
+            if (startedPrimarySupplier.getAsBoolean() == false) {
+                throw new TranslogUploadFailedException("Cannot upload translog from a shard that is not the started primary");
+            }
+
+            final boolean syncedToDisk = syncToDisk();
+            if (syncedToDisk || isRelocationUploadNeeded()) {
+                if (prepareAndUploadWithPermit(primaryTermSupplier.getAsLong(), null) == false) {
+                    throw new TranslogUploadFailedException("Failed to upload pending translog operations before relocation");
+                }
+            }
+
+            if (pauseSync.compareAndSet(false, true) == false) {
+                throw new IllegalStateException("RemoteFsTranslog sync is already paused");
+            }
+            logger.info("Pending remote translog operations uploaded and further syncs paused for relocation");
+            drained = true;
+            return Releasables.releaseOnce(() -> {
+                boolean wasSyncPaused = pauseSync.getAndSet(false);
+                assert wasSyncPaused : "RemoteFsTranslog sync was not paused before re-enabling it";
+                assert syncPermit.availablePermits() == 0 : "Available permits is " + syncPermit.availablePermits();
+                syncPermit.release(SYNC_PERMIT);
+                logger.info("Resumed remote translog sync back on relocation failure");
+            });
+        } finally {
+            if (drained == false) {
+                syncPermit.release(SYNC_PERMIT);
+            }
+        }
+    }
+
+    private boolean isRelocationUploadNeeded() {
+        try (ReleasableLock ignored = readLock.acquire()) {
+            return current.totalOperations() > 0
+                || (maxRemoteTranslogGenerationUploaded + 1 < currentFileGeneration())
+                || (current.getLastSyncedCheckpoint().globalCheckpoint > globalCheckpointSynced);
+        }
+    }
+
+    @Override
     protected Releasable drainSync() {
         try {
             if (syncPermit.tryAcquire(SYNC_PERMIT, 1, TimeUnit.MINUTES)) {
@@ -791,10 +855,10 @@ public class RemoteFsTranslog extends Translog implements RemoteStoreFenceOwners
                 assert result && syncPermit.availablePermits() == 0;
                 logger.info("All inflight remote translog syncs finished and further syncs paused");
                 return Releasables.releaseOnce(() -> {
-                    syncPermit.release(SYNC_PERMIT);
                     boolean wasSyncPaused = pauseSync.getAndSet(false);
-                    assert syncPermit.availablePermits() == SYNC_PERMIT : "Available permits is " + syncPermit.availablePermits();
                     assert wasSyncPaused : "RemoteFsTranslog sync was not paused before re-enabling it";
+                    assert syncPermit.availablePermits() == 0 : "Available permits is " + syncPermit.availablePermits();
+                    syncPermit.release(SYNC_PERMIT);
                     logger.info("Resumed remote translog sync back on relocation failure");
                 });
             } else {
