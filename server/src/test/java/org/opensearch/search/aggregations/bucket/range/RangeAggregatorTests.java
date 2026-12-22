@@ -94,7 +94,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
     private static final String DATE_FIELD_NAME = "date";
 
     public void testNoMatchingField() throws IOException {
-        testCase(new MatchAllDocsQuery(), iw -> {
+        testCase(MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new SortedNumericDocValuesField("bogus_field_name", 7)));
             iw.addDocument(singleton(new SortedNumericDocValuesField("bogus_field_name", 2)));
             iw.addDocument(singleton(new SortedNumericDocValuesField("bogus_field_name", 3)));
@@ -108,7 +108,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
     }
 
     public void testMatchesSortedNumericDocValues() throws IOException {
-        testCase(new MatchAllDocsQuery(), iw -> {
+        testCase(MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new SortedNumericDocValuesField(NUMBER_FIELD_NAME, 7)));
             iw.addDocument(singleton(new SortedNumericDocValuesField(NUMBER_FIELD_NAME, 2)));
             iw.addDocument(singleton(new SortedNumericDocValuesField(NUMBER_FIELD_NAME, 3)));
@@ -122,7 +122,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
     }
 
     public void testMatchesNumericDocValues() throws IOException {
-        testCase(new MatchAllDocsQuery(), iw -> {
+        testCase(MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new NumericDocValuesField(NUMBER_FIELD_NAME, 7)));
             iw.addDocument(singleton(new NumericDocValuesField(NUMBER_FIELD_NAME, 2)));
             iw.addDocument(singleton(new NumericDocValuesField(NUMBER_FIELD_NAME, 3)));
@@ -144,7 +144,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
         RangeAggregationBuilder aggregationBuilder = new RangeAggregationBuilder("range").field(DATE_FIELD_NAME)
             .addRange(milli1 - 1, milli1 + 1);
 
-        testCase(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testCase(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new SortedNumericDocValuesField(DATE_FIELD_NAME, milli1)));
             iw.addDocument(singleton(new SortedNumericDocValuesField(DATE_FIELD_NAME, milli2)));
         }, range -> {
@@ -175,7 +175,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
         RangeAggregationBuilder aggregationBuilder = new RangeAggregationBuilder("range").field(DATE_FIELD_NAME)
             .addRange(milli1 - 1, milli1 + 1);
 
-        testCase(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testCase(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new SortedNumericDocValuesField(DATE_FIELD_NAME, milli1)));
             iw.addDocument(singleton(new SortedNumericDocValuesField(DATE_FIELD_NAME, milli2)));
         }, range -> {
@@ -207,7 +207,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
             .missing("2015-11-13T16:14:34")
             .addRange(milli1 - 1, milli1 + 1);
 
-        testCase(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testCase(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new SortedNumericDocValuesField(DATE_FIELD_NAME, milli1)));
             iw.addDocument(singleton(new SortedNumericDocValuesField(DATE_FIELD_NAME, milli2)));
             // Missing will apply to this document
@@ -227,7 +227,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
 
         MappedFieldType fieldType = new NumberFieldType(NUMBER_FIELD_NAME, NumberType.INTEGER);
 
-        expectThrows(NumberFormatException.class, () -> testCase(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        expectThrows(NumberFormatException.class, () -> testCase(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new NumericDocValuesField(NUMBER_FIELD_NAME, 7)));
             iw.addDocument(singleton(new NumericDocValuesField(NUMBER_FIELD_NAME, 1)));
         }, range -> fail("Should have thrown exception"), fieldType));
@@ -240,7 +240,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
 
         MappedFieldType fieldType = new NumberFieldType(NUMBER_FIELD_NAME, NumberType.INTEGER);
 
-        testCase(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testCase(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new NumericDocValuesField(NUMBER_FIELD_NAME, 7)));
             iw.addDocument(singleton(new NumericDocValuesField(NUMBER_FIELD_NAME, 1)));
         }, range -> {
@@ -258,7 +258,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
 
         MappedFieldType fieldType = new NumberFieldType(NUMBER_FIELD_NAME, NumberType.INTEGER);
 
-        expectThrows(NumberFormatException.class, () -> testCase(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        expectThrows(NumberFormatException.class, () -> testCase(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new NumericDocValuesField(NUMBER_FIELD_NAME, 7)));
             iw.addDocument(singleton(new NumericDocValuesField(NUMBER_FIELD_NAME, 1)));
         }, range -> fail("Should have thrown exception"), fieldType));
@@ -271,7 +271,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
 
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> testCase(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+            () -> testCase(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
                 iw.addDocument(singleton(new SortedSetDocValuesField("string", new BytesRef("foo"))));
             }, range -> fail("Should have thrown exception"), fieldType)
         );
@@ -285,7 +285,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
 
         MappedFieldType fieldType = new NumberFieldType(NUMBER_FIELD_NAME, NumberType.INTEGER);
 
-        expectThrows(NumberFormatException.class, () -> testCase(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        expectThrows(NumberFormatException.class, () -> testCase(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new NumericDocValuesField(NUMBER_FIELD_NAME, 7)));
             iw.addDocument(singleton(new NumericDocValuesField(NUMBER_FIELD_NAME, 1)));
         }, range -> fail("Should have thrown exception"), fieldType));
@@ -298,7 +298,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
 
         MappedFieldType fieldType = new NumberFieldType(NUMBER_FIELD_NAME, NumberType.INTEGER);
 
-        expectThrows(NumberFormatException.class, () -> testCase(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        expectThrows(NumberFormatException.class, () -> testCase(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new NumericDocValuesField(NUMBER_FIELD_NAME, 7)));
             iw.addDocument(singleton(new NumericDocValuesField(NUMBER_FIELD_NAME, 1)));
         }, range -> fail("Should have thrown exception"), fieldType));
@@ -309,7 +309,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
             .addRange(0d, 10d)
             .subAggregation(aggCardinality("c"));
 
-        simpleTestCase(aggregationBuilder, new MatchAllDocsQuery(), range -> {
+        simpleTestCase(aggregationBuilder, MatchAllDocsQuery.INSTANCE, range -> {
             List<? extends InternalRange.Bucket> ranges = range.getBuckets();
             InternalAggCardinality pc = ranges.get(0).getAggregations().get("c");
             assertThat(pc.cardinality(), equalTo(CardinalityUpperBound.ONE));
@@ -322,7 +322,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
             .addRange(10d, 100d)
             .subAggregation(aggCardinality("c"));
 
-        simpleTestCase(aggregationBuilder, new MatchAllDocsQuery(), range -> {
+        simpleTestCase(aggregationBuilder, MatchAllDocsQuery.INSTANCE, range -> {
             List<? extends InternalRange.Bucket> ranges = range.getBuckets();
             InternalAggCardinality pc = ranges.get(0).getAggregations().get("c");
             assertThat(pc.cardinality().map(i -> i), equalTo(2));
@@ -335,7 +335,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
         testRewriteOptimizationCase(
             new NumberFieldType(NumberType.DOUBLE.typeName(), NumberType.DOUBLE),
             new double[][] { { 1, 2 }, { 1, 1.5 }, { 0, 0.5 } },
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             new Number[] { 0.1, 1.1, 2.1 },
             range -> {
                 List<? extends InternalRange.Bucket> ranges = range.getBuckets();
@@ -398,7 +398,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
         testRewriteOptimizationCase(
             new NumberFieldType(NumberType.DOUBLE.typeName(), NumberType.DOUBLE),
             ranges,
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             dataPoints.toArray(new Number[0]),
             range -> {
                 List<? extends InternalRange.Bucket> rangeBuckets = range.getBuckets();
@@ -415,7 +415,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
         testRewriteOptimizationCase(
             new NumberFieldType(NumberType.DOUBLE.typeName(), NumberType.DOUBLE),
             new double[][] { { 1, 2 }, { 2, 3 } },
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             new Number[] { 0.1, 1.1, 2.1 },
             range -> {
                 List<? extends InternalRange.Bucket> ranges = range.getBuckets();
@@ -434,7 +434,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
         testRewriteOptimizationCase(
             new NumberFieldType(NumberType.HALF_FLOAT.typeName(), NumberType.HALF_FLOAT),
             new double[][] { { 1, 2 }, { 2, 3 } },
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             new Number[] { 0.1, 1.1, 2.1 },
             range -> {
                 List<? extends InternalRange.Bucket> ranges = range.getBuckets();
@@ -453,7 +453,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
         testRewriteOptimizationCase(
             new NumberFieldType(NumberType.FLOAT.typeName(), NumberType.FLOAT),
             new double[][] { { 1, 2 }, { 2, 3 } },
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             new Number[] { 0.1, 1.1, 2.1 },
             range -> {
                 List<? extends InternalRange.Bucket> ranges = range.getBuckets();
@@ -495,7 +495,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
         testRewriteOptimizationCase(
             new NumberFieldType(NumberType.UNSIGNED_LONG.typeName(), NumberType.UNSIGNED_LONG),
             new double[][] { { 1, 2 }, { 2, 3 } },
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             new Number[] { 0, 1, 2 },
             range -> {
                 List<? extends InternalRange.Bucket> ranges = range.getBuckets();
@@ -512,7 +512,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
         testRewriteOptimizationCase(
             new NumberFieldType(NumberType.UNSIGNED_LONG.typeName(), NumberType.UNSIGNED_LONG),
             new double[][] { { Double.NEGATIVE_INFINITY, 1 }, { 2, Double.POSITIVE_INFINITY } },
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             new Number[] { 0, 1, 2 },
             range -> {
                 List<? extends InternalRange.Bucket> ranges = range.getBuckets();
@@ -792,7 +792,7 @@ public class RangeAggregatorTests extends AggregatorTestCase {
                 AggregatorFactories factories = AggregatorFactories.builder()
                     .addAggregator(builder)
                     .build(
-                        createSearchContext(searcher, createIndexSettings(), new MatchAllDocsQuery(), null, fieldType)
+                        createSearchContext(searcher, createIndexSettings(), MatchAllDocsQuery.INSTANCE, null, fieldType)
                             .getQueryShardContext(),
                         null
                     );

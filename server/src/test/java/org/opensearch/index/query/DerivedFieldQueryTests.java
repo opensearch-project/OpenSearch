@@ -300,7 +300,7 @@ public class DerivedFieldQueryTests extends OpenSearchTestCase {
 
         // Create real queries: PointRangeQuery -> IndexOrDocValuesQuery
         Query pointRangeQuery = IntPoint.newRangeQuery("test_field", 0, 100);
-        Query dvQuery = new MatchNoDocsQuery();
+        Query dvQuery = MatchNoDocsQuery.INSTANCE;
         IndexOrDocValuesQuery indexOrDocValuesQuery = new IndexOrDocValuesQuery(pointRangeQuery, dvQuery);
 
         // Create DerivedFieldQuery with IndexOrDocValuesQuery with PointRangeQuery

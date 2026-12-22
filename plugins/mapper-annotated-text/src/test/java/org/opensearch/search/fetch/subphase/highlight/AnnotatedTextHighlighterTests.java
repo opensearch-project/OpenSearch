@@ -121,7 +121,7 @@ public class AnnotatedTextHighlighterTests extends OpenSearchTestCase {
             plainTextForHighlighter.add(annotations[i].textMinusMarkup);
         }
 
-        TopDocs topDocs = searcher.search(new MatchAllDocsQuery(), 1, Sort.INDEXORDER);
+        TopDocs topDocs = searcher.search(MatchAllDocsQuery.INSTANCE, 1, Sort.INDEXORDER);
         assertThat(topDocs.totalHits.value(), equalTo(1L));
         String rawValue = Strings.collectionToDelimitedString(plainTextForHighlighter, String.valueOf(MULTIVAL_SEP_CHAR));
         UnifiedHighlighter.Builder builder = UnifiedHighlighter.builder(searcher, hiliteAnalyzer);

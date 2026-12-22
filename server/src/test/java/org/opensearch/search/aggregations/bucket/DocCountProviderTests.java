@@ -58,7 +58,7 @@ public class DocCountProviderTests extends AggregatorTestCase {
     private static final String NUMBER_FIELD = "number";
 
     public void testDocsWithDocCount() throws IOException {
-        testAggregation(new MatchAllDocsQuery(), iw -> {
+        testAggregation(MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(List.of(new NumericDocValuesField(DOC_COUNT_FIELD, 4), new SortedNumericDocValuesField(NUMBER_FIELD, 1)));
             iw.addDocument(List.of(new NumericDocValuesField(DOC_COUNT_FIELD, 5), new SortedNumericDocValuesField(NUMBER_FIELD, 7)));
             iw.addDocument(
@@ -71,7 +71,7 @@ public class DocCountProviderTests extends AggregatorTestCase {
     }
 
     public void testDocsWithoutDocCount() throws IOException {
-        testAggregation(new MatchAllDocsQuery(), iw -> {
+        testAggregation(MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new SortedNumericDocValuesField(NUMBER_FIELD, 1)));
             iw.addDocument(singleton(new SortedNumericDocValuesField(NUMBER_FIELD, 7)));
             iw.addDocument(singleton(new SortedNumericDocValuesField(NUMBER_FIELD, 1)));
