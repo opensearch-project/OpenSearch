@@ -20,6 +20,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalInt;
+import java.util.function.Supplier;
 
 import static org.opensearch.cluster.metadata.MetadataIndexStateService.isIndexVerifiedBeforeClosed;
 
@@ -159,13 +160,18 @@ public final class AutoExpandSearchReplicas {
      * of this method to be directly applied to RoutingTable.Builder#updateNumberOfSearchReplicas.
      */
     public static Map<Integer, List<String>> getAutoExpandSearchReplicaChanges(Metadata metadata, RoutingAllocation allocation) {
+        return getAutoExpandSearchReplicaChanges(metadata, () -> allocation);
+    }
+
+    /** Computes replica changes, requesting the allocation only for eligible indices with auto-expansion enabled. */
+    public static Map<Integer, List<String>> getAutoExpandSearchReplicaChanges(Metadata metadata, Supplier<RoutingAllocation> allocation) {
         Map<Integer, List<String>> updatedSearchReplicas = new HashMap<>();
 
         for (final IndexMetadata indexMetadata : metadata) {
             if (indexMetadata.getState() == IndexMetadata.State.OPEN || isIndexVerifiedBeforeClosed(indexMetadata)) {
                 AutoExpandSearchReplicas autoExpandSearchReplicas = SETTING.get(indexMetadata.getSettings());
                 if (autoExpandSearchReplicas.isEnabled()) {
-                    autoExpandSearchReplicas.getDesiredNumberOfSearchReplicas(indexMetadata, allocation)
+                    autoExpandSearchReplicas.getDesiredNumberOfSearchReplicas(indexMetadata, allocation.get())
                         .ifPresent(numberOfSearchReplicas -> {
                             if (numberOfSearchReplicas != indexMetadata.getNumberOfSearchOnlyReplicas()) {
                                 updatedSearchReplicas.computeIfAbsent(numberOfSearchReplicas, ArrayList::new)

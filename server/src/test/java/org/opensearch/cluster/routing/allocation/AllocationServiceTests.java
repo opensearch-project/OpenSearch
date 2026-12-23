@@ -93,6 +93,8 @@ import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.anyDouble;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -561,11 +563,13 @@ public class AllocationServiceTests extends OpenSearchTestCase {
             EmptySnapshotsInfoService.INSTANCE
         );
 
-        ClusterState updatedClusterState = allocationService.adaptAutoExpandReplicas(clusterState);
+        ClusterState observedState = spy(clusterState);
+        ClusterState updatedClusterState = allocationService.adaptAutoExpandReplicas(observedState);
+        assertSame(observedState, updatedClusterState);
+        verify(observedState, never()).getRoutingNodes();
         assertEquals(1, updatedClusterState.routingTable().index(indexName).shard(0).writerReplicas().size());
         assertEquals(1, updatedClusterState.routingTable().index(indexName).shard(0).searchOnlyReplicas().size());
         assertEquals(1, updatedClusterState.metadata().index(indexName).getNumberOfReplicas());
         assertEquals(1, updatedClusterState.metadata().index(indexName).getNumberOfSearchOnlyReplicas());
-        assertEquals(updatedClusterState, clusterState);
     }
 }
