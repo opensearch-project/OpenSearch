@@ -80,6 +80,24 @@ public class AttachmentProcessorFactoryTests extends OpenSearchTestCase {
         assertFalse(processor.isIgnoreMissing());
     }
 
+    public void testEmptyResourceName() {
+        Map<String, Object> config = new HashMap<>();
+        config.put("field", "data");
+        config.put("resource_name", "");
+
+        OpenSearchParseException e = expectThrows(OpenSearchParseException.class, () -> factory.create(null, null, null, config));
+        assertThat(e.getMessage(), containsString("[resource_name] cannot be empty"));
+    }
+
+    public void testInvalidResourceName() {
+        Map<String, Object> config = new HashMap<>();
+        config.put("field", "data");
+        config.put("resource_name", 42);
+
+        OpenSearchParseException e = expectThrows(OpenSearchParseException.class, () -> factory.create(null, null, null, config));
+        assertThat(e.getMessage(), containsString("[resource_name] property isn't a string"));
+    }
+
     public void testBuildTargetField() throws Exception {
         Map<String, Object> config = new HashMap<>();
         config.put("field", "_field");

@@ -173,7 +173,9 @@ public interface IndexReadAccessPolicy {
              *       {@code a.b.c}.</li>
              *   <li>Whether a field inside an object is allowed when a rule names the object itself is up to the
              *       provider.</li>
-             *   <li>Metadata fields such as {@code _id} are not subject to field-level restrictions.</li>
+             *   <li>Metadata fields such as {@code _id} are not specially treated by this method, as the
+             *       different indices might be actually using different metadata fields. Thus, it is the
+             *       responsibility of the client of this API to properly exempt essential metadata fields.</li>
              * </ul>
              */
             boolean isFieldAllowed(String field);

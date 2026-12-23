@@ -468,7 +468,11 @@ public abstract class RecoverySourceHandler {
 
                 // Generate a "diff" of all the identical, different, and missing
                 // segment files on the target node, using the existing files on
-                // the source node
+                // the source node. The source snapshot has to be the one built from
+                // the local commit: only that one knows which files of a segment are
+                // update generations, so that a new update generation does not make
+                // the diff recover the unchanged files of its segment again. A snapshot
+                // read from the wire does not carry this and recovers whole segments.
                 final Store.RecoveryDiff diff = recoverySourceMetadata.recoveryDiff(request.metadataSnapshot());
                 for (StoreFileMetadata md : diff.identical) {
                     phase1ExistingFileNames.add(md.name());

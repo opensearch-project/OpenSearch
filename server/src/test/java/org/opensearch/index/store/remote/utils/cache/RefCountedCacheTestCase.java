@@ -69,6 +69,42 @@ abstract class RefCountedCacheTestCase extends OpenSearchTestCase {
         assertEquals(75L, refCountedCache.activeUsage());
     }
 
+    public void testUnpinEvictsInactiveEntryWhenOverCapacity() {
+        for (String key : new String[] { "1", "2" }) {
+            refCountedCache.put(key, 60L);
+            refCountedCache.pin(key);
+            refCountedCache.decRef(key);
+        }
+        assertUsage(120, 0);
+        assertEquals(120L, refCountedCache.pinnedUsage());
+
+        refCountedCache.unpin("1");
+        assertUsage(60, 0);
+        assertNull(refCountedCache.getRef("1"));
+        assertEquals(60L, refCountedCache.pinnedUsage());
+        assertEquals(1L, refCountedCache.stats().evictionCount());
+
+        refCountedCache.unpin("2");
+        assertUsage(60, 0);
+        assertEquals(0L, refCountedCache.pinnedUsage());
+        assertEquals(0, (int) refCountedCache.getRef("2"));
+    }
+
+    public void testUnpinKeepsReferencedEntryWhenOverCapacity() {
+        refCountedCache.put("1", 60L);
+        refCountedCache.pin("1");
+        refCountedCache.put("2", 60L);
+
+        refCountedCache.unpin("1");
+        assertUsage(120, 120);
+        assertEquals(0L, refCountedCache.pinnedUsage());
+        assertEquals(0L, refCountedCache.stats().evictionCount());
+
+        refCountedCache.decRef("1");
+        assertUsage(60, 60);
+        assertNull(refCountedCache.getRef("1"));
+    }
+
     public void testComputeRemoveWhenExists() {
         refCountedCache.put("1", 25L);
         refCountedCache.decRef("1");
