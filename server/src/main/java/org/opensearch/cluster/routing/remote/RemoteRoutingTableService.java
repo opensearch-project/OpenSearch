@@ -36,6 +36,8 @@ public interface RemoteRoutingTableService extends LifecycleComponent {
         Version version
     );
 
+    IndexRoutingTable getIndexRoutingTable(String clusterUUID, String uploadedFilename, Version version);
+
     void getAsyncIndexRoutingTableDiffReadAction(
         String clusterUUID,
         String uploadedFilename,

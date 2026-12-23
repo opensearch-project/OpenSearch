@@ -44,6 +44,7 @@ import org.opensearch.cluster.coordination.PersistedStateRegistry.PersistedState
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.common.TriConsumer;
+import org.opensearch.common.remote.RemoteWriteableEntityBlobStore;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
@@ -52,6 +53,7 @@ import org.opensearch.core.transport.TransportResponse;
 import org.opensearch.gateway.GatewayMetaState.RemotePersistedState;
 import org.opensearch.gateway.remote.ClusterMetadataManifest;
 import org.opensearch.gateway.remote.RemoteClusterStateService;
+import org.opensearch.gateway.remote.RemoteStateTransferException;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.BytesTransportRequest;
 import org.opensearch.transport.TransportChannel;
@@ -61,7 +63,9 @@ import org.opensearch.transport.TransportResponseHandler;
 import org.opensearch.transport.TransportService;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -97,6 +101,9 @@ public class PublicationTransportHandler {
 
     private final AtomicLong fullClusterStateReceivedCount = new AtomicLong();
     private final AtomicLong incompatibleClusterStateDiffReceivedCount = new AtomicLong();
+    private final Object remotePublishMutex = new Object();
+    private RemotePublicationTask activeRemotePublication;
+    private RemotePublicationTask pendingRemotePublication;
     private final AtomicLong compatibleClusterStateDiffReceivedCount = new AtomicLong();
     private final AtomicBoolean allNodesRemotePublicationEnabled = new AtomicBoolean();
     // -> no need to put a timeout on the options here, because we want the response to eventually be received
@@ -129,11 +136,11 @@ public class PublicationTransportHandler {
 
         transportService.registerRequestHandler(
             PUBLISH_REMOTE_STATE_ACTION_NAME,
-            ThreadPool.Names.GENERIC,
+            ThreadPool.Names.SAME,
             false,
             false,
             RemotePublishRequest::new,
-            (request, channel, task) -> channel.sendResponse(handleIncomingRemotePublishRequest(request))
+            (request, channel, task) -> handleIncomingRemotePublishRequestAsync(request, channel)
         );
 
         transportService.registerRequestHandler(
@@ -230,14 +237,223 @@ public class PublicationTransportHandler {
         }
     }
 
+    // Package-private for remote-publication admission and supersession tests.
+    void handleIncomingRemotePublishRequestAsync(RemotePublishRequest request, TransportChannel channel) {
+        RemotePublicationTask activeToCancel = null;
+        RemotePublicationTask detachedToCancel = null;
+        RemotePublishRequest newestAdmittedRequest = null;
+        Exception contextCreationFailure = null;
+        boolean rejectIncoming = false;
+        boolean startWorker = false;
+        synchronized (remotePublishMutex) {
+            try {
+                if (activeRemotePublication == null) {
+                    activeRemotePublication = new RemotePublicationTask(request, channel);
+                    startWorker = true;
+                } else {
+                    final RemotePublicationTask newestPublication = pendingRemotePublication == null
+                        ? activeRemotePublication
+                        : pendingRemotePublication;
+                    if (isNewerRemotePublication(request, newestPublication.request)) {
+                        activeToCancel = activeRemotePublication;
+                        detachedToCancel = pendingRemotePublication;
+                        pendingRemotePublication = new RemotePublicationTask(request, channel);
+                    } else {
+                        rejectIncoming = true;
+                        newestAdmittedRequest = newestPublication.request;
+                    }
+                }
+            } catch (Exception e) {
+                contextCreationFailure = e;
+            }
+        }
+
+        if (contextCreationFailure != null) {
+            sendRemotePublishFailure(channel, contextCreationFailure);
+            return;
+        }
+        if (rejectIncoming) {
+            sendRemotePublishFailure(channel, rejectedPublicationException(request, newestAdmittedRequest));
+            return;
+        }
+        if (activeToCancel != null) {
+            activeToCancel.cancel(newerPublicationException(request));
+        }
+        if (detachedToCancel != null) {
+            detachedToCancel.cancelAndFinish(newerPublicationException(request));
+        }
+        if (startWorker == false) {
+            return;
+        }
+
+        try {
+            transportService.getThreadPool().executor(ThreadPool.Names.REMOTE_STATE_DOWNLOAD).execute(this::processRemotePublications);
+        } catch (Exception e) {
+            final List<RemotePublicationTask> rejectedPublications = new ArrayList<>(2);
+            synchronized (remotePublishMutex) {
+                if (activeRemotePublication != null) {
+                    rejectedPublications.add(activeRemotePublication);
+                }
+                if (pendingRemotePublication != null) {
+                    rejectedPublications.add(pendingRemotePublication);
+                }
+                activeRemotePublication = null;
+                pendingRemotePublication = null;
+            }
+            rejectedPublications.forEach(publication -> publication.cancelAndFinish(e));
+        }
+    }
+
+    private void processRemotePublications() {
+        while (true) {
+            final RemotePublicationTask publication;
+            synchronized (remotePublishMutex) {
+                publication = activeRemotePublication;
+            }
+            if (publication == null) {
+                return;
+            }
+
+            try {
+                final PublishWithJoinResponse response = RemoteWriteableEntityBlobStore.withReadContext(
+                    publication.context,
+                    () -> handleIncomingRemotePublishRequest(publication.request, publication)
+                );
+                publication.sendResponse(response);
+            } catch (Exception e) {
+                publication.sendFailure(e);
+            } finally {
+                publication.finish();
+                if (publication.context.isCancelled()) {
+                    Thread.interrupted();
+                }
+            }
+
+            synchronized (remotePublishMutex) {
+                if (activeRemotePublication == publication) {
+                    activeRemotePublication = pendingRemotePublication;
+                    pendingRemotePublication = null;
+                }
+                if (activeRemotePublication == null) {
+                    return;
+                }
+            }
+        }
+    }
+
+    private static boolean isNewerRemotePublication(RemotePublishRequest candidate, RemotePublishRequest current) {
+        return candidate.getTerm() > current.getTerm()
+            || (candidate.getTerm() == current.getTerm() && candidate.getVersion() > current.getVersion());
+    }
+
+    private static RemoteStateTransferException newerPublicationException(RemotePublishRequest newerRequest) {
+        return new RemoteStateTransferException(
+            "Remote cluster-state publication was superseded by term ["
+                + newerRequest.getTerm()
+                + "], version ["
+                + newerRequest.getVersion()
+                + "]"
+        );
+    }
+
+    private static RemoteStateTransferException rejectedPublicationException(
+        RemotePublishRequest rejectedRequest,
+        RemotePublishRequest newestAdmittedRequest
+    ) {
+        return new RemoteStateTransferException(
+            "Rejected stale or duplicate remote cluster-state publication for term ["
+                + rejectedRequest.getTerm()
+                + "], version ["
+                + rejectedRequest.getVersion()
+                + "]; newest admitted publication is term ["
+                + newestAdmittedRequest.getTerm()
+                + "], version ["
+                + newestAdmittedRequest.getVersion()
+                + "]"
+        );
+    }
+
+    private final class RemotePublicationTask {
+        private final RemotePublishRequest request;
+        private final TransportChannel channel;
+        private final RemoteClusterStateService.FullDownloadContext context;
+        private final AtomicBoolean responseSent = new AtomicBoolean();
+        private volatile boolean accepted;
+
+        private RemotePublicationTask(RemotePublishRequest request, TransportChannel channel) {
+            this.request = request;
+            this.channel = channel;
+            this.context = remoteClusterStateService.newFullDownloadContext();
+            context.addCancellationListener(() -> {
+                if (accepted == false) {
+                    final RemoteStateTransferException cancellation = context.getCancellationException();
+                    sendFailure(
+                        cancellation == null
+                            ? new RemoteStateTransferException("Remote cluster-state publication was cancelled")
+                            : cancellation
+                    );
+                }
+            });
+        }
+
+        private void cancel(Exception exception) {
+            final RemoteStateTransferException cancellation = exception instanceof RemoteStateTransferException
+                ? (RemoteStateTransferException) exception
+                : new RemoteStateTransferException("Remote cluster-state publication was cancelled", exception);
+            context.cancel(cancellation);
+            if (accepted == false) {
+                sendFailure(cancellation);
+            }
+        }
+
+        private void cancelAndFinish(Exception exception) {
+            cancel(exception);
+            finish();
+        }
+
+        private void sendResponse(PublishWithJoinResponse response) {
+            if (responseSent.compareAndSet(false, true)) {
+                try {
+                    channel.sendResponse(response);
+                } catch (IOException e) {
+                    logger.debug("failed to send response for remote cluster-state publication", e);
+                }
+            }
+        }
+
+        private void sendFailure(Exception exception) {
+            if (responseSent.compareAndSet(false, true)) {
+                sendRemotePublishFailure(channel, exception);
+            }
+        }
+
+        private void finish() {
+            context.finish();
+        }
+    }
+
+    private void sendRemotePublishFailure(TransportChannel channel, Exception exception) {
+        try {
+            channel.sendResponse(exception);
+        } catch (IOException responseException) {
+            responseException.addSuppressed(exception);
+            logger.debug("failed to send response for remote cluster-state publication", responseException);
+        }
+    }
+
     // package private for testing
     PublishWithJoinResponse handleIncomingRemotePublishRequest(RemotePublishRequest request) throws IOException, IllegalStateException {
+        return handleIncomingRemotePublishRequest(request, null);
+    }
+
+    private PublishWithJoinResponse handleIncomingRemotePublishRequest(RemotePublishRequest request, RemotePublicationTask publication)
+        throws IOException, IllegalStateException {
         boolean applyFullState = false;
         try {
             if (transportService.getLocalNode().equals(request.getSourceNode())) {
-                return acceptRemoteStateOnLocalNode(request);
+                return acceptRemoteStateOnLocalNode(request, publication);
             }
-            // TODO Make cluster state download non-blocking: https://github.com/opensearch-project/OpenSearch/issues/14102
+            ensurePublicationActive(publication);
             ClusterMetadataManifest manifest = remoteClusterStateService.getClusterMetadataManifestByFileName(
                 request.getClusterUUID(),
                 request.getManifestFile()
@@ -245,6 +461,11 @@ public class PublicationTransportHandler {
             if (manifest == null) {
                 throw new IllegalStateException("Publication failed as manifest was not found for " + request);
             }
+            if (publication != null
+                && (manifest.getClusterTerm() != request.getTerm() || manifest.getStateVersion() != request.getVersion())) {
+                throw new IllegalStateException("Remote publication request does not match downloaded manifest for " + request);
+            }
+            ensurePublicationActive(publication);
             final ClusterState lastSeen = lastSeenClusterState.get();
             if (lastSeen == null) {
                 logger.debug(() -> "Diff cannot be applied as there is no last cluster state");
@@ -258,24 +479,8 @@ public class PublicationTransportHandler {
             }
 
             if (applyFullState == true) {
-                logger.info(
-                    () -> new ParameterizedMessage(
-                        "Downloading full cluster state for term {}, version {}, stateUUID {}",
-                        manifest.getClusterTerm(),
-                        manifest.getStateVersion(),
-                        manifest.getStateUUID()
-                    )
-                );
-                ClusterState clusterState = remoteClusterStateService.getClusterStateForManifest(
-                    request.getClusterName(),
-                    manifest,
-                    transportService.getLocalNode().getId(),
-                    true
-                );
-                fullClusterStateReceivedCount.incrementAndGet();
-                final PublishWithJoinResponse response = acceptState(clusterState, manifest);
-                lastSeenClusterState.set(clusterState);
-                return response;
+                ClusterState clusterState = downloadFullClusterState(request, manifest, publication);
+                return acceptDownloadedRemoteState(publication, clusterState, manifest, lastSeen, true);
             } else {
                 logger.debug(
                     () -> new ParameterizedMessage(
@@ -291,10 +496,8 @@ public class PublicationTransportHandler {
                     lastSeen,
                     transportService.getLocalNode().getId()
                 );
-                compatibleClusterStateDiffReceivedCount.incrementAndGet();
-                final PublishWithJoinResponse response = acceptState(clusterState, manifest);
-                lastSeenClusterState.compareAndSet(lastSeen, clusterState);
-                return response;
+                ensurePublicationActive(publication);
+                return acceptDownloadedRemoteState(publication, clusterState, manifest, lastSeen, false);
             }
         } catch (Exception e) {
             if (applyFullState) {
@@ -304,6 +507,84 @@ public class PublicationTransportHandler {
             }
             throw e;
         }
+    }
+
+    private ClusterState downloadFullClusterState(
+        RemotePublishRequest request,
+        ClusterMetadataManifest manifest,
+        RemotePublicationTask publication
+    ) throws IOException {
+        logger.info(
+            () -> new ParameterizedMessage(
+                "Downloading full cluster state for term {}, version {}, stateUUID {}",
+                manifest.getClusterTerm(),
+                manifest.getStateVersion(),
+                manifest.getStateUUID()
+            )
+        );
+        if (publication == null) {
+            return remoteClusterStateService.getClusterStateForManifest(
+                request.getClusterName(),
+                manifest,
+                transportService.getLocalNode().getId(),
+                true
+            );
+        }
+        return remoteClusterStateService.getClusterStateForManifest(
+            request.getClusterName(),
+            manifest,
+            transportService.getLocalNode().getId(),
+            true,
+            publication.context
+        );
+    }
+
+    private void ensurePublicationActive(RemotePublicationTask publication) {
+        if (publication != null) {
+            publication.context.ensureActive();
+        }
+    }
+
+    private PublishWithJoinResponse acceptDownloadedRemoteState(
+        RemotePublicationTask publication,
+        ClusterState clusterState,
+        ClusterMetadataManifest manifest,
+        ClusterState previousLastSeen,
+        boolean fullState
+    ) {
+        if (publication == null) {
+            return acceptDownloadedRemoteState(clusterState, manifest, previousLastSeen, fullState);
+        }
+        synchronized (remotePublishMutex) {
+            if (activeRemotePublication != publication) {
+                throw new RemoteStateTransferException("Remote cluster-state publication is no longer active");
+            }
+            return publication.context.executeIfActive(() -> {
+                final PublishWithJoinResponse response = acceptDownloadedRemoteState(clusterState, manifest, previousLastSeen, fullState);
+                publication.accepted = true;
+                return response;
+            });
+        }
+    }
+
+    private PublishWithJoinResponse acceptDownloadedRemoteState(
+        ClusterState clusterState,
+        ClusterMetadataManifest manifest,
+        ClusterState previousLastSeen,
+        boolean fullState
+    ) {
+        if (fullState) {
+            fullClusterStateReceivedCount.incrementAndGet();
+        } else {
+            compatibleClusterStateDiffReceivedCount.incrementAndGet();
+        }
+        final PublishWithJoinResponse response = acceptState(clusterState, manifest);
+        if (fullState) {
+            lastSeenClusterState.set(clusterState);
+        } else {
+            lastSeenClusterState.compareAndSet(previousLastSeen, clusterState);
+        }
+        return response;
     }
 
     private PublishWithJoinResponse acceptState(ClusterState incomingState, ClusterMetadataManifest manifest) {
@@ -322,7 +603,10 @@ public class PublicationTransportHandler {
         return handlePublishRequest.apply(new PublishRequest(incomingState));
     }
 
-    private PublishWithJoinResponse acceptRemoteStateOnLocalNode(RemotePublishRequest remotePublishRequest) {
+    private PublishWithJoinResponse acceptRemoteStateOnLocalNode(
+        RemotePublishRequest remotePublishRequest,
+        RemotePublicationTask publication
+    ) {
         final PublishRequest publishRequest = currentPublishRequestToSelf.get();
         if (publishRequest == null
             || publishRequest.getAcceptedState().coordinationMetadata().term() != remotePublishRequest.term
@@ -336,9 +620,22 @@ public class PublicationTransportHandler {
             );
             throw new IllegalStateException("publication to self failed for " + remotePublishRequest);
         }
-        PublishWithJoinResponse publishWithJoinResponse = handlePublishRequest.apply(publishRequest);
-        lastSeenClusterState.set(publishRequest.getAcceptedState());
-        return publishWithJoinResponse;
+        if (publication == null) {
+            PublishWithJoinResponse publishWithJoinResponse = handlePublishRequest.apply(publishRequest);
+            lastSeenClusterState.set(publishRequest.getAcceptedState());
+            return publishWithJoinResponse;
+        }
+        synchronized (remotePublishMutex) {
+            if (activeRemotePublication != publication) {
+                throw new RemoteStateTransferException("Remote cluster-state publication to self is no longer active");
+            }
+            return publication.context.executeIfActive(() -> {
+                final PublishWithJoinResponse response = handlePublishRequest.apply(publishRequest);
+                lastSeenClusterState.set(publishRequest.getAcceptedState());
+                publication.accepted = true;
+                return response;
+            });
+        }
     }
 
     public PublicationContext newPublicationContext(
