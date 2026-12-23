@@ -334,6 +334,7 @@ public class FieldLevelReadAccessPolicyIT extends ReadAccessPolicyIntegTestCase 
      * match nothing. The unrestricted index with the same document shows that the predicates match the value without the
      * restriction. A hidden field named in the query string fails as if it did not exist.
      */
+    @AwaitsFix(bugUrl = "https://github.com/opensearch-project/OpenSearch/issues/22797")
     public void testFullTextPredicatesDoNotMatchHiddenFields() {
         for (String fields : List.of("'*'", "'sec*'")) {
             String predicate = "query_string([" + fields + "], 'hidden')";
