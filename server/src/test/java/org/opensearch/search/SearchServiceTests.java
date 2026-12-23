@@ -2392,12 +2392,13 @@ public class SearchServiceTests extends OpenSearchSingleNodeTestCase {
         );
         searchService.updatePitIdAndKeepAlive(updateRequest, updateFuture);
         UpdatePitContextResponse updateResponse = updateFuture.actionGet();
-        assertTrue(updateResponse.getPitId().equalsIgnoreCase("pitId"));
+        // The context keeps the PIT id, and the reply doesn't repeat it
+        assertEquals("", updateResponse.getPitId());
         assertTrue(updateResponse.getCreationTime() == updateRequest.getCreationTime());
         assertTrue(updateResponse.getKeepAlive() == updateRequest.getKeepAlive());
-        assertTrue(updateResponse.getPitId().equalsIgnoreCase("pitId"));
         assertThat(searchService.getActiveContexts(), equalTo(1));
         assertThat(searchService.getAllPITReaderContexts().size(), equalTo(1));
+        assertEquals("pitId", searchService.getAllPITReaderContexts().get(0).getPitId());
         validatePitStats("index", 1, 0, 0);
         assertTrue(searchService.freeReaderContext(future.actionGet()));
         validatePitStats("index", 0, 1, 0);

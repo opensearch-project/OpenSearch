@@ -33,9 +33,11 @@ package org.opensearch.action.search;
 
 import org.opensearch.Version;
 import org.opensearch.action.LatchedActionListener;
+import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.common.UUIDs;
+import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.AtomicArray;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.index.shard.ShardId;
@@ -43,9 +45,14 @@ import org.opensearch.core.transport.TransportResponse;
 import org.opensearch.search.SearchPhaseResult;
 import org.opensearch.search.SearchShardTarget;
 import org.opensearch.search.internal.ShardSearchContextId;
+import org.opensearch.telemetry.tracing.noop.NoopTracer;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.VersionUtils;
+import org.opensearch.test.transport.MockTransportService;
+import org.opensearch.threadpool.TestThreadPool;
+import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.NodeNotConnectedException;
+import org.opensearch.transport.RemoteClusterConnectionTests;
 import org.opensearch.transport.Transport;
 
 import java.io.IOException;
@@ -53,8 +60,10 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class ClearScrollControllerTests extends OpenSearchTestCase {
@@ -261,5 +270,69 @@ public class ClearScrollControllerTests extends OpenSearchTestCase {
         controller.run();
         latch.await();
         assertEquals(3 - numConnectionFailures.get(), nodesInvoked.size());
+    }
+
+    /**
+     * Contexts of the local cluster are freed even when other contexts belong to a remote cluster
+     */
+    public void testCloseContextsOfLocalAndRemoteClusters() throws Exception {
+        ThreadPool threadPool = new TestThreadPool(getTestName());
+        List<DiscoveryNode> knownNodes = new CopyOnWriteArrayList<>();
+        try (
+            MockTransportService remoteTransport = RemoteClusterConnectionTests.startTransport(
+                "remote_node",
+                knownNodes,
+                Version.CURRENT,
+                threadPool
+            )
+        ) {
+            DiscoveryNode remoteNode = remoteTransport.getLocalDiscoNode();
+            knownNodes.add(remoteNode);
+            Settings settings = Settings.builder().put("cluster.remote.remote.seeds", remoteNode.getAddress().toString()).build();
+            try (
+                MockTransportService transportService = MockTransportService.createNewService(
+                    settings,
+                    Version.CURRENT,
+                    threadPool,
+                    NoopTracer.INSTANCE
+                )
+            ) {
+                transportService.start();
+                transportService.acceptIncomingRequests();
+                DiscoveryNode localNode = new DiscoveryNode("local_node", buildNewFakeTransportAddress(), Version.CURRENT);
+                List<DiscoveryNode> nodesInvoked = new CopyOnWriteArrayList<>();
+                SearchTransportService searchTransportService = new SearchTransportService(transportService, null) {
+                    @Override
+                    public void sendFreeContext(
+                        Transport.Connection connection,
+                        ShardSearchContextId contextId,
+                        ActionListener<SearchFreeContextResponse> listener
+                    ) {
+                        nodesInvoked.add(connection.getNode());
+                        listener.onResponse(new SearchFreeContextResponse(true));
+                    }
+
+                    @Override
+                    public Transport.Connection getConnection(String clusterAlias, DiscoveryNode node) {
+                        return new SearchAsyncActionTests.MockConnection(node);
+                    }
+                };
+                List<SearchContextIdForNode> contexts = List.of(
+                    new SearchContextIdForNode(null, localNode.getId(), new ShardSearchContextId(UUIDs.randomBase64UUID(), 1)),
+                    new SearchContextIdForNode("remote", remoteNode.getId(), new ShardSearchContextId(UUIDs.randomBase64UUID(), 2))
+                );
+                PlainActionFuture<Integer> freed = new PlainActionFuture<>();
+                ClearScrollController.closeContexts(
+                    DiscoveryNodes.builder().add(localNode).build(),
+                    searchTransportService,
+                    contexts,
+                    freed
+                );
+                assertEquals(2, (int) freed.actionGet(10, TimeUnit.SECONDS));
+                assertEquals(Set.of(localNode, remoteNode), Set.copyOf(nodesInvoked));
+            }
+        } finally {
+            ThreadPool.terminate(threadPool, 10, TimeUnit.SECONDS);
+        }
     }
 }
