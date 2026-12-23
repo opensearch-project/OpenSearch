@@ -40,6 +40,7 @@ import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.block.ClusterBlocks;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.metadata.Metadata;
@@ -59,6 +60,7 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.common.util.set.Sets;
 import org.opensearch.core.common.io.stream.StreamInput;
+import org.opensearch.gateway.GatewayService;
 import org.opensearch.telemetry.tracing.noop.NoopTracer;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.gateway.TestGatewayAllocator;
@@ -195,6 +197,37 @@ public class ClusterStateHealthTests extends OpenSearchTestCase {
         listener.get();
     }
 
+    public void testSearchOnlyIndexWithoutActiveShardsUsesSameRedStatus() {
+        IndexMetadata index = IndexMetadata.builder("search-only")
+            .settings(settings(Version.CURRENT).put(IndexMetadata.INDEX_BLOCKS_SEARCH_ONLY_SETTING.getKey(), true))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .numberOfSearchReplicas(1)
+            .build();
+        ClusterState state = ClusterState.builder(ClusterName.DEFAULT)
+            .metadata(Metadata.builder().put(index, false))
+            .routingTable(RoutingTable.builder().addAsNew(index).build())
+            .build();
+        assertEquals(ClusterHealthStatus.RED, new ClusterStateHealth(state, CLUSTER).getStatus());
+        assertEquals(ClusterHealthStatus.RED, ClusterStateHealth.computeHealthStatus(state));
+    }
+
+    public void testStatusWithMetadataAwaitingRoutingAndGlobalBlock() {
+        IndexMetadata index = IndexMetadata.builder("awaiting-routing")
+            .settings(settings(Version.CURRENT))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .build();
+        ClusterState state = ClusterState.builder(ClusterName.DEFAULT).metadata(Metadata.builder().put(index, false)).build();
+        assertEquals(ClusterHealthStatus.GREEN, new ClusterStateHealth(state, CLUSTER).getStatus());
+        assertEquals(ClusterHealthStatus.GREEN, ClusterStateHealth.computeHealthStatus(state));
+        ClusterState blocked = ClusterState.builder(state)
+            .blocks(ClusterBlocks.builder().addGlobalBlock(GatewayService.STATE_NOT_RECOVERED_BLOCK))
+            .build();
+        assertEquals(ClusterHealthStatus.RED, new ClusterStateHealth(blocked, CLUSTER).getStatus());
+        assertEquals(ClusterHealthStatus.RED, ClusterStateHealth.computeHealthStatus(blocked));
+    }
+
     public void testClusterHealth() throws IOException {
         RoutingTableGenerator routingTableGenerator = new RoutingTableGenerator();
         RoutingTableGenerator.ShardCounter counter = new RoutingTableGenerator.ShardCounter();
@@ -232,6 +265,7 @@ public class ClusterStateHealthTests extends OpenSearchTestCase {
         assertClusterHealth(clusterStateHealth, counter, SHARDS);
         clusterStateHealth = new ClusterStateHealth(clusterState, concreteIndices, ClusterHealthRequest.Level.CLUSTER);
         assertClusterHealth(clusterStateHealth, counter, CLUSTER);
+        assertEquals(new ClusterStateHealth(clusterState, CLUSTER).getStatus(), ClusterStateHealth.computeHealthStatus(clusterState));
         clusterStateHealth = new ClusterStateHealth(clusterState, concreteIndices, INDICES);
         assertClusterHealth(clusterStateHealth, counter, INDICES);
         clusterStateHealth = new ClusterStateHealth(clusterState, concreteIndices, SHARDS);
@@ -246,6 +280,7 @@ public class ClusterStateHealthTests extends OpenSearchTestCase {
             // make sure cluster health is always YELLOW, up until the last state where it should be GREEN
             final ClusterState clusterState = clusterStates.get(i);
             final ClusterStateHealth health = new ClusterStateHealth(clusterState, indices);
+            assertEquals(health.getStatus(), ClusterStateHealth.computeHealthStatus(clusterState));
             if (i < clusterStates.size() - 1) {
                 assertThat(health.getStatus(), equalTo(ClusterHealthStatus.YELLOW));
             } else {
@@ -263,6 +298,7 @@ public class ClusterStateHealthTests extends OpenSearchTestCase {
             // failed allocations that should make the cluster health RED
             final ClusterState clusterState = clusterStates.get(i);
             final ClusterStateHealth health = new ClusterStateHealth(clusterState, indices);
+            assertEquals(health.getStatus(), ClusterStateHealth.computeHealthStatus(clusterState));
             if (i < clusterStates.size() - 1) {
                 assertThat(health.getStatus(), equalTo(ClusterHealthStatus.YELLOW));
             } else {
@@ -279,6 +315,7 @@ public class ClusterStateHealthTests extends OpenSearchTestCase {
             // make sure cluster health is YELLOW up until the final cluster state, when it turns GREEN
             final ClusterState clusterState = clusterStates.get(i);
             final ClusterStateHealth health = new ClusterStateHealth(clusterState, indices);
+            assertEquals(health.getStatus(), ClusterStateHealth.computeHealthStatus(clusterState));
             if (i < clusterStates.size() - 1) {
                 assertThat(health.getStatus(), equalTo(ClusterHealthStatus.YELLOW));
             } else {
@@ -296,6 +333,7 @@ public class ClusterStateHealthTests extends OpenSearchTestCase {
             // failed allocations that should make the cluster health RED
             final ClusterState clusterState = clusterStates.get(i);
             final ClusterStateHealth health = new ClusterStateHealth(clusterState, indices);
+            assertEquals(health.getStatus(), ClusterStateHealth.computeHealthStatus(clusterState));
             if (i < clusterStates.size() - 1) {
                 assertThat(health.getStatus(), equalTo(ClusterHealthStatus.YELLOW));
             } else {
@@ -313,6 +351,7 @@ public class ClusterStateHealthTests extends OpenSearchTestCase {
             // then move to YELLOW, and the last state should be GREEN when all shards have been started
             final ClusterState clusterState = clusterStates.get(i);
             final ClusterStateHealth health = new ClusterStateHealth(clusterState, indices);
+            assertEquals(health.getStatus(), ClusterStateHealth.computeHealthStatus(clusterState));
             if (i < clusterStates.size() - 1) {
                 // if the inactive primaries are due solely to recovery (not failed allocation or previously being allocated),
                 // then cluster health is YELLOW, otherwise RED
@@ -332,6 +371,7 @@ public class ClusterStateHealthTests extends OpenSearchTestCase {
         final String[] indices = new String[] { indexName };
         for (final ClusterState clusterState : simulateClusterRecoveryStates(indexName, true, true)) {
             final ClusterStateHealth health = new ClusterStateHealth(clusterState, indices);
+            assertEquals(health.getStatus(), ClusterStateHealth.computeHealthStatus(clusterState));
             // if the inactive primaries are due solely to recovery (not failed allocation or previously being allocated)
             // then cluster health is YELLOW, otherwise RED
             if (primaryInactiveDueToRecovery(indexName, clusterState)) {

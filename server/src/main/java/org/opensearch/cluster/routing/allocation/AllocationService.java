@@ -36,7 +36,6 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.message.ParameterizedMessage;
 import org.opensearch.Version;
-import org.opensearch.action.admin.cluster.health.ClusterHealthRequest;
 import org.opensearch.cluster.ClusterInfoService;
 import org.opensearch.cluster.ClusterManagerMetrics;
 import org.opensearch.cluster.ClusterState;
@@ -198,11 +197,7 @@ public class AllocationService {
     protected ClusterState buildResultAndLogHealthChange(ClusterState oldState, RoutingAllocation allocation, String reason) {
         ClusterState newState = buildResult(oldState, allocation);
 
-        logClusterHealthStateChange(
-            new ClusterStateHealth(oldState, ClusterHealthRequest.Level.CLUSTER),
-            new ClusterStateHealth(newState, ClusterHealthRequest.Level.CLUSTER),
-            reason
-        );
+        logClusterHealthStateChange(oldState, newState, reason);
 
         return newState;
     }
@@ -562,9 +557,12 @@ public class AllocationService {
         return buildResultAndLogHealthChange(clusterState, allocation, reason);
     }
 
-    private void logClusterHealthStateChange(ClusterStateHealth previousStateHealth, ClusterStateHealth newStateHealth, String reason) {
-        ClusterHealthStatus previousHealth = previousStateHealth.getStatus();
-        ClusterHealthStatus currentHealth = newStateHealth.getStatus();
+    private void logClusterHealthStateChange(ClusterState previousState, ClusterState newState, String reason) {
+        if (logger.isInfoEnabled() == false) {
+            return;
+        }
+        ClusterHealthStatus previousHealth = ClusterStateHealth.computeHealthStatus(previousState);
+        ClusterHealthStatus currentHealth = ClusterStateHealth.computeHealthStatus(newState);
         if (!previousHealth.equals(currentHealth)) {
             logger.info("Cluster health status changed from [{}] to [{}] (reason: [{}]).", previousHealth, currentHealth, reason);
         }
