@@ -13,6 +13,8 @@ import org.opensearch.common.blobstore.BlobPath;
 import org.opensearch.common.io.Streams;
 import org.opensearch.common.remote.AbstractClusterMetadataWriteableBlobEntity;
 import org.opensearch.common.remote.BlobPathParameters;
+import org.opensearch.common.remote.ReplayableRemoteMetadata;
+import org.opensearch.core.common.bytes.BytesReference;
 import org.opensearch.core.compress.Compressor;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.gateway.remote.ClusterMetadataManifest.UploadedIndexMetadata;
@@ -32,7 +34,7 @@ import static org.opensearch.gateway.remote.RemoteClusterStateUtils.METADATA_NAM
 /**
  * Wrapper class for uploading/downloading {@link IndexMetadata} to/from remote blob store
  */
-public class RemoteIndexMetadata extends AbstractClusterMetadataWriteableBlobEntity<IndexMetadata> {
+public class RemoteIndexMetadata extends AbstractClusterMetadataWriteableBlobEntity<IndexMetadata> implements ReplayableRemoteMetadata {
 
     public static final int INDEX_METADATA_CURRENT_CODEC_VERSION = 2;
 
@@ -122,12 +124,17 @@ public class RemoteIndexMetadata extends AbstractClusterMetadataWriteableBlobEnt
 
     @Override
     public InputStream serialize() throws IOException {
+        return serializeForUpload().streamInput();
+    }
+
+    @Override
+    public BytesReference serializeForUpload() throws IOException {
         return INDEX_METADATA_FORMAT.serialize(
             indexMetadata,
             generateBlobFileName(),
             getCompressor(),
             RemoteClusterStateUtils.FORMAT_PARAMS
-        ).streamInput();
+        );
     }
 
     @Override
