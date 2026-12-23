@@ -36,8 +36,10 @@ import org.opensearch.index.compositeindex.datacube.startree.utils.StarTreeUtils
 import org.opensearch.index.compositeindex.datacube.startree.utils.iterator.SortedNumericStarTreeValuesIterator;
 import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.mapper.NumberFieldMapper;
+import org.opensearch.index.query.QueryShardContext;
 import org.opensearch.search.aggregations.AggregatorTestCase;
 import org.opensearch.search.internal.SearchContext;
+import org.opensearch.search.startree.StarTreeQueryContext;
 import org.opensearch.search.startree.StarTreeQueryHelper;
 import org.opensearch.search.startree.StarTreeTraversalUtil;
 import org.opensearch.search.startree.filter.DimensionFilter;
@@ -184,13 +186,36 @@ public class StarTreeFilterTests extends AggregatorTestCase {
 
     /**
      * Star-tree results are never computed for a partition of a segment, with or without assertions: each partition would
-     * add the whole segment. Both entry points refuse a context that partitions segments.
+     * add the whole segment. The traversal that computes every result refuses a context that partitions segments.
      */
     public void testStarTreeResultsRefuseSegmentPartitions() {
         SearchContext partitioned = Mockito.mock(SearchContext.class);
         Mockito.when(partitioned.shouldUseIntraSegmentSearch()).thenReturn(true);
-        expectThrows(IllegalStateException.class, () -> StarTreeQueryHelper.getStarTreeFilteredValues(partitioned, null, null));
-        expectThrows(IllegalStateException.class, () -> StarTreeQueryHelper.getStarTreeResult(null, partitioned, List.of()));
+        expectThrows(IllegalStateException.class, () -> StarTreeTraversalUtil.getStarTreeResult(null, null, partitioned));
+    }
+
+    /**
+     * Both helper entry points compute their result through the traversal, so a partitioned request fails at either one
+     * rather than adding whole segments once per partition.
+     */
+    public void testStarTreeHelperEntryPointsRefuseSegmentPartitions() throws IOException {
+        SearchContext partitioned = Mockito.mock(SearchContext.class);
+        Mockito.when(partitioned.shouldUseIntraSegmentSearch()).thenReturn(true);
+        QueryShardContext queryShardContext = Mockito.mock(QueryShardContext.class);
+        StarTreeQueryContext starTreeQueryContext = Mockito.mock(StarTreeQueryContext.class);
+        Mockito.when(partitioned.getQueryShardContext()).thenReturn(queryShardContext);
+        Mockito.when(queryShardContext.getStarTreeQueryContext()).thenReturn(starTreeQueryContext);
+        Mockito.when(starTreeQueryContext.getBaseQueryStarTreeFilter()).thenReturn(new StarTreeFilter(Map.of()));
+        try (Directory directory = newDirectory()) {
+            try (RandomIndexWriter iw = new RandomIndexWriter(random(), directory)) {
+                iw.addDocument(new Document());
+            }
+            try (DirectoryReader reader = DirectoryReader.open(directory)) {
+                LeafReaderContext leaf = reader.leaves().get(0);
+                expectThrows(IllegalStateException.class, () -> StarTreeQueryHelper.getStarTreeFilteredValues(partitioned, leaf, null));
+                expectThrows(IllegalStateException.class, () -> StarTreeQueryHelper.getStarTreeResult(null, partitioned, List.of()));
+            }
+        }
     }
 
     /**
