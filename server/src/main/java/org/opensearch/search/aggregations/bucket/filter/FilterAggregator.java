@@ -58,6 +58,7 @@ import java.util.function.Supplier;
 public class FilterAggregator extends BucketsAggregator implements SingleBucketAggregator {
 
     private final Supplier<Weight> filter;
+    private Weight queryFilterWeight;
 
     public FilterAggregator(
         String name,
@@ -70,6 +71,28 @@ public class FilterAggregator extends BucketsAggregator implements SingleBucketA
     ) throws IOException {
         super(name, factories, context, parent, cardinality, metadata);
         this.filter = filter;
+    }
+
+    @Override
+    protected boolean tryPrecomputeAggregationForLeaf(LeafReaderContext ctx) throws IOException {
+        if (FilterAggregationWeightCount.canUseWeightCount(parent, subAggregators, ctx) == false) {
+            return false;
+        }
+        int count = getQueryFilterWeight().count(ctx);
+        if (count == -1) {
+            return false;
+        }
+        if (count > 0) {
+            incrementBucketDocCount(0, count);
+        }
+        return true;
+    }
+
+    private Weight getQueryFilterWeight() throws IOException {
+        if (queryFilterWeight == null) {
+            queryFilterWeight = FilterAggregationWeightCount.queryAndFilterWeight(context, filter.get().getQuery());
+        }
+        return queryFilterWeight;
     }
 
     @Override
