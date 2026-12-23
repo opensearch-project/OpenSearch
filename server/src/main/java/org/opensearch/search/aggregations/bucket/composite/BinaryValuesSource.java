@@ -178,13 +178,20 @@ class BinaryValuesSource extends SingleDimensionValuesSource<BytesRef> {
     LeafBucketCollector getLeafCollector(LeafReaderContext context, LeafBucketCollector next) throws IOException {
         final SortedBinaryDocValues dvs = docValuesFunc.apply(context);
         return new LeafBucketCollector() {
+            final BytesRefBuilder previous = new BytesRefBuilder();
+
             @Override
             public void collect(int doc, long bucket) throws IOException {
                 if (dvs.advanceExact(doc)) {
                     int num = dvs.docValueCount();
                     for (int i = 0; i < num; i++) {
-                        currentValue = dvs.nextValue();
-                        next.collect(doc, bucket);
+                        BytesRef value = dvs.nextValue();
+                        // values are sorted, collect the document only once per distinct value
+                        if (i == 0 || previous.get().equals(value) == false) {
+                            currentValue = value;
+                            next.collect(doc, bucket);
+                            previous.copyBytes(value);
+                        }
                     }
                 } else if (missingBucket) {
                     currentValue = null;
