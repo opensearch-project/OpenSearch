@@ -183,6 +183,9 @@ import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
+import static org.opensearch.action.search.SearchTransportService.FETCH_ID_SCROLL_ACTION_NAME;
+import static org.opensearch.action.search.SearchTransportService.QUERY_FETCH_SCROLL_ACTION_NAME;
+import static org.opensearch.action.search.SearchTransportService.QUERY_SCROLL_ACTION_NAME;
 import static org.opensearch.common.unit.TimeValue.timeValueHours;
 import static org.opensearch.common.unit.TimeValue.timeValueMillis;
 import static org.opensearch.common.unit.TimeValue.timeValueMinutes;
@@ -831,7 +834,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             processFailure(readerContext, e);
             throw e;
         } finally {
-            taskResourceTrackingService.writeTaskResourceUsage(task, clusterService.localNode().getId());
+            writeTaskResourceUsage(task);
         }
     }
 
@@ -986,7 +989,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
             processFailure(readerContext, exception);
             throw exception;
         } finally {
-            taskResourceTrackingService.writeTaskResourceUsage(task, clusterService.localNode().getId());
+            writeTaskResourceUsage(task);
         }
     }
 
@@ -1041,7 +1044,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 // we handle the failure in the failure listener below
                 throw e;
             } finally {
-                taskResourceTrackingService.writeTaskResourceUsage(task, clusterService.localNode().getId());
+                writeTaskResourceUsage(task);
             }
         }, wrapFailureListener(listener, readerContext, markAsUsed));
     }
@@ -1075,7 +1078,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 // we handle the failure in the failure listener below
                 throw e;
             } finally {
-                taskResourceTrackingService.writeTaskResourceUsage(task, clusterService.localNode().getId());
+                writeTaskResourceUsage(task);
             }
         }, wrapFailureListener(listener, readerContext, markAsUsed));
     }
@@ -1125,7 +1128,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 // we handle the failure in the failure listener below
                 throw e;
             } finally {
-                taskResourceTrackingService.writeTaskResourceUsage(task, clusterService.localNode().getId());
+                writeTaskResourceUsage(task);
             }
         }, wrapFailureListener(listener, readerContext, markAsUsed));
     }
@@ -1174,9 +1177,22 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 // we handle the failure in the failure listener below
                 throw e;
             } finally {
-                taskResourceTrackingService.writeTaskResourceUsage(task, clusterService.localNode().getId());
+                writeTaskResourceUsage(task);
             }
         }, wrapFailureListener(listener, readerContext, markAsUsed));
+    }
+
+    private void writeTaskResourceUsage(SearchShardTask task) {
+        if (shouldReportResourceUsage(task)) {
+            taskResourceTrackingService.writeTaskResourceUsage(task, clusterService.localNode().getId());
+        }
+    }
+
+    static boolean shouldReportResourceUsage(SearchShardTask task) {
+        return switch (task.getAction()) {
+            case QUERY_SCROLL_ACTION_NAME, QUERY_FETCH_SCROLL_ACTION_NAME, FETCH_ID_SCROLL_ACTION_NAME -> false;
+            case null, default -> true;
+        };
     }
 
     private ReaderContext getReaderContext(ShardSearchContextId id) {
