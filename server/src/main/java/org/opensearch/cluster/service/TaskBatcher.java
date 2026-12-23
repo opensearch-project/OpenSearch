@@ -131,11 +131,35 @@ public abstract class TaskBatcher {
     }
 
     void onTimeoutInternal(List<? extends BatchedTask> tasks, TimeValue timeout) {
+        final List<BatchedTask> toRemove = removeUnprocessed(tasks, "timed out after [" + timeout + "]");
+        if (toRemove.isEmpty() == false) {
+            taskBatcherListener.onTimeout(toRemove);
+            onTimeout(toRemove, timeout);
+        }
+    }
+
+    /**
+     * Removes tasks whose submission was rejected by the executor, so they are neither left in the batcher nor run later.
+     *
+     * @return the tasks this call removed; tasks already claimed by another thread are excluded, as that thread will complete them
+     */
+    List<BatchedTask> removeRejected(List<? extends BatchedTask> tasks) {
+        final List<BatchedTask> removed = removeUnprocessed(tasks, "rejected by the executor");
+        if (removed.isEmpty() == false) {
+            taskBatcherListener.onSubmitFailure(removed);
+        }
+        return removed;
+    }
+
+    /**
+     * Claims the not-yet-processed tasks among the given ones and removes them from the batcher's maps.
+     */
+    private List<BatchedTask> removeUnprocessed(List<? extends BatchedTask> tasks, String reason) {
         final ArrayList<BatchedTask> toRemove = new ArrayList<>();
         final ArrayList<Object> toRemoveIdentities = new ArrayList<>();
         for (BatchedTask task : tasks) {
             if (task.processed.getAndSet(true) == false) {
-                logger.debug("task [{}] timed out after [{}]", task.source, timeout);
+                logger.debug("task [{}] {}", task.source, reason);
                 toRemove.add(task);
                 toRemoveIdentities.add(task.getTask());
             }
@@ -161,9 +185,8 @@ public abstract class TaskBatcher {
                 }
                 return existingIdentities;
             });
-            taskBatcherListener.onTimeout(toRemove);
-            onTimeout(toRemove, timeout);
         }
+        return toRemove;
     }
 
     /**

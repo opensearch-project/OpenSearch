@@ -40,6 +40,7 @@ import org.opensearch.common.collect.Tuple;
 import org.opensearch.common.io.stream.BytesStreamOutput;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.common.bytes.BytesReference;
+import org.opensearch.core.common.io.stream.Writeable.WriteableRegistry;
 import org.opensearch.core.common.settings.SecureString;
 import org.opensearch.test.OpenSearchTestCase;
 
@@ -58,6 +59,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -511,6 +513,77 @@ public abstract class BaseStreamTests extends OpenSearchTestCase {
         List<String> list = new ArrayList<>(set);
         Collections.reverse(list);
         assertGenericRoundtrip(new LinkedHashSet<>(list));
+    }
+
+    public void testGenericValueFastPathMatchesWriters() throws IOException {
+        List<Object> values = new ArrayList<>(Arrays.asList("a", "", new BytesRef("b"), new BytesRef(new byte[] { 1, 2, 3 }, 1, 2)));
+        values.addAll(Arrays.asList(Integer.MIN_VALUE, Long.MAX_VALUE, Float.NaN, Double.MIN_VALUE, false, Byte.MIN_VALUE));
+        values.addAll(Arrays.asList(Short.MAX_VALUE, List.of(), Arrays.asList(null, "a", null), List.of(List.of(1L))));
+        values.add(new LinkedList<>(Arrays.asList("a", new BytesRef("b"), 1, 2L, 3f, 4d, true, (byte) 5, (short) 6)));
+        for (int i = 0; i < 50; i++) {
+            values.add(randomGenericValue(2));
+        }
+        for (Object value : values) {
+            try (BytesStreamOutput out = new BytesStreamOutput(); BytesStreamOutput expected = new WritersOnlyStreamOutput()) {
+                out.writeGenericValue(value);
+                expected.writeGenericValue(value);
+                assertEquals(expected.bytes(), out.bytes());
+                assertEquals(value, getStreamInput(out.bytes()).readGenericValue());
+            }
+        }
+    }
+
+    private static Object randomGenericValue(int depth) {
+        return switch (randomIntBetween(0, depth > 0 ? 9 : 8)) {
+            case 0 -> randomAlphaOfLengthBetween(0, 16);
+            case 1 -> new BytesRef(randomAlphaOfLength(8));
+            case 2 -> randomInt();
+            case 3 -> randomLong();
+            case 4 -> randomFloat();
+            case 5 -> randomDouble();
+            case 6 -> randomBoolean();
+            case 7 -> randomByte();
+            case 8 -> randomShort();
+            default -> randomList(5, () -> randomGenericValue(depth - 1));
+        };
+    }
+
+    // writes generic values through StreamOutput#getWriter only, i.e. without the fast path
+    private static class WritersOnlyStreamOutput extends BytesStreamOutput {
+        @Override
+        public void writeGenericValue(Object value) throws IOException {
+            if (value == null) {
+                writeByte((byte) -1);
+            } else {
+                StreamOutput.<Writeable.Writer<Object>>getWriter(value instanceof List ? List.class : value.getClass()).write(this, value);
+            }
+        }
+    }
+
+    public void testRegisteredWriterDisablesGenericFastPath() throws IOException {
+        final Writeable.Writer<Object> custom = (out, value) -> out.writeString("custom");
+        WriteableRegistry.registerWriter(Unwriteable.class, custom);
+        try {
+            assertFalse(WriteableRegistry.isGenericFastPathOverridden());
+        } finally {
+            WriteableRegistry.unregisterWriter(Unwriteable.class);
+        }
+        for (Class<?> type : StreamOutput.GENERIC_FAST_PATH_TYPES) {
+            WriteableRegistry.registerWriter(type, custom);
+            try {
+                assertTrue(WriteableRegistry.isGenericFastPathOverridden());
+            } finally {
+                WriteableRegistry.unregisterWriter(type);
+            }
+            assertFalse(WriteableRegistry.isGenericFastPathOverridden());
+        }
+        WriteableRegistry.registerWriter(String.class, custom);
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            out.writeGenericValue("v");
+            assertEquals("custom", getStreamInput(out.bytes()).readString());
+        } finally {
+            WriteableRegistry.unregisterWriter(String.class);
+        }
     }
 
     private static class Unwriteable {}

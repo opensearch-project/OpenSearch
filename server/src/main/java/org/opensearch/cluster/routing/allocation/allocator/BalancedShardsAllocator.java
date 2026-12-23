@@ -35,6 +35,7 @@ package org.opensearch.cluster.routing.allocation.allocator;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.util.IntroSorter;
+import org.opensearch.cluster.routing.NodeGroup;
 import org.opensearch.cluster.routing.RerouteService;
 import org.opensearch.cluster.routing.RoutingNode;
 import org.opensearch.cluster.routing.RoutingNodes;
@@ -67,6 +68,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import static org.opensearch.cluster.routing.allocation.ConstraintTypes.CLUSTER_PRIMARY_SHARD_BALANCE_CONSTRAINT_ID;
 import static org.opensearch.cluster.routing.allocation.ConstraintTypes.CLUSTER_PRIMARY_SHARD_REBALANCE_CONSTRAINT_ID;
@@ -249,6 +251,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
     private volatile float indexBalanceFactor;
     private volatile float shardBalanceFactor;
     private volatile WeightFunction weightFunction;
+    private volatile WeightFunction searchWeightFunction;
     private volatile float threshold;
     private volatile long primaryConstraintThreshold;
 
@@ -353,6 +356,10 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         updateWeightFunction();
     }
 
+    /**
+     * Builds the weight functions of both groups from the current settings. Every setting that a weight function reads
+     * comes through here, so the two cannot drift apart.
+     */
     private void updateWeightFunction() {
         weightFunction = new WeightFunction(
             this.indexBalanceFactor,
@@ -362,6 +369,20 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             this.preferPrimaryShardBalance,
             this.preferPrimaryShardRebalance
         );
+        // Search nodes hold no primaries, so their weight function never limits primaries.
+        searchWeightFunction = new WeightFunction(
+            this.indexBalanceFactor,
+            this.shardBalanceFactor,
+            this.preferPrimaryShardRebalanceBuffer,
+            this.primaryConstraintThreshold,
+            false,
+            false
+        );
+    }
+
+    // package-private for testing
+    WeightFunction weightFunction(NodeGroup group) {
+        return group == NodeGroup.SEARCH ? searchWeightFunction : weightFunction;
     }
 
     /**
@@ -370,14 +391,12 @@ public class BalancedShardsAllocator implements ShardsAllocator {
      */
     private void setPreferPrimaryShardBalance(boolean preferPrimaryShardBalance) {
         this.preferPrimaryShardBalance = preferPrimaryShardBalance;
-        this.weightFunction.updateAllocationConstraint(INDEX_PRIMARY_SHARD_BALANCE_CONSTRAINT_ID, preferPrimaryShardBalance);
-        this.weightFunction.updateAllocationConstraint(CLUSTER_PRIMARY_SHARD_BALANCE_CONSTRAINT_ID, preferPrimaryShardBalance);
-        this.weightFunction.updateRebalanceConstraint(INDEX_PRIMARY_SHARD_BALANCE_CONSTRAINT_ID, preferPrimaryShardBalance);
+        updateWeightFunction();
     }
 
     private void setPreferPrimaryShardRebalance(boolean preferPrimaryShardRebalance) {
         this.preferPrimaryShardRebalance = preferPrimaryShardRebalance;
-        this.weightFunction.updateRebalanceConstraint(CLUSTER_PRIMARY_SHARD_REBALANCE_CONSTRAINT_ID, preferPrimaryShardRebalance);
+        updateWeightFunction();
     }
 
     private void setClusterAllocationFilterAwareBalanceEnabled(boolean clusterAllocationFilterAwareBalanceEnabled) {
@@ -390,7 +409,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
 
     private void setPrimaryConstraintThresholdSetting(long threshold) {
         this.primaryConstraintThreshold = threshold;
-        this.weightFunction.updatePrimaryConstraintThreshold(threshold);
+        updateWeightFunction();
     }
 
     private void setAllocatorTimeout(TimeValue allocatorTimeout) {
@@ -417,22 +436,20 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             failAllocationOfNewPrimaries(allocation);
             return;
         }
-        final ShardsBalancer localShardsBalancer = new LocalShardsBalancer(
-            logger,
-            allocation,
-            shardMovementStrategy,
-            weightFunction,
-            threshold,
-            preferPrimaryShardBalance,
-            preferPrimaryShardRebalance,
-            clusterAllocationFilterAwareBalanceEnabled,
-            ignoreThrottleInRestore,
-            this::allocatorTimedOut
-        );
+        // Data nodes and search nodes never hold each other's shard copies, so each group gets a balancer of its own.
+        final ShardsBalancer[] localShardsBalancers = {
+            newLocalShardsBalancer(allocation, NodeGroup.DATA, this::allocatorTimedOut),
+            newLocalShardsBalancer(allocation, NodeGroup.SEARCH, this::allocatorTimedOut) };
         this.startTime = System.nanoTime();
-        localShardsBalancer.allocateUnassigned();
-        localShardsBalancer.moveShards();
-        localShardsBalancer.balance();
+        for (ShardsBalancer localShardsBalancer : localShardsBalancers) {
+            localShardsBalancer.allocateUnassigned();
+        }
+        for (ShardsBalancer localShardsBalancer : localShardsBalancers) {
+            localShardsBalancer.moveShards();
+        }
+        for (ShardsBalancer localShardsBalancer : localShardsBalancers) {
+            localShardsBalancer.balance();
+        }
         scheduleRerouteIfAllocatorTimedOut();
 
         final ShardsBalancer remoteShardsBalancer = new RemoteShardsBalancer(logger, allocation);
@@ -444,16 +461,9 @@ public class BalancedShardsAllocator implements ShardsAllocator {
 
     @Override
     public ShardAllocationDecision decideShardAllocation(final ShardRouting shard, final RoutingAllocation allocation) {
-        ShardsBalancer localShardsBalancer = new LocalShardsBalancer(
-            logger,
+        ShardsBalancer localShardsBalancer = newLocalShardsBalancer(
             allocation,
-            shardMovementStrategy,
-            weightFunction,
-            threshold,
-            preferPrimaryShardBalance,
-            preferPrimaryShardRebalance,
-            clusterAllocationFilterAwareBalanceEnabled,
-            ignoreThrottleInRestore,
+            NodeGroup.of(shard),
             () -> false // as we don't need to check if timed out or not while just understanding ShardAllocationDecision
         );
         AllocateUnassignedDecision allocateUnassignedDecision = AllocateUnassignedDecision.NOT_TAKEN;
@@ -468,6 +478,22 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             }
         }
         return new ShardAllocationDecision(allocateUnassignedDecision, moveDecision);
+    }
+
+    private ShardsBalancer newLocalShardsBalancer(RoutingAllocation allocation, NodeGroup group, Supplier<Boolean> timedOutFunc) {
+        return new LocalShardsBalancer(
+            logger,
+            allocation,
+            shardMovementStrategy,
+            weightFunction(group),
+            threshold,
+            preferPrimaryShardBalance,
+            preferPrimaryShardRebalance,
+            clusterAllocationFilterAwareBalanceEnabled,
+            ignoreThrottleInRestore,
+            timedOutFunc,
+            group
+        );
     }
 
     private void failAllocationOfNewPrimaries(RoutingAllocation allocation) {
@@ -635,7 +661,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         private final float shardBalance;
         private final float theta0;
         private final float theta1;
-        private long primaryConstraintThreshold;
+        private final long primaryConstraintThreshold;
         private AllocationConstraints constraints;
         private RebalanceConstraints rebalanceConstraints;
 
@@ -689,10 +715,6 @@ public class BalancedShardsAllocator implements ShardsAllocator {
 
         void updateRebalanceConstraint(String constraint, boolean add) {
             this.rebalanceConstraints.updateRebalanceConstraint(constraint, add);
-        }
-
-        void updatePrimaryConstraintThreshold(long primaryConstraintThreshold) {
-            this.primaryConstraintThreshold = primaryConstraintThreshold;
         }
     }
 
