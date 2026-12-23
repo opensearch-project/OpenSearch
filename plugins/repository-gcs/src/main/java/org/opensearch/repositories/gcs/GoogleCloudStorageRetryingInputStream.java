@@ -106,7 +106,7 @@ class GoogleCloudStorageRetryingInputStream extends InputStream {
     }
 
     @SuppressForbidden(reason = "need access to storage client")
-    private static com.google.api.services.storage.Storage getStorage(Storage client) {
+    static com.google.api.services.storage.Storage getStorage(Storage client) {
         return AccessController.doPrivileged(() -> {
             assert client.getOptions().getRpc() instanceof HttpStorageRpc;
             assert Stream.of(client.getOptions().getRpc().getClass().getDeclaredFields()).anyMatch(f -> f.getName().equals("storage"));
