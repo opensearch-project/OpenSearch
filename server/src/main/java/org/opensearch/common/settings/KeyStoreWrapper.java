@@ -533,37 +533,38 @@ public class KeyStoreWrapper implements SecureSettings {
         NIOFSDirectory directory = new NIOFSDirectory(configDir);
         // write to tmp file first, then overwrite
         String tmpFile = KEYSTORE_FILENAME + ".tmp";
-        // left behind if an earlier save was interrupted before the rename, for example by a power loss
-        Files.deleteIfExists(configDir.resolve(tmpFile));
-        try (IndexOutput output = EndiannessReverserUtil.createOutput(directory, tmpFile, IOContext.READONCE)) {
-            CodecUtil.writeHeader(output, KEYSTORE_FILENAME, FORMAT_VERSION);
-            output.writeByte(password.length == 0 ? (byte) 0 : (byte) 1);
+        try {
+            // left behind if an earlier save was interrupted before the rename, for example by a power loss
+            Files.deleteIfExists(configDir.resolve(tmpFile));
+            try (IndexOutput output = EndiannessReverserUtil.createOutput(directory, tmpFile, IOContext.READONCE)) {
+                CodecUtil.writeHeader(output, KEYSTORE_FILENAME, FORMAT_VERSION);
+                output.writeByte(password.length == 0 ? (byte) 0 : (byte) 1);
 
-            // new cipher params
-            SecureRandom random = Randomness.createSecure();
-            // use 64 bytes salt, which surpasses that recommended by OWASP
-            // see https://www.owasp.org/index.php/Password_Storage_Cheat_Sheet
-            byte[] salt = new byte[64];
-            random.nextBytes(salt);
-            // use 96 bits (12 bytes) for IV as recommended by NIST
-            // see http://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38d.pdf section 5.2.1.1
-            byte[] iv = new byte[12];
-            random.nextBytes(iv);
-            // encrypted data
-            byte[] encryptedBytes = encrypt(password, salt, iv);
+                // new cipher params
+                SecureRandom random = Randomness.createSecure();
+                // use 64 bytes salt, which surpasses that recommended by OWASP
+                // see https://www.owasp.org/index.php/Password_Storage_Cheat_Sheet
+                byte[] salt = new byte[64];
+                random.nextBytes(salt);
+                // use 96 bits (12 bytes) for IV as recommended by NIST
+                // see http://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38d.pdf section 5.2.1.1
+                byte[] iv = new byte[12];
+                random.nextBytes(iv);
+                // encrypted data
+                byte[] encryptedBytes = encrypt(password, salt, iv);
 
-            // size of data block
-            output.writeInt(4 + salt.length + 4 + iv.length + 4 + encryptedBytes.length);
+                // size of data block
+                output.writeInt(4 + salt.length + 4 + iv.length + 4 + encryptedBytes.length);
 
-            output.writeInt(salt.length);
-            output.writeBytes(salt, salt.length);
-            output.writeInt(iv.length);
-            output.writeBytes(iv, iv.length);
-            output.writeInt(encryptedBytes.length);
-            output.writeBytes(encryptedBytes, encryptedBytes.length);
+                output.writeInt(salt.length);
+                output.writeBytes(salt, salt.length);
+                output.writeInt(iv.length);
+                output.writeBytes(iv, iv.length);
+                output.writeInt(encryptedBytes.length);
+                output.writeBytes(encryptedBytes, encryptedBytes.length);
 
-            CodecUtil.writeFooter(output);
-
+                CodecUtil.writeFooter(output);
+            }
         } catch (final AccessDeniedException e) {
             final String message = String.format(
                 Locale.ROOT,
