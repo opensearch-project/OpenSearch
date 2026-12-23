@@ -14,12 +14,14 @@ import org.apache.logging.log4j.message.ParameterizedMessage;
 import org.opensearch.OpenSearchException;
 import org.opensearch.action.StepListener;
 import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.metadata.ResolvedIndices;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.inject.Inject;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.util.concurrent.AbstractRunnable;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
@@ -27,6 +29,7 @@ import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.search.SearchPhaseResult;
 import org.opensearch.search.SearchShardTarget;
 import org.opensearch.tasks.Task;
+import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.Transport;
 
 import java.util.Arrays;
@@ -53,6 +56,7 @@ public class CreatePitController {
     private final ClusterService clusterService;
     private final TransportSearchAction transportSearchAction;
     private final NamedWriteableRegistry namedWriteableRegistry;
+    private final ThreadPool threadPool;
     private static final Logger logger = LogManager.getLogger(CreatePitController.class);
     public static final Setting<TimeValue> PIT_INIT_KEEP_ALIVE = Setting.positiveTimeSetting(
         "point_in_time.init.keep_alive",
@@ -65,12 +69,14 @@ public class CreatePitController {
         SearchTransportService searchTransportService,
         ClusterService clusterService,
         TransportSearchAction transportSearchAction,
-        NamedWriteableRegistry namedWriteableRegistry
+        NamedWriteableRegistry namedWriteableRegistry,
+        ThreadPool threadPool
     ) {
         this.searchTransportService = searchTransportService;
         this.clusterService = clusterService;
         this.transportSearchAction = transportSearchAction;
         this.namedWriteableRegistry = namedWriteableRegistry;
+        this.threadPool = threadPool;
     }
 
     /**
@@ -181,10 +187,45 @@ public class CreatePitController {
         );
         SearchContextId contextId = SearchContextId.decode(namedWriteableRegistry, createPITResponse.getId());
         final StepListener<BiFunction<String, String, DiscoveryNode>> lookupListener = getConnectionLookupListener(contextId);
-        lookupListener.whenComplete(
-            nodeLookup -> new UpdatePitIdPhase(request, createPITResponse, contextId, updatePitIdListener).run(nodeLookup),
-            updatePitIdListener::onFailure
-        );
+        lookupListener.whenComplete(nodeLookup -> {
+            final UpdatePitIdPhase phase = new UpdatePitIdPhase(request, createPITResponse, contextId, updatePitIdListener);
+            /*
+              The phase serializes the PIT id once per shard. That is too much work for the transport thread that delivered
+              the last reply of phase 1, so the phase runs on the same executor as searches over the PIT.
+             */
+            final String executor = updatePhaseExecutor(contextId.shards(), clusterService.state().metadata());
+            threadPool.executor(executor).execute(new AbstractRunnable() {
+                @Override
+                protected void doRun() {
+                    phase.run(nodeLookup);
+                }
+
+                @Override
+                public void onRejection(Exception e) {
+                    phase.failBeforeSending(e);
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    // The phase handles its own failures, so this only sees an exception from the listener it completed
+                    logger.warn("Unexpected failure after the create PIT update phase completed", e);
+                }
+            });
+        }, updatePitIdListener::onFailure);
+    }
+
+    /**
+     * Returns the name of the executor for the update phase. It picks the executor the same way as a search over the PIT,
+     * by passing the names of the local indices of the PIT to {@link TransportSearchAction#searchExecutorName}.
+     */
+    static String updatePhaseExecutor(Map<ShardId, SearchContextIdForNode> shards, Metadata metadata) {
+        final String[] localIndices = shards.entrySet()
+            .stream()
+            .filter(entry -> Strings.isEmpty(entry.getValue().getClusterAlias()))
+            .map(entry -> entry.getKey().getIndexName())
+            .distinct()
+            .toArray(String[]::new);
+        return TransportSearchAction.searchExecutorName(localIndices, metadata);
     }
 
     private StepListener<BiFunction<String, String, DiscoveryNode>> getConnectionLookupListener(SearchContextId contextId) {
@@ -315,6 +356,15 @@ public class CreatePitController {
             } finally {
                 countDown(1 + shards.size() - sent);
             }
+        }
+
+        /**
+         * Fails the phase when its executor rejects it. Nothing was sent, so this releases every count, which fails the
+         * request and frees every context.
+         */
+        void failBeforeSending(Exception e) {
+            recordFailure(e);
+            countDown(1 + shards.size());
         }
 
         /**

@@ -13,14 +13,18 @@ import org.opensearch.Version;
 import org.opensearch.action.LatchedActionListener;
 import org.opensearch.action.StepListener;
 import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
+import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
+import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.tasks.TaskId;
 import org.opensearch.index.query.IdsQueryBuilder;
 import org.opensearch.index.query.MatchAllQueryBuilder;
@@ -48,6 +52,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -55,6 +60,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.opensearch.action.search.PitTestsUtil.getPitId;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -242,7 +248,8 @@ public class CreatePitControllerTests extends OpenSearchTestCase {
                     searchTransportService,
                     clusterServiceMock,
                     transportSearchAction,
-                    namedWriteableRegistry
+                    namedWriteableRegistry,
+                    threadPool
                 );
 
                 ActionListener<CreatePitResponse> updatelistener = new LatchedActionListener<>(new ActionListener<CreatePitResponse>() {
@@ -341,7 +348,8 @@ public class CreatePitControllerTests extends OpenSearchTestCase {
                     searchTransportService,
                     clusterServiceMock,
                     transportSearchAction,
-                    namedWriteableRegistry
+                    namedWriteableRegistry,
+                    threadPool
                 );
 
                 ActionListener<CreatePitResponse> updatelistener = new LatchedActionListener<>(new ActionListener<CreatePitResponse>() {
@@ -449,7 +457,8 @@ public class CreatePitControllerTests extends OpenSearchTestCase {
                     searchTransportService,
                     clusterServiceMock,
                     transportSearchAction,
-                    namedWriteableRegistry
+                    namedWriteableRegistry,
+                    threadPool
                 );
 
                 CountDownLatch latch = new CountDownLatch(1);
@@ -545,7 +554,8 @@ public class CreatePitControllerTests extends OpenSearchTestCase {
                     searchTransportService,
                     clusterServiceMock,
                     transportSearchAction,
-                    namedWriteableRegistry
+                    namedWriteableRegistry,
+                    threadPool
                 );
 
                 CountDownLatch latch = new CountDownLatch(1);
@@ -671,7 +681,7 @@ public class CreatePitControllerTests extends OpenSearchTestCase {
     /**
      * When several updates fail, the request fails once with the first failure, and the contexts are freed once
      */
-    public void testUpdatePitCompletesOnceWhenSeveralUpdatesFail() throws InterruptedException {
+    public void testUpdatePitCompletesOnceWhenSeveralUpdatesFail() throws Exception {
         List<ActionListener<UpdatePitContextResponse>> pending = new CopyOnWriteArrayList<>();
         UpdatePhaseRecorder recorder = new UpdatePhaseRecorder() {
             @Override
@@ -680,8 +690,8 @@ public class CreatePitControllerTests extends OpenSearchTestCase {
             }
         };
         UpdatePhaseOutcome outcome = runUpdatePhase(recorder);
-        // No reply has arrived while the phase was sending, so it sent an update to every shard
-        assertEquals(3, pending.size());
+        // No reply arrives while the phase is sending, so it sends an update to every shard
+        assertBusy(() -> assertEquals(3, pending.size()));
         Exception firstFailure = new Exception("first update failed");
         pending.get(0).onFailure(firstFailure);
         pending.get(1).onFailure(new Exception("second update failed"));
@@ -716,7 +726,7 @@ public class CreatePitControllerTests extends OpenSearchTestCase {
     /**
      * A failure in the last reply still fails the request and frees all contexts
      */
-    public void testUpdatePitFailsWhenLastReplyFails() throws InterruptedException {
+    public void testUpdatePitFailsWhenLastReplyFails() throws Exception {
         List<ActionListener<UpdatePitContextResponse>> pending = new CopyOnWriteArrayList<>();
         UpdatePhaseRecorder recorder = new UpdatePhaseRecorder() {
             @Override
@@ -725,7 +735,7 @@ public class CreatePitControllerTests extends OpenSearchTestCase {
             }
         };
         UpdatePhaseOutcome outcome = runUpdatePhase(recorder);
-        assertEquals(3, pending.size());
+        assertBusy(() -> assertEquals(3, pending.size()));
         pending.get(0).onResponse(new UpdatePitContextResponse("", 500000, 500000));
         pending.get(1).onResponse(new UpdatePitContextResponse("", 500000, 500000));
         pending.get(2).onFailure(new Exception("update failed"));
@@ -765,7 +775,7 @@ public class CreatePitControllerTests extends OpenSearchTestCase {
             }
         };
         UpdatePhaseOutcome outcome = runUpdatePhase(recorder);
-        assertEquals(3, pending.size());
+        assertBusy(() -> assertEquals(3, pending.size()));
         List<WeakReference<UpdatePitContextResponse>> replies = new ArrayList<>();
         replies.add(reply(pending.get(0)));
         replies.add(reply(pending.get(1)));
@@ -786,14 +796,159 @@ public class CreatePitControllerTests extends OpenSearchTestCase {
         return new WeakReference<>(response);
     }
 
+    /**
+     * The update phase runs on the search pool, not on the thread that completed phase 1, and keeps that thread's context
+     */
+    public void testUpdatePhaseRunsOnTheSearchPool() throws InterruptedException {
+        assertUpdatePhaseRunsOn(ThreadPool.Names.SEARCH);
+    }
+
+    /**
+     * A PIT over only system indices runs the update phase on the system_read pool, like searches over the PIT
+     */
+    public void testUpdatePhaseOfSystemIndicesRunsOnTheSystemReadPool() throws InterruptedException {
+        // Make every index of the PIT a system index
+        Metadata.Builder metadata = Metadata.builder();
+        for (ShardId shardId : SearchContextId.decode(namedWriteableRegistry, pitId).shards().keySet()) {
+            metadata.put(
+                IndexMetadata.builder(shardId.getIndexName())
+                    .settings(settings(Version.CURRENT))
+                    .numberOfShards(1)
+                    .numberOfReplicas(0)
+                    .system(true)
+                    .build(),
+                false
+            );
+        }
+        when(clusterServiceMock.state().metadata()).thenReturn(metadata.build());
+        assertUpdatePhaseRunsOn(ThreadPool.Names.SYSTEM_READ);
+    }
+
+    /**
+     * Runs the update phase from a thread context with a test header, and checks that every update is sent from the given
+     * pool and still sees the header
+     */
+    private void assertUpdatePhaseRunsOn(String executor) throws InterruptedException {
+        List<String> updateThreads = new CopyOnWriteArrayList<>();
+        List<String> updateHeaders = new CopyOnWriteArrayList<>();
+        UpdatePhaseRecorder recorder = new UpdatePhaseRecorder() {
+            @Override
+            void onUpdate(ActionListener<UpdatePitContextResponse> listener) {
+                updateThreads.add(Thread.currentThread().getName());
+                updateHeaders.add(threadPool.getThreadContext().getHeader("test_header"));
+                listener.onResponse(new UpdatePitContextResponse("", 500000, 500000));
+            }
+        };
+        final UpdatePhaseOutcome outcome;
+        try (ThreadContext.StoredContext ignored = threadPool.getThreadContext().stashContext()) {
+            threadPool.getThreadContext().putHeader("test_header", "test_value");
+            outcome = runUpdatePhase(recorder);
+        }
+        assertTrue("create PIT did not complete", outcome.latch.await(10, TimeUnit.SECONDS));
+        assertEquals(1, outcome.responses.size());
+        assertEquals(3, updateThreads.size());
+        for (String thread : updateThreads) {
+            assertThat(thread, containsString("[" + executor + "]"));
+        }
+        // The forked phase keeps the thread context of the thread that started it
+        assertEquals(List.of("test_value", "test_value", "test_value"), updateHeaders);
+    }
+
+    /**
+     * The update phase picks its executor from the local shards of the PIT, like searches over the PIT do
+     */
+    public void testUpdatePhaseExecutor() {
+        Metadata metadata = Metadata.builder()
+            .put(
+                IndexMetadata.builder("system")
+                    .settings(settings(Version.CURRENT))
+                    .numberOfShards(1)
+                    .numberOfReplicas(0)
+                    .system(true)
+                    .build(),
+                false
+            )
+            .put(IndexMetadata.builder("logs").settings(settings(Version.CURRENT)).numberOfShards(1).numberOfReplicas(0).build(), false)
+            .build();
+        SearchContextIdForNode local = new SearchContextIdForNode(null, "node_1", new ShardSearchContextId("a", 1));
+        SearchContextIdForNode remote = new SearchContextIdForNode("remote", "node_r", new ShardSearchContextId("b", 2));
+        ShardId systemShard = new ShardId("system", "uuid1", 0);
+        ShardId logsShard = new ShardId("logs", "uuid2", 0);
+        ShardId remoteShard = new ShardId("remote_logs", "uuid3", 0);
+        ShardId unknownShard = new ShardId("unknown", "uuid4", 0);
+
+        assertEquals(ThreadPool.Names.SYSTEM_READ, CreatePitController.updatePhaseExecutor(Map.of(systemShard, local), metadata));
+        assertEquals(ThreadPool.Names.SEARCH, CreatePitController.updatePhaseExecutor(Map.of(logsShard, local), metadata));
+        assertEquals(
+            ThreadPool.Names.SEARCH,
+            CreatePitController.updatePhaseExecutor(Map.of(systemShard, local, logsShard, local), metadata)
+        );
+        // Shards of remote clusters don't count, so a PIT with no local shard uses system_read like the searches over it
+        assertEquals(ThreadPool.Names.SYSTEM_READ, CreatePitController.updatePhaseExecutor(Map.of(remoteShard, remote), metadata));
+        assertEquals(
+            ThreadPool.Names.SYSTEM_READ,
+            CreatePitController.updatePhaseExecutor(Map.of(systemShard, local, remoteShard, remote), metadata)
+        );
+        assertEquals(ThreadPool.Names.SEARCH, CreatePitController.updatePhaseExecutor(Map.of(unknownShard, local), metadata));
+    }
+
+    /**
+     * A full search pool rejects the update phase, which fails the request without sending any update and frees all contexts
+     */
+    public void testRejectedUpdatePhaseFreesAllContexts() throws Exception {
+        ThreadPool fullThreadPool = new TestThreadPool(
+            getTestName(),
+            Settings.builder().put("thread_pool.search.size", 1).put("thread_pool.search.queue_size", 1).build()
+        );
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            // Occupy the only search thread, then the only queue slot
+            CountDownLatch running = new CountDownLatch(1);
+            fullThreadPool.executor(ThreadPool.Names.SEARCH).execute(() -> {
+                running.countDown();
+                awaitQuietly(release);
+            });
+            assertTrue(running.await(10, TimeUnit.SECONDS));
+            fullThreadPool.executor(ThreadPool.Names.SEARCH).execute(() -> awaitQuietly(release));
+            UpdatePhaseRecorder recorder = new UpdatePhaseRecorder() {
+                @Override
+                void onUpdate(ActionListener<UpdatePitContextResponse> listener) {
+                    listener.onResponse(new UpdatePitContextResponse("", 500000, 500000));
+                }
+            };
+            UpdatePhaseOutcome outcome = runUpdatePhase(recorder, fullThreadPool);
+            assertTrue("create PIT did not complete", outcome.latch.await(10, TimeUnit.SECONDS));
+            assertEquals(1, outcome.failures.size());
+            assertThat(outcome.failures.get(0), instanceOf(OpenSearchRejectedExecutionException.class));
+            assertEquals(0, recorder.updates.size());
+            assertEquals(3, recorder.freedContexts.size());
+        } finally {
+            release.countDown();
+            ThreadPool.terminate(fullThreadPool, 10, TimeUnit.SECONDS);
+        }
+    }
+
+    private static void awaitQuietly(CountDownLatch latch) {
+        try {
+            latch.await(30, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     private UpdatePhaseOutcome runUpdatePhase(SearchTransportService searchTransportService) {
+        return runUpdatePhase(searchTransportService, threadPool);
+    }
+
+    private UpdatePhaseOutcome runUpdatePhase(SearchTransportService searchTransportService, ThreadPool updateThreadPool) {
         CreatePitRequest request = new CreatePitRequest(TimeValue.timeValueDays(1), true);
         request.setIndices(new String[] { "index" });
         CreatePitController controller = new CreatePitController(
             searchTransportService,
             clusterServiceMock,
             transportSearchAction,
-            namedWriteableRegistry
+            namedWriteableRegistry,
+            updateThreadPool
         );
         UpdatePhaseOutcome outcome = new UpdatePhaseOutcome();
         StepListener<SearchResponse> createListener = new StepListener<>();

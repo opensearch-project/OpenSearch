@@ -54,6 +54,7 @@ import org.opensearch.cluster.block.ClusterBlockException;
 import org.opensearch.cluster.block.ClusterBlockLevel;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
+import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.metadata.ResolvedIndices;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodes;
@@ -1632,11 +1633,19 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
     }
 
     Executor asyncSearchExecutor(final String[] indices, final ClusterState clusterState) {
+        return threadPool.executor(searchExecutorName(indices, clusterState.metadata()));
+    }
+
+    /**
+     * Returns the name of the executor for a search over the given local indices. That is system_read when every index is a
+     * system index, and search otherwise. A search with no local index also gets system_read.
+     */
+    static String searchExecutorName(final String[] indices, final Metadata metadata) {
         final boolean onlySystemIndices = Arrays.stream(indices).allMatch(index -> {
-            final IndexMetadata indexMetadata = clusterState.metadata().index(index);
+            final IndexMetadata indexMetadata = metadata.index(index);
             return indexMetadata != null && indexMetadata.isSystem();
         });
-        return onlySystemIndices ? threadPool.executor(ThreadPool.Names.SYSTEM_READ) : threadPool.executor(ThreadPool.Names.SEARCH);
+        return onlySystemIndices ? ThreadPool.Names.SYSTEM_READ : ThreadPool.Names.SEARCH;
     }
 
     static BiFunction<String, String, Transport.Connection> buildConnectionLookup(

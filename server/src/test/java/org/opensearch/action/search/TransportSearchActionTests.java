@@ -1498,7 +1498,8 @@ public class TransportSearchActionTests extends OpenSearchTestCase {
             mock(SearchTransportService.class),
             mock(ClusterService.class),
             action,
-            new NamedWriteableRegistry(Collections.emptyList())
+            new NamedWriteableRegistry(Collections.emptyList()),
+            timerThreadPool
         );
         CreatePitRequest createPitRequest = new CreatePitRequest(TimeValue.timeValueMinutes(1), true, "index");
         Task createPitTask = createPitRequest.createTask(
