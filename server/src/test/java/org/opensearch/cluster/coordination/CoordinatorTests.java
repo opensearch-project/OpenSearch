@@ -35,6 +35,7 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
 import org.opensearch.OpenSearchException;
+import org.opensearch.OpenSearchStatusException;
 import org.opensearch.Version;
 import org.opensearch.cluster.AbstractDiffable;
 import org.opensearch.cluster.ClusterState;
@@ -50,25 +51,33 @@ import org.opensearch.common.regex.Regex;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.settings.Settings.Builder;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.util.concurrent.ListenableFuture;
 import org.opensearch.common.util.set.Sets;
+import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.io.stream.StreamOutput;
+import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.discovery.DiscoveryModule;
 import org.opensearch.gateway.GatewayService;
+import org.opensearch.gateway.remote.RemoteStateTransferException;
 import org.opensearch.monitor.StatusInfo;
 import org.opensearch.test.MockLogAppender;
 import org.opensearch.test.telemetry.TestInMemoryCounter;
 import org.opensearch.test.telemetry.TestInMemoryMetricsRegistry;
 
 import java.io.IOException;
+import java.nio.file.NoSuchFileException;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -108,8 +117,192 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.hamcrest.Matchers.startsWith;
+import static org.mockito.Mockito.mock;
 
 public class CoordinatorTests extends AbstractCoordinatorTestCase {
+
+    public void testRemoteStateFailureRetryClassification() {
+        assertTrue(
+            Coordinator.isRetryableRemoteStateFailure(
+                new RemoteStateTransferException("remote upload timed out", new IOException("connection reset"))
+            )
+        );
+        assertFalse(Coordinator.isRetryableRemoteStateFailure(new IOException("connection reset")));
+        assertFalse(
+            Coordinator.isRetryableRemoteStateFailure(
+                new RemoteStateTransferException("remote upload failed", new NoSuchFileException("missing blob"))
+            )
+        );
+        for (RestStatus status : List.of(RestStatus.FORBIDDEN, RestStatus.UNAUTHORIZED, RestStatus.NOT_FOUND, RestStatus.BAD_REQUEST)) {
+            Exception failure = new RemoteStateTransferException("remote upload failed");
+            failure.addSuppressed(new OpenSearchStatusException("repository request failed", status));
+            assertFalse(Coordinator.isRetryableRemoteStateFailure(failure));
+        }
+        for (RestStatus status : List.of(RestStatus.TOO_MANY_REQUESTS, RestStatus.SERVICE_UNAVAILABLE)) {
+            assertTrue(
+                Coordinator.isRetryableRemoteStateFailure(
+                    new RemoteStateTransferException(
+                        "invalid response while serializing upload",
+                        new OpenSearchStatusException("endpoint not found in pool", status)
+                    )
+                )
+            );
+        }
+        assertFalse(
+            Coordinator.isRetryableRemoteStateFailure(
+                new RemoteStateTransferException("remote upload failed", new IllegalArgumentException("invalid manifest"))
+            )
+        );
+        assertFalse(
+            Coordinator.isRetryableRemoteStateFailure(
+                new RemoteStateTransferException("remote upload failed", new RejectedExecutionException("executor stopped"))
+            )
+        );
+    }
+
+    public void testRemoteStateStageRetriesWithoutChangingLeaderOrTerm() throws Exception {
+        try (Cluster cluster = new Cluster(3)) {
+            cluster.runRandomly();
+            cluster.stabilise();
+
+            final Coordinator coordinator = cluster.getAnyLeader().coordinator;
+            final long initialTerm = coordinator.getCurrentTerm();
+            final ClusterState state = coordinator.getLastAcceptedState();
+            final Coordinator.CoordinatorPublication publication = coordinator.new CoordinatorPublication(
+                new PublishRequest(state), mock(PublicationTransportHandler.PublicationContext.class), new ListenableFuture<>(), mock(
+                    ClusterStatePublisher.AckListener.class
+                ), ActionListener.wrap(ignored -> {}, e -> {})
+            );
+            final AtomicInteger attempts = new AtomicInteger();
+            final AtomicBoolean completed = new AtomicBoolean();
+
+            synchronized (coordinator.mutex) {
+                coordinator.registerPublication(publication);
+                publication.startRemoteStateStage(Coordinator.RemoteStateStage.PRE_PUBLISH, TimeValue.timeValueMinutes(1), () -> {
+                    if (attempts.incrementAndGet() < 3) {
+                        throw new RemoteStateTransferException("simulated transient remote failure");
+                    }
+                }, () -> {
+                    completed.set(true);
+                    publication.start(Collections.emptySet());
+                });
+            }
+            assertNull(publication.timeoutHandler);
+            assertNull(publication.infoTimeoutHandler);
+            cluster.runFor(2 * DEFAULT_DELAY_VARIABILITY + 1L, "running first remote state attempt");
+            assertEquals(1, attempts.get());
+            assertNull(publication.timeoutHandler);
+            assertNull(publication.infoTimeoutHandler);
+
+            cluster.runFor(TimeValue.timeValueSeconds(5).millis() + 2 * DEFAULT_DELAY_VARIABILITY, "retrying remote state stage");
+
+            assertEquals(3, attempts.get());
+            assertTrue(completed.get());
+            assertThat(coordinator.getMode(), is(Mode.LEADER));
+            assertEquals(initialTerm, coordinator.getCurrentTerm());
+            assertTrue(publication.isCurrentPublication());
+            assertNotNull(publication.timeoutHandler);
+            assertNotNull(publication.infoTimeoutHandler);
+
+            synchronized (coordinator.mutex) {
+                publication.cancel("test complete");
+            }
+        }
+    }
+
+    public void testAccessDeniedDuringRemotePreCommitAbortsWithoutRetry() throws Exception {
+        try (Cluster cluster = new Cluster(3)) {
+            cluster.stabilise();
+            Coordinator coordinator = cluster.getAnyLeader().coordinator;
+            AtomicReference<Exception> failure = new AtomicReference<>();
+            AtomicInteger attempts = new AtomicInteger();
+            Coordinator.CoordinatorPublication publication = coordinator.new CoordinatorPublication(
+                new PublishRequest(coordinator.getLastAcceptedState()), mock(PublicationTransportHandler.PublicationContext.class),
+                new ListenableFuture<>(), mock(ClusterStatePublisher.AckListener.class), ActionListener.wrap(
+                    ignored -> fail("publication was committed"),
+                    failure::set
+                )
+            );
+            synchronized (coordinator.mutex) {
+                coordinator.registerPublication(publication);
+                publication.startRemoteStateStage(Coordinator.RemoteStateStage.PRE_COMMIT, TimeValue.timeValueMinutes(1), () -> {
+                    attempts.incrementAndGet();
+                    throw new RemoteStateTransferException("put manifest", new OpenSearchStatusException("denied", RestStatus.FORBIDDEN));
+                }, () -> fail("commit was applied"));
+            }
+
+            cluster.runFor(TimeValue.timeValueSeconds(5).millis(), "waiting past the first retry interval");
+            assertEquals(1, attempts.get());
+            assertFalse(publication.isCurrentPublication());
+            assertNotNull(failure.get());
+        }
+    }
+
+    public void testRemoteStateStageStopsRetryingAfterLeadershipLoss() throws Exception {
+        try (Cluster cluster = new Cluster(3)) {
+            cluster.runRandomly();
+            cluster.stabilise();
+
+            final Coordinator coordinator = cluster.getAnyLeader().coordinator;
+            final ClusterState state = coordinator.getLastAcceptedState();
+            final Coordinator.CoordinatorPublication publication = coordinator.new CoordinatorPublication(
+                new PublishRequest(state), mock(PublicationTransportHandler.PublicationContext.class), new ListenableFuture<>(), mock(
+                    ClusterStatePublisher.AckListener.class
+                ), ActionListener.wrap(ignored -> {}, e -> {})
+            );
+            final AtomicInteger attempts = new AtomicInteger();
+
+            synchronized (coordinator.mutex) {
+                coordinator.registerPublication(publication);
+                publication.startRemoteStateStage(Coordinator.RemoteStateStage.PRE_PUBLISH, TimeValue.timeValueMinutes(1), () -> {
+                    attempts.incrementAndGet();
+                    throw new RemoteStateTransferException("simulated persistent remote failure");
+                }, () -> fail("remote state stage must not complete"));
+            }
+            cluster.runFor(2 * DEFAULT_DELAY_VARIABILITY + 1L, "running first remote state attempt");
+            assertEquals(1, attempts.get());
+
+            synchronized (coordinator.mutex) {
+                coordinator.becomeCandidate("simulated leadership loss");
+            }
+            final int attemptsAfterCancellation = attempts.get();
+            cluster.runFor(TimeValue.timeValueSeconds(5).millis(), "checking stale retry cancellation");
+
+            assertEquals(attemptsAfterCancellation, attempts.get());
+            assertFalse(publication.isCurrentPublication());
+        }
+    }
+
+    public void testRemoteStateStageStopsAtTotalDeadline() throws Exception {
+        try (Cluster cluster = new Cluster(3)) {
+            cluster.runRandomly();
+            cluster.stabilise();
+
+            final Coordinator coordinator = cluster.getAnyLeader().coordinator;
+            final ClusterState state = coordinator.getLastAcceptedState();
+            final Coordinator.CoordinatorPublication publication = coordinator.new CoordinatorPublication(
+                new PublishRequest(state), mock(PublicationTransportHandler.PublicationContext.class), new ListenableFuture<>(), mock(
+                    ClusterStatePublisher.AckListener.class
+                ), ActionListener.wrap(ignored -> {}, e -> {})
+            );
+            final AtomicInteger attempts = new AtomicInteger();
+
+            synchronized (coordinator.mutex) {
+                coordinator.registerPublication(publication);
+                publication.startRemoteStateStage(Coordinator.RemoteStateStage.PRE_PUBLISH, TimeValue.timeValueMillis(2500L), () -> {
+                    attempts.incrementAndGet();
+                    throw new RemoteStateTransferException("simulated persistent remote failure");
+                }, () -> fail("remote state stage must not complete"));
+            }
+            cluster.runFor(TimeValue.timeValueSeconds(3).millis() + 2 * DEFAULT_DELAY_VARIABILITY, "expiring remote state deadline");
+
+            assertThat(attempts.get(), greaterThanOrEqualTo(1));
+            final int attemptsAtDeadline = attempts.get();
+            assertFalse(publication.isCurrentPublication());
+            cluster.runFor(TimeValue.timeValueSeconds(5).millis(), "checking retry cancellation after deadline");
+            assertEquals(attemptsAtDeadline, attempts.get());
+        }
+    }
 
     /**
      * This test was added to verify that state recovery is properly reset on a node after it has become cluster-manager and successfully
