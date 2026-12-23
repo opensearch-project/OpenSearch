@@ -80,7 +80,6 @@ public class ShardLimitValidator {
         "cluster.max_shards_per_node",
         DEFAULT_MAX_SHARDS_PER_NODE,
         1,
-        new MaxShardPerNodeLimitValidator(),
         Setting.Property.Dynamic,
         Setting.Property.NodeScope
     );
@@ -89,7 +88,6 @@ public class ShardLimitValidator {
         SETTING_MAX_SHARDS_PER_CLUSTER_KEY,
         -1,
         -1,
-        new MaxShardPerClusterLimitValidator(),
         Setting.Property.Dynamic,
         Setting.Property.NodeScope
     );
@@ -409,48 +407,6 @@ public class ShardLimitValidator {
             || (FeatureFlags.isEnabled(FeatureFlags.WRITABLE_WARM_INDEX_EXPERIMENTAL_FLAG)
                 && indexSettings.getAsBoolean(IndexModule.IS_WARM_INDEX_SETTING.getKey(), false));
         return isRemoteCapableIndex ? RoutingPool.REMOTE_CAPABLE : RoutingPool.LOCAL_ONLY;
-    }
-
-    /**
-     * Validates the MaxShadPerCluster threshold.
-     */
-    static final class MaxShardPerClusterLimitValidator implements Setting.Validator<Integer> {
-
-        @Override
-        public void validate(Integer value) {}
-
-        @Override
-        public void validate(Integer maxShardPerCluster, Map<Setting<?>, Object> settings) {
-            final int maxShardPerNode = (int) settings.get(SETTING_CLUSTER_MAX_SHARDS_PER_NODE);
-            doValidate(maxShardPerCluster, maxShardPerNode);
-        }
-
-        @Override
-        public Iterator<Setting<?>> settings() {
-            final List<Setting<?>> settings = Collections.singletonList(SETTING_CLUSTER_MAX_SHARDS_PER_NODE);
-            return settings.iterator();
-        }
-    }
-
-    /**
-     * Validates the MaxShadPerNode threshold.
-     */
-    static final class MaxShardPerNodeLimitValidator implements Setting.Validator<Integer> {
-
-        @Override
-        public void validate(Integer value) {}
-
-        @Override
-        public void validate(Integer maxShardPerNode, Map<Setting<?>, Object> settings) {
-            final int maxShardPerCluster = (int) settings.get(SETTING_CLUSTER_MAX_SHARDS_PER_CLUSTER);
-            doValidate(maxShardPerCluster, maxShardPerNode);
-        }
-
-        @Override
-        public Iterator<Setting<?>> settings() {
-            final List<Setting<?>> settings = Collections.singletonList(SETTING_CLUSTER_MAX_SHARDS_PER_CLUSTER);
-            return settings.iterator();
-        }
     }
 
     /**
