@@ -8,6 +8,7 @@
 
 package org.opensearch.rule.autotagging;
 
+import org.opensearch.Version;
 import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.common.io.stream.StreamOutput;
 import org.opensearch.core.common.io.stream.Writeable;
@@ -46,6 +47,17 @@ public interface Attribute extends Writeable {
      */
     default Map<String, Float> getWeightedSubfields() {
         return new HashMap<>();
+    }
+
+    /**
+     * Returns the earliest node version that can read the given value of this attribute. Override it for values a
+     * newer version added, such as a new subfield: a node on an older version fails to parse a rule holding the value,
+     * and then loads no rules. The rule create and update APIs reject the value until every node in the cluster is on or
+     * after the returned version. Nodes that join on an older version later are not prevented.
+     * @param value the attribute value as held in the rule, for example "subfield|value" for attributes with subfields
+     */
+    default Version getMinimalSupportedVersion(String value) {
+        return Version.V_EMPTY;
     }
 
     /**
