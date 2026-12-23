@@ -124,6 +124,18 @@ class ParentChildInnerHitContextBuilder extends InnerHitContextBuilder {
             this.joinFieldMapper = joinFieldMapper;
         }
 
+        private JoinFieldInnerHitSubContext(JoinFieldInnerHitSubContext original) {
+            super(original);
+            this.typeName = original.typeName;
+            this.fetchChildInnerHits = original.fetchChildInnerHits;
+            this.joinFieldMapper = original.joinFieldMapper;
+        }
+
+        @Override
+        public JoinFieldInnerHitSubContext copy() {
+            return new JoinFieldInnerHitSubContext(this);
+        }
+
         @Override
         public TopDocsAndMaxScore topDocs(SearchHit hit) throws IOException {
             Weight innerHitQueryWeight = getInnerHitQueryWeight();

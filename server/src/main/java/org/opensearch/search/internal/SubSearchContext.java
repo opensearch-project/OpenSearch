@@ -41,6 +41,7 @@ import org.opensearch.search.fetch.StoredFieldsContext;
 import org.opensearch.search.fetch.subphase.FetchDocValuesContext;
 import org.opensearch.search.fetch.subphase.FetchFieldsContext;
 import org.opensearch.search.fetch.subphase.FetchSourceContext;
+import org.opensearch.search.fetch.subphase.InnerHitsContext;
 import org.opensearch.search.fetch.subphase.ScriptFieldsContext;
 import org.opensearch.search.fetch.subphase.highlight.SearchHighlightContext;
 import org.opensearch.search.query.QuerySearchResult;
@@ -48,6 +49,7 @@ import org.opensearch.search.sort.SortAndFormats;
 import org.opensearch.search.suggest.SuggestionSearchContext;
 
 import java.util.List;
+import java.util.Optional;
 
 /**
  * Context for a sub search phase
@@ -87,10 +89,48 @@ public class SubSearchContext extends FilteredSearchContext {
     private boolean version;
     private boolean seqNoAndPrimaryTerm;
 
+    private InnerHitsContext innerHits;
+
     public SubSearchContext(SearchContext context) {
         super(context);
         this.fetchSearchResult = new FetchSearchResult();
         this.querySearchResult = new QuerySearchResult();
+    }
+
+    /**
+     * Copies {@code original}'s fetch settings, with its own results and no documents to load.
+     */
+    protected SubSearchContext(SearchContext context, SubSearchContext original) {
+        this(context);
+        this.from = original.from;
+        this.size = original.size;
+        this.sort = original.sort;
+        this.parsedQuery = original.parsedQuery;
+        this.query = original.query;
+        this.storedFields = original.storedFields;
+        this.scriptFields = original.scriptFields;
+        this.fetchSourceContext = original.fetchSourceContext;
+        this.docValuesContext = original.docValuesContext;
+        this.fetchFieldsContext = original.fetchFieldsContext;
+        this.highlight = original.highlight;
+        this.explain = original.explain;
+        this.trackScores = original.trackScores;
+        this.includeNamedQueriesScore = original.includeNamedQueriesScore;
+        this.version = original.version;
+        this.seqNoAndPrimaryTerm = original.seqNoAndPrimaryTerm;
+    }
+
+    /**
+     * Gives this context its own copy of the parent context's inner hits, for fetches that can run at the same time as
+     * fetches from other contexts over the same parent, such as on concurrent segment search slices.
+     */
+    public void copyParentInnerHits() {
+        innerHits = Optional.ofNullable(super.innerHits()).map(InnerHitsContext::copy).orElse(null);
+    }
+
+    @Override
+    public InnerHitsContext innerHits() {
+        return innerHits != null ? innerHits : super.innerHits();
     }
 
     @Override
