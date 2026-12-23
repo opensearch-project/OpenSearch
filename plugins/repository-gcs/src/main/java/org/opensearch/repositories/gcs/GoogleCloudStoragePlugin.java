@@ -47,7 +47,6 @@ import org.opensearch.plugins.ReloadablePlugin;
 import org.opensearch.plugins.RepositoryPlugin;
 import org.opensearch.repositories.Repository;
 
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -124,7 +123,7 @@ public class GoogleCloudStoragePlugin extends Plugin implements RepositoryPlugin
 
     @Override
     public List<Setting<?>> getSettings() {
-        return Arrays.asList(
+        return List.of(
             GoogleCloudStorageClientSettings.CREDENTIALS_FILE_SETTING,
             GoogleCloudStorageClientSettings.ENDPOINT_SETTING,
             GoogleCloudStorageClientSettings.PROJECT_ID_SETTING,
@@ -142,7 +141,8 @@ public class GoogleCloudStoragePlugin extends Plugin implements RepositoryPlugin
             GoogleCloudStorageClientSettings.TRUSTSTORE_TYPE_SETTING,
             GoogleCloudStorageClientSettings.CONNECT_TIME_TO_LEAVE_SETTING,
             GoogleCloudStorageClientSettings.MAX_CONNECTION_TOTAL_SETTING,
-            GoogleCloudStorageClientSettings.MAX_CONNECTION_PER_ROUTE_SETTING
+            GoogleCloudStorageClientSettings.MAX_CONNECTION_PER_ROUTE_SETTING,
+            GoogleCloudStorageClientSettings.PROXY_PRIVATE_TOKEN_SETTING
         );
     }
 
