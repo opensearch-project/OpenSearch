@@ -397,6 +397,7 @@ public class JoinHelperTests extends OpenSearchTestCase {
             }
         });
 
+        testCluster.deterministicTaskQueue.runAllRunnableTasks();
         CapturedRequest[] validateRequests = testCluster.capturingTransport.getCapturedRequestsAndClear();
         assertEquals(1, validateRequests.length);
         assertEquals(expectedActionName, validateRequests[0].action);
@@ -417,53 +418,19 @@ public class JoinHelperTests extends OpenSearchTestCase {
         expectThrows(NullPointerException.class, future::actionGet);
     }
 
-    public void testJoinHelperCachingOnClusterState() throws ExecutionException, InterruptedException, TimeoutException {
+    public void testJoinHelperCachingDoesNotConfuseStatesWithSameVersion() {
         TestClusterSetup testCluster = getTestClusterSetup(Version.CURRENT, false);
-        final CompletableFuture<Throwable> future = new CompletableFuture<>();
-        ActionListener<TransportResponse.Empty> listener = new ActionListener<>() {
-            @Override
-            public void onResponse(TransportResponse.Empty empty) {
-                logger.info("validation successful");
-            }
-
-            @Override
-            public void onFailure(Exception e) {
-                future.completeExceptionally(new AssertionError("validate join should not fail here"));
-            }
-        };
-        testCluster.joinHelper.sendValidateJoinRequest(testCluster.localNode, testCluster.localClusterState, listener);
-        // validation will pass due to cached cluster state
-        ClusterState randomState = ClusterState.builder(new ClusterName("random"))
-            .stateUUID("random2")
-            .version(testCluster.localClusterState.version())
-            .build();
-        testCluster.joinHelper.sendValidateJoinRequest(testCluster.localNode, randomState, listener);
-
-        final CompletableFuture<Throwable> future2 = new CompletableFuture<>();
-        ActionListener<TransportResponse.Empty> listener2 = new ActionListener<>() {
-            @Override
-            public void onResponse(TransportResponse.Empty empty) {
-                future2.completeExceptionally(new AssertionError("validation should fail now"));
-            }
-
-            @Override
-            public void onFailure(Exception e) {
-                future2.complete(e);
-            }
-        };
-        ClusterState randomState2 = ClusterState.builder(new ClusterName("random"))
-            .stateUUID("random2")
-            .version(testCluster.localClusterState.version() + 1)
-            .build();
-        // now sending the validate join request will fail due to random cluster uuid because version is changed
-        // and cache will be invalidated
-        testCluster.joinHelper.sendValidateJoinRequest(testCluster.localNode, randomState2, listener2);
+        final PlainActionFuture<TransportResponse.Empty> valid = new PlainActionFuture<>();
+        testCluster.joinHelper.sendValidateJoinRequest(testCluster.localNode, testCluster.localClusterState, valid);
         testCluster.deterministicTaskQueue.runAllTasks();
-
-        Throwable t = future2.get(10, TimeUnit.SECONDS);
-        assertTrue(t instanceof RemoteTransportException);
-        assertTrue(t.getCause() instanceof CoordinationStateRejectedException);
-        assertTrue(t.getCause().getMessage().contains("different cluster uuid"));
+        valid.actionGet();
+        // Even a state with identical numeric version and state UUID must not reuse another state's validation bytes.
+        final ClusterState foreignState = ClusterState.builder(testCluster.localClusterState).metadata(Metadata.EMPTY_METADATA).build();
+        final PlainActionFuture<TransportResponse.Empty> invalid = new PlainActionFuture<>();
+        testCluster.joinHelper.sendValidateJoinRequest(testCluster.localNode, foreignState, invalid);
+        testCluster.deterministicTaskQueue.runAllTasks();
+        final CoordinationStateRejectedException failure = expectThrows(CoordinationStateRejectedException.class, invalid::actionGet);
+        assertThat(failure.getMessage(), containsString("different cluster uuid"));
     }
 
     public void testCompressedValidateJoinRequestForDifferentNodeVersions() throws Exception {
@@ -499,6 +466,7 @@ public class JoinHelperTests extends OpenSearchTestCase {
             }
         });
 
+        testCluster.deterministicTaskQueue.runAllRunnableTasksInEnqueuedOrder();
         // Verify both requests were sent with VALIDATE_COMPRESSED_JOIN_ACTION_NAME
         CapturedRequest[] requests = testCluster.capturingTransport.getCapturedRequestsAndClear();
         assertEquals(2, requests.length);
