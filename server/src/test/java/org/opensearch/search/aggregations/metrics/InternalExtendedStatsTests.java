@@ -38,10 +38,14 @@ import org.opensearch.search.aggregations.ParsedAggregation;
 import org.opensearch.search.aggregations.metrics.ExtendedStats.Bounds;
 import org.opensearch.test.InternalAggregationTestCase;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class InternalExtendedStatsTests extends InternalAggregationTestCase<InternalExtendedStats> {
 
@@ -284,5 +288,23 @@ public class InternalExtendedStatsTests extends InternalAggregationTestCase<Inte
         InternalExtendedStats stats = new InternalExtendedStats("dummy", 1, 0.0, 0.0, 0.0, 0.0, sigma, null, null);
         InternalExtendedStats reduced = stats.reduce(aggregations, null);
         assertEquals(expectedSumOfSqrs, reduced.getSumOfSquares(), delta);
+    }
+
+    public void testAsStringValuesAreStrings() throws IOException {
+        for (DocValueFormat format : List.of(DocValueFormat.BOOLEAN, DocValueFormat.UNSIGNED_LONG)) {
+            Map<String, Object> rendered = renderToMap(createInstance("stats", 3, 22, 3, 12, 202, 2, format, null));
+            for (String field : List.of(
+                "min_as_string",
+                "max_as_string",
+                "avg_as_string",
+                "sum_as_string",
+                "sum_of_squares_as_string",
+                "variance_as_string",
+                "variance_population_as_string",
+                "variance_sampling_as_string"
+            )) {
+                assertThat(field + " with " + format, rendered.get(field), instanceOf(String.class));
+            }
+        }
     }
 }

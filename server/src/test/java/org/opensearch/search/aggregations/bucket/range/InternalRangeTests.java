@@ -38,11 +38,15 @@ import org.opensearch.search.aggregations.InternalAggregations;
 import org.opensearch.search.aggregations.InternalMultiBucketAggregation;
 import org.opensearch.search.aggregations.ParsedMultiBucketAggregation;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class InternalRangeTests extends InternalRangeTestCase<InternalRange> {
 
@@ -160,5 +164,16 @@ public class InternalRangeTests extends InternalRangeTestCase<InternalRange> {
                 throw new AssertionError("Illegal randomisation branch");
         }
         return new InternalRange<>(name, buckets, format, keyed, metadata);
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testFromAndToAsStringAreStrings() throws IOException {
+        for (DocValueFormat format : List.of(DocValueFormat.BOOLEAN, DocValueFormat.UNSIGNED_LONG)) {
+            InternalRange.Bucket bucket = new InternalRange.Bucket("r", 1, 5, 2, InternalAggregations.EMPTY, false, format);
+            InternalRange<?, ?> range = new InternalRange<>("range", List.of(bucket), format, false, null);
+            List<Map<String, Object>> buckets = (List<Map<String, Object>>) renderToMap(range).get("buckets");
+            assertThat(format.toString(), buckets.get(0).get("from_as_string"), instanceOf(String.class));
+            assertThat(format.toString(), buckets.get(0).get("to_as_string"), instanceOf(String.class));
+        }
     }
 }

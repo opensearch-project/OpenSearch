@@ -36,9 +36,13 @@ import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.aggregations.ParsedAggregation;
 import org.opensearch.test.InternalAggregationTestCase;
 
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class InternalWeightedAvgTests extends InternalAggregationTestCase<InternalWeightedAvg> {
 
@@ -114,5 +118,12 @@ public class InternalWeightedAvgTests extends InternalAggregationTestCase<Intern
                 throw new AssertionError("Illegal randomisation branch");
         }
         return new InternalWeightedAvg(name, sum, weight, formatter, metadata);
+    }
+
+    public void testValueAsStringIsString() throws IOException {
+        for (DocValueFormat format : List.of(DocValueFormat.BOOLEAN, DocValueFormat.UNSIGNED_LONG)) {
+            Map<String, Object> rendered = renderToMap(new InternalWeightedAvg("avg", 10, 2, format, null));
+            assertThat(format.toString(), rendered.get("value_as_string"), instanceOf(String.class));
+        }
     }
 }

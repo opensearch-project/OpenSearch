@@ -47,10 +47,14 @@ import org.opensearch.search.aggregations.ParsedMultiBucketAggregation;
 import org.opensearch.search.aggregations.pipeline.PipelineAggregator;
 import org.opensearch.test.InternalMultiBucketAggregationTestCase;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.instanceOf;
 
 public class InternalVariableWidthHistogramTests extends InternalMultiBucketAggregationTestCase<InternalVariableWidthHistogram> {
 
@@ -466,5 +470,30 @@ public class InternalVariableWidthHistogramTests extends InternalMultiBucketAggr
     protected void assertReduced(InternalVariableWidthHistogram reduced, List<InternalVariableWidthHistogram> inputs) {
         // It's very difficult to determine what the buckets should be without running the clustering algorithm.
         // For now, randomized tests are avoided. Refer to the hardcoded written tests above.
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testMinMaxAndKeyAsStringAreStrings() throws IOException {
+        for (DocValueFormat format : List.of(DocValueFormat.BOOLEAN, DocValueFormat.UNSIGNED_LONG)) {
+            InternalVariableWidthHistogram.Bucket bucket = new InternalVariableWidthHistogram.Bucket(
+                5,
+                new InternalVariableWidthHistogram.Bucket.BucketBounds(3, 7),
+                2,
+                format,
+                InternalAggregations.EMPTY
+            );
+            InternalVariableWidthHistogram histogram = new InternalVariableWidthHistogram(
+                "h",
+                List.of(bucket),
+                emptyBucktInfo,
+                numBuckets,
+                format,
+                null
+            );
+            List<Map<String, Object>> buckets = (List<Map<String, Object>>) renderToMap(histogram).get("buckets");
+            assertThat(format.toString(), buckets.get(0).get("min_as_string"), instanceOf(String.class));
+            assertThat(format.toString(), buckets.get(0).get("max_as_string"), instanceOf(String.class));
+            assertThat(format.toString(), buckets.get(0).get("key_as_string"), instanceOf(String.class));
+        }
     }
 }
