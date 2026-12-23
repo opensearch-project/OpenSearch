@@ -98,7 +98,8 @@ public class SubSearchContext extends FilteredSearchContext {
     }
 
     /**
-     * Copies {@code original}'s fetch settings, with its own results and no documents to load.
+     * Copies {@code original}'s fetch settings, with its own results and no documents to load. Settings this class does
+     * not hold, such as collapse, rescore and aggregations, come from {@code context}.
      */
     protected SubSearchContext(SearchContext context, SubSearchContext original) {
         this(context);
