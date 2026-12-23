@@ -245,11 +245,19 @@ public class StarTreeQueryHelper {
         List<DimensionFilter> dimensionFiltersToMerge
     ) {
         Map<String, List<DimensionFilter>> dimensionFilterMap = new HashMap<>(baseStarTreeFilter.getDimensions().size());
+        // Don't add groupBy when already present in base filter. A base filter on a date sub-dimension is stored
+        // under the field's name (e.g. "@timestamp" for "@timestamp_hour"), so compare matching dimensions too:
+        // traversal looks the sub-dimension up by key first and would apply only the groupBy's match-all.
+        boolean constrained = false;
         for (String baseDimension : baseStarTreeFilter.getDimensions()) {
-            dimensionFilterMap.put(baseDimension, baseStarTreeFilter.getFiltersForDimension(baseDimension));
+            List<DimensionFilter> baseFilters = baseStarTreeFilter.getFiltersForDimension(baseDimension);
+            dimensionFilterMap.put(baseDimension, baseFilters);
+            constrained |= baseDimension.equals(dimensionToMerge)
+                || (baseFilters != null
+                    && baseFilters.isEmpty() == false
+                    && dimensionToMerge.equals(baseFilters.getFirst().getMatchingDimension()));
         }
-        // Don't add groupBy when already present in base filter.
-        if (!dimensionFilterMap.containsKey(dimensionToMerge)) {
+        if (constrained == false) {
             dimensionFilterMap.put(dimensionToMerge, dimensionFiltersToMerge);
         }
         return new StarTreeFilter(dimensionFilterMap);
