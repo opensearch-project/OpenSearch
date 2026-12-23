@@ -100,6 +100,7 @@ import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
@@ -713,6 +714,79 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
                     + DEFAULT_CLUSTER_STATE_UPDATE_DELAY
             );
             assertThat(cluster.getAnyLeader().getId(), equalTo(leader.getId()));
+        }
+    }
+
+    public void testJoinDampingRefusesFlappingDataNodeUntilWindowPasses() {
+        final Settings settings = Settings.builder()
+            .put(JoinDamping.ENABLED_SETTING.getKey(), true)
+            .put(JoinDamping.REMOVAL_THRESHOLD_SETTING.getKey(), 2)
+            .put(JoinDamping.WINDOW_SETTING.getKey(), "10m")
+            .build();
+        try (Cluster cluster = new Cluster(3, true, settings)) {
+            cluster.runRandomly();
+            cluster.stabilise();
+
+            final ClusterNode dataNode = cluster.new ClusterNode(
+                nextNodeIndex.getAndIncrement(), false, settings, () -> new StatusInfo(HEALTHY, "healthy-info")
+            );
+            cluster.clusterNodes.add(dataNode);
+            cluster.stabilise();
+            final ClusterNode leader = cluster.getAnyLeader();
+            assertTrue(leader.getLastAppliedClusterState().nodes().nodeExists(dataNode.getLocalNode()));
+
+            for (int removal = 1; removal <= 3; removal++) {
+                logger.info("--> removing data node {} (removal {})", dataNode, removal);
+                dataNode.disconnect();
+                leader.onDisconnectEventFrom(dataNode);
+                dataNode.onDisconnectEventFrom(leader);
+                cluster.runFor(DEFAULT_DELAY_VARIABILITY + 2 * DEFAULT_CLUSTER_STATE_UPDATE_DELAY, "removing data node");
+                assertFalse(leader.getLastAppliedClusterState().nodes().nodeExists(dataNode.getLocalNode()));
+                dataNode.heal();
+                if (removal <= 2) {
+                    cluster.stabilise();
+                    assertTrue(leader.getLastAppliedClusterState().nodes().nodeExists(dataNode.getLocalNode()));
+                }
+            }
+
+            cluster.runFor(TimeValue.timeValueMinutes(1).millis(), "data node retrying its join while damped");
+            assertFalse(leader.getLastAppliedClusterState().nodes().nodeExists(dataNode.getLocalNode()));
+            assertThat(dataNode.coordinator.getMode(), is(CANDIDATE));
+            assertThat(leader.coordinator.getMode(), is(Mode.LEADER));
+            final TestInMemoryCounter refusedCounter = leader.getMetricsRegistry().getCounterStore().get("join.damping.refused.count");
+            assertNotNull(refusedCounter);
+            assertThat(
+                refusedCounter.getCounterValueForTags().get(Map.of("follower_node_id", dataNode.getLocalNode().getId())),
+                greaterThan(0.0)
+            );
+
+            cluster.runFor(TimeValue.timeValueMinutes(10).millis(), "waiting for the damping window to pass");
+            cluster.stabilise();
+            assertTrue(leader.getLastAppliedClusterState().nodes().nodeExists(dataNode.getLocalNode()));
+        }
+    }
+
+    public void testJoinDampingNeverRefusesClusterManagerEligibleNodes() {
+        final Settings settings = Settings.builder()
+            .put(JoinDamping.ENABLED_SETTING.getKey(), true)
+            .put(JoinDamping.REMOVAL_THRESHOLD_SETTING.getKey(), 1)
+            .put(JoinDamping.WINDOW_SETTING.getKey(), "10m")
+            .build();
+        try (Cluster cluster = new Cluster(3, true, settings)) {
+            cluster.runRandomly();
+            cluster.stabilise();
+            final ClusterNode leader = cluster.getAnyLeader();
+            final ClusterNode follower = cluster.getAnyNodeExcept(leader);
+
+            for (int removal = 1; removal <= 3; removal++) {
+                follower.disconnect();
+                leader.onDisconnectEventFrom(follower);
+                follower.onDisconnectEventFrom(leader);
+                cluster.runFor(DEFAULT_DELAY_VARIABILITY + 2 * DEFAULT_CLUSTER_STATE_UPDATE_DELAY, "removing follower");
+                follower.heal();
+                cluster.stabilise();
+                assertTrue(cluster.getAnyLeader().getLastAppliedClusterState().nodes().nodeExists(follower.getLocalNode()));
+            }
         }
     }
 
