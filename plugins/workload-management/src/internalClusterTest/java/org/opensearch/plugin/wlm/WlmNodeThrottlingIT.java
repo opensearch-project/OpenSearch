@@ -214,7 +214,8 @@ public class WlmNodeThrottlingIT extends WlmThrottlingIntegTestCase {
             assertTrue("Expected search to be tagged to the throttled workload group", after > before);
         }, 30, TimeUnit.SECONDS);
 
-        // Rules tag only searches and scroll pages, so a create point-in-time request reaches the group through the header.
+        // The header puts the PIT and its searches in the group. This test's PIT search goes through the node client with only the PIT id,
+        // so it names no index and no rule tags it. Over REST, a PIT search takes its indices from the PIT id, and rules do tag it.
         Client groupClient = client().filterWithHeader(Map.of(WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER, workloadGroupId));
         String pitId = null;
         try {
