@@ -131,6 +131,10 @@ public class JoinHelper {
     private final NamedWriteableRegistry namedWriteableRegistry;
     private final AtomicReference<SerializedClusterStateCache> serializedClusterStateCache = new AtomicReference<>();
 
+    /**
+     * @param joinValidators the built-in and plugin join validators, which a joining node runs against the state of the cluster it joins
+     * @param pluginJoinValidators only the plugin join validators, which the join executor runs on each new node
+     */
     JoinHelper(
         Settings settings,
         AllocationService allocationService,
@@ -142,6 +146,7 @@ public class JoinHelper {
         BiConsumer<JoinRequest, JoinCallback> joinHandler,
         Function<StartJoinRequest, Join> joinLeaderInTerm,
         Collection<BiConsumer<DiscoveryNode, ClusterState>> joinValidators,
+        Collection<BiConsumer<DiscoveryNode, ClusterState>> pluginJoinValidators,
         RerouteService rerouteService,
         NodeHealthService nodeHealthService,
         Consumer<Boolean> nodeCommissioned,
@@ -200,7 +205,8 @@ public class JoinHelper {
 
             @Override
             protected void validateJoiningNode(DiscoveryNode node, ClusterState state) {
-                joinValidators.forEach(validator -> validator.accept(node, state));
+                // execute() runs its own versions of the built-in checks first
+                pluginJoinValidators.forEach(validator -> validator.accept(node, state));
             }
 
         };

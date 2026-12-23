@@ -262,7 +262,7 @@ public class JoinTaskExecutor implements ClusterStateTaskExecutor<JoinTaskExecut
                         validateJoiningNode(node, stateForJoinValidation);
                     } catch (RuntimeException e) {
                         // Reject only this join. A failure that escapes would fail the whole batch, including the
-                        // become-cluster-manager task of an election.
+                        // become-cluster-manager task of an election. The joining node logs the refusal.
                         results.failure(joinTask, e);
                         continue;
                     }
@@ -366,15 +366,18 @@ public class JoinTaskExecutor implements ClusterStateTaskExecutor<JoinTaskExecut
     }
 
     /**
-     * Validates a node that is about to be added to the cluster state. Called once per new node, after the built-in
-     * compatibility checks. Throwing an exception rejects that node's join and leaves the other tasks in the batch unaffected.
+     * Validates a node that is about to be added to the cluster state. Called once per new node, after the compatibility
+     * checks in {@link #execute}. Throwing an exception rejects that node's join and leaves the other tasks in the batch
+     * unaffected.
      * <p>
      * {@link Coordinator} runs the join validators when an elected cluster-manager receives a join, but a candidate, or a
      * leader that has not yet published a cluster state in its new term, accepts joins without running them. Those joins
-     * are only validated here, before the node can enter the cluster state and the voting configuration.
+     * are only validated here, before the node can enter the cluster state and the voting configuration. {@link JoinHelper}
+     * runs only the plugin join validators here, because {@link #execute} runs its own versions of the built-in checks first.
      *
      * @param node the joining node
-     * @param state the cluster state the node joins, with the local node as the elected cluster-manager
+     * @param state the cluster state the node joins, with the local node as the elected cluster-manager. It does not include
+     *              the other nodes added in the same batch.
      */
     protected void validateJoiningNode(DiscoveryNode node, ClusterState state) {}
 
