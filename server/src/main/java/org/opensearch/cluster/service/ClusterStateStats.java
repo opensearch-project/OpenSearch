@@ -8,11 +8,13 @@
 
 package org.opensearch.cluster.service;
 
+import org.opensearch.Version;
 import org.opensearch.cluster.coordination.PersistedStateStats;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.common.io.stream.StreamOutput;
 import org.opensearch.core.common.io.stream.Writeable;
+import org.opensearch.core.common.unit.ByteSizeValue;
 import org.opensearch.core.xcontent.ToXContentObject;
 import org.opensearch.core.xcontent.XContentBuilder;
 
@@ -33,6 +35,7 @@ public class ClusterStateStats implements Writeable, ToXContentObject {
     private AtomicLong updateTotalTimeInMillis = new AtomicLong(0);
     private AtomicLong updateFailed = new AtomicLong(0);
     private List<PersistedStateStats> persistenceStats = new ArrayList<>();
+    private volatile long stateSizeInBytes = 0;
 
     public ClusterStateStats() {}
 
@@ -52,6 +55,13 @@ public class ClusterStateStats implements Writeable, ToXContentObject {
         return persistenceStats;
     }
 
+    /**
+     * @return the size in bytes of the serialized (uncompressed) cluster state currently applied on this node
+     */
+    public long getStateSizeInBytes() {
+        return stateSizeInBytes;
+    }
+
     public void stateUpdated() {
         updateSuccess.incrementAndGet();
     }
@@ -69,6 +79,11 @@ public class ClusterStateStats implements Writeable, ToXContentObject {
         return this;
     }
 
+    public ClusterStateStats setStateSizeInBytes(long stateSizeInBytes) {
+        this.stateSizeInBytes = stateSizeInBytes;
+        return this;
+    }
+
     @Override
     public void writeTo(StreamOutput out) throws IOException {
         out.writeVLong(updateSuccess.get());
@@ -77,6 +92,9 @@ public class ClusterStateStats implements Writeable, ToXContentObject {
         out.writeVInt(persistenceStats.size());
         for (PersistedStateStats stats : persistenceStats) {
             stats.writeTo(out);
+        }
+        if (out.getVersion().onOrAfter(Version.V_3_11_0)) {
+            out.writeVLong(stateSizeInBytes);
         }
     }
 
@@ -90,6 +108,9 @@ public class ClusterStateStats implements Writeable, ToXContentObject {
             PersistedStateStats stats = new PersistedStateStats(in);
             this.persistenceStats.add(stats);
         }
+        if (in.getVersion().onOrAfter(Version.V_3_11_0)) {
+            this.stateSizeInBytes = in.readVLong();
+        }
     }
 
     @Override
@@ -100,6 +121,7 @@ public class ClusterStateStats implements Writeable, ToXContentObject {
         builder.field(Fields.TOTAL_TIME_IN_MILLIS, getUpdateTotalTimeInMillis());
         builder.field(Fields.FAILED_COUNT, getUpdateFailed());
         builder.endObject();
+        builder.humanReadableField(Fields.STATE_SIZE_IN_BYTES, Fields.STATE_SIZE, new ByteSizeValue(getStateSizeInBytes()));
         for (PersistedStateStats stats : persistenceStats) {
             stats.toXContent(builder, params);
         }
@@ -118,5 +140,7 @@ public class ClusterStateStats implements Writeable, ToXContentObject {
         static final String UPDATE_COUNT = "update_count";
         static final String TOTAL_TIME_IN_MILLIS = "total_time_in_millis";
         static final String FAILED_COUNT = "failed_count";
+        static final String STATE_SIZE = "state_size";
+        static final String STATE_SIZE_IN_BYTES = "state_size_in_bytes";
     }
 }
