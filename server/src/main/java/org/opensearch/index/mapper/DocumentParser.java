@@ -792,8 +792,7 @@ final class DocumentParser {
                 flattenObjectFields(context, mapper, fieldName);
                 return;
             case START_ARRAY:
-                // Use parseNonDynamicArray which handles disable_objects mode properly
-                parseNonDynamicArray(context, mapper, fieldName, fieldName);
+                parseArray(context, mapper, fieldName, resolvePathForParsing(mapper, fieldName));
                 return;
             case VALUE_NULL:
             case VALUE_STRING:
@@ -977,11 +976,19 @@ final class DocumentParser {
     /**
      * Handles existing mapper processing for disable_objects mode.
      */
-    private static void processExistingMapperForDisableObjects(ParseContext context, String fieldName, Mapper existingMapper)
-        throws IOException {
+    private static void processExistingMapperForDisableObjects(
+        ParseContext context,
+        ObjectMapper parentMapper,
+        String fieldName,
+        Mapper existingMapper
+    ) throws IOException {
         switch (existingMapper) {
             case FieldMapper fm -> {
-                parseFieldWithCopyTo(context, fm);
+                if (context.parser().currentToken() == XContentParser.Token.START_ARRAY) {
+                    parseArray(context, parentMapper, fieldName, resolvePathForParsing(parentMapper, fieldName));
+                } else {
+                    parseFieldWithCopyTo(context, fm);
+                }
             }
             case ObjectMapper om -> {
                 // Even with disable_objects, we can have nested ObjectMappers for explicitly defined sub-objects
@@ -1011,8 +1018,7 @@ final class DocumentParser {
                 flattenObjectFields(context, parentMapper, fieldName);
                 break;
             case START_ARRAY:
-                // Use parseNonDynamicArray which now handles disable_objects mode
-                parseNonDynamicArray(context, parentMapper, fieldName, fieldName);
+                parseArray(context, parentMapper, fieldName, resolvePathForParsing(parentMapper, fieldName));
                 break;
             default:
                 // Handle primitive values with dynamic mapping - reuse existing parseDynamicValue
@@ -1034,7 +1040,7 @@ final class DocumentParser {
         XContentParser.Token token
     ) throws IOException {
         if (existingMapper != null) {
-            processExistingMapperForDisableObjects(context, fieldName, existingMapper);
+            processExistingMapperForDisableObjects(context, parentMapper, fieldName, existingMapper);
         } else {
             processDynamicMappingForDisableObjects(context, parentMapper, fieldName, token);
         }
@@ -1125,8 +1131,16 @@ final class DocumentParser {
 
             // Handle both disable_objects and object modes internally based on parentMapper's disable_objects setting
             if (parentMapper.disableObjects()) {
-                // disable_objects mode: use parseNonDynamicArray which will delegate to our enhanced parsing methods
-                parseNonDynamicArray(context, parentMapper, lastFieldName, arrayFieldName);
+                // parsesArrayValue mappers (e.g., knn_vector, geo_point) must see the whole array.
+                // Other arrays stay expanded so dotted names are not turned into object mappers.
+                Mapper mapper = getMapper(context, parentMapper, lastFieldName, paths);
+                if (parsesArrayValue(mapper)) {
+                    parseObjectOrField(context, mapper);
+                } else if (mapper == null && tryParseDynamicArrayTemplate(context, parentMapper, lastFieldName)) {
+                    // Dynamically mapped parsesArrayValue field handled via dynamic_templates.
+                } else {
+                    parseNonDynamicArray(context, parentMapper, lastFieldName, arrayFieldName);
+                }
             } else {
                 // Object mode: use existing object array parsing logic
                 Mapper mapper = getMapper(context, parentMapper, lastFieldName, paths);
@@ -1204,6 +1218,29 @@ final class DocumentParser {
 
     private static boolean parsesArrayValue(Mapper mapper) {
         return mapper instanceof FieldMapper fieldMapper && fieldMapper.parsesArrayValue();
+    }
+
+    @SuppressWarnings("rawtypes")
+    private static boolean tryParseDynamicArrayTemplate(ParseContext context, ObjectMapper parentMapper, String fieldName)
+        throws IOException {
+        ObjectMapper.Dynamic dynamic = dynamicOrDefault(parentMapper, context);
+        if (dynamic != ObjectMapper.Dynamic.TRUE
+            && dynamic != ObjectMapper.Dynamic.STRICT_ALLOW_TEMPLATES
+            && dynamic != ObjectMapper.Dynamic.FALSE_ALLOW_TEMPLATES) {
+            return false;
+        }
+        Mapper.Builder builder = context.root().findTemplateBuilder(context, fieldName, XContentFieldType.OBJECT);
+        if (builder == null) {
+            return false;
+        }
+        Mapper.BuilderContext builderContext = new Mapper.BuilderContext(context.indexSettings().getSettings(), context.path());
+        Mapper mapper = builder.build(builderContext);
+        if (parsesArrayValue(mapper)) {
+            context.addDynamicMapper(mapper);
+            parseObjectOrField(context, mapper);
+            return true;
+        }
+        return false;
     }
 
     /**
