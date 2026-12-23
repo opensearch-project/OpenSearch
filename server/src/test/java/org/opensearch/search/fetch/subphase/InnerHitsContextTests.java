@@ -11,18 +11,24 @@ package org.opensearch.search.fetch.subphase;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.Sort;
+import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.Weight;
 import org.opensearch.common.lucene.search.TopDocsAndMaxScore;
 import org.opensearch.index.query.ParsedQuery;
+import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.internal.ContextIndexSearcher;
 import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.internal.SubSearchContext;
 import org.opensearch.search.lookup.SourceLookup;
+import org.opensearch.search.sort.SortAndFormats;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.io.IOException;
 import java.util.Map;
+
+import org.mockito.ArgumentCaptor;
 
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.not;
@@ -30,6 +36,7 @@ import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyFloat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -116,6 +123,34 @@ public class InnerHitsContextTests extends OpenSearchTestCase {
         assertThat(copyOfCopy.getInnerHitQueryWeight(), sameInstance(weight));
         assertThat(original.getInnerHitQueryWeight(), sameInstance(weight));
         verify(searcher, times(1)).createWeight(any(Query.class), any(ScoreMode.class), anyFloat());
+    }
+
+    public void testInnerHitQueryWeightScoresOnlyWhenHitsAreSortedByScore() throws IOException {
+        assertEquals(ScoreMode.COMPLETE, innerHitQueryWeightScoreMode(3, null));
+        assertEquals(ScoreMode.COMPLETE, innerHitQueryWeightScoreMode(3, new Sort(SortField.FIELD_SCORE)));
+        assertEquals(ScoreMode.COMPLETE_NO_SCORES, innerHitQueryWeightScoreMode(3, new Sort(new SortField("date", SortField.Type.LONG))));
+        assertEquals(ScoreMode.COMPLETE_NO_SCORES, innerHitQueryWeightScoreMode(0, null));
+    }
+
+    private static ScoreMode innerHitQueryWeightScoreMode(int size, Sort sort) throws IOException {
+        ContextIndexSearcher searcher = mock(ContextIndexSearcher.class);
+        Query query = new MatchAllDocsQuery();
+        when(searcher.rewrite(query)).thenReturn(query);
+        when(searcher.createWeight(any(Query.class), any(ScoreMode.class), anyFloat())).thenReturn(mock(Weight.class));
+        SearchContext parent = mock(SearchContext.class);
+        when(parent.searcher()).thenReturn(searcher);
+        CopyableInnerHitSubContext innerHit = new CopyableInnerHitSubContext("comments", parent);
+        innerHit.parsedQuery(new ParsedQuery(query));
+        innerHit.size(size);
+        if (sort != null) {
+            innerHit.sort(new SortAndFormats(sort, new DocValueFormat[] { DocValueFormat.RAW }));
+        }
+
+        innerHit.getInnerHitQueryWeight();
+
+        ArgumentCaptor<ScoreMode> scoreMode = ArgumentCaptor.forClass(ScoreMode.class);
+        verify(searcher).createWeight(eq(query), scoreMode.capture(), eq(1f));
+        return scoreMode.getValue();
     }
 
     public void testDefaultCopyReturnsTheSameContext() {
