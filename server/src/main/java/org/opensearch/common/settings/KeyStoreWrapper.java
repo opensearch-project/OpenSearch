@@ -46,6 +46,7 @@ import org.opensearch.common.Randomness;
 import org.opensearch.common.SetOnce;
 import org.opensearch.common.crypto.FipsApprovedOnlyMode;
 import org.opensearch.common.hash.MessageDigests;
+import org.opensearch.common.util.io.IOUtils;
 import org.opensearch.core.common.settings.SecureString;
 
 import javax.crypto.AEADBadTagException;
@@ -532,6 +533,8 @@ public class KeyStoreWrapper implements SecureSettings {
         NIOFSDirectory directory = new NIOFSDirectory(configDir);
         // write to tmp file first, then overwrite
         String tmpFile = KEYSTORE_FILENAME + ".tmp";
+        // left behind if an earlier save was interrupted before the rename, for example by a power loss
+        Files.deleteIfExists(configDir.resolve(tmpFile));
         try (IndexOutput output = EndiannessReverserUtil.createOutput(directory, tmpFile, IOContext.READONCE)) {
             CodecUtil.writeHeader(output, KEYSTORE_FILENAME, FORMAT_VERSION);
             output.writeByte(password.length == 0 ? (byte) 0 : (byte) 1);
@@ -571,6 +574,8 @@ public class KeyStoreWrapper implements SecureSettings {
             throw new UserException(ExitCodes.CONFIG, message, e);
         }
 
+        // fsync before the rename, otherwise a power loss can leave an empty keystore that prevents the node from starting
+        IOUtils.fsync(configDir.resolve(tmpFile), false);
         Path keystoreFile = keystorePath(configDir);
         Files.move(configDir.resolve(tmpFile), keystoreFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         PosixFileAttributeView attrs = Files.getFileAttributeView(keystoreFile, PosixFileAttributeView.class);

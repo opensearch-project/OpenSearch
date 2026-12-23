@@ -38,6 +38,8 @@ import org.apache.lucene.store.DataOutput;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.store.NIOFSDirectory;
+import org.apache.lucene.tests.mockfile.FilterFileChannel;
+import org.apache.lucene.tests.mockfile.FilterFileSystemProvider;
 import org.opensearch.common.Randomness;
 import org.opensearch.common.settings.KeyStoreWrapper;
 import org.opensearch.common.util.io.IOUtils;
@@ -61,10 +63,14 @@ import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.CopyOption;
 import java.nio.file.FileSystem;
 import java.nio.file.Files;
+import java.nio.file.OpenOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileAttribute;
 import java.security.KeyStore;
 import java.security.KeyStoreException;
 import java.security.MessageDigest;
@@ -79,6 +85,7 @@ import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.containsString;
@@ -130,6 +137,60 @@ public class KeyStoreWrapperTests extends OpenSearchTestCase {
     public void testCreate() throws Exception {
         KeyStoreWrapper keystore = KeyStoreWrapper.create();
         assertTrue(keystore.getSettingNames().contains(KeyStoreWrapper.SEED_SETTING.getKey()));
+    }
+
+    /**
+     * A new keystore must reach the disk before it gets its final name, otherwise a power loss can leave an empty keystore behind.
+     */
+    public void testSaveSyncsKeystoreBeforeRename() throws Exception {
+        final List<String> events = new ArrayList<>();
+        final Path realDir = createTempDir();
+        final Path configDir = new SyncRecordingFileSystemProvider(realDir.getFileSystem(), events).wrapPath(realDir);
+
+        KeyStoreWrapper.create().save(configDir, getPassword());
+
+        assertThat(events, equalTo(List.of("fsync opensearch.keystore.tmp", "move opensearch.keystore.tmp to opensearch.keystore")));
+        KeyStoreWrapper.load(realDir).decrypt(getPassword());
+    }
+
+    /**
+     * A power loss right before the rename leaves the temporary file behind. That must not block later saves.
+     */
+    public void testSaveReplacesLeftoverTemporaryFile() throws Exception {
+        final Path configDir = createTempDir();
+        Files.write(configDir.resolve("opensearch.keystore.tmp"), randomByteArrayOfLength(16));
+
+        KeyStoreWrapper.create().save(configDir, getPassword());
+
+        KeyStoreWrapper.load(configDir).decrypt(getPassword());
+        assertFalse(Files.exists(configDir.resolve("opensearch.keystore.tmp")));
+    }
+
+    /** Records in which order files are fsynced and moved. */
+    private static class SyncRecordingFileSystemProvider extends FilterFileSystemProvider {
+        private final List<String> events;
+
+        SyncRecordingFileSystemProvider(FileSystem inner, List<String> events) {
+            super("syncrecording://", inner);
+            this.events = events;
+        }
+
+        @Override
+        public FileChannel newFileChannel(Path path, Set<? extends OpenOption> options, FileAttribute<?>... attrs) throws IOException {
+            return new FilterFileChannel(super.newFileChannel(path, options, attrs)) {
+                @Override
+                public void force(boolean metaData) throws IOException {
+                    super.force(metaData);
+                    events.add("fsync " + path.getFileName());
+                }
+            };
+        }
+
+        @Override
+        public void move(Path source, Path target, CopyOption... options) throws IOException {
+            super.move(source, target, options);
+            events.add("move " + source.getFileName() + " to " + target.getFileName());
+        }
     }
 
     public void testDecryptKeyStoreWithWrongPassword() throws Exception {
