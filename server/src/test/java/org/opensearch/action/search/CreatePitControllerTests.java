@@ -21,6 +21,7 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
+import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.core.tasks.TaskId;
 import org.opensearch.index.query.IdsQueryBuilder;
 import org.opensearch.index.query.MatchAllQueryBuilder;
@@ -31,7 +32,6 @@ import org.opensearch.search.SearchHits;
 import org.opensearch.search.aggregations.InternalAggregations;
 import org.opensearch.search.internal.InternalSearchResponse;
 import org.opensearch.search.internal.ShardSearchContextId;
-import org.opensearch.tasks.Task;
 import org.opensearch.telemetry.tracing.noop.NoopTracer;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.transport.MockTransportService;
@@ -70,7 +70,7 @@ public class CreatePitControllerTests extends OpenSearchTestCase {
     DiscoveryNode node3 = null;
     String pitId = null;
     TransportSearchAction transportSearchAction = null;
-    Task task = null;
+    SearchTask task = null;
     DiscoveryNodes nodes = null;
     NamedWriteableRegistry namedWriteableRegistry = null;
     SearchResponse searchResponse = null;
@@ -113,11 +113,10 @@ public class CreatePitControllerTests extends OpenSearchTestCase {
         );
         nodes = DiscoveryNodes.builder().add(node1).add(node2).add(node3).build();
         transportSearchAction = mock(TransportSearchAction.class);
-        task = new Task(
+        task = (SearchTask) new CreatePitRequest(TimeValue.timeValueDays(1), true, "index").createTask(
             randomLong(),
             "transport",
-            SearchAction.NAME,
-            "description",
+            CreatePitAction.NAME,
             new TaskId(randomLong() + ":" + randomLong()),
             Collections.emptyMap()
         );
@@ -786,6 +785,71 @@ public class CreatePitControllerTests extends OpenSearchTestCase {
         return new WeakReference<>(response);
     }
 
+    /**
+     * Cancelling the task stops the update phase from sending further updates, fails the request and frees all contexts
+     */
+    public void testUpdatePitStopsWhenTaskIsCancelled() throws InterruptedException {
+        UpdatePhaseRecorder recorder = new UpdatePhaseRecorder() {
+            @Override
+            void onUpdate(ActionListener<UpdatePitContextResponse> listener) {
+                if (updates.size() == 2) {
+                    task.cancel("test");
+                }
+                listener.onResponse(new UpdatePitContextResponse("", 500000, 500000));
+            }
+        };
+        UpdatePhaseOutcome outcome = runUpdatePhase(recorder);
+        assertTrue("create PIT did not complete", outcome.latch.await(10, TimeUnit.SECONDS));
+        assertEquals(0, outcome.responses.size());
+        assertEquals(1, outcome.failures.size());
+        assertThat(outcome.failures.get(0), instanceOf(TaskCancelledException.class));
+        assertEquals(2, recorder.updates.size());
+        assertEquals(3, recorder.freedContexts.size());
+    }
+
+    /**
+     * A task cancelled after the last update was sent still fails the request and frees all contexts
+     */
+    public void testUpdatePitFailsWhenTaskIsCancelledAfterLastUpdate() throws InterruptedException {
+        UpdatePhaseRecorder recorder = new UpdatePhaseRecorder() {
+            @Override
+            void onUpdate(ActionListener<UpdatePitContextResponse> listener) {
+                if (updates.size() == 3) {
+                    task.cancel("test");
+                }
+                listener.onResponse(new UpdatePitContextResponse("", 500000, 500000));
+            }
+        };
+        UpdatePhaseOutcome outcome = runUpdatePhase(recorder);
+        assertTrue("create PIT did not complete", outcome.latch.await(10, TimeUnit.SECONDS));
+        assertEquals(0, outcome.responses.size());
+        assertEquals(1, outcome.failures.size());
+        assertThat(outcome.failures.get(0), instanceOf(TaskCancelledException.class));
+        assertEquals(3, recorder.updates.size());
+        assertEquals(3, recorder.freedContexts.size());
+    }
+
+    /**
+     * An update that fails after the task is cancelled fails the request with the update failure, not with the cancellation
+     */
+    public void testUpdatePitFailureWinsOverCancellation() throws InterruptedException {
+        Exception updateFailure = new Exception("update failed");
+        UpdatePhaseRecorder recorder = new UpdatePhaseRecorder() {
+            @Override
+            void onUpdate(ActionListener<UpdatePitContextResponse> listener) {
+                task.cancel("test");
+                listener.onFailure(updateFailure);
+            }
+        };
+        UpdatePhaseOutcome outcome = runUpdatePhase(recorder);
+        assertTrue("create PIT did not complete", outcome.latch.await(10, TimeUnit.SECONDS));
+        assertEquals(0, outcome.responses.size());
+        assertEquals(1, outcome.failures.size());
+        assertSame(updateFailure, outcome.failures.get(0));
+        assertEquals(1, recorder.updates.size());
+        assertEquals(3, recorder.freedContexts.size());
+    }
+
     private UpdatePhaseOutcome runUpdatePhase(SearchTransportService searchTransportService) {
         CreatePitRequest request = new CreatePitRequest(TimeValue.timeValueDays(1), true);
         request.setIndices(new String[] { "index" });
@@ -824,7 +888,7 @@ public class CreatePitControllerTests extends OpenSearchTestCase {
      * Records the updates and id-only frees that the update phase sends. A free through the PIT id would fail the test.
      */
     private abstract static class UpdatePhaseRecorder extends SearchTransportService {
-        private final List<DiscoveryNode> updates = new CopyOnWriteArrayList<>();
+        final List<DiscoveryNode> updates = new CopyOnWriteArrayList<>();
         private final List<ShardSearchContextId> freedContexts = new CopyOnWriteArrayList<>();
 
         UpdatePhaseRecorder() {

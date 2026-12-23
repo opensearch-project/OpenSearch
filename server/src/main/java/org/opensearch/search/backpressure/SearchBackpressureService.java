@@ -11,6 +11,7 @@ package org.opensearch.search.backpressure;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.ExceptionsHelper;
+import org.opensearch.action.search.CreatePitAction;
 import org.opensearch.action.search.SearchShardTask;
 import org.opensearch.action.search.SearchTask;
 import org.opensearch.common.lifecycle.AbstractLifecycleComponent;
@@ -473,6 +474,13 @@ public class SearchBackpressureService extends AbstractLifecycleComponent implem
         Class<? extends SearchBackpressureTask> taskType = getTaskType(task);
         if (cancellableTask.isCancelled() == false) {
             searchBackpressureStates.get(taskType).incrementCompletionCount();
+        }
+
+        // Creating a point in time runs no query, so it stays out of the resource usage that searches are compared against. It
+        // still counts as a completion above, because search backpressure can cancel it and allows cancellations in proportion
+        // to completions.
+        if (CreatePitAction.NAME.equals(task.getAction())) {
+            return;
         }
 
         List<Exception> exceptions = new ArrayList<>();

@@ -1480,10 +1480,8 @@ public class TransportSearchActionTests extends OpenSearchTestCase {
     }
 
     public void testCreatePitArmsNoCancellationTimer() {
-        // Guards existing behavior: creating a point in time runs its search on an unregistered SearchTask that reuses the id of
-        // the create request's own task, which can't be cancelled, through executeRequest, which skips doExecute. So neither the
-        // resolver nor the cluster setting arms a timer, a group's interval can't cancel the creation, and no cancel-tasks request
-        // targets that id.
+        // Creating a point in time runs its search through executeRequest, which skips doExecute. So neither the resolver nor the
+        // cluster setting arms a cancellation timer for it, although its task can be cancelled.
         List<Scheduled> scheduled = new CopyOnWriteArrayList<>();
         ThreadPool timerThreadPool = timerThreadPool(scheduled);
         AtomicBoolean consulted = new AtomicBoolean();
@@ -1501,14 +1499,13 @@ public class TransportSearchActionTests extends OpenSearchTestCase {
             new NamedWriteableRegistry(Collections.emptyList())
         );
         CreatePitRequest createPitRequest = new CreatePitRequest(TimeValue.timeValueMinutes(1), true, "index");
-        Task createPitTask = createPitRequest.createTask(
+        SearchTask createPitTask = (SearchTask) createPitRequest.createTask(
             randomNonNegativeLong(),
             "transport",
             CreatePitAction.NAME,
             TaskId.EMPTY_TASK_ID,
             Collections.emptyMap()
         );
-        assertFalse(createPitTask instanceof CancellableTask);
         AtomicReference<Exception> failure = new AtomicReference<>();
         createPitController.executeCreatePit(
             createPitRequest,
@@ -1518,6 +1515,7 @@ public class TransportSearchActionTests extends OpenSearchTestCase {
         );
         // With these mocks the search fails past admission, after the point where doExecute would have armed a timer.
         assertNotNull(failure.get());
+        assertTrue("phase 1 runs under the request's own task", createPitTask.isWorkloadGroupSet());
         assertFalse("creating a point in time must not consult the resolver", consulted.get());
         assertEquals("creating a point in time must not arm a cancellation timer", List.of(), scheduled);
     }

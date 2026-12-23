@@ -24,6 +24,7 @@ import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.index.shard.ShardId;
+import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.search.SearchPhaseResult;
 import org.opensearch.search.SearchShardTarget;
 import org.opensearch.tasks.Task;
@@ -31,7 +32,6 @@ import org.opensearch.transport.Transport;
 
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -78,33 +78,27 @@ public class CreatePitController {
      */
     public void executeCreatePit(
         CreatePitRequest request,
-        Task task,
+        SearchTask task,
         StepListener<SearchResponse> createPitListener,
         ActionListener<CreatePitResponse> updatePitIdListener
     ) {
         SearchRequest searchRequest = request.toSearchRequest();
-        SearchTask searchTask = searchRequest.createTask(
-            task.getId(),
-            task.getType(),
-            task.getAction(),
-            task.getParentTaskId(),
-            Collections.emptyMap()
-        );
         /*
           This is needed for cross cluster functionality to work with PITs and current ccsMinimizeRoundTrips is
           not supported for point in time
          */
         searchRequest.setCcsMinimizeRoundtrips(false);
         /*
-          Phase 1 of create PIT
+          Phase 1 of create PIT. It runs under the request's own task. The tasks API can cancel that task, and workload
+          management and search backpressure see it.
          */
-        executeCreatePit(searchTask, searchRequest, createPitListener);
+        executeCreatePit(task, searchRequest, createPitListener);
 
         /*
           Phase 2 of create PIT where we update pit id in pit contexts
          */
         createPitListener.whenComplete(
-            searchResponse -> { executeUpdatePitId(request, searchRequest, searchResponse, updatePitIdListener); },
+            searchResponse -> executeUpdatePitId(request, searchRequest, searchResponse, task, updatePitIdListener),
             updatePitIdListener::onFailure
         );
     }
@@ -151,6 +145,7 @@ public class CreatePitController {
         CreatePitRequest request,
         SearchRequest searchRequest,
         SearchResponse searchResponse,
+        SearchTask task,
         ActionListener<CreatePitResponse> updatePitIdListener
     ) {
         logger.debug(
@@ -182,7 +177,7 @@ public class CreatePitController {
         SearchContextId contextId = SearchContextId.decode(namedWriteableRegistry, createPITResponse.getId());
         final StepListener<BiFunction<String, String, DiscoveryNode>> lookupListener = getConnectionLookupListener(contextId);
         lookupListener.whenComplete(
-            nodeLookup -> new UpdatePitIdPhase(request, createPITResponse, contextId, updatePitIdListener).run(nodeLookup),
+            nodeLookup -> new UpdatePitIdPhase(request, task, createPITResponse, contextId, updatePitIdListener).run(nodeLookup),
             updatePitIdListener::onFailure
         );
     }
@@ -203,12 +198,13 @@ public class CreatePitController {
     }
 
     /**
-     * Phase 2 of create PIT. Sends the PIT id to every reader context that phase 1 created. Any failed update fails the
-     * whole request, so the phase stops sending once an update fails, and then frees every context. Replies are counted,
+     * Phase 2 of create PIT. Sends the PIT id to every reader context that phase 1 created. A failed update or a cancelled
+     * task fails the whole request, so the phase then stops sending and frees every context. Replies are counted,
      * not kept, because replies from nodes on earlier versions echo the full PIT id, whose size grows with the shard count.
      */
     private final class UpdatePitIdPhase {
         private final CreatePitRequest request;
+        private final SearchTask task;
         private final CreatePitResponse createPitResponse;
         private final Map<ShardId, SearchContextIdForNode> shards;
         private final ActionListener<CreatePitResponse> listener;
@@ -221,11 +217,13 @@ public class CreatePitController {
 
         UpdatePitIdPhase(
             CreatePitRequest request,
+            SearchTask task,
             CreatePitResponse createPitResponse,
             SearchContextId contextId,
             ActionListener<CreatePitResponse> listener
         ) {
             this.request = request;
+            this.task = task;
             this.createPitResponse = createPitResponse;
             this.shards = contextId.shards();
             this.listener = listener;
@@ -236,7 +234,7 @@ public class CreatePitController {
             int sent = 0;
             try {
                 for (Map.Entry<ShardId, SearchContextIdForNode> entry : shards.entrySet()) {
-                    if (failure.get() != null) {
+                    if (failure.get() != null || task.isCancelled()) {
                         break;
                     }
                     final ShardId shardId = entry.getKey();
@@ -328,7 +326,12 @@ public class CreatePitController {
             final int remaining = pendingCount.addAndGet(-count);
             assert remaining >= 0 : "create PIT update phase counted down below zero: " + remaining;
             if (remaining == 0) {
-                final Exception e = failure.get();
+                Exception e = failure.get();
+                // A cancelled request fails even when every update succeeded, so that its contexts are freed now instead of
+                // when they expire.
+                if (e == null && task.isCancelled()) {
+                    e = new TaskCancelledException("cancelled task with reason: " + task.getReasonCancelled());
+                }
                 if (e == null) {
                     listener.onResponse(createPitResponse);
                 } else {

@@ -9,6 +9,7 @@
 package org.opensearch.action.search;
 
 import org.apache.logging.log4j.message.ParameterizedMessage;
+import org.opensearch.ExceptionsHelper;
 import org.opensearch.action.StepListener;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.HandledTransportAction;
@@ -22,6 +23,7 @@ import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
 import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.common.io.stream.StreamOutput;
 import org.opensearch.core.index.shard.ShardId;
+import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.search.SearchPhaseResult;
 import org.opensearch.search.internal.ShardSearchContextId;
 import org.opensearch.tasks.Task;
@@ -69,15 +71,18 @@ public class TransportCreatePitAction extends HandledTransportAction<CreatePitRe
     protected void doExecute(Task task, CreatePitRequest request, ActionListener<CreatePitResponse> listener) {
         final StepListener<SearchResponse> createPitListener = new StepListener<>();
         final ActionListener<CreatePitResponse> updatePitIdListener = ActionListener.wrap(r -> listener.onResponse(r), e -> {
-            logger.error(
-                () -> new ParameterizedMessage(
-                    "PIT creation failed while updating PIT ID for indices [{}]",
-                    Arrays.toString(request.indices())
-                )
-            );
+            // A cancelled request is an expected outcome, not an error
+            if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) == null) {
+                logger.error(
+                    () -> new ParameterizedMessage(
+                        "PIT creation failed while updating PIT ID for indices [{}]",
+                        Arrays.toString(request.indices())
+                    )
+                );
+            }
             listener.onFailure(e);
         });
-        createPitController.executeCreatePit(request, task, createPitListener, updatePitIdListener);
+        createPitController.executeCreatePit(request, (SearchTask) task, createPitListener, updatePitIdListener);
     }
 
     @Override
