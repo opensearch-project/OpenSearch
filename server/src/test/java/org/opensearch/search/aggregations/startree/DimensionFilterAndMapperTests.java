@@ -13,6 +13,7 @@ import org.apache.lucene.codecs.lucene104.Lucene104Codec;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.document.SortedNumericDocValuesField;
+import org.apache.lucene.document.SortedSetDocValuesField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.IndexableField;
@@ -23,6 +24,7 @@ import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.opensearch.common.lucene.Lucene;
+import org.opensearch.common.network.InetAddresses;
 import org.opensearch.common.util.io.IOUtils;
 import org.opensearch.index.codec.composite.CompositeIndexFieldInfo;
 import org.opensearch.index.codec.composite.CompositeIndexReader;
@@ -529,5 +531,45 @@ public class DimensionFilterAndMapperTests extends OpenSearchTestCase {
     private static StarTreeFilter starTreeFilter(SearchContext searchContext, QueryBuilder query, CompositeDataCubeFieldType starTree)
         throws IOException {
         return StarTreeFilterProvider.SingletonFactory.getProvider(query).getFilter(searchContext, query, starTree);
+    }
+
+    /** A keyword range whose upper bound is below every term of a segment matches nothing there, not everything. */
+    public void testKeywordRangeBelowEveryTermMatchesNothing() throws IOException {
+        // Every term sorts after "c"
+        List<IndexableField> keywords = new ArrayList<>();
+        for (String keyword : List.of("m", "m", "n", "n", "n")) {
+            keywords.add(new SortedSetDocValuesField("keyword", new BytesRef(keyword)));
+        }
+        for (boolean belowTheLeaves : new boolean[] { false, true }) {
+            try (StarTreeSegment segment = indexStarTreeSegment("keyword", "keyword", keywords, belowTheLeaves)) {
+                String layout = "below the leaves: " + belowTheLeaves;
+                assertEquals(layout, Map.of(), segment.docCounts(new RangeQueryBuilder("keyword").lt("c")));
+                assertEquals(layout, Map.of(), segment.docCounts(new RangeQueryBuilder("keyword").lte("c")));
+                assertEquals(layout, Map.of("m", 2L), segment.docCounts(new RangeQueryBuilder("keyword").lt("n")));
+                assertEquals(layout, Map.of("m", 2L, "n", 3L), segment.docCounts(new RangeQueryBuilder("keyword").lte("n")));
+            }
+        }
+    }
+
+    /** An IP range whose upper bound is below every address of a segment matches nothing there, not everything. */
+    public void testIpRangeBelowEveryAddressMatchesNothing() throws IOException {
+        // Every address is above 10.0.0.1
+        List<IndexableField> addresses = new ArrayList<>();
+        for (String address : List.of("10.0.0.5", "10.0.0.5", "10.0.0.9", "10.0.0.9", "10.0.0.9")) {
+            addresses.add(new SortedSetDocValuesField("ip", new BytesRef(InetAddressPoint.encode(InetAddresses.forString(address)))));
+        }
+        for (boolean belowTheLeaves : new boolean[] { false, true }) {
+            try (StarTreeSegment segment = indexStarTreeSegment("ip", "ip", addresses, belowTheLeaves)) {
+                String layout = "below the leaves: " + belowTheLeaves;
+                assertEquals(layout, Map.of(), segment.docCounts(new RangeQueryBuilder("ip").lt("10.0.0.1")));
+                assertEquals(layout, Map.of(), segment.docCounts(new RangeQueryBuilder("ip").lte("10.0.0.1")));
+                assertEquals(layout, Map.of("10.0.0.5", 2L), segment.docCounts(new RangeQueryBuilder("ip").lt("10.0.0.9")));
+                assertEquals(
+                    layout,
+                    Map.of("10.0.0.5", 2L, "10.0.0.9", 3L),
+                    segment.docCounts(new RangeQueryBuilder("ip").lte("10.0.0.9"))
+                );
+            }
+        }
     }
 }

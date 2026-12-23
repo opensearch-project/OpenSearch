@@ -35,7 +35,6 @@ public final class RangeMatchDimFilter implements DimensionFilter {
     // Segment specific, set only on the instances forSegment returns (lowOrdinal is null until then)
     private final Long lowOrdinal;
     private final Long highOrdinal;
-    private final boolean skipRangeCollection;
     private final DimensionFilterMapper dimensionFilterMapper;
 
     public RangeMatchDimFilter(String dimensionName, Object low, Object high, boolean includeLow, boolean includeHigh) {
@@ -58,7 +57,6 @@ public final class RangeMatchDimFilter implements DimensionFilter {
         this.subDimensionName = subDimensionName;
         this.lowOrdinal = null;
         this.highOrdinal = null;
-        this.skipRangeCollection = false;
         this.dimensionFilterMapper = null;
     }
 
@@ -67,7 +65,6 @@ public final class RangeMatchDimFilter implements DimensionFilter {
         RangeMatchDimFilter unbound,
         long lowOrdinal,
         long highOrdinal,
-        boolean skipRangeCollection,
         DimensionFilterMapper dimensionFilterMapper
     ) {
         this.dimensionName = unbound.dimensionName;
@@ -78,7 +75,6 @@ public final class RangeMatchDimFilter implements DimensionFilter {
         this.subDimensionName = unbound.subDimensionName;
         this.lowOrdinal = lowOrdinal;
         this.highOrdinal = highOrdinal;
-        this.skipRangeCollection = skipRangeCollection;
         this.dimensionFilterMapper = dimensionFilterMapper;
     }
 
@@ -94,9 +90,8 @@ public final class RangeMatchDimFilter implements DimensionFilter {
             MatchType lowMatchType = includeLow ? MatchType.GTE : MatchType.GT;
             Optional<Long> lowOrdinalFound = mapper.getMatchingOrdinal(dimensionName, low, starTreeValues, lowMatchType);
             if (lowOrdinalFound.isEmpty()) {
-                // This is only valid for Non-numeric fields.
-                // High can't be found since nothing >= low exists.
-                return new RangeMatchDimFilter(this, Long.MAX_VALUE, Long.MAX_VALUE, true, mapper);
+                // Only for non-numeric fields: no term of this segment is at or above the lower bound
+                return new MatchNoneFilter();
             }
             segmentLow = lowOrdinalFound.get();
         }
@@ -104,18 +99,20 @@ public final class RangeMatchDimFilter implements DimensionFilter {
         if (high != null) {
             MatchType highMatchType = includeHigh ? MatchType.LTE : MatchType.LT;
             Optional<Long> highOrdinalFound = mapper.getMatchingOrdinal(dimensionName, high, starTreeValues, highMatchType);
-            if (highOrdinalFound.isPresent()) {
-                segmentHigh = highOrdinalFound.get();
+            if (highOrdinalFound.isEmpty()) {
+                // Only for non-numeric fields: no term of this segment is at or below the upper bound
+                return new MatchNoneFilter();
             }
+            segmentHigh = highOrdinalFound.get();
         }
-        return new RangeMatchDimFilter(this, segmentLow, segmentHigh, false, mapper);
+        return new RangeMatchDimFilter(this, segmentLow, segmentHigh, mapper);
     }
 
     @Override
     public void matchStarTreeNodes(StarTreeNode parentNode, StarTreeValues starTreeValues, StarTreeNodeCollector collector)
         throws IOException {
         requireBound();
-        if (parentNode != null && !skipRangeCollection) {
+        if (parentNode != null) {
             parentNode.collectChildrenInRange(lowOrdinal, highOrdinal, collector, dimensionFilterMapper);
         }
     }
