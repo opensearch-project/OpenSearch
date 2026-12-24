@@ -21,6 +21,7 @@ import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.message.ParameterizedMessage;
 import org.opensearch.ExceptionsHelper;
 import org.opensearch.OpenSearchException;
+import org.opensearch.OpenSearchStatusException;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.HandledTransportAction;
 import org.opensearch.action.support.TimeoutTaskCancellationUtility;
@@ -73,6 +74,7 @@ import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.tasks.TaskId;
+import org.opensearch.index.security.ReadAccessPolicyService;
 import org.opensearch.search.SearchService;
 import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
@@ -134,6 +136,7 @@ public class DefaultPlanExecutor extends HandledTransportAction<AnalyticsQueryRe
     private final PlannerSettings plannerSettings;
     private final IndexNameExpressionResolver indexNameExpressionResolver;
     private final AnalyticsSearchSlowLog analyticsSearchSlowLog;
+    private final ReadAccessPolicyService readAccessPolicyService;
 
     @Inject
     public DefaultPlanExecutor(
@@ -149,6 +152,7 @@ public class DefaultPlanExecutor extends HandledTransportAction<AnalyticsQueryRe
         IndexNameExpressionResolver indexNameExpressionResolver,
         AnalyticsSearchSlowLog analyticsSearchSlowLog,
         AnalyticsStatsCollector statsCollector,
+        ReadAccessPolicyService readAccessPolicyService,
         // Feature-branch (MPP) additions — appended last so upstream constructor extensions don't collide.
         MppStrategyMetrics mppStrategyMetrics,
         ShuffleBufferManager shuffleBufferManager
@@ -201,6 +205,7 @@ public class DefaultPlanExecutor extends HandledTransportAction<AnalyticsQueryRe
         );
         this.indexNameExpressionResolver = indexNameExpressionResolver;
         this.analyticsSearchSlowLog = analyticsSearchSlowLog;
+        this.readAccessPolicyService = readAccessPolicyService;
     }
 
     /** Visible for testing: the live per-node concurrent-shard-request limit (reflects dynamic updates). */
@@ -902,6 +907,20 @@ public class DefaultPlanExecutor extends HandledTransportAction<AnalyticsQueryRe
         });
         ContextAwareExecutor.wrap(searchExecutor, threadPool).execute(() -> {
             try {
+                // Document-level restrictions and field value transformations are not supported yet. Reject them, so
+                // that restricted documents and values are never returned unfiltered.
+                if (readAccessPolicyService.hasAnyDocumentLevelAccessPolicyRestrictions()) {
+                    throw new OpenSearchStatusException(
+                        "Document-level restrictions are not supported by the analytics engine",
+                        RestStatus.FORBIDDEN
+                    );
+                }
+                if (readAccessPolicyService.hasAnyFieldValueTransformationPolicyRestrictions()) {
+                    throw new OpenSearchStatusException(
+                        "Field value transformations are not supported by the analytics engine",
+                        RestStatus.FORBIDDEN
+                    );
+                }
                 executeInternal(
                     (AnalyticsQueryTask) task,
                     request.getPlan(),

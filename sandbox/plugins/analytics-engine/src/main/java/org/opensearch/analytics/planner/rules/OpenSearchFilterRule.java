@@ -131,6 +131,14 @@ public class OpenSearchFilterRule extends RelOptRule {
             }
             return rexCall.clone(rexCall.getType(), annotatedOperands);
         }
+        // Field-level security: fieldStorageInfos only contains the visible fields, so explicit references to hidden
+        // fields fail as unknown fields. Full-text predicates can also select fields implicitly, by field patterns,
+        // default fields or field names inside a query string, which the backend expands against the unrestricted
+        // mapping. These are deliberately not resolved against the visible fields here: full-text predicates are
+        // evaluated by Lucene, on readers wrapped with the index reader wrapper of the shard (see
+        // ShardScanExecutionContext#readerForRequest). With field-level security, that wrapper hides the
+        // restricted fields, so they match no documents, as for regular searches. A backend that evaluates
+        // full-text predicates without such a reader must resolve these fields against the visible fields first.
         List<String> viableBackends = resolveViableBackends(rexCall, fieldStorageInfos, childViableBackends);
         // TODO: viableBackends here is computed from each backend's declared FilterCapability
         // (see resolveViableBackends below). Today a backend can advertise a function as

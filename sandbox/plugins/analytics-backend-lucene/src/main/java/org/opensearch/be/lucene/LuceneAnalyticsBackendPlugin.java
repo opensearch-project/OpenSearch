@@ -217,8 +217,11 @@ public class LuceneAnalyticsBackendPlugin implements AnalyticsSearchBackendPlugi
     public FilterDelegationHandle getFilterDelegationHandle(List<DelegatedExpression> expressions, CommonExecutionContext ctx) {
         ShardScanExecutionContext shardCtx = (ShardScanExecutionContext) ctx;
         IndexReaderProvider.Reader reader = shardCtx.getReader();
-        LuceneReader luceneReader = reader.getReader(plugin.getDataFormat(), LuceneReader.class);
-        // Shared per-reader searcher (see LuceneReader#searcher) — a fresh one here crashes the node
+        // Security-critical: search the reader for the request, never the reader of the shard directly. It applies the
+        // read-access restrictions of the request, such as field-level security, and uses the query cache only if the
+        // request has none; see LuceneReader#readerForRequest.
+        LuceneReader luceneReader = reader.getReader(plugin.getDataFormat(), LuceneReader.class).readerForRequest(shardCtx);
+        // Shared searcher of the reader for the request (see LuceneReader#searcher) — a fresh one here crashes the node
         // on self-union delegated scans.
         IndexSearcher searcher = luceneReader.searcher(shardCtx.getQueryCache(), shardCtx.getQueryCachingPolicy());
         QueryShardContext queryShardContext = buildMinimalQueryShardContext(shardCtx, searcher);
