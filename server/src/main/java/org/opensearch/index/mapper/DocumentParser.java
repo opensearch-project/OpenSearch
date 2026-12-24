@@ -45,6 +45,7 @@ import org.opensearch.common.CheckedBiConsumer;
 import org.opensearch.common.collect.Tuple;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.time.DateFormatter;
+import org.opensearch.common.time.DateFormatters;
 import org.opensearch.common.xcontent.LoggingDeprecationHandler;
 import org.opensearch.common.xcontent.XContentHelper;
 import org.opensearch.core.common.Strings;
@@ -60,7 +61,9 @@ import org.opensearch.index.mapper.extrasource.ExtraFieldValues;
 import org.opensearch.script.ContextAwareGroupingScript;
 
 import java.io.IOException;
+import java.time.DateTimeException;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.TemporalAccessor;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -1694,14 +1697,23 @@ final class DocumentParser {
                 // false positives with date formats that include eg.
                 // `epoch_millis` or `YYYY`
                 for (DateFormatter dateTimeFormatter : context.root().dynamicDateTimeFormatters()) {
+                    final TemporalAccessor parsed;
                     try {
-                        dateTimeFormatter.parse(text);
+                        parsed = dateTimeFormatter.parse(text);
                     } catch (OpenSearchParseException | DateTimeParseException | IllegalArgumentException e) {
                         // failure to parse this, continue
                         continue;
                     }
-                    Mapper.Builder builder = findTemplateBuilder(context, currentFieldName, dateTimeFormatter, dynamic, fullPath);
+                    Mapper.Builder builder = context.root().findTemplateBuilder(context, currentFieldName, dateTimeFormatter);
+                    if ((builder == null || builder instanceof DateFieldMapper.Builder)
+                        && isResolvableDate(parsed, dateTimeFormatter) == false) {
+                        // the text has the shape of this format, but a date field could not index it, continue
+                        continue;
+                    }
                     if (builder == null) {
+                        if (dynamic == ObjectMapper.Dynamic.STRICT_ALLOW_TEMPLATES) {
+                            throw new StrictDynamicMappingException(dynamic.name().toLowerCase(Locale.ROOT), fullPath, currentFieldName);
+                        }
                         return handleNoTemplateFound(dynamic, () -> {
                             boolean ignoreMalformed = IGNORE_MALFORMED_SETTING.get(context.indexSettings().getSettings());
                             return new DateFieldMapper.Builder(
@@ -1783,6 +1795,21 @@ final class DocumentParser {
             return () -> new TextFieldMapper.Builder(fieldName, context.mapperService().getIndexAnalyzers()).addMultiField(
                 new KeywordFieldMapper.Builder("keyword").ignoreAbove(256)
             );
+        }
+    }
+
+    /**
+     * A successful parse only proves that the text has the shape of the date format. Some shapes, such as a year and a
+     * month without a day, are only checked against the calendar when they are resolved to a point in time, which
+     * {@link DateFieldMapper.DateFieldType#parse(String)} does when the value is indexed. Dynamic date detection must
+     * apply the same check, otherwise a value like {@code 1406-21} is mapped as a date and then fails to index.
+     */
+    private static boolean isResolvableDate(TemporalAccessor parsed, DateFormatter dateTimeFormatter) {
+        try {
+            DateFormatters.from(parsed, dateTimeFormatter.locale());
+            return true;
+        } catch (DateTimeException | IllegalArgumentException e) {
+            return false;
         }
     }
 
@@ -2190,22 +2217,6 @@ final class DocumentParser {
             throw new StrictDynamicMappingException(dynamic.name().toLowerCase(Locale.ROOT), fieldFullPath, name);
         }
 
-        return builder;
-    }
-
-    // Throws exception if no dynamic templates found but `dynamic` is set to strict_allow_templates
-    @SuppressWarnings("rawtypes")
-    private static Mapper.Builder findTemplateBuilder(
-        ParseContext context,
-        String name,
-        DateFormatter dateFormat,
-        ObjectMapper.Dynamic dynamic,
-        String fieldFullPath
-    ) {
-        Mapper.Builder builder = context.root().findTemplateBuilder(context, name, dateFormat);
-        if (builder == null && dynamic == ObjectMapper.Dynamic.STRICT_ALLOW_TEMPLATES) {
-            throw new StrictDynamicMappingException(dynamic.name().toLowerCase(Locale.ROOT), fieldFullPath, name);
-        }
         return builder;
     }
 
