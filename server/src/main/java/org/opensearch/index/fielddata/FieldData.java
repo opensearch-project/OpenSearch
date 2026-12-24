@@ -734,8 +734,18 @@ public enum FieldData {
             }
 
             @Override
+            public int nextDoc() throws IOException {
+                return values.nextDoc();
+            }
+
+            @Override
             public int advance(int target) throws IOException {
                 return values.advance(target);
+            }
+
+            @Override
+            public long cost() {
+                return values.cost();
             }
         };
     }
