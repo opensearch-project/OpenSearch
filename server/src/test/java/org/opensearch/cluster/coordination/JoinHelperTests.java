@@ -125,6 +125,7 @@ public class JoinHelperTests extends OpenSearchTestCase {
             },
             startJoinRequest -> { throw new AssertionError(); },
             Collections.emptyList(),
+            Collections.emptyList(),
             (s, p, r) -> {},
             () -> new StatusInfo(HEALTHY, "info"),
             nodeCommissioned -> {},
@@ -311,6 +312,7 @@ public class JoinHelperTests extends OpenSearchTestCase {
                 throw new AssertionError();
             },
             startJoinRequest -> { throw new AssertionError(); },
+            Collections.emptyList(),
             Collections.emptyList(),
             (s, p, r) -> {},
             () -> nodeHealthServiceStatus.get(),
@@ -629,6 +631,7 @@ public class JoinHelperTests extends OpenSearchTestCase {
                 throw new AssertionError();
             },
             startJoinRequest -> { throw new AssertionError(); },
+            Collections.emptyList(),
             Collections.emptyList(),
             (s, p, r) -> {},
             null,

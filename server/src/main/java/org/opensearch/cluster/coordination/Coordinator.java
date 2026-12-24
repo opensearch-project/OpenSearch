@@ -245,6 +245,7 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
             this::handleJoinRequest,
             this::joinLeaderInTerm,
             this.onJoinValidators,
+            onJoinValidators,
             rerouteService,
             nodeHealthService,
             this::onNodeCommissionStatusChange,
