@@ -192,10 +192,16 @@ public class LongValuesSource extends SingleDimensionValuesSource<Long> {
             public void collect(int doc, long bucket) throws IOException {
                 if (dvs.advanceExact(doc)) {
                     int num = dvs.docValueCount();
+                    long previous = 0;
                     for (int i = 0; i < num; i++) {
-                        currentValue = dvs.nextValue();
-                        missingCurrentValue = false;
-                        next.collect(doc, bucket);
+                        long value = dvs.nextValue();
+                        // values are sorted, collect the document only once per distinct value
+                        if (i == 0 || value != previous) {
+                            currentValue = value;
+                            missingCurrentValue = false;
+                            next.collect(doc, bucket);
+                            previous = value;
+                        }
                     }
                 } else if (missingBucket) {
                     missingCurrentValue = true;
