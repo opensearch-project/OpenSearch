@@ -32,8 +32,10 @@
 package org.opensearch.geo.search.aggregations.bucket.geogrid;
 
 import org.apache.lucene.document.LatLonDocValuesField;
+import org.apache.lucene.document.LatLonShape;
 import org.apache.lucene.document.SortedSetDocValuesField;
 import org.apache.lucene.geo.GeoEncodingUtils;
+import org.apache.lucene.geo.Line;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexableField;
@@ -45,11 +47,13 @@ import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.util.BytesRef;
 import org.opensearch.common.CheckedConsumer;
 import org.opensearch.common.geo.GeoBoundingBox;
+import org.opensearch.common.geo.GeoPoint;
 import org.opensearch.common.geo.GeoUtils;
 import org.opensearch.geo.GeoModulePlugin;
 import org.opensearch.geo.tests.common.AggregationInspectionHelper;
 import org.opensearch.geo.tests.common.RandomGeoGenerator;
 import org.opensearch.index.mapper.GeoPointFieldMapper;
+import org.opensearch.index.mapper.GeoShapeFieldMapper;
 import org.opensearch.index.mapper.MappedFieldType;
 import org.opensearch.plugins.SearchPlugin;
 import org.opensearch.search.aggregations.Aggregation;
@@ -70,8 +74,12 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.hasItems;
+import static org.hamcrest.Matchers.not;
 
 public abstract class GeoGridAggregatorTestCase<T extends BaseGeoGridBucket> extends AggregatorTestCase {
 
@@ -294,6 +302,37 @@ public abstract class GeoGridAggregatorTestCase<T extends BaseGeoGridBucket> ext
                 iw.addDocument(Collections.singletonList(docField));
             }
         });
+    }
+
+    public void testGeoShapeCellsOutsideBoundsGetNoBuckets() throws IOException {
+        // Kept low: without bounds every cell along the line gets a bucket.
+        int precision = 2;
+        GeoBoundingBox bounds = new GeoBoundingBox(new GeoPoint(15, 10), new GeoPoint(5, 30));
+        double lineLat = 10;
+        Line line = new Line(new double[] { lineLat, lineLat }, new double[] { -150, 150 });
+        String insideCell = hashAsString(20, lineLat, precision);
+        String outsideCell = hashAsString(-140, lineLat, precision);
+        MappedFieldType fieldType = new GeoShapeFieldMapper.GeoShapeFieldType(FIELD_NAME);
+        try (Directory directory = newDirectory(); RandomIndexWriter indexWriter = new RandomIndexWriter(random(), directory)) {
+            indexWriter.addDocument(Collections.singletonList(LatLonShape.createDocValueField(FIELD_NAME, line)));
+            try (IndexReader reader = indexWriter.getReader()) {
+                IndexSearcher searcher = newSearcher(reader, true, true);
+
+                GeoGridAggregationBuilder unbounded = createBuilder("_name").field(FIELD_NAME).precision(precision);
+                assertThat(bucketKeys(searcher, unbounded, fieldType), hasItems(insideCell, outsideCell));
+
+                GeoGridAggregationBuilder bounded = createBuilder("_name").field(FIELD_NAME).precision(precision).setGeoBoundingBox(bounds);
+                Set<String> boundedKeys = bucketKeys(searcher, bounded, fieldType);
+                assertThat(boundedKeys, hasItem(insideCell));
+                assertThat(boundedKeys, not(hasItem(outsideCell)));
+            }
+        }
+    }
+
+    private Set<String> bucketKeys(IndexSearcher searcher, GeoGridAggregationBuilder builder, MappedFieldType fieldType)
+        throws IOException {
+        BaseGeoGrid<T> grid = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, builder, fieldType);
+        return grid.getBuckets().stream().map(BaseGeoGridBucket::getKeyAsString).collect(Collectors.toSet());
     }
 
     private void testCase(

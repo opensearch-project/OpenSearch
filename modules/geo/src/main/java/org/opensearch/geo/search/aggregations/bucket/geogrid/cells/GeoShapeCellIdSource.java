@@ -10,8 +10,10 @@ package org.opensearch.geo.search.aggregations.bucket.geogrid.cells;
 
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SortedNumericDocValues;
+import org.opensearch.common.Nullable;
 import org.opensearch.common.geo.GeoBoundingBox;
 import org.opensearch.common.geo.GeoShapeDocValue;
+import org.opensearch.geometry.Rectangle;
 import org.opensearch.index.fielddata.GeoShapeValue;
 import org.opensearch.index.fielddata.SortedBinaryDocValues;
 import org.opensearch.index.fielddata.SortedNumericDoubleValues;
@@ -102,6 +104,6 @@ public class GeoShapeCellIdSource extends ValuesSource.Numeric {
      */
     @FunctionalInterface
     public interface GeoShapeLongEncoder {
-        List<Long> encode(final GeoShapeDocValue geoShapeDocValue, final int precision);
+        List<Long> encode(final GeoShapeDocValue geoShapeDocValue, final int precision, @Nullable final Rectangle bounds);
     }
 }
