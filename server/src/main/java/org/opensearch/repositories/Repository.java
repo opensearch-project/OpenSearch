@@ -819,7 +819,9 @@ public interface Repository extends LifecycleComponent {
     default void reload(RepositoryMetadata repositoryMetadata) {}
 
     /**
-     * Validate the repository metadata
+     * Validates repository metadata before registration, update, or in-place reload.
+     *
+     * @param repositoryMetadata repository metadata to validate
      */
     default void validateMetadata(RepositoryMetadata repositoryMetadata) {}
 

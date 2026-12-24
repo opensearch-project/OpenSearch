@@ -106,17 +106,21 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 public class RepositoriesServiceTests extends OpenSearchTestCase {
 
     private RepositoriesService repositoriesService;
+    private final AtomicReference<ValidatingTestRepository> validatingRepository = new AtomicReference<>();
     private final String kpTypeA = "kp-type-a";
     private final String kpTypeB = "kp-type-b";
 
     @Override
     public void setUp() throws Exception {
         super.setUp();
+        validatingRepository.set(null);
         ThreadPool threadPool = mock(ThreadPool.class);
         final ClusterApplierService clusterApplierService = mock(ClusterApplierService.class);
         when(clusterApplierService.threadPool()).thenReturn(threadPool);
@@ -144,6 +148,12 @@ public class RepositoriesServiceTests extends OpenSearchTestCase {
             TestRepository::new,
             ReloadableTestRepository.TYPE,
             ReloadableTestRepository::new,
+            ValidatingTestRepository.TYPE,
+            metadata -> {
+                ValidatingTestRepository repository = new ValidatingTestRepository(metadata);
+                validatingRepository.set(repository);
+                return repository;
+            },
             FailingOnStartTestRepository.TYPE,
             FailingOnStartTestRepository::new,
             MeteredRepositoryTypeA.TYPE,
@@ -349,6 +359,111 @@ public class RepositoriesServiceTests extends OpenSearchTestCase {
             appender.assertAllExpectationsMatched();
         }
         assertTrue(failure.get() instanceof RepositoryException);
+    }
+
+    public void testRegisterValidatesMetadataBeforeStateUpdateAndClosesTemporaryRepository() {
+        ClusterService clusterService = mock(ClusterService.class);
+        AtomicBoolean stateUpdateSubmitted = new AtomicBoolean();
+        doAnswer(invocation -> {
+            ValidatingTestRepository repository = validatingRepository.get();
+            assertNotNull(repository);
+            assertEquals(1, repository.validationCount);
+            assertTrue(((TestRepository) repository).isClosed);
+            stateUpdateSubmitted.set(true);
+            return null;
+        }).when(clusterService).submitStateUpdateTask(any(), any());
+        RepositoriesService repositoriesService = createRepositoriesServiceWithMockedClusterService(clusterService);
+
+        Settings requestSettings = Settings.builder().put("new-setting", "new-value").build();
+        PutRepositoryRequest request = new PutRepositoryRequest("name");
+        request.type(ValidatingTestRepository.TYPE);
+        request.settings(requestSettings);
+        request.verify(false);
+        AtomicReference<Exception> failure = new AtomicReference<>();
+
+        repositoriesService.registerOrUpdateRepository(request, ActionListener.wrap(response -> {}, failure::set));
+
+        assertTrue(stateUpdateSubmitted.get());
+        assertNull(failure.get());
+        ValidatingTestRepository repository = validatingRepository.get();
+        assertEquals("name", repository.validatedMetadata.name());
+        assertEquals(ValidatingTestRepository.TYPE, repository.validatedMetadata.type());
+        assertEquals(requestSettings, repository.validatedMetadata.settings());
+    }
+
+    public void testRegisterValidationFailureClosesTemporaryRepositoryWithoutStateUpdate() {
+        ClusterService clusterService = mock(ClusterService.class);
+        RepositoriesService repositoriesService = createRepositoriesServiceWithMockedClusterService(clusterService);
+        PutRepositoryRequest request = new PutRepositoryRequest("name");
+        request.type(ValidatingTestRepository.TYPE);
+        request.settings(Settings.builder().put(ValidatingTestRepository.FAIL_VALIDATION_SETTING, true).build());
+        request.verify(false);
+        AtomicReference<Exception> failure = new AtomicReference<>();
+
+        repositoriesService.registerOrUpdateRepository(request, ActionListener.wrap(response -> fail("expected failure"), failure::set));
+
+        assertNotNull(failure.get());
+        assertTrue(failure.get() instanceof RepositoryException);
+        assertEquals("[name] validation failed", failure.get().getMessage());
+        ValidatingTestRepository repository = validatingRepository.get();
+        assertEquals(1, repository.validationCount);
+        assertTrue(((TestRepository) repository).isClosed);
+        verify(clusterService, never()).submitStateUpdateTask(any(), any());
+    }
+
+    public void testReloadableRepositoryValidatesMergedMetadataBeforeStateUpdate() {
+        String repoName = "name";
+        ClusterService clusterService = mock(ClusterService.class);
+        RepositoriesService repositoriesService = createRepositoriesServiceWithMockedClusterService(clusterService);
+        Settings existingSettings = Settings.builder().put("existing-setting", "existing-value").build();
+        ClusterState clusterStateWithRepo = createClusterStateWithRepo(repoName, ValidatingTestRepository.TYPE, existingSettings);
+        repositoriesService.applyClusterState(new ClusterChangedEvent("new repo", clusterStateWithRepo, emptyState()));
+        ValidatingTestRepository existingRepository = validatingRepository.get();
+
+        AtomicBoolean stateUpdateSubmitted = new AtomicBoolean();
+        doAnswer(invocation -> {
+            assertSame(existingRepository, validatingRepository.get());
+            assertEquals(1, existingRepository.validationCount);
+            assertEquals("existing-value", existingRepository.validatedMetadata.settings().get("existing-setting"));
+            assertEquals("updated-value", existingRepository.validatedMetadata.settings().get("updated-setting"));
+            assertFalse(((TestRepository) existingRepository).isClosed);
+            stateUpdateSubmitted.set(true);
+            return null;
+        }).when(clusterService).submitStateUpdateTask(any(), any());
+
+        PutRepositoryRequest request = new PutRepositoryRequest(repoName);
+        request.type(ValidatingTestRepository.TYPE);
+        request.settings(Settings.builder().put("updated-setting", "updated-value").build());
+        request.verify(false);
+        AtomicReference<Exception> failure = new AtomicReference<>();
+
+        repositoriesService.registerOrUpdateRepository(request, ActionListener.wrap(response -> {}, failure::set));
+
+        assertTrue(stateUpdateSubmitted.get());
+        assertNull(failure.get());
+    }
+
+    public void testReloadableRepositoryValidationFailureDoesNotSubmitStateUpdate() {
+        String repoName = "name";
+        ClusterService clusterService = mock(ClusterService.class);
+        RepositoriesService repositoriesService = createRepositoriesServiceWithMockedClusterService(clusterService);
+        Settings existingSettings = Settings.builder().put(ValidatingTestRepository.FAIL_VALIDATION_SETTING, true).build();
+        ClusterState clusterStateWithRepo = createClusterStateWithRepo(repoName, ValidatingTestRepository.TYPE, existingSettings);
+        repositoriesService.applyClusterState(new ClusterChangedEvent("new repo", clusterStateWithRepo, emptyState()));
+        ValidatingTestRepository existingRepository = validatingRepository.get();
+
+        PutRepositoryRequest request = new PutRepositoryRequest(repoName);
+        request.type(ValidatingTestRepository.TYPE);
+        request.settings(Settings.builder().put("updated-setting", "updated-value").build());
+        AtomicReference<Exception> failure = new AtomicReference<>();
+
+        repositoriesService.registerOrUpdateRepository(request, ActionListener.wrap(response -> fail("expected failure"), failure::set));
+
+        assertNotNull(failure.get());
+        assertTrue(failure.get() instanceof RepositoryException);
+        assertEquals(1, existingRepository.validationCount);
+        assertFalse(((TestRepository) existingRepository).isClosed);
+        verify(clusterService, never()).submitStateUpdateTask(any(), any());
     }
 
     public void testUnregisterRepositoryLogsTimeTaken() throws Exception {
@@ -1091,6 +1206,32 @@ public class RepositoriesServiceTests extends OpenSearchTestCase {
         public void reload(RepositoryMetadata repositoryMetadata) {
             if (failOnReload) {
                 throw new RuntimeException("reload failed");
+            }
+        }
+    }
+
+    private static class ValidatingTestRepository extends TestRepository {
+
+        private static final String TYPE = "validating";
+        private static final String FAIL_VALIDATION_SETTING = "fail_validation";
+        private int validationCount;
+        private RepositoryMetadata validatedMetadata;
+
+        private ValidatingTestRepository(RepositoryMetadata metadata) {
+            super(metadata);
+        }
+
+        @Override
+        public boolean isReloadableSettings(RepositoryMetadata newRepositoryMetadata) {
+            return true;
+        }
+
+        @Override
+        public void validateMetadata(RepositoryMetadata repositoryMetadata) {
+            validationCount++;
+            validatedMetadata = repositoryMetadata;
+            if (repositoryMetadata.settings().getAsBoolean(FAIL_VALIDATION_SETTING, false)) {
+                throw new RepositoryException(repositoryMetadata.name(), "validation failed");
             }
         }
     }
