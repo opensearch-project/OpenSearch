@@ -31,6 +31,8 @@ import org.opensearch.core.tasks.TaskId;
 import org.opensearch.core.transport.TransportResponse;
 import org.opensearch.tasks.TaskManager;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.test.VersionUtils;
+import org.opensearch.threadpool.Scheduler;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.TransportRequest;
 import org.opensearch.transport.TransportService;
@@ -56,6 +58,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 import static org.opensearch.wlm.SharedThrottleTestPermits.ADMITTED;
@@ -69,6 +72,8 @@ import static org.opensearch.wlm.SharedThrottleTestPermits.wireQueue;
 import static org.opensearch.wlm.SharedThrottleTestPermits.workloadGroup;
 import static org.opensearch.wlm.WorkloadGroupSharedThrottleService.ACQUIRE_TIMEOUT;
 import static org.opensearch.wlm.WorkloadGroupSharedThrottleService.PERMIT_TTL_NANOS;
+import static org.opensearch.wlm.WorkloadGroupSharedThrottleService.SWEEP_INTERVAL;
+import static org.opensearch.wlm.WorkloadGroupSharedThrottleService.WAITER_RECONCILE_INTERVAL;
 import static org.opensearch.wlm.WorkloadGroupSharedThrottleService.isDenial;
 import static org.mockito.Mockito.when;
 
@@ -468,7 +473,7 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
             }
             return NOT_ADMITTED;
         });
-        when(queue.hasWaiting(WorkloadGroupService.groupIdOf(bucket), bucket)).thenAnswer(invocation -> parked.get());
+        when(queue.hasRetained(WorkloadGroupService.groupIdOf(bucket), bucket)).thenAnswer(invocation -> parked.get());
 
         holder.close();
 
@@ -481,7 +486,7 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
     }
 
     public void testOfferEndsAtThePassCapWhileTheLocalWaiterKeepsRegisteringAgain() {
-        // The local queue reports a waiting request but no poll finds one, so every pass registers the waiter again and only
+        // The local queue reports a retained request but no poll finds one, so every pass registers the waiter again and only
         // the pass cap ends the offer. A runaway offer would reach the stand-in's safety stop.
         final String bucket = groupBucketKey("offer-pass-cap");
         WorkloadGroupSharedThrottleService service = newService();
@@ -496,7 +501,7 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
             }
             return NOT_ADMITTED;
         });
-        when(queue.hasWaiting(Mockito.anyString(), Mockito.anyString())).thenReturn(true);
+        when(queue.hasRetained(Mockito.anyString(), Mockito.anyString())).thenReturn(true);
 
         holder.close();
 
@@ -1222,6 +1227,31 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
         Mockito.verifyNoMoreInteractions(taskManager);
     }
 
+    public void testTaskCheckReportsATaskWaitingInTheQueueInactive() {
+        // A WAITING request holds no shared permit, so a permit recorded for its task is a grant whose reply was lost.
+        // Reported active, it would be renewed for as long as the request waits. A running task is still reported active.
+        TaskManager taskManager = Mockito.mock(TaskManager.class);
+        when(transportService.getTaskManager()).thenReturn(taskManager);
+        when(taskManager.getTask(41)).thenReturn(
+            new SearchTask(41, "transport", "indices:data/read/search", () -> "parked", TaskId.EMPTY_TASK_ID, Map.of())
+        );
+        when(taskManager.getTask(42)).thenReturn(
+            new SearchTask(42, "transport", "indices:data/read/search", () -> "running", TaskId.EMPTY_TASK_ID, Map.of())
+        );
+        WorkloadGroupSharedThrottleService service = newService();
+        TaskCheckRequest request = new TaskCheckRequest(localNode.getEphemeralId(), new long[] { 41, 42, 43 });
+        assertArrayEquals(
+            "with nothing waiting, a registered task is active",
+            new boolean[] { true, true, false },
+            service.checkTasks(request).active
+        );
+
+        WorkloadGroupQueueService queue = wireQueue(service, (bucketKey, permit) -> NOT_ADMITTED);
+        when(queue.isWaiting(41L)).thenReturn(true);
+        when(queue.isWaiting(43L)).thenReturn(true);
+        assertArrayEquals(new boolean[] { false, true, false }, service.checkTasks(request).active);
+    }
+
     public void testTaskCheckRejectsAnotherCoordinatorIncarnation() {
         TaskManager taskManager = Mockito.mock(TaskManager.class);
         when(transportService.getTaskManager()).thenReturn(taskManager);
@@ -1327,13 +1357,17 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
     }
 
     private static DiscoveryNode dataNode(String id) {
+        return dataNode(id, Version.CURRENT);
+    }
+
+    private static DiscoveryNode dataNode(String id, Version version) {
         return new DiscoveryNode(
             id,
             id,
             buildNewFakeTransportAddress(),
             Collections.emptyMap(),
             Set.of(DiscoveryNodeRole.DATA_ROLE),
-            Version.CURRENT
+            version
         );
     }
 
@@ -1829,5 +1863,111 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
         assertEquals("the expired holder's slot was freed inside the denial window", 0, service.tracker().pendingChecks());
         assertEquals("the slot freed inside the window must be offered to the new waiter", 1, admits.get());
         assertEquals("only the pushed grant holds the slot", 1, service.tracker().inFlight(bucket));
+    }
+
+    public void testReconcileRetainedWaitersWithTheLocalOwner() {
+        final String bucket = groupBucketKey("g1");
+        WorkloadGroupSharedThrottleService service = newService();
+
+        // No shared tier in this node's view, so nothing is registered.
+        service.reconcileRetainedWaiters(bucket);
+        assertEquals(0, service.waiterCount(bucket));
+
+        stubGroupFor(bucket, 1);
+        Releasable holder = awaitGrant(service, bucket, 1);
+        service.reconcileRetainedWaiters(bucket);
+        assertEquals("the backstop restores a dropped waiter membership", 1, service.waiterCount(bucket));
+        holder.close();
+    }
+
+    public void testReconcileRetainedWaitersNeverSendsARegistrationToAnOwnerBeforeQueueing() {
+        // An owner before WorkloadGroupQueueSettings.MIN_SUPPORTED_VERSION has no REGISTER_WAITER handler.
+        final DiscoveryNode olderOwner = dataNode(
+            "older-owner",
+            VersionUtils.getPreviousVersion(WorkloadGroupQueueSettings.MIN_SUPPORTED_VERSION)
+        );
+        WorkloadGroupSharedThrottleService service = serviceWithRing(
+            DiscoveryNodes.builder().add(localNode).add(olderOwner).localNodeId(localNode.getId()).build()
+        );
+        final String bucket = bucketOwnedBy(service, olderOwner);
+        stubGroupFor(bucket, 1);
+
+        // The mock cannot intercept the final sendRequest, so a send would throw here. Returning before the connection
+        // check proves the registration was never attempted.
+        service.reconcileRetainedWaiters(bucket);
+
+        Mockito.verify(transportService, Mockito.never()).nodeConnected(olderOwner);
+        assertEquals(0, service.waiterCount(bucket));
+    }
+
+    public void testReconcileRetainedWaitersSendsNothingForABucketWithoutASharedTier() {
+        // Only the node tier admits the requests of a group without shared_limit, so there is no owner to register with.
+        final DiscoveryNode owner = dataNode("owner");
+        WorkloadGroupSharedThrottleService service = serviceWithRing(
+            DiscoveryNodes.builder().add(localNode).add(owner).localNodeId(localNode.getId()).build()
+        );
+        final String bucket = bucketOwnedBy(service, owner);
+        final String groupId = WorkloadGroupService.groupIdOf(bucket);
+        when(metadata.workloadGroups()).thenReturn(Map.of(groupId, nodeLimitGroup(groupId)));
+
+        // As above, a send would throw, so returning before the connection check proves nothing was sent.
+        service.reconcileRetainedWaiters(bucket);
+
+        Mockito.verify(transportService, Mockito.never()).nodeConnected(owner);
+    }
+
+    public void testOwnerReturningReRegistersRetainedWaitersAndAdmitsThem() {
+        final String bucket = groupBucketKey("g1");
+        stubGroupFor(bucket, 1);
+        when(threadPool.executor(ThreadPool.Names.GENERIC)).thenReturn(OpenSearchExecutors.newDirectExecutorService());
+        WorkloadGroupSharedThrottleService service = newService();
+        // One retained request. The first grant admits it, and a later one finds nothing to admit.
+        List<Releasable> admitted = new ArrayList<>();
+        WorkloadGroupQueueService queue = wireQueue(service, (bucketKey, permit) -> {
+            if (admitted.isEmpty()) {
+                admitted.add(permit);
+                return ADMITTED;
+            }
+            return NOT_ADMITTED;
+        });
+        when(queue.retainedBucketKeys()).thenReturn(Set.of(bucket));
+        final DiscoveryNodes withOwner = clusterService.state().nodes();
+        deliverNodesChanged(service, withOwner, DiscoveryNodes.EMPTY_NODES);
+        assertFalse("every owner left", service.hasEligibleOwner());
+        assertTrue("so nothing was admitted", admitted.isEmpty());
+
+        deliverNodesChanged(service, DiscoveryNodes.EMPTY_NODES, withOwner);
+
+        // The retained bucket registers with its new owner, here this node, whose free slot then admits the request.
+        assertEquals("the new owner's grant admits the retained request", 1, admitted.size());
+        assertEquals(1, service.waiterCount(bucket));
+        assertEquals(1, service.tracker().inFlight(bucket));
+        admitted.get(0).close();
+        assertEquals(0, service.tracker().inFlight(bucket));
+        assertEquals("the unused follow-up grant deregisters the drained coordinator", 0, service.waiterCount(bucket));
+    }
+
+    public void testStartSchedulesTheWaiterReconcileEveryIntervalAndStopCancelsIt() {
+        // The waiter reconcile is its own task, so it runs on its own interval, whatever the WLM service loop does.
+        WorkloadGroupSharedThrottleService service = newService();
+        WorkloadGroupQueueService queue = wireQueue(service, (bucketKey, permit) -> NOT_ADMITTED);
+        Scheduler.Cancellable sweep = Mockito.mock(Scheduler.Cancellable.class);
+        Scheduler.Cancellable reconcile = Mockito.mock(Scheduler.Cancellable.class);
+        when(threadPool.scheduleWithFixedDelay(Mockito.any(), Mockito.eq(SWEEP_INTERVAL), Mockito.eq(ThreadPool.Names.GENERIC))).thenReturn(
+            sweep
+        );
+        when(threadPool.scheduleWithFixedDelay(Mockito.any(), Mockito.eq(WAITER_RECONCILE_INTERVAL), Mockito.eq(ThreadPool.Names.GENERIC)))
+            .thenReturn(reconcile);
+
+        service.start();
+        ArgumentCaptor<Runnable> reconcileTask = ArgumentCaptor.forClass(Runnable.class);
+        Mockito.verify(threadPool)
+            .scheduleWithFixedDelay(reconcileTask.capture(), Mockito.eq(WAITER_RECONCILE_INTERVAL), Mockito.eq(ThreadPool.Names.GENERIC));
+        reconcileTask.getValue().run();
+        Mockito.verify(queue).bucketKeysWithWaiting();
+
+        service.stop();
+        Mockito.verify(sweep).cancel();
+        Mockito.verify(reconcile).cancel();
     }
 }

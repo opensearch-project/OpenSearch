@@ -19,15 +19,22 @@ import java.util.Map;
  * Keys of the workload group {@code queue} object, a nested {@link Settings} bag alongside {@code throttling}.
  * <p>
  * {@code size_per_bucket} is the maximum number of requests that wait per throttle bucket on each coordinator after the
- * group's {@code node_limit} denied them. {@code 0} disables queueing, and MONITOR groups never queue. A fixed per-group
- * ceiling ({@link #MAX_GROUP_QUEUE_DEPTH}) bounds all waiting requests of a group on one coordinator. A request denied by
- * {@code shared_limit} is not queued yet. It gets the same immediate rejection as without a queue.
+ * group's {@code node_limit} or {@code shared_limit} refused them. {@code 0} disables queueing, and MONITOR groups never
+ * queue. A fixed per-group ceiling ({@link #MAX_GROUP_QUEUE_DEPTH}) bounds the requests a group retains on one
+ * coordinator, both waiting ones and those whose {@code shared_limit} acquire is still in flight.
  * <p>
  * There is no queue timeout, since legitimate wait grows with backlog and any fixed timeout would cancel healthy requests
  * under a large slow burst. A waiting request leaves when admitted or when its task is cancelled. A search is cancelled on
  * client disconnect or by its {@code cancel_after_time_interval}. A scroll page is not queued and gets the same immediate
  * rejection, since a page that waited past its client's timeout would still consume the page the client retries for. Freed
- * permits go to waiting requests first, so a scroll page is rejected for as long as its bucket has a backlog.
+ * permits go to the queue first, so a scroll page is rejected while its bucket has a backlog, unless the bucket's owner
+ * has more free shared permits than coordinators waiting for them.
+ * <p>
+ * Queueing on {@code shared_limit} needs every node that can own a {@code shared_limit} bucket on or after
+ * {@link #MIN_SUPPORTED_VERSION}, since the bucket's owner pushes a freed permit to the waiting coordinator. A dedicated
+ * cluster-manager or coordinating-only node does not count. Until then a request {@code shared_limit} refuses gets the
+ * same immediate rejection as without a queue, and a waiting request only {@code shared_limit} could admit is admitted
+ * without a permit. Queueing on {@code node_limit} is local to each coordinator.
  * <p>
  * Workload group XContent writes {@code size_per_bucket} as a JSON number when its stored value is an integer. Any other
  * value, and every other stored key, is written verbatim as a string.
@@ -46,7 +53,7 @@ public class WorkloadGroupQueueSettings {
     public static final int DEFAULT_SIZE_PER_BUCKET = 0;
 
     /**
-     * Fixed ceiling on the waiting requests of one group across all its buckets on one coordinator. It is not a setting
+     * Fixed ceiling on the retained requests of one group across all its buckets on one coordinator. It is not a setting
      * because it bounds coordinator memory when buckets follow principals, whose number clients control.
      */
     public static final int MAX_GROUP_QUEUE_DEPTH = 1_000;

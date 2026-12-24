@@ -99,8 +99,8 @@ final class SharedThrottleTestPermits {
         return ClusterState.builder(ClusterName.DEFAULT).nodes(nodes).metadata(Metadata.builder().workloadGroups(groups)).build();
     }
 
-    // Wires into service a stand-in for a coordinator's request queues that answers every grant
-    // with admit(bucketKey, permit) and reports no waiting request. Returns it so a test can stub more of it.
+    // Wires into service a stand-in for a coordinator's request queues, with a no-op settle step, that answers every grant
+    // with admit(bucketKey, permit) and reports no retained request. Returns it so a test can stub more of it.
     static WorkloadGroupQueueService wireQueue(
         WorkloadGroupSharedThrottleService service,
         BiFunction<String, Releasable, OptionalLong> admit
@@ -109,7 +109,7 @@ final class SharedThrottleTestPermits {
         when(queue.admitWithPermit(anyString(), any())).thenAnswer(
             invocation -> admit.apply(invocation.getArgument(0), invocation.getArgument(1))
         );
-        service.setQueueService(queue);
+        service.setQueueService(queue, (groupId, bucketKey) -> {});
         return queue;
     }
 }

@@ -38,7 +38,7 @@ import java.util.function.LongSupplier;
  *   <li><b>Departed coordinators:</b> each permit records its coordinator's ephemeral id, and {@link #releaseAllFrom}
  *       drops a departed coordinator's permits instead of leaving them until the TTL.</li>
  *   <li><b>TTL:</b> expired permits remain counted while their coordinator tasks are checked. Active tasks renew their
- *       permits; completed tasks free their slots.</li>
+ *       permits. Completed tasks, and tasks waiting in their coordinator's queue, free their slots.</li>
  * </ul>
  * A bucket entry exists only while it holds a permit, so memory scales with concurrently active buckets.
  * <p>

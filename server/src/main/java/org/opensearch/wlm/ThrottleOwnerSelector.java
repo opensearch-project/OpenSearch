@@ -33,6 +33,8 @@ import java.util.TreeMap;
  *   <li><b>{@link #VIRTUAL_NODES} virtual nodes</b> per node spread buckets evenly and redistribute a departing node's
  *       share across all survivors.</li>
  *   <li><b>Empty ring:</b> with no eligible node, {@link #ownerFor} is empty and the shared tier is unavailable.</li>
+ *   <li><b>Queueing support:</b> {@link #ownersSupportQueueing} says whether every eligible node also supports request
+ *       queueing. A node outside the ring, such as a dedicated cluster-manager, never affects it.</li>
  * </ul>
  * <p>
  * Accepted rebalance effect. When a bucket moves, the former and the new owner both admit for it until every node has
@@ -47,10 +49,15 @@ final class ThrottleOwnerSelector {
     // Ring position -> node id.
     private final NavigableMap<Integer, String> ring;
     private final Map<String, DiscoveryNode> nodesById;
+    // Whether every eligible node supports request queueing, computed once since the snapshot never changes.
+    private final boolean ownersSupportQueueing;
 
     private ThrottleOwnerSelector(NavigableMap<Integer, String> ring, Map<String, DiscoveryNode> nodesById) {
         this.ring = ring;
         this.nodesById = nodesById;
+        this.ownersSupportQueueing = nodesById.values()
+            .stream()
+            .allMatch(node -> node.getVersion().onOrAfter(WorkloadGroupQueueSettings.MIN_SUPPORTED_VERSION));
     }
 
     /** Builds a ring from the eligible nodes (see the class javadoc). */
@@ -74,6 +81,14 @@ final class ThrottleOwnerSelector {
     /** Whether the ring has no eligible node, so no bucket has an owner. */
     boolean isEmpty() {
         return ring.isEmpty();
+    }
+
+    /**
+     * Whether every node in this ring is on {@link WorkloadGroupQueueSettings#MIN_SUPPORTED_VERSION} or later, and true for
+     * an empty ring. A node's version changes only on restart, which gives it a new ephemeral id and so a new ring.
+     */
+    boolean ownersSupportQueueing() {
+        return ownersSupportQueueing;
     }
 
     /**
