@@ -90,7 +90,7 @@ public abstract class AliasAction {
      *
      * @opensearch.internal
      */
-    public static class Add extends AliasAction {
+    public static final class Add extends AliasAction {
         private final String alias;
 
         @Nullable
