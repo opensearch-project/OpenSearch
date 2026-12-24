@@ -10,11 +10,13 @@ package org.opensearch.plugin.wlm;
 
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.admin.cluster.node.tasks.cancel.CancelTasksRequest;
+import org.opensearch.action.search.CreatePitRequest;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchScrollRequest;
 import org.opensearch.action.support.ActionFilterChain;
 import org.opensearch.action.support.ActionRequestMetadata;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.action.ActionResponse;
@@ -90,6 +92,27 @@ public class AutoTaggingActionFilterTests extends OpenSearchTestCase {
         when(request.indices()).thenReturn(new String[] { "foo" });
         try (ThreadContext.StoredContext context = threadPool.getThreadContext().stashContext()) {
             when(ruleProcessingService.evaluateLabel(anyList())).thenReturn(Optional.of("TestQG_ID"));
+            autoTaggingActionFilter.apply(mock(Task.class), "Test", request, ActionRequestMetadata.empty(), null, mockFilterChain);
+
+            assertEquals("TestQG_ID", threadPool.getThreadContext().getHeader(WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER));
+            verify(ruleProcessingService, times(1)).evaluateLabel(anyList());
+        }
+    }
+
+    public void testApplyForCreatePitRequest() {
+        CreatePitRequest request = new CreatePitRequest(TimeValue.timeValueMinutes(1), true, "foo");
+        ActionFilterChain<ActionRequest, ActionResponse> mockFilterChain = mock(TestActionFilterChain.class);
+        try (ThreadContext.StoredContext context = threadPool.getThreadContext().stashContext()) {
+            doAnswer(inv -> {
+                @SuppressWarnings("unchecked")
+                List<AttributeExtractor<String>> extractors = inv.getArgument(0);
+                assertEquals(1, extractors.size());
+                assertEquals(RuleAttribute.INDEX_PATTERN, extractors.get(0).getAttribute());
+                List<String> values = new ArrayList<>();
+                extractors.get(0).extract().forEach(values::add);
+                assertEquals(List.of("foo"), values);
+                return Optional.of("TestQG_ID");
+            }).when(ruleProcessingService).evaluateLabel(any());
             autoTaggingActionFilter.apply(mock(Task.class), "Test", request, ActionRequestMetadata.empty(), null, mockFilterChain);
 
             assertEquals("TestQG_ID", threadPool.getThreadContext().getHeader(WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER));
