@@ -81,8 +81,6 @@ import io.netty.channel.socket.nio.NioChannelOption;
 import io.netty.handler.codec.ByteToMessageDecoder;
 import io.netty.handler.codec.compression.Brotli;
 import io.netty.handler.codec.compression.CompressionOptions;
-import io.netty.handler.codec.compression.DeflateOptions;
-import io.netty.handler.codec.compression.GzipOptions;
 import io.netty.handler.codec.compression.StandardCompressionOptions;
 import io.netty.handler.codec.compression.ZstdEncoder;
 import io.netty.handler.codec.http.HttpContentCompressor;
@@ -635,50 +633,13 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
     }
 
     /**
-     * Copy of {@link HttpContentCompressor} default compression options with ZSTD excluded:
-     * although zstd-jni is on the classpath, {@link ZstdEncoder} requires direct buffers support
-     * which by default {@link NettyAllocator} does not provide.
-     *
-     * @param compressionLevel
-     *        {@code 1} yields the fastest compression and {@code 9} yields the
-     *        best compression.  {@code 0} means no compression.  The default
-     *        compression level is {@code 6}.
-     *
-     * @return default compression options
+     * Shared compression options for the Netty HTTP transports. The list excludes {@link ZstdEncoder}
+     * because it requires direct buffers and the default {@link NettyAllocator} uses heap buffers.
      */
-    private static CompressionOptions[] defaultCompressionOptions(int compressionLevel) {
-        return defaultCompressionOptions(compressionLevel, 15, 8);
-    }
-
-    /**
-     * Copy of {@link HttpContentCompressor} default compression options with ZSTD excluded:
-     * although zstd-jni is on the classpath, {@link ZstdEncoder} requires direct buffers support
-     * which by default {@link NettyAllocator} does not provide.
-     *
-     * @param compressionLevel
-     *        {@code 1} yields the fastest compression and {@code 9} yields the
-     *        best compression.  {@code 0} means no compression.  The default
-     *        compression level is {@code 6}.
-     * @param windowBits
-     *        The base two logarithm of the size of the history buffer.  The
-     *        value should be in the range {@code 9} to {@code 15} inclusive.
-     *        Larger values result in better compression at the expense of
-     *        memory usage.  The default value is {@code 15}.
-     * @param memLevel
-     *        How much memory should be allocated for the internal compression
-     *        state.  {@code 1} uses minimum memory and {@code 9} uses maximum
-     *        memory.  Larger values result in better and faster compression
-     *        at the expense of memory usage.  The default value is {@code 8}
-     *
-     * @return default compression options
-     */
-    private static CompressionOptions[] defaultCompressionOptions(int compressionLevel, int windowBits, int memLevel) {
-        final List<CompressionOptions> options = new ArrayList<CompressionOptions>(4);
-        final GzipOptions gzipOptions = StandardCompressionOptions.gzip(compressionLevel, windowBits, memLevel);
-        final DeflateOptions deflateOptions = StandardCompressionOptions.deflate(compressionLevel, windowBits, memLevel);
-
-        options.add(gzipOptions);
-        options.add(deflateOptions);
+    static CompressionOptions[] defaultCompressionOptions(int compressionLevel) {
+        final List<CompressionOptions> options = new ArrayList<>(4);
+        options.add(StandardCompressionOptions.gzip(compressionLevel, 15, 8));
+        options.add(StandardCompressionOptions.deflate(compressionLevel, 15, 8));
         options.add(StandardCompressionOptions.snappy());
 
         if (Brotli.isAvailable()) {
@@ -687,5 +648,4 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
 
         return options.toArray(new CompressionOptions[0]);
     }
-
 }
