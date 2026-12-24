@@ -273,6 +273,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -506,6 +507,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             threadPool,
             this::getIndexer,
             indexSettings.isTranslogDurableInRemoteStore(),
+            this::isPrimaryMode,
             () -> getRemoteTranslogUploadBufferInterval(remoteStoreSettings::getClusterRemoteTranslogBufferInterval)
         );
         this.mergedSegmentTransferTracker = new MergedSegmentTransferTracker();
@@ -5712,6 +5714,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         ThreadPool threadPool,
         Supplier<Indexer> engineSupplier,
         boolean remoteTranslogDurability,
+        BooleanSupplier primaryModeSupplier,
         Supplier<TimeValue> bufferIntervalSupplier
     ) {
         assert remoteTranslogDurability == false || Objects.nonNull(bufferIntervalSupplier)
@@ -5721,12 +5724,12 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             try {
                 engineSupplier.get().translogManager().ensureTranslogSynced(candidates.stream().map(Tuple::v1));
             } catch (AlreadyClosedException ex) {
-                if (remoteTranslogDurability) {
-                    // Closing a remote translog does not prove that pending locations reached remote storage.
+                if (remoteTranslogDurability && primaryModeSupplier.getAsBoolean()) {
+                    // Closing a remote primary does not prove that pending locations reached remote storage.
                     // Propagate the closure so the write listener fails instead of acknowledging them.
                     throw ex;
                 }
-                // Local translog close synchronously persists the current writer before closing.
+                // Replica and local translog close synchronously persist their current writer before closing.
             } catch (IOException ex) { // if this fails we are in deep shit - fail the request
                 logger.debug("failed to sync translog", ex);
                 throw ex;

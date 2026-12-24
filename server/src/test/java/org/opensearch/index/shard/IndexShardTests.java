@@ -156,6 +156,7 @@ import org.opensearch.index.store.StoreStats;
 import org.opensearch.index.store.StoreUtils;
 import org.opensearch.index.translog.InternalTranslogFactory;
 import org.opensearch.index.translog.InternalTranslogManager;
+import org.opensearch.index.translog.LocalTranslog;
 import org.opensearch.index.translog.RemoteBlobStoreInternalTranslogFactory;
 import org.opensearch.index.translog.RemoteFsTranslog;
 import org.opensearch.index.translog.RemoteTranslogStats;
@@ -1575,16 +1576,33 @@ public class IndexShardTests extends IndexShardTestCase {
         }
     }
 
-    public void testRemoteTranslogSyncProcessorPropagatesAlreadyClosedException() throws Exception {
-        IndexShard shard = newShard(
+    public void testRemotePrimarySyncProcessorPropagatesAlreadyClosedException() throws Exception {
+        IndexShard shard = newStartedShard(
             true,
             Settings.builder()
                 .put(IndexMetadata.SETTING_REMOTE_STORE_ENABLED, true)
                 .put(IndexMetadata.SETTING_REPLICATION_TYPE, ReplicationType.SEGMENT)
                 .build()
         );
+        assertTrue(shard.isPrimaryMode());
+        assertTrue(shard.indexSettings().isTranslogDurableInRemoteStore());
         assertTrue(shard.getTranslogSyncProcessor() instanceof BufferedAsyncIOProcessor);
         assertThat(syncAfterShardClose(shard), instanceOf(AlreadyClosedException.class));
+    }
+
+    public void testRemoteStoreReplicaRetainsLocalCloseSemantics() throws Exception {
+        IndexShard shard = newStartedShard(
+            false,
+            Settings.builder()
+                .put(IndexMetadata.SETTING_REMOTE_STORE_ENABLED, true)
+                .put(IndexMetadata.SETTING_REPLICATION_TYPE, ReplicationType.SEGMENT)
+                .build()
+        );
+        assertFalse(shard.isPrimaryMode());
+        assertTrue(shard.indexSettings().isTranslogDurableInRemoteStore());
+        assertThat(((InternalTranslogManager) getEngine(shard).translogManager()).getTranslog(), instanceOf(LocalTranslog.class));
+        assertTrue(shard.getTranslogSyncProcessor() instanceof BufferedAsyncIOProcessor);
+        assertNull(syncAfterShardClose(shard));
     }
 
     public void testLocalTranslogSyncProcessorIgnoresAlreadyClosedException() throws Exception {
