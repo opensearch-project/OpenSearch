@@ -13,9 +13,12 @@ import org.apache.logging.log4j.Logger;
 import org.opensearch.action.support.ContextPreservingActionListener;
 import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterStateListener;
+import org.opensearch.cluster.metadata.WorkloadGroup;
+import org.opensearch.cluster.metadata.WorkloadGroupMetadata;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.Nullable;
 import org.opensearch.common.UUIDs;
 import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.lease.Releasable;
@@ -38,6 +41,9 @@ import org.opensearch.transport.TransportRequestOptions;
 import org.opensearch.transport.TransportResponseHandler;
 import org.opensearch.transport.TransportService;
 import org.opensearch.wlm.SharedThrottleTracker.ExpiredPermit;
+import org.opensearch.wlm.SharedThrottleTracker.Reservation;
+import org.opensearch.wlm.SharedWaiterRegistry.PendingGrant;
+import org.opensearch.wlm.SharedWaiterRegistry.PickedWaiter;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -57,11 +63,14 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
+import static org.opensearch.wlm.WorkloadGroupThrottleSettings.isSharedTierActive;
+import static org.opensearch.wlm.WorkloadGroupThrottleSettings.sharedLimitOrUnset;
+
 /**
  * Cluster-level ({@code shared_limit}) throttle tier. Each throttle bucket has one authoritative in-flight counter on
  * the node that owns it per a consistent-hash ring ({@link ThrottleOwnerSelector}). This service is both the
  * coordinator-side client that acquires and releases shared permits and the owner-side host of the
- * {@link SharedThrottleTracker} for the buckets this node owns.
+ * {@link SharedThrottleTracker} and the {@link SharedWaiterRegistry} for the buckets this node owns.
  * <p>
  * The acquire is asynchronous so the calling thread never blocks on the round trip; when the coordinator owns the
  * bucket itself it short-circuits to the local tracker with no network hop.
@@ -78,6 +87,11 @@ import java.util.function.LongSupplier;
  * arrives is purged when its coordinator leaves the cluster. At TTL expiry, the owner checks the coordinator's existing
  * task manager: active searches renew their permits, and finished searches free their slots. A failed check extends
  * the permit briefly, so admission and the periodic sweep can retry without a separate backoff timer.
+ * <p>
+ * Queueing uses owner-push. A coordinator that retains a request asks, with its acquire, to be registered as a waiter on
+ * the bucket if the acquire is denied. When a slot frees (a release, a task check, a coordinator purge or a
+ * {@code shared_limit} increase), or a coordinator registers, the owner reserves a permit and pushes it to a registered
+ * coordinator ({@link #GRANT_ACTION_NAME}), which admits its oldest waiting request with it.
  */
 @ExperimentalApi
 public class WorkloadGroupSharedThrottleService implements ClusterStateListener {
@@ -85,13 +99,10 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
     static final String ACQUIRE_ACTION_NAME = "internal:wlm/throttle/shared/acquire";
     static final String RELEASE_ACTION_NAME = "internal:wlm/throttle/shared/release";
     static final String CHECK_TASKS_ACTION_NAME = "internal:wlm/throttle/shared/check_tasks";
-    // Owner -> coordinator, reserved for request queueing: pushes a reserved permit to a coordinator registered as a waiter
-    // for the bucket. This version never registers a waiter, so it never sends one, and answers any it receives with
-    // nothing admitted (see handleGrant).
+    // Owner -> coordinator. Pushes a permit reserved for a waiting coordinator, which admits its oldest waiting request.
     static final String GRANT_ACTION_NAME = "internal:wlm/throttle/shared/grant";
-    // Coordinator -> the bucket's current owner, reserved for request queueing: registers the coordinator as a waiter for
-    // a bucket where it retains requests. This version never sends one, and refuses any it receives (see
-    // handleRegisterWaiter).
+    // Coordinator -> owner. Idempotently registers the coordinator as a waiter for a bucket where it retains requests,
+    // and makes the owner offer any free capacity.
     static final String REGISTER_WAITER_ACTION_NAME = "internal:wlm/throttle/shared/register_waiter";
 
     // Fixed constants rather than cluster settings: internal coordination knobs an operator should not need to tune.
@@ -117,10 +128,17 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
     // to release it, so that permit stays counted until its expiry check (about PERMIT_TTL). Accepted as rare: fault
     // detection normally removes an owner stalled that long, moving its buckets, rather than adding a per-owner fast-fail.
     static final TimeValue RELEASE_TIMEOUT = TimeValue.timeValueSeconds(30);
+    // Timeout of a pushed GRANT, which is off the request hot path. It gives a paused coordinator far longer than an
+    // acquire gets, yet reclaims the reservation long before the permit TTL. A reply after the timeout logs a
+    // late-response WARN, which the 200ms acquire budget would cause for any slow coordinator.
+    static final TimeValue GRANT_TIMEOUT = TimeValue.timeValueSeconds(5);
     // Only expired permits trigger task checks. Short searches add no task lookup, renewal message, or scheduled timer.
     // A checked permit stays counted until its task is confirmed finished; an active task renews it for another TTL.
     static final long PERMIT_TTL_NANOS = TimeValue.timeValueMinutes(5).nanos();
     // A full bucket also detects expired permits during admission, without waiting for the periodic sweep.
+    // That covers every acquire while the bucket has no registered waiter, and every offer that reaches a reservation,
+    // including the offer a REGISTER_WAITER triggers. The sweep covers buckets that see neither, where
+    // TTL + SWEEP_INTERVAL only bounds how long a leaked permit stays counted.
     static final TimeValue SWEEP_INTERVAL = TimeValue.timeValueMinutes(5);
     static final TimeValue CHECK_TIMEOUT = TimeValue.timeValueSeconds(5);
     // Failed checks renew for this shorter TTL; the existing admission and sweep paths trigger the next check.
@@ -132,6 +150,14 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
     // Cap on expired permits waiting for a check. It holds only permits that outlived their TTL (long-running or leaked),
     // so it should never fill; an overflowing permit is treated like a failed check (extended by FAILED_CHECK_TTL).
     static final int MAX_QUEUED_CHECKS = 1_000;
+    // The offer loop's pass cap is its budget, plus OFFER_PASSES_PER_INITIAL_WAITER for each waiter registered when it
+    // starts, plus OFFER_EXTRA_PASSES. Each pass spends one slot of the budget, drops a waiter or ends the loop, so
+    // without new registrations the loop ends within its budget plus one pass per initial waiter, and the second pass per
+    // waiter is spare. The extra passes leave room for a few coordinators that register while the loop runs, such as a
+    // local waiter dropped and registered again. A small fixed number suffices, since reaching the cap only ends that offer
+    // early and the next release, expiry check or registration offers what is still free.
+    private static final int OFFER_PASSES_PER_INITIAL_WAITER = 2;
+    private static final int OFFER_EXTRA_PASSES = 8;
 
     private static final Logger logger = LogManager.getLogger(WorkloadGroupSharedThrottleService.class);
 
@@ -141,7 +167,7 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
     private final TaskManager taskManager;
     private final SharedThrottleTracker tracker;
     private final TimeValue acquireTimeout;
-    // Owner-side queue only for expired permits; no coordinator registry or per-search renewal timer.
+    // Owner-side queue only for expired permits, with no per-search renewal timer.
     private final BlockingQueue<ExpiredPermit> expiredChecks = new LinkedBlockingQueue<>(MAX_QUEUED_CHECKS);
     private final AtomicBoolean checksScheduled = new AtomicBoolean();
     private volatile Map<String, DiscoveryNode> coordinatorsByEphemeralId = Map.of();
@@ -153,6 +179,13 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
     // owner-side admission, which trusts the coordinator's routing until it is set.
     private volatile boolean ringInitialized;
     private volatile Scheduler.Cancellable sweepTask;
+
+    // Owner side. The coordinators waiting on each bucket this node owns, and the GRANTs offered to them that await a
+    // reply (see SharedWaiterRegistry).
+    private final SharedWaiterRegistry registry;
+
+    // Coordinator side, wired by setQueueService.
+    private volatile WorkloadGroupQueueService queueService;
 
     public WorkloadGroupSharedThrottleService(ClusterService clusterService, ThreadPool threadPool, TransportService transportService) {
         this(clusterService, threadPool, transportService, ACQUIRE_TIMEOUT_SETTING.get(clusterService.getSettings()));
@@ -180,6 +213,7 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
         this.transportService = transportService;
         this.taskManager = transportService.getTaskManager();
         this.tracker = new SharedThrottleTracker(nanoTimeSupplier, this::checkExpiredPermits);
+        this.registry = new SharedWaiterRegistry(clusterService::localNode);
         this.acquireTimeout = acquireTimeout;
         // Start with an empty ring: there is no applied cluster state yet during node construction. The first
         // clusterChanged populates it (see there).
@@ -253,6 +287,26 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
 
     @Override
     public void clusterChanged(ClusterChangedEvent event) {
+        // Membership drives the ring, so a node change must rebuild it whatever else the event changed.
+        updateRingIfNodesChanged(event);
+
+        // The hooks below react to workload group changes only.
+        if (event.changedCustomMetadataSet().contains(WorkloadGroupMetadata.TYPE) == false) {
+            return;
+        }
+        final Map<String, WorkloadGroup> previousGroups = event.previousState().metadata().workloadGroups();
+        final Map<String, WorkloadGroup> currentGroups = event.state().metadata().workloadGroups();
+
+        // No deregistration RPC follows a deleted group or a removed shared tier, so drop its buckets' waiters here. A
+        // coordinator that registers after this runs is dropped by the bucket's next offer (see offerSharedSlots).
+        scheduleWaiterRemovalForLostSharedTiers(previousGroups, currentGroups);
+
+        // A shared_limit increase adds slots that no release will offer, so offer exactly the added capacity here.
+        scheduleSharedLimitIncreaseDrives(previousGroups, currentGroups);
+    }
+
+    // Rebuilds the owner ring when the eligible-owner set changed, and runs the ownership-change hooks for the new ring.
+    private void updateRingIfNodesChanged(ClusterChangedEvent event) {
         // The first event must NOT be gated on nodesChanged(): the initial applied state already contains the local node,
         // so on a single-node (or otherwise stable) cluster nodesChanged() is never true and the ring would stay empty,
         // failing every shared acquire closed for the node's lifetime.
@@ -273,19 +327,153 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
         // is by ephemeral id (a same-id restart purges the old incarnation) and independent of the ring comparison below,
         // since any removed node, whatever its roles, may have been a coordinator.
         if (event.nodesChanged() && event.nodesDelta().removed()) {
-            final Set<String> removed = new HashSet<>();
-            for (DiscoveryNode node : event.nodesDelta().removedNodes()) {
-                removed.add(node.getEphemeralId());
-            }
-            tracker.releaseAllFrom(removed);
+            purgeRemovedCoordinators(event.nodesDelta().removedNodes());
         }
         // Compared by DiscoveryNode equality (ephemeral id) so a same-id restart replaces the stale node; rebuilt only when
         // the eligible set actually differs.
         Set<DiscoveryNode> candidate = ThrottleOwnerSelector.eligibleNodeSet(event.state().nodes());
-        if (ring.get().eligibleNodeSet().equals(candidate) == false) {
-            ring.set(ThrottleOwnerSelector.fromDiscoveryNodes(event.state().nodes()));
+        final ThrottleOwnerSelector previousRing = ring.get();
+        if (previousRing.eligibleNodeSet().equals(candidate) == false) {
+            final ThrottleOwnerSelector currentRing = ThrottleOwnerSelector.fromDiscoveryNodes(event.state().nodes());
+            ring.set(currentRing);
+
+            // Drop the waiters of buckets that moved away. Their permit records stay until release or TTL, and the
+            // former-owner fence keeps them from creating new permits.
+            removeWaitersForLostOwnership(currentRing);
         }
         ringInitialized = true;
+    }
+
+    private void purgeRemovedCoordinators(Iterable<DiscoveryNode> removedNodes) {
+        final Set<String> removed = new HashSet<>();
+        for (DiscoveryNode node : removedNodes) {
+            removed.add(node.getEphemeralId());
+        }
+        final Map<String, Integer> freedByBucket = tracker.releaseAllFrom(removed);
+        registry.removeCoordinators(removed);
+        if (freedByBucket.isEmpty()) {
+            return;
+        }
+        try {
+            // Offering sends GRANTs, so never on the cluster-applier thread. offerSharedSlots re-checks ownership.
+            threadPool.executor(ThreadPool.Names.GENERIC).execute(() -> {
+                for (Map.Entry<String, Integer> freed : freedByBucket.entrySet()) {
+                    try {
+                        offerSharedSlots(freed.getKey(), freed.getValue());
+                    } catch (Exception e) {
+                        logger.debug("Failed to offer shared capacity freed by a coordinator purge for bucket [" + freed.getKey() + "]", e);
+                    }
+                }
+            });
+        } catch (Exception e) {
+            // GENERIC queues even at shutdown, so this only guards an unexpected failure. Later releases and the sweep
+            // still drive owner-push.
+            logger.debug("Could not schedule shared-throttle grants after a coordinator purge", e);
+        }
+    }
+
+    // Drops the waiters and pending grants of the buckets this node no longer owns. A dropped grant's callback still assigns
+    // or releases its own reservation, and a reservation still recorded when this node regains the bucket counts against
+    // the live limit.
+    private void removeWaitersForLostOwnership(ThrottleOwnerSelector currentRing) {
+        registry.removeLostBuckets(bucketKey -> isLocalOwner(currentRing, bucketKey) == false);
+    }
+
+    private void scheduleWaiterRemovalForLostSharedTiers(
+        Map<String, WorkloadGroup> previousGroups,
+        Map<String, WorkloadGroup> currentGroups
+    ) {
+        final Set<String> groupsWithoutSharedTier = new HashSet<>();
+        for (Map.Entry<String, WorkloadGroup> entry : previousGroups.entrySet()) {
+            final WorkloadGroup currentGroup = currentGroups.get(entry.getKey());
+            if (currentGroup == entry.getValue()) {
+                continue; // the same instance, so the group did not change
+            }
+            if (isSharedTierActive(sharedLimitOrUnset(entry.getValue().getMutableWorkloadGroupFragment().getThrottling())) == false) {
+                continue;
+            }
+            if (currentGroup == null
+                || isSharedTierActive(sharedLimitOrUnset(currentGroup.getMutableWorkloadGroupFragment().getThrottling())) == false) {
+                groupsWithoutSharedTier.add(entry.getKey());
+            }
+        }
+        if (groupsWithoutSharedTier.isEmpty()) {
+            return;
+        }
+
+        try {
+            threadPool.executor(ThreadPool.Names.GENERIC).execute(() -> {
+                // Snapshot on the worker, which also covers registrations that raced the cluster-state update.
+                for (String bucketKey : registry.bucketKeys()) {
+                    if (groupsWithoutSharedTier.contains(WorkloadGroupService.groupIdOf(bucketKey))) {
+                        try {
+                            // Re-checked under the map lock that registration uses, so a waiter registered after a newer
+                            // state restored the shared tier stays.
+                            registry.removeBucketIf(bucketKey, key -> isSharedTierActive(currentSharedLimit(key)) == false);
+                        } catch (Exception e) {
+                            logger.debug("Failed to remove stale shared-throttle waiters for bucket [" + bucketKey + "]", e);
+                        }
+                    }
+                }
+                // The pending grants stay, since each grant's callback settles its own reservation.
+            });
+        } catch (Exception e) {
+            // GENERIC queues even at shutdown, so this only guards an unexpected failure.
+            logger.debug("Could not schedule shared-throttle waiter cleanup after a group lost its shared tier", e);
+        }
+    }
+
+    private void scheduleSharedLimitIncreaseDrives(Map<String, WorkloadGroup> previousGroups, Map<String, WorkloadGroup> currentGroups) {
+        final Map<String, Integer> addedSlotsByGroup = new HashMap<>();
+        for (Map.Entry<String, WorkloadGroup> entry : currentGroups.entrySet()) {
+            final WorkloadGroup previousGroup = previousGroups.get(entry.getKey());
+            if (previousGroup == null || previousGroup == entry.getValue()) {
+                continue;
+            }
+            final int previousLimit = sharedLimitOrUnset(previousGroup.getMutableWorkloadGroupFragment().getThrottling());
+            final int currentLimit = sharedLimitOrUnset(entry.getValue().getMutableWorkloadGroupFragment().getThrottling());
+            // A group that gains the shared tier has no waiters here yet, and each registration that follows offers the
+            // free capacity (see handleRegisterWaiter).
+            if (isSharedTierActive(previousLimit) && currentLimit > previousLimit) {
+                addedSlotsByGroup.put(entry.getKey(), currentLimit - previousLimit);
+            }
+        }
+        if (addedSlotsByGroup.isEmpty()) {
+            return;
+        }
+
+        try {
+            threadPool.executor(ThreadPool.Names.GENERIC).execute(() -> {
+                // Snapshot the keys because grant outcomes can concurrently prune the waiter map.
+                for (String bucketKey : registry.bucketKeys()) {
+                    final String groupId = WorkloadGroupService.groupIdOf(bucketKey);
+                    final Integer addedSlots = addedSlotsByGroup.get(groupId);
+                    if (addedSlots == null || isStillOwner(bucketKey) == false) {
+                        continue;
+                    }
+                    // Skip a bucket where requests can no longer wait under the new config, such as after a by change or a
+                    // switch to MONITOR (see WorkloadGroupNodeThrottleService#canWaitIn). This node owns it, so its shared
+                    // tier can admit.
+                    if (WorkloadGroupNodeThrottleService.canWaitIn(
+                        currentGroups.get(groupId),
+                        bucketKey,
+                        WorkloadGroupThrottleSettings::isSharedTierActive
+                    ) == false) {
+                        continue;
+                    }
+                    try {
+                        offerSharedSlots(bucketKey, addedSlots);
+                    } catch (Exception e) {
+                        // One failing bucket must not stop the offers to the others.
+                        logger.debug("Failed to offer added shared capacity for bucket [" + bucketKey + "]", e);
+                    }
+                }
+            });
+        } catch (Exception e) {
+            // GENERIC queues even at shutdown, so this only guards an unexpected failure. No safety invariant depends
+            // on filling added capacity, and the bucket's next acquire or release still offers it.
+            logger.debug("Could not schedule shared-throttle grants after a shared_limit increase", e);
+        }
     }
 
     /**
@@ -303,7 +491,7 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
      * Asynchronously acquires one shared permit for {@code bucketKey}, notifying {@code listener} with:
      * <ul>
      *   <li>{@code onResponse} with a {@link Releasable}: granted; close it when the request completes;</li>
-     *   <li>{@code onFailure} with a message-less marker: {@link #isDenial} (bucket at its shared limit) or
+     *   <li>{@code onFailure} with a message-less marker, {@link #isDenial} (at its shared limit, or free slots held for its waiters) or
      *       {@link #isUnavailable} (no authoritative answer from the owner). {@link WorkloadGroupService} composes the
      *       user-facing 429, since this service only knows the opaque bucket key;</li>
      *   <li>{@code onFailure} with any other {@link OpenSearchRejectedExecutionException}: the search pool rejected the
@@ -327,6 +515,23 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
         boolean proceedsOnDenial,
         ActionListener<Releasable> listener
     ) {
+        acquireAsync(bucketKey, sharedLimit, coordinatorTaskId, proceedsOnDenial, false, listener);
+    }
+
+    /**
+     * As {@link #acquireAsync(String, int, long, boolean, ActionListener)}. With {@code wantsQueue}, set by a caller that
+     * retained the request before this RPC, a denial also registers this coordinator as a waiter, so a slot that frees
+     * later is pushed here as a grant. A denial is reported the same way whether or not the owner could register it.
+     */
+    void acquireAsync(
+        String bucketKey,
+        int sharedLimit,
+        long coordinatorTaskId,
+        boolean proceedsOnDenial,
+        boolean wantsQueue,
+        ActionListener<Releasable> listener
+    ) {
+        assert wantsQueue == false || proceedsOnDenial == false : "a caller that proceeds on denial never retains a request";
         final ThrottleOwnerSelector currentRing = ring.get();
         final DiscoveryNode owner = currentRing.ownerFor(bucketKey).orElse(null);
         if (owner == null) {
@@ -340,7 +545,6 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
 
         // Local-owner short-circuit; the post-acquire fence re-reads the live ring.
         final DiscoveryNode localNode = clusterService.localNode();
-        // wants_queue is always false: this version never retains a request, so it never asks to be registered as a waiter.
         final AcquirePermitRequest request = new AcquirePermitRequest(
             bucketKey,
             sharedLimit,
@@ -348,11 +552,16 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
             PERMIT_TTL_NANOS,
             localNode.getEphemeralId(),
             coordinatorTaskId,
-            false
+            wantsQueue
         );
         if (owner.equals(localNode)) {
-            if (tracker.tryAcquire(request) == false) {
-                listener.onFailure(deniedMarker());
+            if (tryAcquireBehindWaiters(request) == false) {
+                // Registering this node fails only if ownership moved after the ring was read, which leaves no answer.
+                if (wantsQueue && registerDeniedWaiter(bucketKey, localNode, sharedLimit) == false) {
+                    listener.onFailure(unavailableMarker());
+                } else {
+                    listener.onFailure(deniedMarker());
+                }
             } else if (fenceIfOwnershipLost(bucketKey, permitId)) {
                 listener.onFailure(unavailableMarker());
             } else {
@@ -371,7 +580,7 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
             listener,
             threadPool.getThreadContext()
         );
-        final RemoteAcquire acquire = new RemoteAcquire(owner, bucketKey, permitId, proceedsOnDenial, contextListener);
+        final RemoteAcquire acquire = new RemoteAcquire(owner, bucketKey, permitId, proceedsOnDenial, wantsQueue, contextListener);
         try {
             acquire.timer = threadPool.schedule(acquire::onTimeout, acquireTimeout, ThreadPool.Names.GENERIC);
         } catch (OpenSearchRejectedExecutionException e) {
@@ -392,6 +601,7 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
         private final DiscoveryNode owner;
         private final String bucketKey;
         private final String permitId;
+        private final boolean wantsQueue;
         private final boolean proceedsOnDenial;
         // The caller's listener until the outcome is decided, then null; claiming it is the decision.
         private final AtomicReference<ActionListener<Releasable>> listener;
@@ -403,12 +613,14 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
             String bucketKey,
             String permitId,
             boolean proceedsOnDenial,
+            boolean wantsQueue,
             ActionListener<Releasable> listener
         ) {
             this.owner = owner;
             this.bucketKey = bucketKey;
             this.permitId = permitId;
             this.proceedsOnDenial = proceedsOnDenial;
+            this.wantsQueue = wantsQueue;
             this.listener = new AtomicReference<>(listener);
         }
 
@@ -475,8 +687,16 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
                 });
                 return;
             }
-            // not_owner: our ring and the owner's disagree mid-rebalance, so there is no authoritative answer.
-            deliverRefusal(claimed, response.notOwner ? unavailableMarker() : deniedMarker());
+            if (response.notOwner) {
+                // Our ring and the owner's disagree mid-rebalance, so there is no authoritative answer.
+                deliverRefusal(claimed, unavailableMarker());
+                return;
+            }
+            if (wantsQueue && response.registered == false) {
+                // The owner could not register this node, so no grant follows from this denial.
+                logger.debug("Owner [{}] denied bucket [{}] without registering this node as a waiter", owner.getId(), bucketKey);
+            }
+            deliverRefusal(claimed, deniedMarker());
         }
 
         @Override
@@ -549,14 +769,131 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
         if (ringInitialized && isStillOwner(request.bucketKey) == false) {
             return AcquirePermitResponse.NOT_OWNER;
         }
+        // Read before tryAcquireBehindWaiters, whose offer may send the coordinator a grant that then serves this acquire.
+        final boolean grantInFlight = request.wantsQueue && registry.hasPendingGrant(request.bucketKey, request.coordinatorId);
         // Intentional: the owner trusts the coordinator's limit rather than re-resolving it, so while a shared_limit change
         // propagates, coordinators that have not applied it yet enforce the old value. Short and self-correcting.
-        if (tracker.tryAcquire(request) == false) {
-            return AcquirePermitResponse.DENIED;
+        if (tryAcquireBehindWaiters(request) == false) {
+            return request.wantsQueue ? registerRemoteWaiterOnDenial(request, grantInFlight) : AcquirePermitResponse.DENIED;
         }
         return ringInitialized && fenceIfOwnershipLost(request.bucketKey, request.permitId)
             ? AcquirePermitResponse.NOT_OWNER
             : AcquirePermitResponse.GRANTED;
+    }
+
+    // Admits a direct acquire only behind the bucket's waiters, the twin of WorkloadGroupNodeThrottleService#tryAcquire.
+    // The free slots are first offered to the waiters, and since an offer skips a remote waiter with a pending grant, slots
+    // can stay free meanwhile. The acquire takes one only if more are free than coordinators wait, which keeps one for each
+    // waiter's next grant. Holding back every free slot would instead queue new requests for as long as a drained
+    // coordinator stays registered, since the owner knows which coordinators wait but not how many requests each holds.
+    // The held slots are a count, not one reserved per coordinator. An acquire that cannot queue is denied rather than
+    // take one, and a denial behind waiters runs no expiry scan (see SWEEP_INTERVAL).
+    // Accepted: the order across coordinators is round-robin, not arrival order. A new request can take a slot ahead of
+    // the backlog while grants catch up, or ahead of a waiting request whose coordinator has not registered.
+    private boolean tryAcquireBehindWaiters(AcquirePermitRequest request) {
+        final String bucketKey = request.bucketKey;
+        if (registry.hasWaiters(bucketKey)) {
+            // Thread safety. The free slots and the waiters are read in separate steps before the acquire, so a racing offer
+            // or registration can let a direct acquire take a held slot. The tracker's compute still caps the bucket at the
+            // acquire's limit.
+            final int freeSlots = request.sharedLimit - tracker.inFlight(bucketKey);
+            if (freeSlots > 0) {
+                offerSharedSlots(bucketKey, freeSlots);
+            }
+            final int waiters = registry.waiterCount(bucketKey);
+            if (waiters > 0 && request.sharedLimit - tracker.inFlight(bucketKey) <= waiters) {
+                return false;
+            }
+        }
+        return tracker.tryAcquire(request);
+    }
+
+    // Registers the coordinator of a denied queueing acquire, so a freed slot is pushed to it as a grant. It is looked up
+    // by ephemeral id in this node's applied membership, since sendGrant needs its address. A coordinator absent there (its
+    // join or restart is not applied here yet) or not connected is not registered. That
+    // includes the short window before this service's listener refreshes coordinatorsByEphemeralId for a new state.
+    // Losing ownership meanwhile is reported as not_owner. grantInFlight says whether the coordinator already had an
+    // offered grant in flight when this acquire arrived.
+    private AcquirePermitResponse registerRemoteWaiterOnDenial(AcquirePermitRequest request, boolean grantInFlight) {
+        final DiscoveryNode coordinator = reachableCoordinator(request.bucketKey, request.coordinatorId);
+        if (coordinator == null) {
+            return AcquirePermitResponse.DENIED;
+        }
+        if (registerDeniedWaiter(request.bucketKey, coordinator, request.sharedLimit) == false) {
+            return AcquirePermitResponse.NOT_OWNER;
+        }
+        if (grantInFlight) {
+            pushGrantForDeniedAcquire(request, coordinator);
+        }
+        return AcquirePermitResponse.DENIED_AND_REGISTERED;
+    }
+
+    // Offers skip a coordinator whose grant is in flight, and its acquires are denied while free slots are held for the
+    // waiters. So while every waiter still has its held slot, push it one more grant for this denied acquire, and its
+    // queue drains as fast as its requests arrive. Each denied acquire adds at most one such grant, so a paused
+    // coordinator cannot pile up reservations. The grant has no pending marker, so its outcome never changes membership.
+    // It reserves under the acquire's limit, like the acquire itself.
+    private void pushGrantForDeniedAcquire(AcquirePermitRequest request, DiscoveryNode coordinator) {
+        final int freeSlots = request.sharedLimit - tracker.inFlight(request.bucketKey);
+        if (freeSlots < 1 || freeSlots < registry.waiterCount(request.bucketKey)) {
+            return;
+        }
+        final Grant grant = reserveGrant(request.bucketKey, request.sharedLimit, coordinator, null);
+        if (grant != null) {
+            sendGrant(grant);
+        }
+    }
+
+    // Starts every grant the owner pushes. Reserves one slot of bucketKey for target under sharedLimit, which callers pass
+    // positive, for the waiter an offer picked or, with offered null, for a denied acquire. Returns the grant, or null if
+    // the bucket is full or this node lost it after the reservation, which the fence then releases. A failure clears the
+    // offered waiter's pending marker, and a lost bucket also drops an offer's waiters, as the offer's entry check does.
+    @Nullable
+    private Grant reserveGrant(String bucketKey, int sharedLimit, DiscoveryNode target, @Nullable PickedWaiter offered) {
+        assert isSharedTierActive(sharedLimit) : "a grant reserved without a shared tier";
+        final PendingGrant marker = offered == null ? null : offered.marker();
+        final Reservation reservation = tracker.reserve(bucketKey, sharedLimit, target.getEphemeralId(), PERMIT_TTL_NANOS);
+        if (reservation == null) {
+            registry.clearPendingGrant(marker);
+            return null;
+        }
+        if (fenceIfOwnershipLost(bucketKey, reservation.permitId())) {
+            registry.clearPendingGrant(marker);
+            if (offered != null) {
+                registry.removeBucket(bucketKey);
+            }
+            return null;
+        }
+        return new Grant(reservation, target, marker);
+    }
+
+    // The coordinator a registration names by ephemeral id, or null if it is absent from the applied membership or not connected.
+    @Nullable
+    private DiscoveryNode reachableCoordinator(String bucketKey, String coordinatorId) {
+        final DiscoveryNode coordinator = coordinatorsByEphemeralId.get(coordinatorId);
+        if (coordinator == null || transportService.nodeConnected(coordinator) == false) {
+            logger.debug(
+                "Not registering waiter [{}] for bucket [{}]: {}",
+                coordinatorId,
+                bucketKey,
+                coordinator == null ? "absent from the applied cluster state" : "not connected"
+            );
+            return null;
+        }
+        return coordinator;
+    }
+
+    // Registers the coordinator of a denied queueing acquire, and returns false only if this node does not own the bucket.
+    // As the bucket's first waiter it offers a slot, since a release between the denial and the registration offered its
+    // slot to nobody. The grant may arrive before the denial, and then admits the retained request. The offer reserves
+    // through the tracker against the live limit, so it never over-admits. With other waiters it offers nothing, since a
+    // slot freed meanwhile was offered to them, and an offer here could only take a slot held for their next grants.
+    private boolean registerDeniedWaiter(String bucketKey, DiscoveryNode coordinator, int sharedLimit) {
+        final WaiterRegistration registration = registerWaiter(bucketKey, coordinator);
+        if (registration == WaiterRegistration.FIRST && tracker.inFlight(bucketKey) < sharedLimit) {
+            offerSharedSlots(bucketKey, 1);
+        }
+        return registration != WaiterRegistration.NOT_OWNER;
     }
 
     // Re-checks ownership after a successful tracker acquire; if the bucket moved in between, returns the permit and true.
@@ -592,6 +929,7 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
      * a later scan finds it expired, so at most once per {@link #FAILED_CHECK_TTL}, batched per coordinator. Retries end
      * when a check succeeds or the coordinator leaves the cluster; until then the permit stays counted (extra 429s rather
      * than over-admission).
+     * A check that removes a permit offers the freed slot to the bucket's waiters.
      */
     private void checkExpiredPermits(List<ExpiredPermit> expired) {
         if (stopped) {
@@ -612,6 +950,7 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
         }
         // Intentional: a drain triggered by admission inherits that request's ThreadContext (GENERIC preserves it), as
         // ACQUIRE/RELEASE do; CHECK_TASKS only reads the coordinator's task manager.
+        // A GRANT the drain triggers resumes its request in the context the queue captured for that request.
         try {
             threadPool.executor(ThreadPool.Names.GENERIC).execute(new AbstractRunnable() {
                 @Override
@@ -665,7 +1004,7 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
             final DiscoveryNode coordinator = coordinatorsByEphemeralId.get(entry.getKey());
             if (coordinator == null) {
                 // The coordinator incarnation is absent from the applied membership, matching removal cleanup.
-                entry.getValue().forEach(permit -> tracker.completeCheck(permit, false));
+                entry.getValue().forEach(permit -> completeCheck(permit, false));
                 continue;
             }
             final List<ExpiredPermit> permits = entry.getValue();
@@ -740,7 +1079,14 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
             return;
         }
         for (int i = 0; i < response.active.length; i++) {
-            tracker.completeCheck(expired.get(i), response.active[i]);
+            completeCheck(expired.get(i), response.active[i]);
+        }
+    }
+
+    // A permit freed by a task check has no release RPC behind it, so offer its slot here.
+    private void completeCheck(ExpiredPermit expired, boolean active) {
+        if (tracker.completeCheck(expired, active)) {
+            offerSharedSlots(expired.bucketKey, 1);
         }
     }
 
@@ -751,9 +1097,14 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
         }
     }
 
+    // A freed slot goes to the bucket's waiters, as in handleRelease.
     // releaseOnce: a double close (e.g. from both a completion and a failure path) releases only once.
     private Releasable releaseLocal(String bucketKey, String permitId) {
-        return Releasables.releaseOnce(() -> tracker.release(bucketKey, permitId));
+        return Releasables.releaseOnce(() -> {
+            if (tracker.release(bucketKey, permitId)) {
+                offerSharedSlots(bucketKey, 1);
+            }
+        });
     }
 
     // Closing does not wait for the owner to apply the release. SearchExecutionGate#execute closes the permit before
@@ -804,26 +1155,352 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
         return UUIDs.base64UUID();
     }
 
-    // OWNER-SIDE, reserved for request queueing (see REGISTER_WAITER_ACTION_NAME): this version keeps no waiters, so it
-    // refuses every registration. A coordinator told NOT_REGISTERED gets no grant for the bucket. Package-private for tests.
+    /**
+     * Wires this coordinator's request queues. Called once during node construction, before the transport service starts
+     * or a cluster state is applied, so no handler, listener or scheduled task of this service runs before it.
+     */
+    void setQueueService(WorkloadGroupQueueService queueService) {
+        this.queueService = Objects.requireNonNull(queueService);
+    }
+
+    // Owner side. Registers a coordinator as a waiter and offers any free capacity, since no later release may come to
+    // wake its requests. Package-private for tests.
     RegisterWaiterResponse handleRegisterWaiter(RegisterWaiterRequest request) {
-        return RegisterWaiterResponse.NOT_REGISTERED;
+        if (isStillOwner(request.bucketKey) == false) {
+            return RegisterWaiterResponse.NOT_REGISTERED;
+        }
+        final int sharedLimit = currentSharedLimit(request.bucketKey);
+        if (isSharedTierActive(sharedLimit) == false) {
+            return RegisterWaiterResponse.NOT_REGISTERED;
+        }
+        // This node registers itself without a lookup, and any other coordinator is looked up as on a denial.
+        final DiscoveryNode self = clusterService.localNode();
+        final DiscoveryNode coordinator = self.getEphemeralId().equals(request.coordinatorId)
+            ? self
+            : reachableCoordinator(request.bucketKey, request.coordinatorId);
+        if (coordinator == null) {
+            return RegisterWaiterResponse.NOT_REGISTERED;
+        }
+        if (registerWaiter(request.bucketKey, coordinator) == WaiterRegistration.NOT_OWNER) {
+            return RegisterWaiterResponse.NOT_REGISTERED;
+        }
+        // Offer up to the live limit. The tracker stops at the capacity actually free, retained old records included.
+        offerSharedSlots(request.bucketKey, sharedLimit);
+        return isStillOwner(request.bucketKey) ? RegisterWaiterResponse.REGISTERED : RegisterWaiterResponse.NOT_REGISTERED;
+    }
+
+    // Owner side. Records that a coordinator waits on a bucket this node owns (see SharedWaiterRegistry#addWaiter).
+    private WaiterRegistration registerWaiter(String bucketKey, DiscoveryNode coordinator) {
+        if (isStillOwner(bucketKey) == false) {
+            return WaiterRegistration.NOT_OWNER;
+        }
+        final boolean first = registry.addWaiter(bucketKey, coordinator);
+        // Ownership may have moved after the pre-check, and a prune that already ran would miss this insertion.
+        if (isStillOwner(bucketKey) == false) {
+            registry.removeWaiter(bucketKey, coordinator);
+            return WaiterRegistration.NOT_OWNER;
+        }
+        return first ? WaiterRegistration.FIRST : WaiterRegistration.ADDED;
+    }
+
+    private enum WaiterRegistration {
+        NOT_OWNER,
+        // The bucket had no waiter, so a slot freed just before may have been offered to nobody (see registerDeniedWaiter).
+        FIRST,
+        ADDED
     }
 
     // OWNER-SIDE release of a permit this node granted. A release of a permit it does not hold is a no-op. Package-private
     // for tests.
+    // Only a release that removed a recorded permit offers its slot, so a speculative or repeated release never produces
+    // a phantom grant.
     void handleRelease(ReleasePermitRequest request) {
-        tracker.release(request.bucketKey, request.permitId);
+        if (tracker.release(request.bucketKey, request.permitId)) {
+            offerSharedSlots(request.bucketKey, 1);
+        }
     }
 
-    // COORDINATOR-SIDE, reserved for request queueing (see GRANT_ACTION_NAME): this version holds no queued request to
-    // admit with a pushed permit, so it answers every grant with nothing admitted, telling the owner that issued it that
-    // the reserved permit went unused. Package-private for tests.
+    // The bucket's shared_limit in the applied cluster state, or UNSET_LIMIT if its group is gone or has no valid one. An
+    // offer reads it live for each reservation, since a release or registration carries no limit. A grant pushed for a
+    // denied acquire reserves under that acquire's limit instead, like the acquire itself (see handleAcquire).
+    private int currentSharedLimit(String bucketKey) {
+        final WorkloadGroup workloadGroup = clusterService.state()
+            .metadata()
+            .workloadGroups()
+            .get(WorkloadGroupService.groupIdOf(bucketKey));
+        return workloadGroup == null
+            ? WorkloadGroupThrottleSettings.UNSET_LIMIT
+            : sharedLimitOrUnset(workloadGroup.getMutableWorkloadGroupFragment().getThrottling());
+    }
+
+    /**
+     * Offers up to {@code slotsToOffer} freed shared slots to the coordinators registered with this owner, one reserved
+     * permit per grant. Each event offers what it freed.
+     * <ul>
+     *   <li>A release, a task check that freed a permit, a grant reply that admitted, and a denial that registers the
+     *       bucket's first waiter offer one.</li>
+     *   <li>A coordinator purge offers what it freed, and a {@code shared_limit} increase the added slots.</li>
+     *   <li>A direct acquire behind waiters offers the slots free under its limit.</li>
+     *   <li>A REGISTER_WAITER offers up to the live limit, since no later release may come.</li>
+     * </ul>
+     * So normal completion stays O(one grant). The owner knows which coordinators wait but not how many requests each
+     * holds, so a bulk offer can send excess grants to a shallow queue, whose replies return them. The batch is capped by
+     * the most the registered coordinators could retain, so an extreme limit cannot cause an unbounded burst. A grant
+     * pushed for a denied acquire reserves its slot outside this method.
+     * <p>
+     * Thread safety. It runs concurrently on transport threads (the acquire, release and registration handlers, and GRANT
+     * and task-check replies), on GENERIC (cluster-change offers and expiry checks), on the local acquire path, and on the
+     * thread that closes a local permit. It holds no lock across passes, and each registry and tracker step takes only its
+     * own per-bucket lock (see {@link SharedWaiterRegistry}). Each reservation is one tracker compute against the live
+     * limit, so an offer never reserves past it. Picking a remote waiter installs its pending marker, so while this node
+     * keeps the bucket, offers have at most one GRANT in flight to each coordinator incarnation. Picking, reserving and
+     * rotating are separate steps, so two offers can both pick the local waiter, and an acquire that races a reservation
+     * can take the slot, which ends the offer without rotating. A GRANT to a coordinator that disconnected after the
+     * connection check fails inline, so its reclaim offers the slot again on this thread. The reclaim or the nested offer's
+     * connection check drops that waiter, so the nesting stays bounded.
+     */
+    private void offerSharedSlots(String bucketKey, int slotsToOffer) {
+        // Lock-free skip with no registered waiter, always the case for a group without a queue. A first waiter's
+        // registration offers again, so a slot freed before it registers is still offered.
+        if (registry.hasWaiters(bucketKey) == false) {
+            return;
+        }
+        if (isStillOwner(bucketKey) == false) {
+            // A former owner must never turn a retained permit record into a new reservation. This also prunes a waiter
+            // that a registration racing the ownership loss inserted.
+            registry.removeBucket(bucketKey);
+            return;
+        }
+        if (slotsToOffer <= 0) {
+            return;
+        }
+
+        final int initialWaiterCount = registry.waiterCount(bucketKey);
+        if (initialWaiterCount == 0) {
+            return;
+        }
+        // Each coordinator retains at most MAX_GROUP_QUEUE_DEPTH requests of the group, which bounds this bucket's demand.
+        final long maximumRepresentedDemand = (long) initialWaiterCount * WorkloadGroupQueueSettings.MAX_GROUP_QUEUE_DEPTH;
+        final int offerBudget = (int) Math.min(slotsToOffer, maximumRepresentedDemand);
+        // Caps the passes, so registrations that keep arriving cannot keep the loop running (see OFFER_EXTRA_PASSES).
+        final long maxAttempts = offerBudget + (long) initialWaiterCount * OFFER_PASSES_PER_INITIAL_WAITER + OFFER_EXTRA_PASSES;
+        int offered = 0;
+        for (long attempt = 0; attempt < maxAttempts && offered < offerBudget; attempt++) {
+            final PickedWaiter picked = registry.pickEligibleWaiter(bucketKey);
+            if (picked == null) {
+                return; // no waiters, or every remote waiter already has an unacknowledged grant
+            }
+            // Re-read per reservation, so a concurrent limit decrease stops a bulk offer.
+            final int sharedLimit = currentSharedLimit(bucketKey);
+            if (isSharedTierActive(sharedLimit) == false) {
+                registry.clearPendingGrant(picked.marker());
+                // No grant can follow without a shared tier, so drop the bucket's waiters, re-checked under the map lock as
+                // in scheduleWaiterRemovalForLostSharedTiers. This also drops a coordinator that registered after that cleanup.
+                registry.removeBucketIf(bucketKey, key -> isSharedTierActive(currentSharedLimit(key)) == false);
+                return;
+            }
+            // Reserve the slot for the waiter, so a concurrent acquire cannot take it and the waiter's purge covers it. If a
+            // racing acquire filled the bucket, stop. The waiter was not rotated, so the next freed slot still goes to it. A
+            // bucket this node lost meanwhile stops the offer too.
+            final Grant grant = reserveGrant(bucketKey, sharedLimit, picked.coordinator(), picked);
+            if (grant == null) {
+                return;
+            }
+            // The turn is used only once a slot is reserved, so rotate the waiter to the tail now. Accepted: two concurrent
+            // offers can both pick a local head waiter, and the second grant then admits its next request or finds none.
+            registry.rotateToTail(bucketKey, grant.target());
+            if (grant.marker() == null) {
+                final LocalGrantResult result = consumeGrantLocal(grant);
+                if (result == LocalGrantResult.STOP) {
+                    return;
+                }
+                if (result == LocalGrantResult.ADMITTED) {
+                    offered++;
+                }
+                // NO_DEMAND removed this waiter and released the reservation, then registered the waiter again if a request
+                // parked meanwhile, so the next pass retries the same event slot. During the brief removal, a slot freed by
+                // a release on another thread waits for the next acquire or registration in the bucket.
+            } else if (transportService.nodeConnected(grant.target()) == false) {
+                // Drop a disconnected waiter and return its slot here, in the bounded loop, rather than through sendGrant.
+                registry.removeWaiter(bucketKey, grant.target());
+                registry.clearPendingGrant(grant.marker());
+                tracker.release(grant.reservation());
+            } else {
+                // The pending marker the pick installed makes other offers skip this waiter until the reply.
+                if (sendGrant(grant)) {
+                    offered++;
+                }
+            }
+        }
+    }
+
+    private enum LocalGrantResult {
+        ADMITTED,
+        NO_DEMAND,
+        STOP
+    }
+
+    // Owner side. Consumes a grant for a local waiter without a network hop, and assigns the reservation to the admitted
+    // task as a GRANT's reply does. ADMITTED spends one event slot, NO_DEMAND releases the reservation so the slot is
+    // retried, and STOP ends the offer. The admitted permit's close() offers again only when its request completes, and an
+    // unused reservation is released directly rather than closed, so the caller's loop never recurses.
+    private LocalGrantResult consumeGrantLocal(Grant grant) {
+        final Reservation reservation = grant.reservation();
+        final String bucketKey = reservation.bucketKey();
+        final OptionalLong admitted;
+        try {
+            admitted = queueService.admitWithPermit(bucketKey, releaseLocal(bucketKey, reservation.permitId()));
+        } catch (Exception e) {
+            // Nothing after the queue's poll throws, since its hand-off to GENERIC queues even at shutdown. So a failure
+            // here took no request. Return the slot and stop the offer rather than retry. The waiter stays registered.
+            logger.debug("Queue grant admit failed for bucket [" + bucketKey + "]", e);
+            tracker.release(reservation);
+            return LocalGrantResult.STOP;
+        }
+        if (admitted.isEmpty()) {
+            // This coordinator retains nothing for the bucket. Deregister it before freeing the slot, as reclaimUnusedGrant
+            // does, so a concurrent offer cannot pick it for that slot.
+            registry.removeWaiter(bucketKey, grant.target());
+            tracker.release(reservation);
+            // A request that parks after the poll can be denied while this coordinator is still registered or the slot
+            // still reserved, and then its registration offers nothing. So register again for it, and the caller's next
+            // pass offers the freed slot.
+            if (queueService.hasWaiting(WorkloadGroupService.groupIdOf(bucketKey), bucketKey)) {
+                registerWaiter(bucketKey, grant.target());
+            }
+            return LocalGrantResult.NO_DEMAND;
+        }
+        // A search that already finished released the reservation, and assigning it never re-creates it.
+        tracker.assignTask(reservation, admitted.getAsLong());
+        return LocalGrantResult.ADMITTED;
+    }
+
+    // Visible for tests.
+    int waiterCount(String bucketKey) {
+        return registry.waiterCount(bucketKey);
+    }
+
+    // Ends a remote hand-off whose grant admitted nothing this owner learned of. Unless it registered again meanwhile, the
+    // coordinator is deregistered atomically with clearing its marker, before the reservation is released, so it cannot be
+    // offered the slot that frees. The release is by exact permit id even if an ownership change cleared the marker, so an
+    // old reservation is not carried until TTL if this node regains the bucket. A grant without a marker leaves membership
+    // alone.
+    private void reclaimUnusedGrant(Grant grant) {
+        registry.resolveUnusedGrant(grant.marker());
+        if (tracker.release(grant.reservation())) {
+            offerSharedSlots(grant.reservation().bucketKey(), 1);
+        }
+    }
+
+    // Owner side. Pushes one reserved permit to a waiting coordinator, whose reply names the task it admitted, which the
+    // reservation is assigned to, or none, which returns the reservation. An offer's pending marker stays until a transport
+    // callback or ownership cleanup removes it, and a grant for a denied acquire has none. Returns whether it was sent.
+    private boolean sendGrant(Grant grant) {
+        final Reservation reservation = grant.reservation();
+        final String bucketKey = reservation.bucketKey();
+        // Ownership moved after the reservation, so reclaim it.
+        if (isStillOwner(bucketKey) == false) {
+            tracker.release(reservation);
+            registry.clearPendingGrant(grant.marker());
+            registry.removeBucket(bucketKey);
+            return false;
+        }
+        final TransportRequestOptions options = TransportRequestOptions.builder().withTimeout(GRANT_TIMEOUT).build();
+        transportService.sendRequest(
+            grant.target(),
+            GRANT_ACTION_NAME,
+            new GrantPermitRequest(bucketKey, reservation.permitId()),
+            options,
+            new TransportResponseHandler<GrantPermitResponse>() {
+                @Override
+                public GrantPermitResponse read(StreamInput in) throws IOException {
+                    return new GrantPermitResponse(in);
+                }
+
+                @Override
+                public void handleResponse(GrantPermitResponse response) {
+                    if (response.admittedTaskId.isEmpty()) {
+                        reclaimUnusedGrant(grant);
+                        return;
+                    }
+                    // Assign before clearing the marker, even if an ownership change cleared it, since the record counts a
+                    // running search. A release that overtook this reply already removed the record, and assigning never
+                    // re-creates it. A check pending on the unassigned record is fenced by the record's identity.
+                    tracker.assignTask(reservation, response.admittedTaskId.getAsLong());
+                    if (registry.clearPendingGrant(grant.marker())) {
+                        // A bulk offer may have stopped at this pending waiter, so continue one slot at a time.
+                        offerSharedSlots(bucketKey, 1);
+                    }
+                }
+
+                @Override
+                public void handleException(TransportException exp) {
+                    // No retry, since delivery is ambiguous. Accepted: if the coordinator did admit a request (its reply was
+                    // lost or late), the reservation is reclaimed anyway, so that search runs uncounted, at most one beyond
+                    // shared_limit per lost reply. Rare, since the coordinator replies right after one in-memory poll.
+                    logger.debug(
+                        "Shared throttle grant to [{}] for bucket [{}] failed; resolving waiter and reclaiming",
+                        grant.target().getId(),
+                        bucketKey
+                    );
+                    reclaimUnusedGrant(grant);
+                }
+
+                @Override
+                public String executor() {
+                    return ThreadPool.Names.SAME;
+                }
+            }
+        );
+        return true;
+    }
+
+    // Coordinator side. Admits the bucket's oldest waiting request with the pushed permit and answers with its task id,
+    // or with none if there was nothing to admit or the admit failed. The reply goes to the owner that issued the grant,
+    // even if this node's ring has moved the bucket since. Runs on the transport thread, where the queue only polls its
+    // head under a short lock and completes the listener on an executor. Package-private for tests.
     GrantPermitResponse handleGrant(GrantPermitRequest request) {
-        return GrantPermitResponse.NOT_ADMITTED;
+        final DiscoveryNode owner = ring.get().ownerFor(request.bucketKey).orElse(null);
+        final OptionalLong admitted;
+        try {
+            admitted = queueService.admitWithPermit(request.bucketKey, reservedPermit(owner, request.bucketKey, request.permitId));
+        } catch (Exception e) {
+            logger.warn("Queue grant admit failed for bucket [" + request.bucketKey + "]", e);
+            return GrantPermitResponse.NOT_ADMITTED;
+        }
+        return new GrantPermitResponse(admitted);
     }
 
-    // Message-less markers; WorkloadGroupService composes the user-facing 429. "Denied": the bucket is at its shared limit.
+    // Releases a consumed grant's permit to the owner this node's ring named when the grant arrived. A grant that admitted
+    // nothing is returned by its reply instead.
+    // Accepted: the grant does not name its issuer, so if this ring had already moved the bucket, the release is a no-op.
+    // Once the issuing owner applies the move it no longer admits for the bucket, so only its periodic sweep finds the
+    // expired record, and the expiry check frees the slot up to PERMIT_TTL plus SWEEP_INTERVAL after the admitted search
+    // ends. Until then it counts the slot, which only affects requests still routed to it, during the membership apply
+    // window or if the bucket returns to it.
+    private Releasable reservedPermit(DiscoveryNode owner, String bucketKey, String permitId) {
+        if (owner == null) {
+            return () -> {}; // ring empty, so the assigned reservation's expiry check reclaims it once its search ends
+        }
+        if (owner.equals(clusterService.localNode())) {
+            return releaseLocal(bucketKey, permitId);
+        }
+        return releaseRemote(owner, bucketKey, permitId);
+    }
+
+    // The number of remote coordinator incarnations with an unacknowledged GRANT sent by an offer. Visible for tests.
+    int pendingGrantCount(String bucketKey) {
+        return registry.pendingGrantCount(bucketKey);
+    }
+
+    // One owner-push grant, the slot reserved for it, the coordinator it goes to, and the pending marker an offer installed
+    // for a remote waiter. The marker is null for the local waiter, whose grant consumeGrantLocal settles at once, and for a
+    // grant pushed for a denied acquire, whose outcome never changes membership.
+    private record Grant(Reservation reservation, DiscoveryNode target, @Nullable PendingGrant marker) {
+    }
+
+    // Message-less markers, since WorkloadGroupService composes the user-facing 429. A denial means the bucket is at
+    // its shared limit, or its free slots are held for its waiters.
     private static OpenSearchRejectedExecutionException deniedMarker() {
         return new DeniedMarkerException();
     }
@@ -1021,13 +1698,12 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
         static final String KEY_BUCKET = "bucket_key";
         static final String KEY_SHARED_LIMIT = "shared_limit";
         static final String KEY_PERMIT_ID = "permit_id";
-        // The coordinator's ephemeral id, for the purge on its removal and the expiry check.
+        // The coordinator's ephemeral id, for the purge on its removal, the expiry check, and waiter registration.
         static final String KEY_COORDINATOR = "coordinator_node_id";
         // The coordinator's search task, checked with CHECK_TASKS once the permit outlives its TTL.
         static final String KEY_COORDINATOR_TASK_ID = "coordinator_task_id";
-        // Reserved for request queueing: whether the coordinator retained the request and asks to be registered as a
-        // waiter for the bucket on a denial (see AcquirePermitResponse#registered). This version always sends false and
-        // ignores it on receipt. Added after 3.10, so a missing key reads as false.
+        // Whether the coordinator retained the request and needs waiter registration on a denial. Added
+        // after 3.10, so a missing key reads as false.
         static final String KEY_WANTS_QUEUE = "wants_queue";
 
         final String bucketKey;
@@ -1110,10 +1786,8 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
         final boolean granted;
         final boolean notOwner;
         /**
-         * Reserved for request queueing. On a denial of an acquire that set {@code wants_queue}: {@code true} means the
-         * owner registered the coordinator as a waiter for the bucket and will push it a grant when a slot frees,
-         * {@code false} that no grant follows from this denial. This version registers no waiters: it always sends
-         * {@code false} and ignores it on receipt. Added after 3.10, so a missing key reads as {@code false}.
+         * On a denial of an acquire that set {@code wants_queue}, whether the owner registered the coordinator as a
+         * waiter and will push it a grant when a slot frees. Added after 3.10, so a missing key reads as {@code false}.
          */
         final boolean registered;
 
@@ -1182,9 +1856,8 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
     }
 
     /**
-     * {@code coord -> owner}, reserved for request queueing: register this coordinator as a waiter for a bucket where it
-     * retains requests. The coordinator is named by its ephemeral id, as on an acquire. This version never sends one and
-     * refuses every one it receives ({@link RegisterWaiterResponse#NOT_REGISTERED}).
+     * {@code coord -> owner}. Register this coordinator as a waiter for a bucket where it retains requests. The
+     * coordinator is named by its ephemeral id, as on an acquire, and the owner then offers any free capacity.
      */
     static final class RegisterWaiterRequest extends TransportRequest {
         static final String KEY_BUCKET = "bucket_key";
@@ -1238,9 +1911,8 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
     }
 
     /**
-     * {@code owner -> coord}, reserved for request queueing. Grant: a reserved shared permit for a bucket the coordinator
-     * is registered as a waiter for. Carries no limit: the coordinator needs none. This version never sends one and admits
-     * nothing with one it receives.
+     * {@code owner -> coord}. A reserved shared permit for a bucket the coordinator is registered as a waiter for. It
+     * carries no limit, since the coordinator needs none.
      */
     static final class GrantPermitRequest extends TransportRequest {
         static final String KEY_BUCKET = "bucket_key";
@@ -1270,8 +1942,7 @@ public class WorkloadGroupSharedThrottleService implements ClusterStateListener 
 
     /**
      * {@code coord -> owner}: the outcome of a grant. Either the coordinator task the grant admitted, which then holds the
-     * reserved permit, or none: the coordinator had no request to admit, so the permit went unused. This version always
-     * answers none ({@link #NOT_ADMITTED}).
+     * reserved permit, or none, when the coordinator had no request to admit and the owner reclaims the permit.
      */
     static final class GrantPermitResponse extends TransportResponse {
         // The admitted coordinator task as a list of zero or one ids: empty means nothing was admitted, so no task id value
