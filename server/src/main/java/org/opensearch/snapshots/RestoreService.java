@@ -578,11 +578,14 @@ public class RestoreService implements ClusterStateApplier {
                                     final String restoredIndexUuid = request.preserveIndexUuid()
                                         ? validatePreservedIndexUuid(snapshotIndexMetadata, renamedIndexName, currentState)
                                         : UUIDs.randomBase64UUID();
-                                    indexMdBuilder.settings(
-                                        Settings.builder()
-                                            .put(snapshotIndexMetadata.getSettings())
-                                            .put(IndexMetadata.SETTING_INDEX_UUID, restoredIndexUuid)
-                                    );
+                                    final Settings.Builder newIndexSettingsBuilder = Settings.builder()
+                                        .put(snapshotIndexMetadata.getSettings())
+                                        .put(IndexMetadata.SETTING_INDEX_UUID, restoredIndexUuid);
+                                    if (request.preserveIndexUuid()) {
+                                        // new history uuid so repository metadata dedup does not reuse the source index's blob
+                                        newIndexSettingsBuilder.put(SETTING_HISTORY_UUID, UUIDs.randomBase64UUID());
+                                    }
+                                    indexMdBuilder.settings(newIndexSettingsBuilder);
                                     createIndexService.addRemoteStoreCustomMetadata(indexMdBuilder, false, currentState);
                                     shardLimitValidator.validateShardLimit(
                                         renamedIndexName,

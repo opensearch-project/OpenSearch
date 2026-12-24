@@ -13,6 +13,7 @@ import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.ClusterStateUpdateTask;
 import org.opensearch.cluster.metadata.IndexGraveyard;
+import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.Settings;
@@ -46,6 +47,26 @@ public class RestoreServicePreserveIndexUuidTests extends OpenSearchSingleNodeTe
             .get();
         assertThat(response.getRestoreInfo().failedShards(), equalTo(0));
         assertThat(getIndexUuid(INDEX), equalTo(originalUuid));
+    }
+
+    public void testRestoreWithPreserveIndexUuidGeneratesNewHistoryUuid() {
+        final String originalUuid = createIndexAndSnapshot();
+        final String originalHistoryUuid = getIndexHistoryUuid(INDEX);
+        assertAcked(client().admin().indices().prepareDelete(INDEX));
+        clearIndexGraveyard();
+
+        final RestoreSnapshotResponse response = client().admin()
+            .cluster()
+            .prepareRestoreSnapshot(REPO, SNAPSHOT)
+            .setIndices(INDEX)
+            .setPreserveIndexUuid(true)
+            .setWaitForCompletion(true)
+            .get();
+        assertThat(response.getRestoreInfo().failedShards(), equalTo(0));
+        assertThat(getIndexUuid(INDEX), equalTo(originalUuid));
+        final String restoredHistoryUuid = getIndexHistoryUuid(INDEX);
+        assertNotNull(restoredHistoryUuid);
+        assertThat(restoredHistoryUuid, not(equalTo(originalHistoryUuid)));
     }
 
     public void testRestoreWithoutPreserveIndexUuidGeneratesNewUuid() {
@@ -182,6 +203,18 @@ public class RestoreServicePreserveIndexUuidTests extends OpenSearchSingleNodeTe
             }
         });
         future.actionGet();
+    }
+
+    private String getIndexHistoryUuid(String index) {
+        return client().admin()
+            .cluster()
+            .prepareState()
+            .get()
+            .getState()
+            .metadata()
+            .index(index)
+            .getSettings()
+            .get(IndexMetadata.SETTING_HISTORY_UUID);
     }
 
     private String getIndexUuid(String index) {
