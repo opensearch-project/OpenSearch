@@ -25,6 +25,7 @@ import org.opensearch.storage.indexinput.SwitchableIndexInput;
 import org.opensearch.storage.indexinput.SwitchableIndexInputWrapper;
 import org.opensearch.storage.prefetch.TieredStoragePrefetchSettings;
 import org.opensearch.storage.utils.DirectoryUtils;
+import org.opensearch.storage.warmfullfile.ShardUseTracker;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.io.IOException;
@@ -50,6 +51,8 @@ public class TieredDirectory extends CompositeDirectory {
     private static final Logger logger = LogManager.getLogger(TieredDirectory.class);
 
     private final Supplier<TieredStoragePrefetchSettings> tieredStoragePrefetchSettingsSupplier;
+    // The query phases open on this shard; a whole file of the shard is unmapped only once they have ended.
+    private final ShardUseTracker shardUseTracker = new ShardUseTracker();
 
     public TieredDirectory(
         Directory localDirectory,
@@ -60,6 +63,11 @@ public class TieredDirectory extends CompositeDirectory {
     ) {
         super(localDirectory, remoteDirectory, fileCache, threadPool);
         this.tieredStoragePrefetchSettingsSupplier = tieredStoragePrefetchSettingsSupplier;
+    }
+
+    /** @return the tracker of the query phases open on this shard */
+    public ShardUseTracker shardUseTracker() {
+        return shardUseTracker;
     }
 
     @Override
