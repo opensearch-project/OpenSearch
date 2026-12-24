@@ -54,7 +54,7 @@ public class ConstraintTypes {
      */
     public static Predicate<Constraint.ConstraintParams> isIndexShardsPerNodeBreached() {
         return (params) -> {
-            int currIndexShardsOnNode = params.getNode().numShards(params.getIndex());
+            int currIndexShardsOnNode = params.indexShards;
             int allowedIndexShardsPerNode = (int) Math.ceil(params.getBalancer().avgShardsPerNode(params.getIndex()));
             return (currIndexShardsOnNode >= allowedIndexShardsPerNode);
         };
@@ -68,7 +68,7 @@ public class ConstraintTypes {
      */
     public static Predicate<Constraint.ConstraintParams> isPerIndexPrimaryShardsPerNodeBreached() {
         return (params) -> {
-            int perIndexPrimaryShardCount = params.getNode().numPrimaryShards(params.getIndex());
+            int perIndexPrimaryShardCount = params.indexPrimaryShards;
             int perIndexAllowedPrimaryShardCount = (int) Math.ceil(params.getBalancer().avgPrimaryShardsPerNode(params.getIndex()));
             return perIndexPrimaryShardCount >= perIndexAllowedPrimaryShardCount;
         };
@@ -81,7 +81,7 @@ public class ConstraintTypes {
      */
     public static Predicate<Constraint.ConstraintParams> isPrimaryShardsPerNodeBreached(float buffer) {
         return (params) -> {
-            int primaryShardCount = params.getNode().numPrimaryShards();
+            int primaryShardCount = params.primaryShards;
             int allowedPrimaryShardCount = (int) Math.ceil(params.getBalancer().avgPrimaryShardsPerNode() * (1 + buffer));
             return primaryShardCount >= allowedPrimaryShardCount;
         };
