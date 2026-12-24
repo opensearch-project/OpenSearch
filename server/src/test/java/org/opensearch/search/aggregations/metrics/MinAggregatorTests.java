@@ -94,6 +94,7 @@ import org.opensearch.search.aggregations.support.AggregationInspectionHelper;
 import org.opensearch.search.aggregations.support.CoreValuesSourceType;
 import org.opensearch.search.aggregations.support.ValuesSourceType;
 import org.opensearch.search.lookup.LeafDocLookup;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -795,7 +796,7 @@ public class MinAggregatorTests extends AggregatorTestCase {
         MinAggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
 
         aggregator.preCollection();
-        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
         aggregator.postCollection();
 
         InternalMin result1 = (InternalMin) aggregator.buildAggregation(0L);

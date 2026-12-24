@@ -80,6 +80,7 @@ import org.opensearch.search.aggregations.metrics.CardinalityAggregator.HybridCo
 import org.opensearch.search.aggregations.metrics.CardinalityAggregator.OrdinalsCollector;
 import org.opensearch.search.aggregations.pipeline.PipelineAggregator;
 import org.opensearch.search.aggregations.support.AggregationInspectionHelper;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -565,7 +566,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
                     pruningThreshold
                 );
                 aggregator.preCollection();
-                indexSearcher.search(query, aggregator);
+                SequentialSearch.search(indexSearcher, query, aggregator);
                 aggregator.postCollection();
 
                 MultiBucketConsumerService.MultiBucketConsumer reduceBucketConsumer = new MultiBucketConsumerService.MultiBucketConsumer(
@@ -637,7 +638,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
                     createAggregator(aggregationBuilder, indexSearcher, fieldType)
                 );
                 aggregator.preCollection();
-                indexSearcher.search(query, aggregator);
+                SequentialSearch.search(indexSearcher, query, aggregator);
                 aggregator.postCollection();
 
                 MultiBucketConsumerService.MultiBucketConsumer reduceBucketConsumer = new MultiBucketConsumerService.MultiBucketConsumer(
@@ -794,7 +795,7 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
                     )
                 );
                 aggregator.preCollection();
-                indexSearcher.search(query, aggregator);
+                SequentialSearch.search(indexSearcher, query, aggregator);
                 aggregator.postCollection();
 
                 MultiBucketConsumerService.MultiBucketConsumer reduceBucketConsumer = new MultiBucketConsumerService.MultiBucketConsumer(

@@ -57,7 +57,6 @@ import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.ReferenceManager;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.TermQuery;
-import org.apache.lucene.search.TotalHitCountCollector;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.Bits;
@@ -205,9 +204,7 @@ public abstract class EngineTestCase extends OpenSearchTestCase {
             engine.refresh("test");
         }
         try (Engine.Searcher searcher = engine.acquireSearcher("test")) {
-            final TotalHitCountCollector collector = new TotalHitCountCollector();
-            searcher.search(MatchAllDocsQuery.INSTANCE, collector);
-            assertThat(collector.getTotalHits(), equalTo(numDocs));
+            assertThat(searcher.count(MatchAllDocsQuery.INSTANCE), equalTo(numDocs));
         }
     }
 
@@ -1179,9 +1176,7 @@ public abstract class EngineTestCase extends OpenSearchTestCase {
             engine.refresh("test");
         }
         try (Engine.Searcher searcher = engine.acquireSearcher("test")) {
-            final TotalHitCountCollector collector = new TotalHitCountCollector();
-            searcher.search(MatchAllDocsQuery.INSTANCE, collector);
-            assertThat(collector.getTotalHits(), equalTo(numDocs));
+            assertThat(searcher.count(MatchAllDocsQuery.INSTANCE), equalTo(numDocs));
         }
     }
 
@@ -1404,9 +1399,7 @@ public abstract class EngineTestCase extends OpenSearchTestCase {
         assertVisibleCount(replicaEngine, lastFieldValue == null ? 0 : 1);
         if (lastFieldValue != null) {
             try (Engine.Searcher searcher = replicaEngine.acquireSearcher("test")) {
-                final TotalHitCountCollector collector = new TotalHitCountCollector();
-                searcher.search(new TermQuery(new Term("value", lastFieldValue)), collector);
-                assertThat(collector.getTotalHits(), equalTo(1));
+                assertThat(searcher.count(new TermQuery(new Term("value", lastFieldValue))), equalTo(1));
             }
         }
     }

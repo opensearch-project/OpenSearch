@@ -50,6 +50,7 @@ import org.apache.lucene.util.NumericUtils;
 import org.opensearch.common.UUIDs;
 import org.opensearch.common.util.BitMixer;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.util.Collections;
@@ -101,7 +102,7 @@ public class DocValuesSliceQueryTests extends OpenSearchTestCase {
 
             DocValuesSliceQuery query2 = new DocValuesSliceQuery("doubleField", id, max);
             assertThat(searcher.count(query2), equalTo(sliceCounters2[id]));
-            searcher.search(query1, new Collector() {
+            SequentialSearch.search(searcher, query1, new Collector() {
                 @Override
                 public LeafCollector getLeafCollector(LeafReaderContext context) throws IOException {
                     return new LeafCollector() {

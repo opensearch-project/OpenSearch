@@ -152,6 +152,7 @@ import org.opensearch.search.startree.StarTreeQueryContext;
 import org.opensearch.search.streaming.FlushMode;
 import org.opensearch.test.InternalAggregationTestCase;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.test.SequentialSearch;
 import org.opensearch.threadpool.TestThreadPool;
 import org.opensearch.threadpool.ThreadPool;
 import org.junit.After;
@@ -775,7 +776,7 @@ public abstract class AggregatorTestCase extends OpenSearchTestCase {
             }
         } else {
             root.preCollection();
-            searcher.search(rewritten, root);
+            SequentialSearch.search(searcher, rewritten, root);
             root.postCollection();
             aggs.add(root.buildTopLevel());
         }
@@ -892,7 +893,7 @@ public abstract class AggregatorTestCase extends OpenSearchTestCase {
             }
         } else {
             rootCount.preCollection();
-            searcher.search(rewritten, rootCount);
+            SequentialSearch.search(searcher, rewritten, rootCount);
             rootCount.postCollection();
             aggs.add(rootCount.buildTopLevel());
             totalCollectCount = rootCount.getCollectCount().get();
@@ -1018,7 +1019,7 @@ public abstract class AggregatorTestCase extends OpenSearchTestCase {
         );
 
         countingAggregator.preCollection();
-        searcher.search(query, countingAggregator);
+        SequentialSearch.search(searcher, query, countingAggregator);
         countingAggregator.postCollection();
         aggs.add(countingAggregator.buildTopLevel());
         if (compositeIndexFieldInfo != null && assertCollectorEarlyTermination) {

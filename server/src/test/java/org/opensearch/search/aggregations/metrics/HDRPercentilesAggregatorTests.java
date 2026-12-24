@@ -57,6 +57,7 @@ import org.opensearch.search.aggregations.AggregatorTestCase;
 import org.opensearch.search.aggregations.support.AggregationInspectionHelper;
 import org.opensearch.search.aggregations.support.CoreValuesSourceType;
 import org.opensearch.search.aggregations.support.ValuesSourceType;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -225,7 +226,7 @@ public class HDRPercentilesAggregatorTests extends AggregatorTestCase {
 
                 HDRPercentilesAggregator aggregator = createAggregator(builder, indexSearcher, fieldType);
                 aggregator.preCollection();
-                indexSearcher.search(query, aggregator);
+                SequentialSearch.search(indexSearcher, query, aggregator);
                 aggregator.postCollection();
                 verify.accept((InternalHDRPercentiles) aggregator.buildAggregation(0L));
 

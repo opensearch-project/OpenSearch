@@ -51,6 +51,7 @@ import org.opensearch.search.aggregations.AggregatorTestCase;
 import org.opensearch.search.aggregations.BucketCollector;
 import org.opensearch.search.aggregations.LeafBucketCollector;
 import org.opensearch.search.internal.SearchContext;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.util.Collections;
@@ -91,7 +92,7 @@ public class BestBucketsDeferringCollectorTests extends AggregatorTestCase {
         Set<Integer> deferredCollectedDocIds = new HashSet<>();
         collector.setDeferredCollector(Collections.singleton(bla(deferredCollectedDocIds)));
         collector.preCollection();
-        indexSearcher.search(termQuery, collector);
+        SequentialSearch.search(indexSearcher, termQuery, collector);
         collector.postCollection();
         collector.prepareSelectedBuckets(0);
 
@@ -105,7 +106,7 @@ public class BestBucketsDeferringCollectorTests extends AggregatorTestCase {
         deferredCollectedDocIds = new HashSet<>();
         collector.setDeferredCollector(Collections.singleton(bla(deferredCollectedDocIds)));
         collector.preCollection();
-        indexSearcher.search(MatchAllDocsQuery.INSTANCE, collector);
+        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, collector);
         collector.postCollection();
         collector.prepareSelectedBuckets(0);
 

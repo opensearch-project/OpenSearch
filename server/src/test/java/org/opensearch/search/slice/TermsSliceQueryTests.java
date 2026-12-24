@@ -50,6 +50,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.StringHelper;
 import org.opensearch.common.UUIDs;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.util.Collections;
@@ -111,7 +112,7 @@ public class TermsSliceQueryTests extends OpenSearchTestCase {
         for (int id = 0; id < max; id++) {
             TermsSliceQuery query1 = new TermsSliceQuery("uuid", id, max);
             assertThat(searcher.count(query1), equalTo(sliceCounters[id]));
-            searcher.search(query1, new Collector() {
+            SequentialSearch.search(searcher, query1, new Collector() {
                 @Override
                 public LeafCollector getLeafCollector(LeafReaderContext context) throws IOException {
                     return new LeafCollector() {

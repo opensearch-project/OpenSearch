@@ -88,6 +88,7 @@ import org.opensearch.search.aggregations.support.CoreValuesSourceType;
 import org.opensearch.search.aggregations.support.ValueType;
 import org.opensearch.search.aggregations.support.ValuesSourceType;
 import org.opensearch.search.lookup.LeafDocLookup;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -465,7 +466,7 @@ public class MaxAggregatorTests extends AggregatorTestCase {
 
         GlobalAggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
         aggregator.preCollection();
-        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
         aggregator.postCollection();
 
         Global global = (Global) aggregator.buildTopLevel();
@@ -510,7 +511,7 @@ public class MaxAggregatorTests extends AggregatorTestCase {
 
         MaxAggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
         aggregator.preCollection();
-        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
         aggregator.postCollection();
 
         InternalMax max = (InternalMax) aggregator.buildAggregation(0L);
@@ -719,7 +720,7 @@ public class MaxAggregatorTests extends AggregatorTestCase {
 
         GlobalAggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
         aggregator.preCollection();
-        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
         aggregator.postCollection();
 
         Global global = (Global) aggregator.buildTopLevel();
@@ -761,7 +762,7 @@ public class MaxAggregatorTests extends AggregatorTestCase {
 
         TermsAggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
         aggregator.preCollection();
-        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
         aggregator.postCollection();
 
         Terms terms = (Terms) aggregator.buildTopLevel();
@@ -814,7 +815,7 @@ public class MaxAggregatorTests extends AggregatorTestCase {
 
         BucketCollector bucketCollector = MultiBucketCollector.wrap(maxAggregator, countAggregator);
         bucketCollector.preCollection();
-        indexSearcher.search(MatchAllDocsQuery.INSTANCE, bucketCollector);
+        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, bucketCollector);
         bucketCollector.postCollection();
 
         InternalMax max = (InternalMax) maxAggregator.buildAggregation(0L);
@@ -864,7 +865,7 @@ public class MaxAggregatorTests extends AggregatorTestCase {
 
             BucketCollector bucketCollector = MultiBucketCollector.wrap(maxAggregator, countAggregator, termsAggregator);
             bucketCollector.preCollection();
-            indexSearcher.search(MatchAllDocsQuery.INSTANCE, bucketCollector);
+            SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, bucketCollector);
             bucketCollector.postCollection();
 
             InternalMax max = (InternalMax) maxAggregator.buildTopLevel();
@@ -919,7 +920,7 @@ public class MaxAggregatorTests extends AggregatorTestCase {
 
         MaxAggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
         aggregator.preCollection();
-        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
         aggregator.postCollection();
 
         InternalMax max = (InternalMax) aggregator.buildAggregation(0L);
@@ -964,7 +965,7 @@ public class MaxAggregatorTests extends AggregatorTestCase {
 
         MaxAggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
         aggregator.preCollection();
-        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
         aggregator.postCollection();
 
         InternalMax max = (InternalMax) aggregator.buildAggregation(0L);
@@ -980,7 +981,7 @@ public class MaxAggregatorTests extends AggregatorTestCase {
 
         aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
         aggregator.preCollection();
-        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
         aggregator.postCollection();
 
         max = (InternalMax) aggregator.buildAggregation(0L);
@@ -1014,7 +1015,7 @@ public class MaxAggregatorTests extends AggregatorTestCase {
         MaxAggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
 
         aggregator.preCollection();
-        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
         aggregator.postCollection();
 
         InternalMax result1 = (InternalMax) aggregator.buildAggregation(0L);
