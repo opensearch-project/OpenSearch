@@ -48,6 +48,7 @@ import org.opensearch.tools.jackson.core.StreamConstraintsException;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -916,6 +917,33 @@ public class XContentParserTests extends OpenSearchTestCase {
         }
         builder.endArray();
         return tokens;
+    }
+
+    public void testYamlBigIntegerAfterNonFiniteNumber() throws IOException {
+        for (double value : new double[] { Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, Double.NaN }) {
+            try (XContentBuilder builder = YamlXContent.contentBuilder()) {
+                builder.startArray().value(value).value(1).value(Long.MAX_VALUE).endArray();
+                try (XContentParser parser = createParser(builder)) {
+                    assertEquals(XContentParser.Token.START_ARRAY, parser.nextToken());
+                    assertEquals(XContentParser.Token.VALUE_NUMBER, parser.nextToken());
+                    assertEquals(value, parser.doubleValue(), 0.0);
+                    assertEquals(XContentParser.Token.VALUE_NUMBER, parser.nextToken());
+                    assertEquals(BigInteger.ONE, parser.bigIntegerValue());
+                    assertEquals(XContentParser.Token.VALUE_NUMBER, parser.nextToken());
+                    assertEquals(BigInteger.valueOf(Long.MAX_VALUE), parser.bigIntegerValue());
+                    assertEquals(XContentParser.Token.END_ARRAY, parser.nextToken());
+                }
+            }
+        }
+    }
+
+    public void testYamlBigIntegerRejectsNonFiniteNumbers() throws IOException {
+        for (String value : new String[] { "-.inf", ".inf", ".NaN" }) {
+            try (XContentParser parser = createParser(YamlXContent.yamlXContent, value)) {
+                assertEquals(XContentParser.Token.VALUE_NUMBER, parser.nextToken());
+                expectThrows(JsonParseException.class, parser::bigIntegerValue);
+            }
+        }
     }
 
     public void testYamlBooleanParsing() throws IOException {
