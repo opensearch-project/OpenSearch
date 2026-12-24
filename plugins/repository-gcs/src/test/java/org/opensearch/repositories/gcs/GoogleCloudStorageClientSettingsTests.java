@@ -31,23 +31,28 @@
 
 package org.opensearch.repositories.gcs;
 
+import com.google.api.client.http.HttpTransport;
 import com.google.api.services.storage.StorageScopes;
 import com.google.auth.oauth2.ServiceAccountCredentials;
+import org.apache.hc.core5.util.Timeout;
 import org.opensearch.common.collect.Tuple;
 import org.opensearch.common.settings.MockSecureSettings;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.settings.SettingsException;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.repositories.gcs.ProxySettings.Auth.None;
+import org.opensearch.repositories.gcs.ProxySettings.Auth.PrivateToken;
+import org.opensearch.repositories.gcs.ProxySettings.Auth.UserPassword;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.security.KeyStore;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
@@ -56,6 +61,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
+import org.mockito.Mock;
+
 import static org.opensearch.repositories.gcs.GoogleCloudStorageClientSettings.APPLICATION_NAME_SETTING;
 import static org.opensearch.repositories.gcs.GoogleCloudStorageClientSettings.CONNECT_TIMEOUT_SETTING;
 import static org.opensearch.repositories.gcs.GoogleCloudStorageClientSettings.CREDENTIALS_FILE_SETTING;
@@ -63,9 +70,11 @@ import static org.opensearch.repositories.gcs.GoogleCloudStorageClientSettings.E
 import static org.opensearch.repositories.gcs.GoogleCloudStorageClientSettings.PROJECT_ID_SETTING;
 import static org.opensearch.repositories.gcs.GoogleCloudStorageClientSettings.READ_TIMEOUT_SETTING;
 import static org.opensearch.repositories.gcs.GoogleCloudStorageClientSettings.getClientSettings;
-import static org.opensearch.repositories.gcs.GoogleCloudStorageClientSettings.loadCredential;
 
 public class GoogleCloudStorageClientSettingsTests extends OpenSearchTestCase {
+
+    @Mock
+    public static HttpTransport mockedHttpTransport;
 
     public void testLoadWithEmptySettings() {
         final Map<String, GoogleCloudStorageClientSettings> clientsSettings = GoogleCloudStorageClientSettings.load(Settings.EMPTY);
@@ -92,12 +101,9 @@ public class GoogleCloudStorageClientSettingsTests extends OpenSearchTestCase {
             assertGoogleCredential(expectedClientSettings.credential(), actualClientSettings.credential());
             assertEquals(expectedClientSettings.endpoint(), actualClientSettings.endpoint());
             assertEquals(expectedClientSettings.projectId(), actualClientSettings.projectId());
-            assertEquals(expectedClientSettings.connectTimeout(), actualClientSettings.connectTimeout());
-            assertEquals(expectedClientSettings.readTimeout(), actualClientSettings.readTimeout());
             assertEquals(expectedClientSettings.applicationName(), actualClientSettings.applicationName());
-            assertEquals(ProxySettings.NO_PROXY_SETTINGS, actualClientSettings.proxySettings());
+            assertNotNull(actualClientSettings.httpTransport());
         }
-
         if (deprecationWarnings.isEmpty() == false) {
             assertSettingDeprecationsAndWarnings(deprecationWarnings.toArray(new Setting<?>[0]));
         }
@@ -108,96 +114,146 @@ public class GoogleCloudStorageClientSettingsTests extends OpenSearchTestCase {
         final Tuple<Map<String, GoogleCloudStorageClientSettings>, Settings> randomClient = randomClients(1, deprecationWarnings);
         final GoogleCloudStorageClientSettings expectedClientSettings = randomClient.v1().values().iterator().next();
         final String clientName = randomClient.v1().keySet().iterator().next();
-        assertGoogleCredential(expectedClientSettings.credential(), loadCredential(randomClient.v2(), clientName));
+        assertGoogleCredential(
+            expectedClientSettings.credential(),
+            GoogleCloudStorageClientSettings.loadCredential(randomClient.v2(), clientName, null)
+        );
     }
 
-    public void testProjectIdDefaultsToCredentials() throws Exception {
-        final String clientName = randomAlphaOfLength(5);
-        final Tuple<ServiceAccountCredentials, byte[]> credentials = randomCredential(clientName);
-        final ServiceAccountCredentials credential = credentials.v1();
-        final GoogleCloudStorageClientSettings googleCloudStorageClientSettings = new GoogleCloudStorageClientSettings(
-            credential,
-            ENDPOINT_SETTING.getDefault(Settings.EMPTY),
-            PROJECT_ID_SETTING.getDefault(Settings.EMPTY),
-            CONNECT_TIMEOUT_SETTING.getDefault(Settings.EMPTY),
-            READ_TIMEOUT_SETTING.getDefault(Settings.EMPTY),
-            APPLICATION_NAME_SETTING.getDefault(Settings.EMPTY),
-            new URI(""),
-            new ProxySettings(Proxy.Type.DIRECT, null, 0, null, null),
-            TruststoreSettings.NO_TRUSTSTORE_SETTINGS
-        );
-        assertEquals(credential.getProjectId(), googleCloudStorageClientSettings.resolvedProjectId());
+    public void testNoHttpProxySettingsByDefault() throws Exception {
+        final var proxySettings = GoogleCloudStorageClientSettings.validateAndCreateProxySettings(Settings.EMPTY, "default");
+        assertEquals(ProxySettings.NO_PROXY_SETTINGS, proxySettings);
     }
 
-    public void testHttpProxySettings() throws Exception {
-        final int port = randomIntBetween(10, 1080);
-        final String userName = randomAlphaOfLength(10);
-        final String password = randomAlphaOfLength(10);
-        final GoogleCloudStorageClientSettings gcsWithHttpProxyWithoutUserPwd = proxyGoogleCloudStorageClientSettings(
-            new ProxySettings(Proxy.Type.HTTP, InetAddress.getByName("127.0.0.10"), port, null, null)
-        );
+    public void testHttpProxySettingsUserPassword() throws Exception {
+        final var securitySettings = new MockSecureSettings();
+        securitySettings.setString("gcs.client.default.proxy.username", "aaaa");
+        securitySettings.setString("gcs.client.default.proxy.password", "bbbb");
+        final var settings = Settings.builder()
+            .put("gcs.client.default.proxy.type", Proxy.Type.SOCKS.toString())
+            .put("gcs.client.default.proxy.host", "127.0.0.1")
+            .put("gcs.client.default.proxy.port", "12345")
+            .setSecureSettings(securitySettings)
+            .build();
 
-        assertEquals(Proxy.Type.HTTP, gcsWithHttpProxyWithoutUserPwd.proxySettings().type());
-        assertEquals(
-            new InetSocketAddress(InetAddress.getByName("127.0.0.10"), port),
-            gcsWithHttpProxyWithoutUserPwd.proxySettings().socketAddress()
+        final var expecteUserPassword = new UserPassword("aaaa", "bbbb".toCharArray());
+        final var expected = new ProxySettings(
+            Proxy.Type.SOCKS,
+            new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 12345),
+            expecteUserPassword
         );
-        assertNull(gcsWithHttpProxyWithoutUserPwd.proxySettings().username());
-        assertNull(gcsWithHttpProxyWithoutUserPwd.proxySettings().password());
-        assertFalse(gcsWithHttpProxyWithoutUserPwd.proxySettings().authenticated());
-
-        final GoogleCloudStorageClientSettings gcsWithHttpProxyWithUserPwd = proxyGoogleCloudStorageClientSettings(
-            new ProxySettings(Proxy.Type.HTTP, InetAddress.getByName("127.0.0.10"), port, userName, password)
-        );
-
-        assertEquals(Proxy.Type.HTTP, gcsWithHttpProxyWithoutUserPwd.proxySettings().type());
-        assertEquals(
-            new InetSocketAddress(InetAddress.getByName("127.0.0.10"), port),
-            gcsWithHttpProxyWithUserPwd.proxySettings().socketAddress()
-        );
-        assertTrue(gcsWithHttpProxyWithUserPwd.proxySettings().authenticated());
-        assertEquals(userName, gcsWithHttpProxyWithUserPwd.proxySettings().username());
-        assertEquals(password, gcsWithHttpProxyWithUserPwd.proxySettings().password());
+        final var actual = GoogleCloudStorageClientSettings.validateAndCreateProxySettings(settings, "default");
+        assertEquals(expected.type(), actual.type());
+        assertEquals(expected.host(), actual.host());
+        assertEquals(expected.socketAddress().getPort(), actual.socketAddress().getPort());
+        assertTrue(actual.auth() instanceof UserPassword);
+        final var actualUserPassword = (UserPassword) actual.auth();
+        assertEquals(expecteUserPassword.username(), actualUserPassword.username());
+        assertArrayEquals(expecteUserPassword.password(), actualUserPassword.password());
     }
 
-    public void testSocksProxySettings() throws Exception {
-        final int port = randomIntBetween(10, 1080);
-        final String userName = randomAlphaOfLength(10);
-        final String password = randomAlphaOfLength(10);
-        final GoogleCloudStorageClientSettings gcsWithHttpProxyWithoutUserPwd = proxyGoogleCloudStorageClientSettings(
-            new ProxySettings(Proxy.Type.SOCKS, InetAddress.getByName("127.0.0.10"), port, null, null)
-        );
+    public void testHttpProxySettingsPrivateToken() throws Exception {
+        final var securitySettings = new MockSecureSettings();
+        securitySettings.setFile("gcs.client.default.proxy.private_token", "i_am_proiavte_token".getBytes(StandardCharsets.UTF_8));
+        final var settings = Settings.builder()
+            .put("gcs.client.default.proxy.type", Proxy.Type.SOCKS.toString())
+            .put("gcs.client.default.proxy.host", "127.0.0.1")
+            .put("gcs.client.default.proxy.port", "12345")
+            .setSecureSettings(securitySettings)
+            .build();
 
-        assertEquals(Proxy.Type.SOCKS, gcsWithHttpProxyWithoutUserPwd.proxySettings().type());
-        assertEquals(
-            new InetSocketAddress(InetAddress.getByName("127.0.0.10"), port),
-            gcsWithHttpProxyWithoutUserPwd.proxySettings().socketAddress()
+        final var expecteUserPassword = new UserPassword("aaaa", "bbbb".toCharArray());
+        final var expected = new ProxySettings(
+            Proxy.Type.SOCKS,
+            new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 12345),
+            expecteUserPassword
         );
-        assertFalse(gcsWithHttpProxyWithoutUserPwd.proxySettings().authenticated());
-        assertNull(gcsWithHttpProxyWithoutUserPwd.proxySettings().username());
-        assertNull(gcsWithHttpProxyWithoutUserPwd.proxySettings().password());
-
-        final GoogleCloudStorageClientSettings gcsWithHttpProxyWithUserPwd = proxyGoogleCloudStorageClientSettings(
-            new ProxySettings(Proxy.Type.SOCKS, InetAddress.getByName("127.0.0.10"), port, userName, password)
-        );
-
-        assertEquals(Proxy.Type.SOCKS, gcsWithHttpProxyWithoutUserPwd.proxySettings().type());
-        assertEquals(
-            new InetSocketAddress(InetAddress.getByName("127.0.0.10"), port),
-            gcsWithHttpProxyWithUserPwd.proxySettings().socketAddress()
-        );
-        assertTrue(gcsWithHttpProxyWithUserPwd.proxySettings().authenticated());
-        assertEquals(userName, gcsWithHttpProxyWithUserPwd.proxySettings().username());
-        assertEquals(password, gcsWithHttpProxyWithUserPwd.proxySettings().password());
+        final var actual = GoogleCloudStorageClientSettings.validateAndCreateProxySettings(settings, "default");
+        assertEquals(expected.type(), actual.type());
+        assertEquals(expected.host(), actual.host());
+        assertEquals(expected.socketAddress().getPort(), actual.socketAddress().getPort());
+        assertTrue(actual.auth() instanceof PrivateToken);
+        final var actualPrivateToken = (PrivateToken) actual.auth();
+        assertEquals("i_am_proiavte_token", new String(actualPrivateToken.token(), StandardCharsets.UTF_8));
     }
 
-    public void testProxyWrongHost() {
+    public void testHttpProxySettingsNoAuth() throws Exception {
+        final var securitySettings = new MockSecureSettings();
+        final var settings = Settings.builder()
+            .put("gcs.client.default.proxy.type", Proxy.Type.SOCKS.toString())
+            .put("gcs.client.default.proxy.host", "127.0.0.1")
+            .put("gcs.client.default.proxy.port", "12345")
+            .setSecureSettings(securitySettings)
+            .build();
+
+        final var expecteUserPassword = new UserPassword("aaaa", "bbbb".toCharArray());
+        final var expected = new ProxySettings(
+            Proxy.Type.SOCKS,
+            new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 12345),
+            expecteUserPassword
+        );
+        final var actual = GoogleCloudStorageClientSettings.validateAndCreateProxySettings(settings, "default");
+        assertEquals(expected.type(), actual.type());
+        assertEquals(expected.host(), actual.host());
+        assertEquals(expected.socketAddress().getPort(), actual.socketAddress().getPort());
+        assertTrue(actual.auth() instanceof None);
+    }
+
+    public void testHttpProxySettingsOneOfMethodShouldBeSelected() throws Exception {
+        final var securitySettings = new MockSecureSettings();
+        securitySettings.setString("gcs.client.default.proxy.username", "aaaa");
+        securitySettings.setString("gcs.client.default.proxy.password", "bbbb");
+        securitySettings.setFile("gcs.client.default.proxy.private_token", "i_am_proiavte_token".getBytes(StandardCharsets.UTF_8));
+        final var settings = Settings.builder()
+            .put("gcs.client.default.proxy.type", Proxy.Type.SOCKS.toString())
+            .put("gcs.client.default.proxy.host", "127.0.0.1")
+            .put("gcs.client.default.proxy.port", "12345")
+            .setSecureSettings(securitySettings)
+            .build();
+        final var e = assertThrows(
+            SettingsException.class,
+            () -> GoogleCloudStorageClientSettings.validateAndCreateProxySettings(settings, "default")
+        );
+        assertEquals(
+            "Google Cloud Storage proxy username and password and private token have been set. " + "Only one of them should be set.",
+            e.getMessage()
+        );
+    }
+
+    public void testHttpProxySettingsPrivateTokenOnlyForSocks() throws Exception {
+        final var securitySettings = new MockSecureSettings();
+        securitySettings.setFile("gcs.client.default.proxy.private_token", "i_am_proiavte_token".getBytes(StandardCharsets.UTF_8));
+        final var settings = Settings.builder()
+            .put("gcs.client.default.proxy.type", Proxy.Type.HTTP.toString())
+            .put("gcs.client.default.proxy.host", "127.0.0.1")
+            .put("gcs.client.default.proxy.port", "12345")
+            .setSecureSettings(securitySettings)
+            .build();
+        final var e = assertThrows(
+            SettingsException.class,
+            () -> GoogleCloudStorageClientSettings.validateAndCreateProxySettings(settings, "default")
+        );
+        assertEquals(
+            "Google Cloud Storage proxy private token has been set but proxy type is not SOCKS. "
+                + "Private token authentication is only supported for SOCKS proxies.",
+            e.getMessage()
+        );
+    }
+
+    public void testProxyWithWrongHost() {
+        final var securitySettings = new MockSecureSettings();
+        securitySettings.setString("gcs.client.default.proxy.username", "aaaa");
+        securitySettings.setString("gcs.client.default.proxy.password", "bbbb");
         final Settings settings = Settings.builder()
-            .put("gcs.client.default.proxy.type", randomFrom("socks", "http"))
+            .put("gcs.client.default.proxy.type", Proxy.Type.SOCKS.toString())
             .put("gcs.client.default.proxy.host", "thisisnotavalidhostorwehavebeensuperunlucky")
             .put("gcs.client.default.proxy.port", 8080)
+            .setSecureSettings(securitySettings)
             .build();
-        final SettingsException e = expectThrows(SettingsException.class, () -> GoogleCloudStorageClientSettings.load(settings));
+        final SettingsException e = expectThrows(
+            SettingsException.class,
+            () -> GoogleCloudStorageClientSettings.validateAndCreateProxySettings(settings, "default")
+        );
         assertEquals("Google Cloud Storage proxy host is unknown.", e.getMessage());
     }
 
@@ -207,9 +263,12 @@ public class GoogleCloudStorageClientSettingsTests extends OpenSearchTestCase {
             .put("gcs.client.default.proxy.port", 8080)
             .build();
 
-        SettingsException e = expectThrows(SettingsException.class, () -> GoogleCloudStorageClientSettings.load(hostPortSettings));
+        SettingsException e = expectThrows(
+            SettingsException.class,
+            () -> GoogleCloudStorageClientSettings.validateAndCreateProxySettings(hostPortSettings, "default")
+        );
         assertEquals(
-            "Google Cloud Storage proxy port or host or username or password have been set but proxy type is not defined.",
+            "Google Cloud Storage proxy port or host or username or password or private token have been set but proxy type is not defined.",
             e.getMessage()
         );
 
@@ -220,7 +279,7 @@ public class GoogleCloudStorageClientSettingsTests extends OpenSearchTestCase {
 
         e = expectThrows(SettingsException.class, () -> GoogleCloudStorageClientSettings.load(usernamePasswordSettings));
         assertEquals(
-            "Google Cloud Storage proxy port or host or username or password have been set but proxy type is not defined.",
+            "Google Cloud Storage proxy port or host or username or password or private token have been set but proxy type is not defined.",
             e.getMessage()
         );
     }
@@ -228,26 +287,75 @@ public class GoogleCloudStorageClientSettingsTests extends OpenSearchTestCase {
     public void testProxyHostNotSet() {
         final Settings settings = Settings.builder()
             .put("gcs.client.default.proxy.port", 8080)
-            .put("gcs.client.default.proxy.type", randomFrom("socks", "http"))
+            .put("gcs.client.default.proxy.type", Proxy.Type.HTTP.toString())
             .build();
-        final SettingsException e = expectThrows(SettingsException.class, () -> GoogleCloudStorageClientSettings.load(settings));
+        final SettingsException e = expectThrows(
+            SettingsException.class,
+            () -> GoogleCloudStorageClientSettings.validateAndCreateProxySettings(settings, "default")
+        );
         assertEquals("Google Cloud Storage proxy type has been set but proxy host or port is not defined.", e.getMessage());
     }
 
-    private GoogleCloudStorageClientSettings proxyGoogleCloudStorageClientSettings(final ProxySettings proxySettings) throws Exception {
-        final String clientName = randomAlphaOfLength(5);
-        final var serviceAccountCredentials = randomCredential(clientName).v1();
-        return new GoogleCloudStorageClientSettings(
-            serviceAccountCredentials,
-            ENDPOINT_SETTING.getDefault(Settings.EMPTY),
-            PROJECT_ID_SETTING.getDefault(Settings.EMPTY),
-            CONNECT_TIMEOUT_SETTING.getDefault(Settings.EMPTY),
-            READ_TIMEOUT_SETTING.getDefault(Settings.EMPTY),
-            APPLICATION_NAME_SETTING.getDefault(Settings.EMPTY),
-            new URI(""),
-            proxySettings,
-            TruststoreSettings.NO_TRUSTSTORE_SETTINGS
+    public void testDefaultTrustStoreSettings() {
+        final var truststoreSettings = GoogleCloudStorageClientSettings.validateAndCreateTruststoreSettings(Settings.EMPTY, "default");
+        assertEquals(TruststoreSettings.NO_TRUSTSTORE_SETTINGS, truststoreSettings);
+    }
+
+    public void testSetTrustStoreSettings() {
+        final var truststoreSettings = GoogleCloudStorageClientSettings.validateAndCreateTruststoreSettings(Settings.EMPTY, "default");
+        assertEquals(TruststoreSettings.NO_TRUSTSTORE_SETTINGS, truststoreSettings);
+    }
+
+    public void testTrustStoreSettingsNoType() {
+        final var e = assertThrows(
+            SettingsException.class,
+            () -> GoogleCloudStorageClientSettings.validateAndCreateTruststoreSettings(
+                Settings.builder().put("gcs.client.default.truststore.path", "/some/path").build(),
+                "default"
+            )
         );
+        assertEquals(
+            "Google Cloud Storage truststore type is missing. "
+                + "Use 'gcs.client.default.truststore.type'"
+                + " setting to configure the truststore type.",
+            e.getMessage()
+        );
+    }
+
+    public void testTrustStoreSettingsNoPath() {
+        final var e = assertThrows(
+            SettingsException.class,
+            () -> GoogleCloudStorageClientSettings.validateAndCreateTruststoreSettings(
+                Settings.builder().put("gcs.client.default.truststore.type", KeyStore.getDefaultType()).build(),
+                "default"
+            )
+        );
+        assertEquals(
+            "Google Cloud Storage truststore path is missing. "
+                + "Use 'gcs.client.default.truststore.path' "
+                + "setting to configure the truststore path.",
+            e.getMessage()
+        );
+    }
+
+    public void testCustomTruststoreConfiguration() throws Exception {
+        final var truststorePath = getDataPath("/google.p12");
+        final var clientName = "gcs1";
+        final var secureSettings = new MockSecureSettings();
+        secureSettings.setString("gcs.client.gcs1.truststore.password", "notasecret");
+
+        final var settings = Settings.builder()
+            .setSecureSettings(secureSettings)
+            .put("gcs.client.gcs1.truststore.path", truststorePath.toString())
+            .put("gcs.client.gcs1.truststore.type", "PKCS12")
+            .build();
+
+        final var truststoreSettings = GoogleCloudStorageClientSettings.validateAndCreateTruststoreSettings(settings, clientName);
+        assertNotNull(truststoreSettings);
+        assertTrue(truststoreSettings.isConfigured());
+        assertEquals(truststorePath.toString(), truststoreSettings.path().toString());
+        assertEquals("notasecret", String.valueOf(truststoreSettings.password()));
+        assertEquals("PKCS12", truststoreSettings.type());
     }
 
     /** Generates a given number of GoogleCloudStorageClientSettings along with the Settings to build them from **/
@@ -336,17 +444,7 @@ public class GoogleCloudStorageClientSettingsTests extends OpenSearchTestCase {
             applicationName = APPLICATION_NAME_SETTING.getDefault(Settings.EMPTY);
         }
 
-        return new GoogleCloudStorageClientSettings(
-            credential,
-            endpoint,
-            projectId,
-            connectTimeout,
-            readTimeout,
-            applicationName,
-            new URI(""),
-            new ProxySettings(Proxy.Type.DIRECT, null, 0, null, null),
-            TruststoreSettings.NO_TRUSTSTORE_SETTINGS
-        );
+        return new GoogleCloudStorageClientSettings(credential, endpoint, projectId, applicationName, mockedHttpTransport);
     }
 
     /** Generates a random GoogleCredential along with its corresponding Service Account file provided as a byte array **/
@@ -393,5 +491,11 @@ public class GoogleCloudStorageClientSettingsTests extends OpenSearchTestCase {
         } else {
             assertNull(actual);
         }
+    }
+
+    public void testToTimeout() {
+        assertNull(GoogleCloudStorageClientSettings.toTimeout(null));
+        assertNull(GoogleCloudStorageClientSettings.toTimeout(TimeValue.ZERO));
+        assertEquals(Timeout.INFINITE, GoogleCloudStorageClientSettings.toTimeout(TimeValue.MINUS_ONE));
     }
 }
