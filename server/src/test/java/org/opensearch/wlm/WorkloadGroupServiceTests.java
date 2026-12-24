@@ -69,6 +69,7 @@ import java.util.function.Supplier;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
+import static org.opensearch.wlm.SharedThrottleTestPermits.clusterState;
 import static org.opensearch.wlm.tracker.ResourceUsageCalculatorTests.createMockTaskWithResourceStats;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -707,20 +708,11 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         stubLocalSharedService(workloadGroup, Set.of(DiscoveryNodeRole.DATA_ROLE));
     }
 
-    // A local node without the data role leaves the ring with no eligible owner.
+    // A real shared service on this node, the owner of every bucket unless localRoles leaves out the data role. It is wired
+    // into the service under test as Node wires it, so a test that rebuilds that service (newDirectQueueService) does so first.
     private void stubLocalSharedService(WorkloadGroup workloadGroup, Set<DiscoveryNodeRole> localRoles) {
-        DiscoveryNode localNode = new DiscoveryNode(
-            "local",
-            "local",
-            buildNewFakeTransportAddress(),
-            Collections.emptyMap(),
-            localRoles,
-            Version.CURRENT
-        );
-        DiscoveryNodes nodes = DiscoveryNodes.builder().add(localNode).localNodeId(localNode.getId()).build();
         stubAndApplyGroup(workloadGroup);
-        ClusterState clusterState = mockClusterService.state();
-        when(clusterState.nodes()).thenReturn(nodes);
+        DiscoveryNode localNode = node("local", localRoles, Version.CURRENT);
         when(mockClusterService.localNode()).thenReturn(localNode);
         when(mockClusterService.getSettings()).thenReturn(Settings.EMPTY);
         WorkloadGroupSharedThrottleService sharedService = new WorkloadGroupSharedThrottleService(
@@ -728,10 +720,24 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
             mockThreadPool,
             Mockito.mock(TransportService.class)
         );
-        ClusterState previous = Mockito.mock(ClusterState.class);
-        when(previous.nodes()).thenReturn(DiscoveryNodes.EMPTY_NODES);
-        sharedService.clusterChanged(new ClusterChangedEvent("test", clusterState, previous));
         workloadGroupService.setSharedThrottleService(sharedService);
+        deliverNodes(
+            sharedService,
+            DiscoveryNodes.EMPTY_NODES,
+            DiscoveryNodes.builder().add(localNode).localNodeId(localNode.getId()).build()
+        );
+    }
+
+    // Applies a membership change that leaves the workload group metadata alone. As the cluster applier does, the new nodes
+    // become the applied state's nodes before the shared service's listener sees the change.
+    private void deliverNodes(WorkloadGroupSharedThrottleService sharedService, DiscoveryNodes previousNodes, DiscoveryNodes nodes) {
+        ClusterState applied = mockClusterService.state();
+        when(applied.nodes()).thenReturn(nodes);
+        sharedService.clusterChanged(new ClusterChangedEvent("test", clusterState(nodes, Map.of()), clusterState(previousNodes, Map.of())));
+    }
+
+    private static DiscoveryNode node(String id, Set<DiscoveryNodeRole> roles, Version version) {
+        return new DiscoveryNode(id, id, buildNewFakeTransportAddress(), Collections.emptyMap(), roles, version);
     }
 
     private Releasable acquireThrottlePermitSync(WorkloadGroupTask task, BooleanSupplier parentAlreadyCounted) {
@@ -1281,6 +1287,14 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
             WorkloadGroupNodeThrottleService.canWaitIn(
                 queueingGroup("wg-1", Settings.builder().put("shared_limit", 1).build(), queueOf(10)),
                 bucket
+            )
+        );
+        assertTrue(
+            "node tier removed while the shared tier can admit",
+            WorkloadGroupNodeThrottleService.canWaitIn(
+                queueingGroup("wg-1", Settings.builder().put("shared_limit", 1).build(), queueOf(10)),
+                bucket,
+                WorkloadGroupThrottleSettings::isSharedTierActive
             )
         );
         assertFalse(

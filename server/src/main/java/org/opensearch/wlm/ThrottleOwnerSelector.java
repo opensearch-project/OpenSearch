@@ -35,10 +35,10 @@ import java.util.TreeMap;
  *   <li><b>Empty ring:</b> with no eligible node, {@link #ownerFor} is empty and the shared tier is unavailable.</li>
  * </ul>
  * <p>
- * Accepted rebalance effect: when a bucket moves, the former owner keeps the permits of requests already in flight
- * (and refuses new ones) while the new owner counts from zero, so the cluster can briefly admit up to ~2x
- * {@code shared_limit} until they drain. Conversely, a node that regains a bucket counts its retained records until
- * they drain.
+ * Accepted rebalance effect. When a bucket moves, the former and the new owner both admit for it until every node has
+ * applied the membership change. The former owner then refuses new requests but keeps the permits of those in flight,
+ * while the new owner counts from zero, so the cluster can briefly admit up to ~2x {@code shared_limit} until they
+ * drain. Conversely, a node that regains a bucket counts its retained records until they drain.
  */
 final class ThrottleOwnerSelector {
 

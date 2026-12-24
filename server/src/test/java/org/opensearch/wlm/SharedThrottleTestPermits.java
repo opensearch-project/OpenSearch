@@ -8,11 +8,34 @@
 
 package org.opensearch.wlm;
 
-/** Builds the acquire request a test would otherwise spell out, so tests can admit a permit in one call. */
+import org.opensearch.cluster.ClusterName;
+import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.metadata.Metadata;
+import org.opensearch.cluster.metadata.WorkloadGroup;
+import org.opensearch.cluster.node.DiscoveryNodes;
+import org.opensearch.common.lease.Releasable;
+import org.opensearch.common.settings.Settings;
+import org.opensearch.wlm.MutableWorkloadGroupFragment.ResiliencyMode;
+
+import java.util.Map;
+import java.util.OptionalLong;
+import java.util.function.BiFunction;
+
+import org.mockito.Mockito;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.when;
+
+/** Fixtures the shared-tier tests share, from acquire requests and cluster states to a stand-in for a coordinator's queues. */
 final class SharedThrottleTestPermits {
 
     // A coordinator task id no test registers, so a task check reports the permit's search as finished.
     static final long NO_SUCH_TASK = Long.MAX_VALUE;
+    // What a stand-in queue answers a grant with. ADMITTED names an admitted request whose task is NO_SUCH_TASK, and
+    // NOT_ADMITTED says the queue had nothing to admit.
+    static final OptionalLong ADMITTED = OptionalLong.of(NO_SUCH_TASK);
+    static final OptionalLong NOT_ADMITTED = OptionalLong.empty();
 
     private SharedThrottleTestPermits() {}
 
@@ -48,5 +71,45 @@ final class SharedThrottleTestPermits {
                 false
             )
         );
+    }
+
+    /** The bucket key {@link WorkloadGroupService} builds for a group throttled as a whole, with no {@code by}. */
+    static String groupBucketKey(String groupId) {
+        return groupId + WorkloadGroupService.BUCKET_KEY_DELIMITER + WorkloadGroupThrottleSettings.GROUP_SCOPE
+            + WorkloadGroupService.BUCKET_KEY_DELIMITER + WorkloadGroupThrottleSettings.GROUP_SCOPE;
+    }
+
+    /** A workload group named {@code <groupId>-name} with the given mode, throttling and queue settings. */
+    static WorkloadGroup workloadGroup(String groupId, ResiliencyMode mode, Settings throttling, Settings queue) {
+        return new WorkloadGroup(
+            groupId + "-name",
+            groupId,
+            new MutableWorkloadGroupFragment(mode, Map.of(ResourceType.MEMORY, 0.5), Settings.EMPTY, throttling, queue),
+            1L
+        );
+    }
+
+    /** An ENFORCED group whose only throttle tier is {@code shared_limit}, with the given queue settings. */
+    static WorkloadGroup sharedLimitGroup(String groupId, int sharedLimit, Settings queue) {
+        return workloadGroup(groupId, ResiliencyMode.ENFORCED, Settings.builder().put("shared_limit", sharedLimit).build(), queue);
+    }
+
+    /** A cluster state with {@code nodes}, whose metadata holds exactly {@code groups}. */
+    static ClusterState clusterState(DiscoveryNodes nodes, Map<String, WorkloadGroup> groups) {
+        return ClusterState.builder(ClusterName.DEFAULT).nodes(nodes).metadata(Metadata.builder().workloadGroups(groups)).build();
+    }
+
+    // Wires into service a stand-in for a coordinator's request queues that answers every grant
+    // with admit(bucketKey, permit) and reports no waiting request. Returns it so a test can stub more of it.
+    static WorkloadGroupQueueService wireQueue(
+        WorkloadGroupSharedThrottleService service,
+        BiFunction<String, Releasable, OptionalLong> admit
+    ) {
+        final WorkloadGroupQueueService queue = Mockito.mock(WorkloadGroupQueueService.class);
+        when(queue.admitWithPermit(anyString(), any())).thenAnswer(
+            invocation -> admit.apply(invocation.getArgument(0), invocation.getArgument(1))
+        );
+        service.setQueueService(queue);
+        return queue;
     }
 }

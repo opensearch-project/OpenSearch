@@ -68,6 +68,13 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
      */
     static final String BUCKET_KEY_DELIMITER = ":";
 
+    // The workload group id, the bucket key's first segment (see resolveThrottlePlan). Group ids are base64 UUIDs, so they
+    // never contain the delimiter.
+    static String groupIdOf(String bucketKey) {
+        final int idx = bucketKey.indexOf(BUCKET_KEY_DELIMITER);
+        return idx < 0 ? bucketKey : bucketKey.substring(0, idx);
+    }
+
     private final WorkloadGroupTaskCancellationService taskCancellationService;
     private volatile Scheduler.Cancellable scheduledFuture;
     private final ThreadPool threadPool;
@@ -421,6 +428,7 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
 
     /** Late-binds the cluster-level ({@code shared_limit}) tier, which needs the transport service built after this one. */
     public void setSharedThrottleService(WorkloadGroupSharedThrottleService sharedThrottleService) {
+        sharedThrottleService.setQueueService(nodeThrottleService.queueService());
         this.sharedThrottleService = sharedThrottleService;
     }
 

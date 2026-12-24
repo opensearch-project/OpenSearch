@@ -19,6 +19,7 @@ import org.opensearch.threadpool.ThreadPool;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
+import java.util.function.IntPredicate;
 
 import static org.opensearch.wlm.WorkloadGroupService.BUCKET_KEY_DELIMITER;
 
@@ -87,6 +88,11 @@ final class WorkloadGroupNodeThrottleService {
         queueService.sweep(this::sweepDrainNode);
     }
 
+    /** This coordinator's request queues, for wiring the shared tier (see {@link WorkloadGroupService#setSharedThrottleService}). */
+    WorkloadGroupQueueService queueService() {
+        return queueService;
+    }
+
     /** Whether the task {@code taskId} is waiting in group {@code groupId}'s queue. */
     boolean isQueued(String groupId, long taskId) {
         return queueService.isWaiting(groupId, taskId);
@@ -146,27 +152,35 @@ final class WorkloadGroupNodeThrottleService {
         }
     }
 
+    /** As {@link #canWaitIn(WorkloadGroup, String, IntPredicate)}, for a request that waits only for a node permit. */
+    static boolean canWaitIn(WorkloadGroup liveGroup, String bucketKey) {
+        return canWaitIn(liveGroup, bucketKey, sharedLimit -> false);
+    }
+
     /**
      * Whether a request can still wait in {@code bucketKey} under the group's live config {@code liveGroup}. A request waits
-     * only for a node permit of its own bucket, so the live group must exist, must not be in {@code MONITOR}, must have a
-     * node tier, and must still throttle by the dimension the bucket key names. A {@code node_limit} below 1 turns the node
-     * tier off, the same as unset. When this returns false, no request that read the live config can be waiting there, so
-     * the bucket holds only requests that queued under an older config, and {@link #sweepDrainNode} releases them untracked.
-     * That covers a deleted group, a {@code by} change, a removed {@code node_limit} and a switch to {@code MONITOR}. Numeric
-     * limit, {@code shared_limit} and queue size changes keep the bucket, and a raised {@code node_limit} is filled oldest
-     * first. {@link #releaseQueuedRequestsWhileNotEnabled} releases everything while global WLM is not {@code ENABLED}.
+     * for a node permit or a shared grant of its own bucket, so the live group must exist, must not be in {@code MONITOR},
+     * must still throttle by the dimension the bucket key names, and must have a tier that can admit the request, its node
+     * tier or a shared tier while {@code sharedTierAdmits} accepts its {@code shared_limit}. A limit below 1 turns its tier
+     * off, the same as unset. When this returns false, a request that read the live config would not wait there, so the
+     * bucket holds only requests that queued under an older config or while the shared tier could still admit them, and
+     * {@link #sweepDrainNode} releases them untracked. That covers a deleted group, a {@code by} change, a switch to
+     * {@code MONITOR}, a group left with no tier that can admit, and a group only the shared tier could admit once that
+     * tier refuses. Numeric limit and queue size changes keep the bucket, as does adding or removing one tier while the
+     * other can still admit, and a raised {@code node_limit} is filled oldest first.
+     * {@link #releaseQueuedRequestsWhileNotEnabled} releases everything while global WLM is not {@code ENABLED}.
      * <p>
      * The release is a best-effort cutover. The released backlog (at most
      * {@link WorkloadGroupQueueSettings#MAX_GROUP_QUEUE_DEPTH} requests per group on each coordinator) starts at once with
      * no permit on top of new arrivals. That briefly exceeds the new limits after a rare operator action, which is accepted.
-     * Package-private for tests.
      */
-    static boolean canWaitIn(WorkloadGroup liveGroup, String bucketKey) {
+    static boolean canWaitIn(WorkloadGroup liveGroup, String bucketKey, IntPredicate sharedTierAdmits) {
         if (liveGroup == null || liveGroup.getResiliencyMode() == MutableWorkloadGroupFragment.ResiliencyMode.MONITOR) {
             return false;
         }
         final Settings throttling = liveGroup.getMutableWorkloadGroupFragment().getThrottling();
-        if (isNodeTierActive(throttling) == false) {
+        if (isNodeTierActive(throttling) == false
+            && sharedTierAdmits.test(WorkloadGroupThrottleSettings.sharedLimitOrUnset(throttling)) == false) {
             return false;
         }
         final String by = effectiveBy(throttling);

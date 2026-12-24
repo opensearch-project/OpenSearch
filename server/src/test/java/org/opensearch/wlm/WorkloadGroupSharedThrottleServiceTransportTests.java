@@ -9,9 +9,7 @@
 package org.opensearch.wlm;
 
 import org.opensearch.Version;
-import org.opensearch.action.ActionListenerResponseHandler;
 import org.opensearch.action.search.SearchRequest;
-import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.node.DiscoveryNode;
@@ -25,7 +23,6 @@ import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.io.stream.StreamInput;
-import org.opensearch.core.common.io.stream.Writeable;
 import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.core.transport.TransportResponse;
 import org.opensearch.tasks.Task;
@@ -43,6 +40,10 @@ import org.opensearch.transport.TransportInterceptor;
 import org.opensearch.transport.TransportRequest;
 import org.opensearch.transport.TransportRequestOptions;
 import org.opensearch.transport.TransportResponseHandler;
+import org.opensearch.wlm.WorkloadGroupSharedThrottleService.AcquirePermitRequest;
+import org.opensearch.wlm.WorkloadGroupSharedThrottleService.AcquirePermitResponse;
+import org.opensearch.wlm.WorkloadGroupSharedThrottleService.RegisterWaiterRequest;
+import org.opensearch.wlm.WorkloadGroupSharedThrottleService.ReleasePermitRequest;
 import org.opensearch.wlm.WorkloadGroupSharedThrottleService.TaskCheckRequest;
 
 import java.io.IOException;
@@ -59,7 +60,19 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.opensearch.wlm.SharedThrottleTestPermits.ADMITTED;
+import static org.opensearch.wlm.SharedThrottleTestPermits.NOT_ADMITTED;
+import static org.opensearch.wlm.SharedThrottleTestPermits.NO_SUCH_TASK;
+import static org.opensearch.wlm.SharedThrottleTestPermits.clusterState;
+import static org.opensearch.wlm.SharedThrottleTestPermits.groupBucketKey;
+import static org.opensearch.wlm.SharedThrottleTestPermits.sharedLimitGroup;
 import static org.opensearch.wlm.SharedThrottleTestPermits.tryAcquire;
+import static org.opensearch.wlm.SharedThrottleTestPermits.wireQueue;
+import static org.opensearch.wlm.WorkloadGroupSharedThrottleService.CHECK_TASKS_ACTION_NAME;
+import static org.opensearch.wlm.WorkloadGroupSharedThrottleService.GRANT_ACTION_NAME;
+import static org.opensearch.wlm.WorkloadGroupSharedThrottleService.GRANT_TIMEOUT;
+import static org.opensearch.wlm.WorkloadGroupSharedThrottleService.PERMIT_TTL_NANOS;
+import static org.opensearch.wlm.WorkloadGroupSharedThrottleService.isDenial;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -76,6 +89,9 @@ public class WorkloadGroupSharedThrottleServiceTransportTests extends OpenSearch
     private MockTransportService coordinatorTransport;
     private MockTransportService ownerTransport;
 
+    private ClusterService coordinatorClusterService;
+    private ClusterService ownerClusterService;
+
     private WorkloadGroupSharedThrottleService coordinatorService;
     private WorkloadGroupSharedThrottleService ownerService;
 
@@ -90,16 +106,18 @@ public class WorkloadGroupSharedThrottleServiceTransportTests extends OpenSearch
     private final AtomicReference<WorkloadGroupSharedThrottleService.RemoteAcquire> sentAcquire = new AtomicReference<>();
     // Counted down once the owner has applied a CHECK_TASKS reply or failure; see expectTaskChecks.
     private final AtomicReference<CountDownLatch> checkRepliesHandled = new AtomicReference<>(new CountDownLatch(0));
+    // Counted down once the owner has applied a GRANT reply or failure (see expectGrantReplies).
+    private final AtomicReference<CountDownLatch> grantRepliesHandled = new AtomicReference<>(new CountDownLatch(0));
 
     @Override
     public void setUp() throws Exception {
         super.setUp();
         threadPool = new TestThreadPool(getClass().getName());
 
-        // Two real transports. Default node roles include DATA at Version.CURRENT (>= MIN_OWNER_VERSION), so both
-        // nodes are eligible ring owners.
+        // Two real transports. Default node roles include DATA at Version.CURRENT (>= WorkloadGroupThrottleSettings.MIN_SUPPORTED_VERSION),
+        // so both nodes are eligible ring owners.
         coordinatorTransport = newTransport(captureAcquires());
-        ownerTransport = newTransport(countCheckReplies());
+        ownerTransport = newTransport(countOwnerReplies());
         coordinatorTransport.start();
         coordinatorTransport.acceptIncomingRequests();
         ownerTransport.start();
@@ -112,9 +130,9 @@ public class WorkloadGroupSharedThrottleServiceTransportTests extends OpenSearch
         ownerNode = ownerTransport.getLocalDiscoNode();
 
         // Each service sees itself as the local node.
-        ClusterService coordinatorClusterService = mock(ClusterService.class);
+        coordinatorClusterService = mock(ClusterService.class);
         when(coordinatorClusterService.localNode()).thenReturn(coordinatorNode);
-        ClusterService ownerClusterService = mock(ClusterService.class);
+        ownerClusterService = mock(ClusterService.class);
         when(ownerClusterService.localNode()).thenReturn(ownerNode);
 
         // Build one service per transport so BOTH register their acquire/release handlers on their own transport.
@@ -135,18 +153,30 @@ public class WorkloadGroupSharedThrottleServiceTransportTests extends OpenSearch
             .add(ownerNode)
             .localNodeId(coordinatorNode.getId())
             .build();
+        // Each node's applied state holds both nodes and no workload group until a test applies one.
+        applyState(coordinatorClusterService, clusterState(bothNodes, Map.of()));
+        applyState(ownerClusterService, clusterState(DiscoveryNodes.builder(bothNodes).localNodeId(ownerNode.getId()).build(), Map.of()));
+        wireQueue(ownerService, (bucketKey, permit) -> NOT_ADMITTED);
         deliverNodes(coordinatorService, bothNodes);
         deliverNodes(ownerService, bothNodes);
 
         remoteKey = findKeyOwnedBy(ownerNode, coordinatorService, ownerService);
     }
 
+    // A service wired, as Node wires it, with this node's queues, here a stand-in that has nothing queued.
     private WorkloadGroupSharedThrottleService newService(
         ClusterService clusterService,
         MockTransportService transport,
         TimeValue timeout
     ) {
-        return new WorkloadGroupSharedThrottleService(clusterService, threadPool, transport, timeout);
+        final WorkloadGroupSharedThrottleService service = new WorkloadGroupSharedThrottleService(
+            clusterService,
+            threadPool,
+            transport,
+            timeout
+        );
+        wireQueue(service, (bucketKey, permit) -> NOT_ADMITTED);
+        return service;
     }
 
     private MockTransportService newTransport(TransportInterceptor interceptor) {
@@ -187,8 +217,21 @@ public class WorkloadGroupSharedThrottleServiceTransportTests extends OpenSearch
         };
     }
 
-    // Counts down checkRepliesHandled after the owner's CHECK_TASKS handler has applied a reply or a failure.
-    private TransportInterceptor countCheckReplies() {
+    // Counts down checkRepliesHandled (grantRepliesHandled) after the owner's CHECK_TASKS (GRANT) handler has applied a
+    // reply or a failure.
+    private TransportInterceptor countOwnerReplies() {
+        return afterRepliesTo(
+            Map.of(
+                CHECK_TASKS_ACTION_NAME,
+                () -> checkRepliesHandled.get().countDown(),
+                GRANT_ACTION_NAME,
+                () -> grantRepliesHandled.get().countDown()
+            )
+        );
+    }
+
+    // Runs an action's callback after the sender has applied a reply or a failure to a request it sent for that action.
+    private static TransportInterceptor afterRepliesTo(Map<String, Runnable> onHandledByAction) {
         return new TransportInterceptor() {
             @Override
             public AsyncSender interceptSender(AsyncSender sender) {
@@ -201,7 +244,8 @@ public class WorkloadGroupSharedThrottleServiceTransportTests extends OpenSearch
                         TransportRequestOptions options,
                         TransportResponseHandler<T> handler
                     ) {
-                        if (WorkloadGroupSharedThrottleService.CHECK_TASKS_ACTION_NAME.equals(action) == false) {
+                        final Runnable onHandled = onHandledByAction.get(action);
+                        if (onHandled == null) {
                             sender.sendRequest(connection, action, request, options, handler);
                             return;
                         }
@@ -216,7 +260,7 @@ public class WorkloadGroupSharedThrottleServiceTransportTests extends OpenSearch
                                 try {
                                     handler.handleResponse(response);
                                 } finally {
-                                    checkRepliesHandled.get().countDown();
+                                    onHandled.run();
                                 }
                             }
 
@@ -225,7 +269,7 @@ public class WorkloadGroupSharedThrottleServiceTransportTests extends OpenSearch
                                 try {
                                     handler.handleException(exp);
                                 } finally {
-                                    checkRepliesHandled.get().countDown();
+                                    onHandled.run();
                                 }
                             }
 
@@ -245,21 +289,26 @@ public class WorkloadGroupSharedThrottleServiceTransportTests extends OpenSearch
         };
     }
 
-    // Finds a bucket key that every given service's ring maps to the remote owner, so acquireAsync takes the transport
-    // path (and the owner does not refuse it as not_owner).
+    // Finds a whole-group bucket key that every given service's ring maps to the remote owner, so acquireAsync takes the
+    // transport path (and the owner does not refuse it as not_owner).
     private static String findKeyOwnedBy(DiscoveryNode owner, WorkloadGroupSharedThrottleService... services) {
         for (int i = 0; i < 10000; i++) {
-            String candidate = "bucket-" + i;
-            boolean ownedByAll = true;
-            for (WorkloadGroupSharedThrottleService service : services) {
-                DiscoveryNode candidateOwner = service.ring().ownerFor(candidate).orElse(null);
-                ownedByAll &= candidateOwner != null && candidateOwner.getId().equals(owner.getId());
-            }
-            if (ownedByAll) {
+            String candidate = groupBucketKey("bucket-" + i);
+            if (isOwnedByAll(candidate, owner, services)) {
                 return candidate;
             }
         }
         throw new AssertionError("could not find a bucket owned by the remote owner node");
+    }
+
+    private static boolean isOwnedByAll(String bucketKey, DiscoveryNode owner, WorkloadGroupSharedThrottleService... services) {
+        for (WorkloadGroupSharedThrottleService service : services) {
+            DiscoveryNode candidateOwner = service.ring().ownerFor(bucketKey).orElse(null);
+            if (candidateOwner == null || candidateOwner.getId().equals(owner.getId()) == false) {
+                return false;
+            }
+        }
+        return true;
     }
 
     @Override
@@ -270,16 +319,17 @@ public class WorkloadGroupSharedThrottleServiceTransportTests extends OpenSearch
         super.tearDown();
     }
 
+    // Like a real applier, the previous state holds the nodes the service's ring was built from, so nodesChanged() is
+    // true exactly when the membership differs (including a change to an empty node set).
     private void deliverNodes(WorkloadGroupSharedThrottleService service, DiscoveryNodes nodes) {
-        deliverNodes(service, DiscoveryNodes.EMPTY_NODES, nodes);
+        DiscoveryNodes.Builder previousNodes = DiscoveryNodes.builder();
+        service.ring().eligibleNodeSet().forEach(previousNodes::add);
+        deliverNodes(service, previousNodes.build(), nodes);
     }
 
+    // A membership change that leaves the workload group metadata alone.
     private void deliverNodes(WorkloadGroupSharedThrottleService service, DiscoveryNodes previousNodes, DiscoveryNodes nodes) {
-        ClusterState previous = mock(ClusterState.class);
-        when(previous.nodes()).thenReturn(previousNodes);
-        ClusterState current = mock(ClusterState.class);
-        when(current.nodes()).thenReturn(nodes);
-        service.clusterChanged(new ClusterChangedEvent("test", current, previous));
+        service.clusterChanged(new ClusterChangedEvent("test", clusterState(nodes, Map.of()), clusterState(previousNodes, Map.of())));
     }
 
     /**
@@ -642,6 +692,17 @@ public class WorkloadGroupSharedThrottleServiceTransportTests extends OpenSearch
         assertTrue("task checks were not applied", applied.await(10, TimeUnit.SECONDS));
     }
 
+    // Expects count GRANT round trips (reply or failure) to be applied by the owner.
+    private CountDownLatch expectGrantReplies(int count) {
+        CountDownLatch applied = new CountDownLatch(count);
+        grantRepliesHandled.set(applied);
+        return applied;
+    }
+
+    private static void awaitGrantReplies(CountDownLatch applied) throws InterruptedException {
+        assertTrue("grant replies were not applied", applied.await(10, TimeUnit.SECONDS));
+    }
+
     /**
      * A coordinator that leaves the cluster never releases what it holds; the owner purges its permits on the node
      * removal instead of pinning the slots until the TTL.
@@ -691,6 +752,8 @@ public class WorkloadGroupSharedThrottleServiceTransportTests extends OpenSearch
             "denial must be an OpenSearchRejectedExecutionException (429), was: " + listener.failure.get(),
             listener.failure.get() instanceof OpenSearchRejectedExecutionException
         );
+        // The owner could register this reachable coordinator, so no waiter means the default acquire sent wants_queue=false.
+        assertEquals("a default acquire registers no waiter", 0, ownerService.waiterCount(remoteKey));
     }
 
     /** A caller that proceeds on denial (MONITOR) continues the search from the callback, so it gets it on the search pool. */
@@ -1198,77 +1261,740 @@ public class WorkloadGroupSharedThrottleServiceTransportTests extends OpenSearch
         );
     }
 
-    /**
-     * Request queueing is reserved in this version, but a later-version node may already use its RPCs. Over the wire, this
-     * version answers each of them with "nothing happened" rather than an action-not-found error: a GRANT admits nothing, a
-     * REGISTER_WAITER is refused, and an ACQUIRE that asks to queue is answered as any other, without a registration. Its
-     * own acquires never ask to queue.
-     */
-    public void testReservedQueueingMessagesAreAnsweredWithNothingHappened() throws Exception {
-        WorkloadGroupSharedThrottleService.GrantPermitResponse grant = sendToOwner(
-            WorkloadGroupSharedThrottleService.GRANT_ACTION_NAME,
-            new WorkloadGroupSharedThrottleService.GrantPermitRequest(remoteKey, "permit-g"),
-            WorkloadGroupSharedThrottleService.GrantPermitResponse::new
-        );
-        assertEquals(OptionalLong.empty(), grant.admittedTaskId);
+    public void testOnlyOneOfferedGrantAwaitsResponsePerCoordinatorBucket() throws Exception {
+        ownerSeesWithGroup(coordinatorNode);
+        ownerTransport.connectToNode(coordinatorNode);
+        fillOwner(remoteKey);
 
-        WorkloadGroupSharedThrottleService.RegisterWaiterResponse registration = sendToOwner(
-            WorkloadGroupSharedThrottleService.REGISTER_WAITER_ACTION_NAME,
-            new WorkloadGroupSharedThrottleService.RegisterWaiterRequest(remoteKey, coordinatorNode.getEphemeralId()),
-            WorkloadGroupSharedThrottleService.RegisterWaiterResponse::new
-        );
-        assertFalse(registration.registered);
+        denyAndRegister();
+        assertEquals(1, ownerService.waiterCount(remoteKey));
 
-        // An acquire from a coordinator that asks to queue: granted below the limit, denied at it, and never registered.
-        WorkloadGroupSharedThrottleService.AcquirePermitResponse granted = sendToOwner(
-            WorkloadGroupSharedThrottleService.ACQUIRE_ACTION_NAME,
-            queueingAcquire("permit-1"),
-            WorkloadGroupSharedThrottleService.AcquirePermitResponse::new
-        );
-        assertTrue(granted.granted);
-        assertFalse(granted.registered);
-        WorkloadGroupSharedThrottleService.AcquirePermitResponse denied = sendToOwner(
-            WorkloadGroupSharedThrottleService.ACQUIRE_ACTION_NAME,
-            queueingAcquire("permit-2"),
-            WorkloadGroupSharedThrottleService.AcquirePermitResponse::new
-        );
-        assertFalse(denied.granted);
-        assertFalse(denied.notOwner);
-        assertFalse(denied.registered);
-        assertEquals(1, ownerService.tracker().inFlight(remoteKey));
-
-        AtomicReference<Boolean> sentWantsQueue = new AtomicReference<>();
-        coordinatorTransport.addSendBehavior(ownerTransport, (connection, requestId, action, request, options) -> {
-            if (request instanceof WorkloadGroupSharedThrottleService.AcquirePermitRequest acquire) {
-                sentWantsQueue.set(acquire.wantsQueue);
+        AtomicInteger grantSends = new AtomicInteger();
+        AtomicReference<TimeValue> grantTimeout = new AtomicReference<>();
+        ownerTransport.addSendBehavior(coordinatorTransport, (connection, requestId, action, request, options) -> {
+            if (GRANT_ACTION_NAME.equals(action)) {
+                grantSends.incrementAndGet();
+                grantTimeout.set(options.timeout());
+                return; // keep the first GRANT unacknowledged
             }
             connection.sendRequest(requestId, action, request, options);
         });
-        CapturingListener listener = new CapturingListener();
-        coordinatorService.acquireAsync(remoteKey, 1, SharedThrottleTestPermits.NO_SUCH_TASK, false, listener);
-        listener.await();
-        assertTrue("the bucket is at its limit", WorkloadGroupSharedThrottleService.isDenial(listener.failure.get()));
-        assertEquals(Boolean.FALSE, sentWantsQueue.get());
+
+        final DiscoveryNodes nodes = ownerClusterService.state().nodes();
+        final ClusterState previousState = stateWithGroup(nodes, 1);
+        final ClusterState currentState = stateWithGroup(nodes, 4);
+        when(ownerClusterService.state()).thenReturn(currentState);
+        ownerService.clusterChanged(new ClusterChangedEvent("shared limit increased", currentState, previousState));
+
+        assertBusy(() -> {
+            assertEquals("the bulk event must stop after one unacknowledged GRANT to this coordinator", 1, grantSends.get());
+            assertEquals(GRANT_TIMEOUT, grantTimeout.get());
+            assertEquals(1, ownerService.pendingGrantCount(remoteKey));
+            assertEquals("the original holder plus one reserved GRANT", 2, ownerService.tracker().inFlight(remoteKey));
+        });
+
+        releaseHolder();
+        assertEquals("another freed slot must skip the coordinator while its first GRANT is pending", 1, grantSends.get());
+        assertEquals(1, ownerService.pendingGrantCount(remoteKey));
+        assertEquals("only the unacknowledged GRANT remains reserved", 1, ownerService.tracker().inFlight(remoteKey));
     }
 
-    // An acquire for remoteKey with limit 1, as a coordinator that retained the request would send it.
-    private WorkloadGroupSharedThrottleService.AcquirePermitRequest queueingAcquire(String permitId) {
-        return new WorkloadGroupSharedThrottleService.AcquirePermitRequest(
+    // A free slot is held for the next grant of a waiter whose grant is in flight. Another coordinator's acquire is denied,
+    // and the waiter's own acquire brings it one more grant, which only returns its reservation if it admits nothing.
+    public void testFreeSlotGoesToTheWaiterWhoseGrantIsInFlight() throws Exception {
+        ownerSeesWithGroup(coordinatorNode);
+        ownerTransport.connectToNode(coordinatorNode);
+        fillOwner(remoteKey);
+        denyAndRegister();
+        AtomicInteger grantSends = new AtomicInteger();
+        ownerTransport.addSendBehavior(coordinatorTransport, (connection, requestId, action, request, options) -> {
+            if (GRANT_ACTION_NAME.equals(action) && grantSends.incrementAndGet() == 1) {
+                return; // keep the first GRANT unacknowledged
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+        AtomicReference<Releasable> admitted = new AtomicReference<>();
+        wireQueue(coordinatorService, (bucketKey, permit) -> admitted.compareAndSet(null, permit) ? ADMITTED : NOT_ADMITTED);
+        releaseHolder();
+        assertEquals("the freed slot went to the waiter's grant", 1, ownerService.pendingGrantCount(remoteKey));
+
+        // A shared_limit increase the owner has applied adds a slot that no offer can give the waiter while its grant is in flight.
+        applyState(ownerClusterService, stateWithGroup(ownerView(coordinatorNode), 2));
+        assertFalse(
+            "another coordinator's non-queueing acquire is denied instead of taking the free slot",
+            ownerService.handleAcquire(otherCoordinatorAcquire("newcomer", 2)).granted
+        );
+        assertEquals(1, ownerService.tracker().inFlight(remoteKey));
+
+        CountDownLatch replied = expectGrantReplies(1);
+        AcquirePermitResponse own = ownerService.handleAcquire(queueingAcquire("own", 2));
+        assertFalse(own.granted);
+        assertTrue(own.registered);
+        awaitGrantReplies(replied);
+        assertNotNull("the waiter's own acquire brought it a second grant", admitted.get());
+        assertEquals(2, grantSends.get());
+        assertEquals(2, ownerService.tracker().inFlight(remoteKey));
+
+        // One more slot, again held for the waiter. Its next acquire brings another grant, which finds nothing to admit.
+        applyState(ownerClusterService, stateWithGroup(ownerView(coordinatorNode), 3));
+        replied = expectGrantReplies(1);
+        assertFalse(ownerService.handleAcquire(queueingAcquire("own-again", 3)).granted);
+        awaitGrantReplies(replied);
+        assertEquals(3, grantSends.get());
+        assertEquals("the unused grant returned its reservation", 2, ownerService.tracker().inFlight(remoteKey));
+        assertEquals("and left the waiter registered", 1, ownerService.waiterCount(remoteKey));
+
+        ownerTransport.disconnectFromNode(coordinatorNode);
+        assertBusy(() -> {
+            assertEquals("the re-offer of the returned slot drops the disconnected waiter", 0, ownerService.waiterCount(remoteKey));
+            assertEquals("and the held grant's reservation is returned", 1, ownerService.tracker().inFlight(remoteKey));
+        });
+        admitted.get().close();
+    }
+
+    // A waiter holds back only the slot its next grant needs, so an acquire whose offer sends it a grant is served by that
+    // grant alone, and while more slots are free than coordinators wait, new acquires, the waiter's included, are granted.
+    public void testWaiterHoldsBackOnlyTheSlotItsNextGrantNeeds() throws Exception {
+        ownerSeesWithGroup(coordinatorNode);
+        ownerTransport.connectToNode(coordinatorNode);
+        fillOwner(remoteKey);
+        denyAndRegister();
+        AtomicInteger grantSends = new AtomicInteger();
+        ownerTransport.addSendBehavior(coordinatorTransport, (connection, requestId, action, request, options) -> {
+            if (GRANT_ACTION_NAME.equals(action)) {
+                grantSends.incrementAndGet();
+                return; // keep every GRANT unacknowledged
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+
+        // Two slots are free. The acquire's offer sends the waiter a grant, and the other slot is held for its next one.
+        applyState(ownerClusterService, stateWithGroup(ownerView(coordinatorNode), 3));
+        AcquirePermitResponse own = ownerService.handleAcquire(queueingAcquire("own", 3));
+        assertFalse("the other free slot is held for the waiter's next grant", own.granted);
+        assertTrue(own.registered);
+        assertEquals("the grant the acquire's offer sent serves it, with no second one", 1, grantSends.get());
+        assertEquals(2, ownerService.tracker().inFlight(remoteKey));
+
+        applyState(ownerClusterService, stateWithGroup(ownerView(coordinatorNode), 5));
+        assertTrue("a slot beyond the held one is granted directly", ownerService.handleAcquire(queueingAcquire("own-again", 5)).granted);
+        assertTrue(ownerService.handleAcquire(otherCoordinatorAcquire("other", 5)).granted);
+        assertEquals("no acquire pushed a grant", 1, grantSends.get());
+        assertEquals(4, ownerService.tracker().inFlight(remoteKey));
+        assertEquals(1, ownerService.waiterCount(remoteKey));
+
+        ownerTransport.disconnectFromNode(coordinatorNode);
+        assertBusy(() -> {
+            assertEquals(0, ownerService.waiterCount(remoteKey));
+            assertEquals("the held grant's reservation is returned", 3, ownerService.tracker().inFlight(remoteKey));
+        });
+    }
+
+    // New requests do not take the slots held for the waiters' next grants. A newcomer registers with no grant, and a
+    // waiter's own acquire brings it one more grant only while every waiter keeps its held slot.
+    public void testNewRequestsDoNotTakeSlotsHeldForOtherWaiters() throws Exception {
+        final SecondCoordinator second = joinSecondCoordinator();
+        try {
+            fillOwner(remoteKey);
+            denyAndRegister();
+            final List<CheckedRunnable<Exception>> grantsToFirst = holdGrantsTo(coordinatorTransport);
+            final List<CheckedRunnable<Exception>> grantsToSecond = holdGrantsTo(second.transport());
+            wireQueue(second.service(), (bucketKey, permit) -> ADMITTED);
+            releaseHolder();
+            assertEquals("the freed slot went to the first waiter's grant", 1, grantsToFirst.size());
+
+            // A shared_limit increase the owner has applied frees a slot, held for that waiter's next grant.
+            final DiscoveryNodes nodes = ownerClusterService.state().nodes();
+            applyState(ownerClusterService, stateWithGroup(nodes, 2));
+            AcquirePermitResponse newcomer = ownerService.handleAcquire(queueingAcquire(second.node(), "newcomer", 2));
+            assertFalse(newcomer.granted);
+            assertTrue(newcomer.registered);
+            assertEquals("the newcomer's coordinator gets no grant", 0, grantsToSecond.size());
+            assertEquals(1, ownerService.tracker().inFlight(remoteKey));
+
+            // Two more free slots. The first waiter's acquire offers one to the second waiter and is pushed the other. Its
+            // next acquire is pushed none, since that grant would take the slot held for the second waiter.
+            applyState(ownerClusterService, stateWithGroup(nodes, 4));
+            assertTrue(ownerService.handleAcquire(queueingAcquire("own", 4)).registered);
+            assertEquals(1, grantsToSecond.size());
+            assertEquals("the push takes the first waiter's own held slot", 2, grantsToFirst.size());
+            assertTrue(ownerService.handleAcquire(queueingAcquire("own-again", 4)).registered);
+            assertEquals("no push takes the second waiter's held slot", 2, grantsToFirst.size());
+            assertEquals(3, ownerService.tracker().inFlight(remoteKey));
+
+            CountDownLatch replied = expectGrantReplies(1);
+            grantsToSecond.get(0).run();
+            awaitGrantReplies(replied);
+            assertEquals("the second waiter's next grant takes the slot held for it", 2, grantsToSecond.size());
+            assertEquals(4, ownerService.tracker().inFlight(remoteKey));
+
+            ownerTransport.disconnectFromNode(coordinatorNode);
+            ownerTransport.disconnectFromNode(second.node());
+            assertBusy(() -> {
+                assertEquals(0, ownerService.waiterCount(remoteKey));
+                assertEquals("only the request the second waiter admitted stays counted", 1, ownerService.tracker().inFlight(remoteKey));
+            });
+        } finally {
+            second.transport().close();
+        }
+    }
+
+    public void testFailedGrantIsRemovedBeforePermitMovesToAnotherWaiter() throws Exception {
+        final SecondCoordinator healthy = joinSecondCoordinator();
+        final WorkloadGroupSharedThrottleService healthyService = healthy.service();
+        try {
+            fillOwner(remoteKey);
+            CapturingListener failedWaiterDenial = new CapturingListener();
+            coordinatorService.acquireAsync(remoteKey, 1, NO_SUCH_TASK, false, true, failedWaiterDenial);
+            failedWaiterDenial.await();
+            assertTrue(isDenial(failedWaiterDenial.failure.get()));
+
+            CapturingListener healthyWaiterDenial = new CapturingListener();
+            healthyService.acquireAsync(remoteKey, 1, NO_SUCH_TASK, false, true, healthyWaiterDenial);
+            healthyWaiterDenial.await();
+            assertTrue(isDenial(healthyWaiterDenial.failure.get()));
+            assertEquals(2, ownerService.waiterCount(remoteKey));
+
+            AtomicInteger failedGrantAttempts = new AtomicInteger();
+            ownerTransport.addSendBehavior(coordinatorTransport, (connection, requestId, action, request, options) -> {
+                if (GRANT_ACTION_NAME.equals(action)) {
+                    failedGrantAttempts.incrementAndGet();
+                    throw new ConnectTransportException(connection.getNode(), "simulated unresponsive waiter");
+                }
+                connection.sendRequest(requestId, action, request, options);
+            });
+
+            AtomicInteger healthyAdmissions = new AtomicInteger();
+            AtomicReference<Releasable> healthyPermit = new AtomicReference<>();
+            wireQueue(healthyService, (bucketKey, permit) -> {
+                if (healthyAdmissions.incrementAndGet() == 1) {
+                    healthyPermit.set(permit);
+                    return ADMITTED;
+                }
+                return NOT_ADMITTED;
+            });
+
+            releaseHolder();
+            assertBusy(() -> {
+                assertEquals("the failed waiter must not be retried", 1, failedGrantAttempts.get());
+                assertEquals("the reclaimed slot must move to the healthy waiter", 1, healthyAdmissions.get());
+                assertNotNull(healthyPermit.get());
+                assertEquals("only the healthy waiter remains registered", 1, ownerService.waiterCount(remoteKey));
+                assertEquals(0, ownerService.pendingGrantCount(remoteKey));
+                assertEquals(1, ownerService.tracker().inFlight(remoteKey));
+            });
+
+            healthyPermit.get().close();
+            assertBusy(() -> {
+                assertEquals(
+                    "one more grant finds the drained queue, and its own reply deregisters the waiter",
+                    2,
+                    healthyAdmissions.get()
+                );
+                assertEquals(0, ownerService.waiterCount(remoteKey));
+                assertEquals(0, ownerService.tracker().inFlight(remoteKey));
+            });
+        } finally {
+            healthy.transport().close();
+        }
+    }
+
+    // A GRANT sent before the bucket mapped away and back is answered after a replacement grant went out. Its admitted reply
+    // leaves the replacement's marker in place and sends no GRANT, but assigns its reservation, so its search stays counted.
+    public void testStaleAdmittedGrantReplyAfterOwnerChurnStillAssignsItsReservation() throws Exception {
+        // Two slots, so the pre-churn reservation and the replacement grant's reservation can be recorded together.
+        final int sharedLimit = 2;
+        final DiscoveryNodes nodes = DiscoveryNodes.builder().add(ownerNode).add(coordinatorNode).localNodeId(ownerNode.getId()).build();
+        final ClusterState state = stateWithGroup(nodes, sharedLimit);
+        when(ownerClusterService.state()).thenReturn(state);
+        ownerTransport.connectToNode(coordinatorNode);
+        for (String filler : List.of("pre", "pre2")) {
+            assertTrue(tryAcquire(ownerService.tracker(), remoteKey, sharedLimit, filler, PERMIT_TTL_NANOS, "other"));
+        }
+
+        // Every GRANT is held until the test delivers it, and every task check is recorded.
+        List<CheckedRunnable<Exception>> heldGrants = new CopyOnWriteArrayList<>();
+        List<Long> checkedTaskIds = new CopyOnWriteArrayList<>();
+        ownerTransport.addSendBehavior(coordinatorTransport, (connection, requestId, action, request, options) -> {
+            if (GRANT_ACTION_NAME.equals(action)) {
+                heldGrants.add(() -> connection.sendRequest(requestId, action, request, options));
+                return;
+            }
+            if (CHECK_TASKS_ACTION_NAME.equals(action)) {
+                for (long taskId : ((TaskCheckRequest) request).taskIds) {
+                    checkedTaskIds.add(taskId);
+                }
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+        Task task = registerSearchTask();
+        AtomicReference<Releasable> admittedPermit = new AtomicReference<>();
+        wireQueue(
+            coordinatorService,
+            (bucketKey, permit) -> admittedPermit.compareAndSet(null, permit) ? OptionalLong.of(task.getId()) : NOT_ADMITTED
+        );
+        try {
+            CapturingListener denial = new CapturingListener();
+            coordinatorService.acquireAsync(remoteKey, sharedLimit, NO_SUCH_TASK, false, true, denial);
+            denial.await();
+            assertTrue(isDenial(denial.failure.get()));
+
+            // The first tenure's hand-off. Its GRANT is held while the bucket maps away and back, which clears its marker.
+            releaseHolder();
+            assertEquals(1, heldGrants.size());
+            mapBucketAwayAndBack(sharedLimit);
+
+            // In the restored tenure a new denial registers the coordinator again, and the other filler's release sends it
+            // the replacement grant, held too, while the first reservation is still recorded.
+            AcquirePermitResponse registeredAgain = ownerService.handleAcquire(queueingAcquire("post-churn-registration", sharedLimit));
+            assertFalse(registeredAgain.granted);
+            assertTrue(registeredAgain.registered);
+            ownerService.handleRelease(new ReleasePermitRequest(remoteKey, "pre2"));
+            assertEquals(2, heldGrants.size());
+            assertEquals(1, ownerService.pendingGrantCount(remoteKey));
+            assertEquals(2, ownerService.tracker().inFlight(remoteKey));
+
+            // The delayed first GRANT admits the search.
+            CountDownLatch replied = expectGrantReplies(1);
+            heldGrants.get(0).run();
+            awaitGrantReplies(replied);
+            assertNotNull(admittedPermit.get());
+            assertEquals("the stale reply leaves the replacement grant's marker in place", 1, ownerService.pendingGrantCount(remoteKey));
+            assertEquals("the stale reply sends no GRANT", 2, heldGrants.size());
+
+            // The replacement grant finds the queue drained, so its reply returns that reservation and drops the waiter.
+            replied = expectGrantReplies(1);
+            heldGrants.get(1).run();
+            awaitGrantReplies(replied);
+            assertEquals(0, ownerService.pendingGrantCount(remoteKey));
+            assertEquals(0, ownerService.waiterCount(remoteKey));
+            assertEquals("only the admitted search's reservation remains", 1, ownerService.tracker().inFlight(remoteKey));
+
+            // The stale reply assigned that reservation, so past PERMIT_TTL its check names the admitted search and renews it.
+            CountDownLatch applied = expectTaskChecks(1);
+            ownerClock.set(PERMIT_TTL_NANOS);
+            ownerService.tracker().sweepExpired();
+            awaitChecks(applied);
+            assertEquals("the check names the admitted search, not the placeholder", List.of(task.getId()), checkedTaskIds);
+            assertEquals("the running search keeps its slot", 1, ownerService.tracker().inFlight(remoteKey));
+        } finally {
+            coordinatorTransport.getTaskManager().unregister(task);
+        }
+        admittedPermit.get().close();
+        assertBusy(() -> assertEquals(0, ownerService.tracker().inFlight(remoteKey)));
+        ownerTransport.clearAllRules();
+    }
+
+    // Replaces the owner's node incarnation and then restores it, so the bucket maps away from this owner and back. The
+    // ownership change drops the bucket's waiters and the marker of any GRANT still awaiting its reply.
+    private void mapBucketAwayAndBack(int sharedLimit) {
+        final DiscoveryNodes originalNodes = ownerClusterService.state().nodes();
+        final DiscoveryNode replacementOwner = new DiscoveryNode(
+            ownerNode.getName(),
+            ownerNode.getId(),
+            ownerNode.getEphemeralId() + "-replacement",
+            ownerNode.getHostName(),
+            ownerNode.getHostAddress(),
+            ownerNode.getAddress(),
+            ownerNode.getAttributes(),
+            ownerNode.getRoles(),
+            ownerNode.getVersion()
+        );
+        final DiscoveryNodes replacementNodes = DiscoveryNodes.builder()
+            .add(coordinatorNode)
+            .add(replacementOwner)
+            .localNodeId(replacementOwner.getId())
+            .build();
+        final ClusterState originalState = stateWithGroup(originalNodes, sharedLimit);
+        final ClusterState replacementState = stateWithGroup(replacementNodes, sharedLimit);
+
+        when(ownerClusterService.state()).thenReturn(replacementState);
+        ownerService.clusterChanged(new ClusterChangedEvent("owner incarnation replaced", replacementState, originalState));
+        assertEquals(0, ownerService.pendingGrantCount(remoteKey));
+        assertEquals(0, ownerService.waiterCount(remoteKey));
+
+        final ClusterState restoredState = stateWithGroup(originalNodes, sharedLimit);
+        when(ownerClusterService.state()).thenReturn(restoredState);
+        ownerService.clusterChanged(new ClusterChangedEvent("original owner restored", restoredState, replacementState));
+    }
+
+    // A search a pushed GRANT admitted stays counted past PERMIT_TTL. The reply names its task, the owner assigns the
+    // reservation to it, and the expiry check renews the permit through CHECK_TASKS while the search runs.
+    public void testGrantReplyAssignsTheReservationSoALongQueuedSearchStaysCounted() throws Exception {
+        ownerSeesWithGroup(coordinatorNode);
+        ownerTransport.connectToNode(coordinatorNode);
+        fillOwner(remoteKey);
+        List<Long> checkedTaskIds = new CopyOnWriteArrayList<>();
+        AtomicInteger grantSends = new AtomicInteger();
+        ownerTransport.addSendBehavior(coordinatorTransport, (connection, requestId, action, request, options) -> {
+            if (CHECK_TASKS_ACTION_NAME.equals(action)) {
+                for (long taskId : ((TaskCheckRequest) request).taskIds) {
+                    checkedTaskIds.add(taskId);
+                }
+            } else if (GRANT_ACTION_NAME.equals(action)) {
+                grantSends.incrementAndGet();
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+        Task task = registerSearchTask();
+        AtomicReference<Releasable> admittedPermit = new AtomicReference<>();
+        wireQueue(
+            coordinatorService,
+            (bucketKey, permit) -> admittedPermit.compareAndSet(null, permit) ? OptionalLong.of(task.getId()) : NOT_ADMITTED
+        );
+        try {
+            denyAndRegister();
+
+            releaseHolder();
+            assertBusy(() -> {
+                assertNotNull("the pushed grant admitted the queued search", admittedPermit.get());
+                assertEquals("the owner applied the grant's reply", 0, ownerService.pendingGrantCount(remoteKey));
+            });
+            assertEquals(1, ownerService.tracker().inFlight(remoteKey));
+
+            // Still running past its TTL. The check asks about the admitted task, which is registered, so it renews.
+            CountDownLatch applied = expectTaskChecks(1);
+            ownerClock.set(PERMIT_TTL_NANOS);
+            ownerService.tracker().sweepExpired();
+            awaitChecks(applied);
+            assertEquals("the running search's slot must not be re-granted", 1, grantSends.get());
+            assertEquals("the check names the admitted search, not the placeholder", List.of(task.getId()), checkedTaskIds);
+            assertEquals("the running search keeps its slot", 1, ownerService.tracker().inFlight(remoteKey));
+
+            admittedPermit.get().close();
+            assertBusy(() -> {
+                assertEquals(0, ownerService.tracker().inFlight(remoteKey));
+                assertEquals(0, ownerService.waiterCount(remoteKey));
+            });
+        } finally {
+            coordinatorTransport.getTaskManager().unregister(task);
+        }
+    }
+
+    // A coordinator that registers again while a grant to it is in flight has demand that grant did not see. So a reply that
+    // admitted nothing keeps the registration, and the returned slot is offered to the coordinator again.
+    public void testNotAdmittedGrantReplyKeepsAWaiterThatRegisteredAgain() throws Exception {
+        ownerSeesWithGroup(coordinatorNode);
+        ownerTransport.connectToNode(coordinatorNode);
+        fillOwner(remoteKey);
+        denyAndRegister();
+
+        // Hold the first GRANT on the coordinator until the coordinator has registered again.
+        AtomicBoolean holdNext = new AtomicBoolean(true);
+        CountDownLatch firstGrantArrived = new CountDownLatch(1);
+        AtomicReference<CheckedRunnable<Exception>> heldGrant = new AtomicReference<>();
+        coordinatorTransport.addRequestHandlingBehavior(GRANT_ACTION_NAME, (handler, request, channel, task) -> {
+            if (holdNext.compareAndSet(true, false)) {
+                heldGrant.set(() -> handler.messageReceived(request, channel, task));
+                firstGrantArrived.countDown();
+            } else {
+                handler.messageReceived(request, channel, task);
+            }
+        });
+        AtomicInteger grants = new AtomicInteger();
+        AtomicReference<Releasable> admittedPermit = new AtomicReference<>();
+        wireQueue(coordinatorService, (bucketKey, permit) -> {
+            final int grant = grants.incrementAndGet();
+            if (grant == 2) {
+                admittedPermit.set(permit); // the request whose denial registered the coordinator again
+                return ADMITTED;
+            }
+            return NOT_ADMITTED; // the first grant's request already left the queue, and the third finds it drained
+        });
+
+        releaseHolder();
+        assertTrue("the first grant must reach the coordinator", firstGrantArrived.await(10, TimeUnit.SECONDS));
+        AcquirePermitResponse registeredAgain = ownerService.handleAcquire(queueingAcquire("registered-while-granting", 1));
+        assertFalse(registeredAgain.granted);
+        assertTrue(registeredAgain.registered);
+
+        heldGrant.get().run();
+        assertBusy(() -> {
+            assertEquals("the returned slot is offered to the re-registered coordinator", 2, grants.get());
+            assertNotNull(admittedPermit.get());
+            assertEquals(0, ownerService.pendingGrantCount(remoteKey));
+        });
+        assertEquals("a registration made while the grant was in flight survives its reply", 1, ownerService.waiterCount(remoteKey));
+        assertEquals(1, ownerService.tracker().inFlight(remoteKey));
+
+        admittedPermit.get().close();
+        assertBusy(() -> {
+            assertEquals("the drained queue's reply deregisters the waiter", 3, grants.get());
+            assertEquals(0, ownerService.waiterCount(remoteKey));
+            assertEquals(0, ownerService.tracker().inFlight(remoteKey));
+        });
+    }
+
+    public void testSharedLimitIncreaseBulkOffersAddedSlotsAndUnusedGrantsReturn() throws Exception {
+        ownerSeesWithGroup(coordinatorNode);
+        ownerTransport.connectToNode(coordinatorNode);
+        fillOwner(remoteKey);
+
+        final AtomicInteger grantAttempts = new AtomicInteger();
+        final AtomicReference<Releasable> admittedPermit = new AtomicReference<>();
+        wireQueue(coordinatorService, (bucketKey, permit) -> {
+            grantAttempts.incrementAndGet();
+            if (admittedPermit.compareAndSet(null, permit)) {
+                return ADMITTED; // model one queued request
+            }
+            return NOT_ADMITTED; // the remaining speculative grants are returned unused
+        });
+
+        denyAndRegister();
+        assertEquals(1, ownerService.waiterCount(remoteKey));
+
+        final DiscoveryNodes nodes = ownerClusterService.state().nodes();
+        final ClusterState previousState = stateWithGroup(nodes, 1);
+        final ClusterState currentState = stateWithGroup(nodes, 4);
+        when(ownerClusterService.state()).thenReturn(currentState);
+        ownerService.clusterChanged(new ClusterChangedEvent("shared limit increased", currentState, previousState));
+
+        assertBusy(() -> {
+            assertEquals(
+                "ACK pacing sends one grant at a time, so the second one's reply reports nothing admitted and removes the shallow "
+                    + "waiter, so the third added slot is never offered",
+                2,
+                grantAttempts.get()
+            );
+            assertNotNull("one real queued request must consume one of the grants", admittedPermit.get());
+            assertEquals("all unused speculative grants must return to the owner", 2, ownerService.tracker().inFlight(remoteKey));
+            assertEquals("an unused grant reconciles the shallow coordinator queue", 0, ownerService.waiterCount(remoteKey));
+        });
+
+        admittedPermit.get().close();
+        releaseHolder();
+        assertBusy(() -> assertEquals(0, ownerService.tracker().inFlight(remoteKey)));
+    }
+
+    public void testReleaseBetweenRemoteDenialAndRegistrationPushesAGrant() throws Exception {
+        // The holder's release lands after the owner's failed tryAcquire but before it registers the coordinator, so the
+        // release finds no waiter. The owner must re-check after registering and push the freed slot.
+        ownerSeesWithGroup(coordinatorNode);
+        ownerTransport.connectToNode(coordinatorNode);
+        fillOwner(remoteKey);
+        AtomicInteger grants = new AtomicInteger();
+        AtomicReference<Releasable> granted = new AtomicReference<>();
+        wireQueue(coordinatorService, (bucketKey, permit) -> {
+            grants.incrementAndGet();
+            return granted.compareAndSet(null, permit) ? ADMITTED : NOT_ADMITTED; // one queued request, so a later grant goes unused
+        });
+        // The acquire path's first connection check is the one right after the tracker denies, for the coordinator it is
+        // about to register. Releasing the holder on that check lands the release between the denial and the registration.
+        final AtomicReference<Runnable> onNextConnectionCheck = new AtomicReference<>(this::releaseHolder);
+        ownerTransport.addNodeConnectedBehavior((connectionManager, node) -> {
+            Runnable action = onNextConnectionCheck.getAndSet(null);
+            if (action != null) {
+                action.run();
+            }
+            return connectionManager.nodeConnected(node);
+        });
+
+        CapturingListener denial = new CapturingListener();
+        coordinatorService.acquireAsync(remoteKey, 1, NO_SUCH_TASK, false, true, denial);
+        denial.await();
+        assertNull("the release must have run inside the window", onNextConnectionCheck.get());
+        assertTrue("the acquire was denied, so the release landed after the tracker's verdict", isDenial(denial.failure.get()));
+
+        assertBusy(() -> assertEquals("the slot freed inside the window must be pushed to the new waiter", 1, grants.get()));
+        assertEquals(1, ownerService.tracker().inFlight(remoteKey));
+        granted.get().close();
+        assertBusy(() -> {
+            assertEquals(0, ownerService.tracker().inFlight(remoteKey));
+            assertEquals("the unused follow-up grant deregisters the drained coordinator", 0, ownerService.waiterCount(remoteKey));
+        });
+    }
+
+    // Successive freed slots round-robin across registered coordinators. An offer that reserves nothing, here the answer to
+    // a waiter registration on the full bucket, does not cost the head waiter its turn.
+    public void testOwnerPushAlternatesFreedSlotsAcrossCoordinators() throws Exception {
+        ownerSeesWithGroup(coordinatorNode);
+        ownerTransport.connectToNode(coordinatorNode);
+        fillOwner(remoteKey);
+        List<String> admissions = new CopyOnWriteArrayList<>();
+        AtomicReference<Releasable> latest = new AtomicReference<>();
+        AtomicBoolean drained = new AtomicBoolean();
+        wireQueue(coordinatorService, (bucketKey, permit) -> {
+            if (drained.get()) {
+                return NOT_ADMITTED;
+            }
+            latest.set(permit);
+            admissions.add("remote");
+            return ADMITTED;
+        });
+        wireQueue(ownerService, (bucketKey, permit) -> {
+            if (drained.get()) {
+                return NOT_ADMITTED;
+            }
+            latest.set(permit);
+            admissions.add("local");
+            return ADMITTED;
+        });
+
+        denyAndRegister();
+        registerOwnerAsWaiter(1);
+        assertEquals(2, ownerService.waiterCount(remoteKey));
+
+        // An offer against the still-full bucket, as a waiter registration drives it, reserves nothing.
+        assertTrue(ownerService.handleRegisterWaiter(new RegisterWaiterRequest(remoteKey, coordinatorNode.getEphemeralId())).registered);
+        assertEquals(1, ownerService.tracker().inFlight(remoteKey));
+        assertTrue(admissions.isEmpty());
+
+        releaseHolder();
+        for (int i = 1; i <= 4; i++) {
+            final int admitted = i;
+            // Wait for the remote GRANT's acknowledgement too, so its follow-up offer has been made.
+            assertBusy(() -> {
+                assertEquals(admitted, admissions.size());
+                assertEquals(0, ownerService.pendingGrantCount(remoteKey));
+            });
+            if (i < 4) {
+                latest.get().close();
+            }
+        }
+        assertEquals("the failed offer left the head waiter first", List.of("remote", "local", "remote", "local"), admissions);
+
+        drained.set(true);
+        latest.get().close();
+        assertBusy(() -> {
+            assertEquals(0, ownerService.waiterCount(remoteKey));
+            assertEquals(0, ownerService.tracker().inFlight(remoteKey));
+        });
+    }
+
+    // Stubs clusterService's applied state. The state is an argument, so its own mocks are stubbed before this stubbing
+    // starts (Mockito rejects stubbing nested inside another).
+    private static void applyState(ClusterService clusterService, ClusterState state) {
+        when(clusterService.state()).thenReturn(state);
+    }
+
+    // The owner's applied node set, which holds itself plus others.
+    private DiscoveryNodes ownerView(DiscoveryNode... others) {
+        DiscoveryNodes.Builder builder = DiscoveryNodes.builder().add(ownerNode).localNodeId(ownerNode.getId());
+        for (DiscoveryNode other : others) {
+            builder.add(other);
+        }
+        return builder.build();
+    }
+
+    // A denied acquire for remoteKey that registers this coordinator as a waiter at the owner. A remote denial reads the same
+    // whether or not the owner registered it, so the owner is checked too.
+    private void denyAndRegister() throws InterruptedException {
+        CapturingListener denial = new CapturingListener();
+        coordinatorService.acquireAsync(remoteKey, 1, NO_SUCH_TASK, false, true, denial);
+        denial.await();
+        assertTrue(isDenial(denial.failure.get()));
+        assertTrue("the owner registered this coordinator", ownerService.waiterCount(remoteKey) >= 1);
+    }
+
+    // A queueing acquire for remoteKey, as this coordinator sends it for a retained request.
+    private AcquirePermitRequest queueingAcquire(String permitId, int sharedLimit) {
+        return queueingAcquire(coordinatorNode, permitId, sharedLimit);
+    }
+
+    // A queueing acquire for remoteKey, as coordinator sends it for a retained request.
+    private AcquirePermitRequest queueingAcquire(DiscoveryNode coordinator, String permitId, int sharedLimit) {
+        return new AcquirePermitRequest(
             remoteKey,
-            1,
+            sharedLimit,
             permitId,
-            WorkloadGroupSharedThrottleService.PERMIT_TTL_NANOS,
-            coordinatorNode.getEphemeralId(),
-            SharedThrottleTestPermits.NO_SUCH_TASK,
+            PERMIT_TTL_NANOS,
+            coordinator.getEphemeralId(),
+            NO_SUCH_TASK,
             true
         );
     }
 
-    // Sends request from the coordinator's transport to the owner's registered handler and waits for the reply.
-    private <T extends TransportResponse> T sendToOwner(String action, TransportRequest request, Writeable.Reader<T> reader) {
-        PlainActionFuture<T> future = new PlainActionFuture<>();
-        coordinatorTransport.sendRequest(ownerNode, action, request, new ActionListenerResponseHandler<>(future, reader));
-        return future.actionGet(TimeValue.timeValueSeconds(10));
+    // Holds every GRANT the owner sends to coordinator. Running a held entry delivers its GRANT, and the owner then applies
+    // the reply as usual.
+    private List<CheckedRunnable<Exception>> holdGrantsTo(MockTransportService coordinator) {
+        final List<CheckedRunnable<Exception>> held = new CopyOnWriteArrayList<>();
+        ownerTransport.addSendBehavior(coordinator, (connection, requestId, action, request, options) -> {
+            if (GRANT_ACTION_NAME.equals(action)) {
+                held.add(() -> connection.sendRequest(requestId, action, request, options));
+                return;
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+        return held;
+    }
+
+    // Starts a second coordinator, which the owner can reach, in a membership all three apply. remoteKey is chosen again so
+    // every ring maps it to the owner, whose state holds its group at a shared_limit of 1. The caller closes the transport.
+    private SecondCoordinator joinSecondCoordinator() {
+        final MockTransportService transport = MockTransportService.createNewService(
+            Settings.EMPTY,
+            Version.CURRENT,
+            threadPool,
+            NoopTracer.INSTANCE
+        );
+        transport.start();
+        transport.acceptIncomingRequests();
+        final DiscoveryNode node = transport.getLocalDiscoNode();
+        final ClusterService clusterService = mock(ClusterService.class);
+        when(clusterService.localNode()).thenReturn(node);
+        final WorkloadGroupSharedThrottleService service = newService(clusterService, transport, GENEROUS_ACQUIRE_TIMEOUT);
+        ownerTransport.connectToNode(node);
+        transport.connectToNode(ownerNode);
+        final DiscoveryNodes ownerNodes = DiscoveryNodes.builder()
+            .add(ownerNode)
+            .add(coordinatorNode)
+            .add(node)
+            .localNodeId(ownerNode.getId())
+            .build();
+        deliverNodes(ownerService, ownerNodes);
+        deliverNodes(coordinatorService, DiscoveryNodes.builder(ownerNodes).localNodeId(coordinatorNode.getId()).build());
+        deliverNodes(service, DiscoveryNodes.builder(ownerNodes).localNodeId(node.getId()).build());
+        remoteKey = findKeyOwnedBy(ownerNode, ownerService, coordinatorService, service);
+        applyState(ownerClusterService, stateWithGroup(ownerNodes, 1));
+        return new SecondCoordinator(transport, node, service);
+    }
+
+    private record SecondCoordinator(MockTransportService transport, DiscoveryNode node, WorkloadGroupSharedThrottleService service) {
+    }
+
+    // A non-queueing acquire for remoteKey from a coordinator that is not this test's coordinator.
+    private AcquirePermitRequest otherCoordinatorAcquire(String permitId, int sharedLimit) {
+        return new AcquirePermitRequest(remoteKey, sharedLimit, permitId, PERMIT_TTL_NANOS, "other-coordinator", NO_SUCH_TASK, false);
+    }
+
+    // The owner applies the release of the permit fillOwner took, as that holder's RELEASE would reach it.
+    private void releaseHolder() {
+        releaseHolder(remoteKey);
+    }
+
+    private void releaseHolder(String bucketKey) {
+        ownerService.handleRelease(new ReleasePermitRequest(bucketKey, "pre"));
+    }
+
+    // A queueing acquire for remoteKey on the owner itself, which denies it and registers itself as a waiter. The local
+    // owner answers inline.
+    private void registerOwnerAsWaiter(int sharedLimit) {
+        CapturingListener denial = new CapturingListener();
+        ownerService.acquireAsync(remoteKey, sharedLimit, NO_SUCH_TASK, false, true, denial);
+        assertTrue("the local owner answers inline with a denial", isDenial(denial.failure.get()));
+    }
+
+    // The owner applies a cluster state holding itself, others and the bucket's workload group, since the owner reads the
+    // group's shared_limit from its own state when it offers a freed slot.
+    private void ownerSeesWithGroup(DiscoveryNode... others) {
+        ownerApplies(stateWithGroup(ownerView(others), 1));
+    }
+
+    // The owner applies state as the cluster applier does. It becomes the applied state, and then the owner's listener sees
+    // its membership, which is where the owner looks up the coordinator processes it registers as waiters.
+    private void ownerApplies(ClusterState state) {
+        applyState(ownerClusterService, state);
+        deliverNodes(ownerService, state.nodes());
+    }
+
+    private ClusterState stateWithGroup(DiscoveryNodes nodes, int sharedLimit) {
+        return stateWithGroup(nodes, remoteKey, sharedLimit, Settings.EMPTY);
+    }
+
+    // A state with nodes and the workload group of bucketKey at the given shared_limit and queue settings.
+    private static ClusterState stateWithGroup(DiscoveryNodes nodes, String bucketKey, int sharedLimit, Settings queue) {
+        final String groupId = WorkloadGroupService.groupIdOf(bucketKey);
+        return clusterState(nodes, Map.of(groupId, sharedLimitGroup(groupId, sharedLimit, queue)));
     }
 
     /** Captures the outcome of an async acquire, distinguishing onResponse(null) from an unfired listener via a latch. */

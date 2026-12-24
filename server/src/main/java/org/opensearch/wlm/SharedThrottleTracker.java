@@ -8,9 +8,12 @@
 
 package org.opensearch.wlm;
 
+import org.opensearch.common.Nullable;
+import org.opensearch.common.UUIDs;
 import org.opensearch.common.lease.Releasable;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -30,6 +33,8 @@ import java.util.function.LongSupplier;
  *       can never push a bucket over its limit.</li>
  *   <li><b>Count = size of the permit map</b>, so release and sweep are idempotent by permit id: a stale or repeated
  *       release can never decrement another request's permit.</li>
+ *   <li><b>Reservations:</b> an owner-push grant reserves a permit ({@link #reserve}) before the owner knows which request
+ *       it admits, and names that request's task once the grant's outcome reports it ({@link #assignTask}).</li>
  *   <li><b>Departed coordinators:</b> each permit records its coordinator's ephemeral id, and {@link #releaseAllFrom}
  *       drops a departed coordinator's permits instead of leaving them until the TTL.</li>
  *   <li><b>TTL:</b> expired permits remain counted while their coordinator tasks are checked. Active tasks renew their
@@ -45,8 +50,8 @@ final class SharedThrottleTracker {
 
     /**
      * Per-bucket state, only accessed under the outer map's per-key lock. {@code minExpiry} is a lower bound on the
-     * earliest expiry: tightened on insert and check completion, recomputed on scan, and left stale on release, which can only cost one
-     * extra scan, never skip a scan that would free a slot.
+     * earliest expiry. It is tightened on insert, check completion and task assignment, recomputed on scan, and left
+     * stale on release, which can only cost one extra scan, never skip a scan that would free a slot.
      */
     private static final class Bucket {
         final Map<String, Permit> permits = new ConcurrentHashMap<>();
@@ -78,10 +83,18 @@ final class SharedThrottleTracker {
         }
     }
 
+    /** A permit reserved for an owner-push grant before the owner knows which request the grant admits. */
+    record Reservation(String bucketKey, String permitId) {
+    }
+
     private static final class AcquireResult {
         boolean granted;
         List<ExpiredPermit> expired;
     }
+
+    // Task id of a reservation until assignTask names the task its grant admitted. TaskManager ids are positive, so a
+    // reservation that is never assigned or released is freed by its first expiry check, which finds no such task.
+    private static final long RESERVATION_TASK_ID = -1L;
 
     private final Map<String, Bucket> permitsByBucket = new ConcurrentHashMap<>();
     private final LongSupplier nanoTimeSupplier;
@@ -112,15 +125,29 @@ final class SharedThrottleTracker {
      * @return {@code true} if granted, {@code false} if the bucket is at its limit
      */
     boolean tryAcquire(WorkloadGroupSharedThrottleService.AcquirePermitRequest request) {
-        final String bucketKey = request.bucketKey;
-        final int sharedLimit = request.sharedLimit;
-        final String permitId = request.permitId;
-        final long ttlNanos = request.ttlNanos;
-        final String coordinatorId = request.coordinatorId;
-        final long coordinatorTaskId = request.coordinatorTaskId;
         final long now = nanoTimeSupplier.getAsLong();
-        final long expiresAt = now + ttlNanos;
-        final Permit permit = new Permit(expiresAt, ttlNanos, coordinatorId, coordinatorTaskId);
+        final Permit permit = new Permit(now + request.ttlNanos, request.ttlNanos, request.coordinatorId, request.coordinatorTaskId);
+        return admit(request.bucketKey, request.sharedLimit, request.permitId, permit, now);
+    }
+
+    /**
+     * Reserves one slot for an owner-push grant to {@code coordinatorId} if fewer than {@code sharedLimit} permits are live,
+     * as {@link #tryAcquire} admits a request. The permit names no task until {@link #assignTask}, and its coordinator's
+     * purge frees it like any other permit.
+     *
+     * @return the reservation, or {@code null} if the bucket is at its limit
+     */
+    @Nullable
+    Reservation reserve(String bucketKey, int sharedLimit, String coordinatorId, long ttlNanos) {
+        final long now = nanoTimeSupplier.getAsLong();
+        final String permitId = UUIDs.base64UUID();
+        final Permit permit = new Permit(now + ttlNanos, ttlNanos, coordinatorId, RESERVATION_TASK_ID);
+        return admit(bucketKey, sharedLimit, permitId, permit, now) ? new Reservation(bucketKey, permitId) : null;
+    }
+
+    // Records permit if fewer than sharedLimit permits are live, after collecting a full bucket's expired permits for their
+    // task checks. Shared by tryAcquire and reserve.
+    private boolean admit(String bucketKey, int sharedLimit, String permitId, Permit permit, long now) {
         final AcquireResult result = new AcquireResult();
         permitsByBucket.compute(bucketKey, (k, bucket) -> {
             if (bucket == null) {
@@ -132,8 +159,8 @@ final class SharedThrottleTracker {
             }
             if (bucket.permits.size() < sharedLimit) {
                 bucket.permits.put(permitId, permit);
-                if (expiresAt < bucket.minExpiry) {
-                    bucket.minExpiry = expiresAt;
+                if (permit.expiresAt() < bucket.minExpiry) {
+                    bucket.minExpiry = permit.expiresAt();
                 }
                 result.granted = true;
             }
@@ -145,41 +172,52 @@ final class SharedThrottleTracker {
         return result.granted;
     }
 
-    /** Releases a permit by id; a no-op for an unknown or already-released id. */
-    void release(String bucketKey, String permitId) {
+    /** Releases a permit by id, a no-op for an unknown or already-released id. Returns whether a slot just freed. */
+    boolean release(String bucketKey, String permitId) {
+        final boolean[] removed = new boolean[1];
         permitsByBucket.computeIfPresent(bucketKey, (k, bucket) -> {
-            bucket.permits.remove(permitId);
+            removed[0] = bucket.permits.remove(permitId) != null;
             // minExpiry intentionally left as is (see Bucket).
             return bucket.permits.isEmpty() ? null : bucket;
         });
+        return removed[0];
+    }
+
+    /** As {@link #release(String, String)}, for a reservation. */
+    boolean release(Reservation reservation) {
+        return release(reservation.bucketKey(), reservation.permitId());
     }
 
     /**
      * Releases every permit held by one of {@code coordinatorIds} (ephemeral node ids of coordinators that left the
      * cluster), across all buckets. An O(total permits) scan, so only call it on node removal.
      *
-     * @return the number of permits released
+     * @return each bucket that lost permits mapped to the number released (empty if none)
      */
-    int releaseAllFrom(Set<String> coordinatorIds) {
+    Map<String, Integer> releaseAllFrom(Set<String> coordinatorIds) {
+        final Map<String, Integer> releasedByBucket = new HashMap<>();
         if (coordinatorIds.isEmpty()) {
-            return 0;
+            return releasedByBucket;
         }
-        final int[] released = new int[1];
         for (String bucketKey : permitsByBucket.keySet()) {
             permitsByBucket.computeIfPresent(bucketKey, (k, bucket) -> {
+                int released = 0;
                 for (Iterator<Permit> it = bucket.permits.values().iterator(); it.hasNext();) {
                     if (coordinatorIds.contains(it.next().coordinatorId())) {
                         it.remove();
-                        released[0]++;
+                        released++;
                     }
+                }
+                if (released > 0) {
+                    releasedByBucket.put(bucketKey, released);
                 }
                 return bucket.permits.isEmpty() ? null : bucket;
             });
         }
-        return released[0];
+        return releasedByBucket;
     }
 
-    /** Collects due task checks across all buckets. */
+    /** Collects due task checks across all buckets. An expired permit stays counted until its check frees it. */
     void sweepExpired() {
         final long now = nanoTimeSupplier.getAsLong();
         final List<ExpiredPermit> expired = new ArrayList<>();
@@ -196,23 +234,49 @@ final class SharedThrottleTracker {
         }
     }
 
-    /** Applies a task check only while its exact pending permit record remains present. */
-    void completeCheck(ExpiredPermit expired, boolean active) {
+    /** Applies a task check only while its exact pending permit record remains present. Returns whether a slot freed. */
+    boolean completeCheck(ExpiredPermit expired, boolean active) {
         if (active) {
             renew(expired, expired.expected.ttlNanos());
-            return;
+            return false;
         }
+        final boolean[] removed = new boolean[1];
         permitsByBucket.computeIfPresent(expired.bucketKey, (k, bucket) -> {
             if (bucket.permits.get(expired.permitId) == expired.expected) {
                 bucket.permits.remove(expired.permitId);
+                removed[0] = true;
             }
             return bucket.permits.isEmpty() ? null : bucket;
         });
+        return removed[0];
     }
 
     /** A failed check receives a short extension; the next active reply restores the original TTL. */
     void renewForRetry(ExpiredPermit expired, long retryTtlNanos) {
         renew(expired, retryTtlNanos);
+    }
+
+    /**
+     * Names the task a reservation's grant admitted, once the grant's outcome reports it, as a new record with a fresh TTL.
+     * It applies only while the permit still names no task, so a release or purge that overtook it is never undone, and a
+     * check pending on the unassigned permit is fenced by the identity checks of {@link #completeCheck} and
+     * {@link #renewForRetry}. Returns whether this call assigned it.
+     */
+    boolean assignTask(Reservation reservation, long coordinatorTaskId) {
+        final String permitId = reservation.permitId();
+        final long now = nanoTimeSupplier.getAsLong();
+        final boolean[] assigned = new boolean[1];
+        permitsByBucket.computeIfPresent(reservation.bucketKey(), (k, bucket) -> {
+            final Permit current = bucket.permits.get(permitId);
+            if (current != null && current.coordinatorTaskId() == RESERVATION_TASK_ID) {
+                final long expiresAt = now + current.ttlNanos();
+                bucket.permits.put(permitId, new Permit(expiresAt, current.ttlNanos(), current.coordinatorId(), coordinatorTaskId));
+                bucket.minExpiry = Math.min(bucket.minExpiry, expiresAt);
+                assigned[0] = true;
+            }
+            return bucket.permits.isEmpty() ? null : bucket;
+        });
+        return assigned[0];
     }
 
     private void renew(ExpiredPermit expired, long extensionNanos) {

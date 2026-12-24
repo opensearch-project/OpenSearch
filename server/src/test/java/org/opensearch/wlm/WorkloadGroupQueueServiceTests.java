@@ -22,6 +22,7 @@ import org.opensearch.wlm.stats.WorkloadGroupState;
 
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -131,6 +132,30 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
         assertFalse("an emptied bucket is pruned at once", service.hasWaiting("g1", "g1:username:alice"));
     }
 
+    public void testAdmitWithPermitReportsTheAdmittedTaskId() throws Exception {
+        // A pushed grant's reply names the task it admitted, so the owner can keep that search's permit counted while it
+        // runs. With nothing to admit there is no task to name.
+        assertEquals("no queue for the group yet", OptionalLong.empty(), service.admitWithPermit("g1:group", () -> {}));
+        SearchTask older = task();
+        SearchTask newer = task();
+        AtomicInteger admitted = new AtomicInteger();
+        AtomicReference<Releasable> olderPermit = new AtomicReference<>();
+        assertTrue(service.tryEnqueue("g1", "g1:group", older, 5, ActionListener.wrap(p -> {
+            olderPermit.set(p);
+            admitted.incrementAndGet();
+        }, e -> fail(e.getMessage()))));
+        assertTrue(
+            service.tryEnqueue("g1", "g1:group", newer, 5, ActionListener.wrap(p -> admitted.incrementAndGet(), e -> fail(e.getMessage())))
+        );
+
+        Releasable pushedPermit = () -> {};
+        assertEquals("the oldest request is admitted", OptionalLong.of(older.getId()), service.admitWithPermit("g1:group", pushedPermit));
+        assertEquals("then the next", OptionalLong.of(newer.getId()), service.admitWithPermit("g1:group", () -> {}));
+        assertEquals("an emptied bucket admits nothing", OptionalLong.empty(), service.admitWithPermit("g1:group", () -> {}));
+        assertBusy(() -> assertEquals(2, admitted.get()));
+        assertSame("the admitted request holds the pushed permit", pushedPermit, olderPermit.get());
+    }
+
     // A queue service on a mocked pool whose clock the test stubs. Listener completion runs inline on the direct GENERIC
     // executor.
     private WorkloadGroupQueueService serviceOnMockedPool(ThreadPool pool) {
@@ -161,15 +186,17 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
         WorkloadGroupState state = stateAccessor.getWorkloadGroupState("g1");
         AtomicInteger admitted = new AtomicInteger();
         // One waiting request per bucket, all parked at t=0, each admitted by a different path.
-        for (String bucketKey : new String[] { "g1:handoff", "g1:drain", "g1:policy" }) {
+        for (String bucketKey : new String[] { "g1:pushed", "g1:handoff", "g1:drain", "g1:policy" }) {
             assertTrue(
                 svc.tryEnqueue("g1", bucketKey, task(), 1, ActionListener.wrap(p -> admitted.incrementAndGet(), e -> fail(e.toString())))
             );
         }
-        assertEquals(3, svc.waitingDepth("g1"));
+        assertEquals(4, svc.waitingDepth("g1"));
         assertEquals("no wait has ended yet", 0, state.getQueueCompletions());
 
-        // Waits of 2, 4 and 8 ms. The sum shows which waits were recorded, and that none was recorded twice.
+        // Waits of 1, 2, 4 and 8 ms. The sum shows which waits were recorded, and that none was recorded twice.
+        nowNanos.set(millisToNanos(1));
+        assertTrue(svc.admitWithPermit("g1:pushed", () -> {}).isPresent());
         nowNanos.set(millisToNanos(2));
         assertTrue(svc.handoffNodePermit("g1", "g1:handoff", () -> {}));
         nowNanos.set(millisToNanos(4));
@@ -177,10 +204,10 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
         nowNanos.set(millisToNanos(8));
         assertEquals("the policy-change release admits the last waiter", 1, svc.releaseAllUntracked("g1"));
 
-        assertEquals(3, admitted.get());
+        assertEquals(4, admitted.get());
         assertEquals(0, svc.waitingDepth("g1"));
-        assertEquals("every admission ends one wait", 3, state.getQueueCompletions());
-        assertEquals("every admission records its wait exactly once", 2 + 4 + 8, state.getQueueWaitTimeMillis());
+        assertEquals("every admission ends one wait", 4, state.getQueueCompletions());
+        assertEquals("every admission records its wait exactly once", 1 + 2 + 4 + 8, state.getQueueWaitTimeMillis());
     }
 
     // Sub-millisecond waits, the common case for a freed node permit handed straight to a parked request, add up instead of
