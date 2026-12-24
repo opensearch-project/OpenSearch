@@ -46,25 +46,6 @@ final class RestMethodHandlers implements MethodHandlers {
     private final String path;
     private final Map<RestRequest.Method, RegisteredRoute> methodHandlers;
 
-    RestMethodHandlers(String path, RestHandler handler, RestRequest.Method... methods) {
-        this.path = path;
-        this.methodHandlers = new HashMap<>(methods.length);
-        for (RestRequest.Method method : methods) {
-            methodHandlers.put(method, new RegisteredRoute(new RestHandler.Route(method, path), handler));
-        }
-    }
-
-    /**
-     * Add a handler for an additional array of methods. Note that {@code MethodHandlers}
-     * does not allow replacing the handler for an already existing method.
-     */
-    public RestMethodHandlers addMethods(RestHandler handler, RestRequest.Method... methods) {
-        for (RestRequest.Method method : methods) {
-            addRoute(new RestHandler.Route(method, path), handler);
-        }
-        return this;
-    }
-
     RestMethodHandlers(RestHandler.Route route, RestHandler handler) {
         this.path = route.getPath();
         this.methodHandlers = new HashMap<>();

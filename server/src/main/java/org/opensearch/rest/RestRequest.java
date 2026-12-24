@@ -38,6 +38,7 @@ import org.opensearch.common.Booleans;
 import org.opensearch.common.CheckedConsumer;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.SetOnce;
+import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.common.collect.Tuple;
 import org.opensearch.common.unit.TimeValue;
@@ -61,6 +62,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
@@ -91,16 +93,12 @@ public class RestRequest implements ToXContent.Params {
     private final String rawPath;
     private final Consumption consumption;
     private final SetOnce<MediaType> mediaType = new SetOnce<>();
+    private final SetOnce<RestHandler.Route> matchedRoute = new SetOnce<>();
     private final HttpChannel httpChannel;
 
     private HttpRequest httpRequest;
-    private final RestHandler.Route matchedRoute;
 
-    RestHandler.Route matchedRoute() {
-        return matchedRoute;
-    }
-
-    // The channel and routed handler consume different parts of the same HTTP request.
+    // Copies of a dispatched request share consumption with the channel request.
     private static final class Consumption {
         final Set<String> params = new HashSet<>();
         boolean content;
@@ -148,16 +146,10 @@ public class RestRequest implements ToXContent.Params {
         this.rawPath = path;
         this.headers = Collections.unmodifiableMap(headers);
         this.requestId = requestId;
-        this.matchedRoute = null;
         this.consumption = new Consumption();
     }
 
-    protected RestRequest(RestRequest restRequest) {
-        this(restRequest, restRequest.matchedRoute);
-    }
-
-    // Only routed views share consumption with the channel. Standalone copies start with fresh tracking.
-    RestRequest(RestRequest request, RestHandler.Route route) {
+    protected RestRequest(RestRequest request) {
         this.xContentRegistry = request.getXContentRegistry();
         this.params = request.params();
         this.rawPath = request.rawPath();
@@ -166,8 +158,26 @@ public class RestRequest implements ToXContent.Params {
         this.httpChannel = request.getHttpChannel();
         this.requestId = request.getRequestId();
         this.mediaType.set(request.getMediaType());
-        this.matchedRoute = route;
+        RestHandler.Route route = request.matchedRoute();
+        if (route != null) {
+            this.matchedRoute.set(route);
+        }
         this.consumption = route == null ? new Consumption() : request.consumption;
+    }
+
+    /**
+     * Returns the route selected by the REST controller, or null before a route is selected.
+     * Handler wrappers can inspect the route without interpreting decoded request parameters.
+     */
+    @ExperimentalApi
+    @Nullable
+    public final RestHandler.Route matchedRoute() {
+        return matchedRoute.get();
+    }
+
+    // The controller binds the route before handing the request to any wrapper or handler.
+    final void setMatchedRoute(RestHandler.Route route) {
+        matchedRoute.set(Objects.requireNonNull(route));
     }
 
     /**
