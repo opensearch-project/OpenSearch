@@ -39,12 +39,14 @@ import org.opensearch.index.engine.dataformat.stub.MockSearchBackEndPlugin;
 import org.opensearch.index.engine.exec.DataFormatAwareIndexerFactory;
 import org.opensearch.index.engine.exec.EngineReaderManager;
 import org.opensearch.index.engine.exec.Indexer;
+import org.opensearch.index.engine.exec.PolicyAwareGet;
 import org.opensearch.index.engine.exec.Segment;
 import org.opensearch.index.engine.exec.commit.CommitterFactory;
 import org.opensearch.index.engine.exec.coord.CatalogSnapshot;
 import org.opensearch.index.engine.exec.coord.CatalogSnapshotManager;
 import org.opensearch.index.engine.exec.coord.DataformatAwareCatalogSnapshot;
 import org.opensearch.index.get.DocumentLookupResult;
+import org.opensearch.index.security.IndexReadAccessPolicy;
 import org.opensearch.index.seqno.RetentionLeases;
 import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.index.shard.ShardPath;
@@ -933,10 +935,13 @@ public class DataFormatAwareReadOnlyEngineTests extends OpenSearchTestCase {
         return new DataFormatAwareReadOnlyEngine(config, provider);
     }
 
-    /** Calls the new getById(Engine.Get, searcherFactory) and unwraps the pre-materialized lookup.
-     *  DFA engines ignore the searcher factory, so a no-op factory is supplied. */
+    /** Calls getById(PolicyAwareGet, searcherFactory) without read-access restrictions and unwraps the
+     *  pre-materialized lookup. DFA engines ignore the searcher factory, so a no-op factory is supplied. */
     private static DocumentLookupResult getByIdLookup(DataFormatAwareReadOnlyEngine engine, Engine.Get get) throws IOException {
-        Engine.GetResult result = engine.getById(get, (source, scope) -> null);
+        Engine.GetResult result = engine.getById(
+            PolicyAwareGet.of(get, IndexReadAccessPolicy.Combined.unrestricted()),
+            (source, scope) -> null
+        );
         return result.exists() ? ((DocumentLookupResult.PreMaterialized) result).lookup() : DocumentLookupResult.notFound(get.id());
     }
 
