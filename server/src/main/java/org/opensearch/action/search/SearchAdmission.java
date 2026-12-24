@@ -48,8 +48,8 @@ public interface SearchAdmission {
      * Must not block. It may complete inline or later on any thread, with the caller's thread context restored; the request
      * starts on the completing thread, so an asynchronous grant should be delivered on an executor, not a transport thread.
      * The caller never cancels an admission: one that can wait indefinitely must fail once {@code task} is cancelled, and
-     * must close any permit it can no longer deliver. {@code task} is not always registered or cancellable (a create
-     * point-in-time request runs on an unregistered {@link SearchTask}), so such a wait also needs a bound of its own.
+     * must close any permit it can no longer deliver. {@code task} is not always registered or cancellable, so such a wait
+     * also needs a bound of its own.
      */
     void admit(Task task, ActionRequest request, ActionListener<Releasable> listener);
 }

@@ -9,6 +9,7 @@
 package org.opensearch.search.backpressure;
 
 import org.opensearch.Version;
+import org.opensearch.action.search.CreatePitAction;
 import org.opensearch.action.search.SearchShardTask;
 import org.opensearch.action.search.SearchTask;
 import org.opensearch.common.settings.ClusterSettings;
@@ -69,6 +70,7 @@ import static org.mockito.Mockito.anyDouble;
 import static org.mockito.Mockito.anyList;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -184,6 +186,35 @@ public class SearchBackpressureServiceTests extends OpenSearchTestCase {
         }
         assertEquals(100, service.getSearchBackpressureState(SearchTask.class).getCompletionCount());
         verify(mockTaskResourceUsageTracker, times(100)).update(any());
+    }
+
+    public void testCreatePitCompletionIsLeftOutOfSearchTaskResourceUsage() {
+        TaskResourceUsageTracker mockTaskResourceUsageTracker = mock(TaskResourceUsageTracker.class);
+        TaskResourceUsageTrackers taskResourceUsageTrackers = new TaskResourceUsageTrackers();
+        taskResourceUsageTrackers.addTracker(mockTaskResourceUsageTracker, TaskResourceUsageTrackerType.CPU_USAGE_TRACKER);
+        SearchBackpressureService service = new SearchBackpressureService(
+            new SearchBackpressureSettings(Settings.EMPTY, new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)),
+            mock(TaskResourceTrackingService.class),
+            threadPool,
+            () -> TimeUnit.SECONDS.toNanos(1234),
+            new NodeDuressTrackers(new EnumMap<>(ResourceType.class), resourceCacheExpiryChecker),
+            taskResourceUsageTrackers,
+            new TaskResourceUsageTrackers(),
+            taskManager,
+            workloadGroupService
+        );
+        when(workloadGroupService.shouldSBPHandle(any())).thenReturn(true);
+
+        SearchTask createPitTask = createMockTaskWithResourceStats(SearchTask.class, 100, 200, 1);
+        when(createPitTask.getAction()).thenReturn(CreatePitAction.NAME);
+        service.onTaskCompleted(createPitTask);
+        // It counts as a completion, which balances the cancellations it can take, but leaves the trackers alone
+        assertEquals(1, service.getSearchBackpressureState(SearchTask.class).getCompletionCount());
+        verify(mockTaskResourceUsageTracker, never()).update(any());
+
+        service.onTaskCompleted(createMockTaskWithResourceStats(SearchTask.class, 100, 200, 2));
+        assertEquals(2, service.getSearchBackpressureState(SearchTask.class).getCompletionCount());
+        verify(mockTaskResourceUsageTracker, times(1)).update(any());
     }
 
     public void testTrackerStateUpdateOnSearchShardTaskCompletion() {
