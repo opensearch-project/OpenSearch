@@ -148,10 +148,13 @@ public class ApproximateScoreQueryTests extends OpenSearchTestCase {
         SearchContext searchContext = mock(SearchContext.class);
         when(searchContext.query()).thenReturn(mainQuery);
 
-        try (Directory directory = newDirectory();
-            RandomIndexWriter writer = new RandomIndexWriter(random(), directory, new WhitespaceAnalyzer())) {
+        try (
+            Directory directory = newDirectory();
+            RandomIndexWriter writer = new RandomIndexWriter(random(), directory, new WhitespaceAnalyzer())
+        ) {
             writer.addDocument(new Document());
-            try (IndexReader reader = writer.getReader();
+            try (
+                IndexReader reader = writer.getReader();
                 ContextIndexSearcher searcher = new ContextIndexSearcher(
                     reader,
                     IndexSearcher.getDefaultSimilarity(),
@@ -160,7 +163,8 @@ public class ApproximateScoreQueryTests extends OpenSearchTestCase {
                     false,
                     null,
                     searchContext
-                )) {
+                )
+            ) {
                 searcher.rewrite(mainQuery);
                 assertSame(mainApproximation, mainQuery.resolvedQuery);
 
