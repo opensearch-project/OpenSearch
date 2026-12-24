@@ -57,6 +57,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -432,7 +433,8 @@ public class Task {
      * @throws IllegalStateException matching active thread entry was found which is not expected.
      */
     public void startThreadResourceTracking(long threadId, ResourceStatsType statsType, ResourceUsageMetric... resourceUsageMetrics) {
-        final List<ThreadResourceInfo> threadResourceInfoList = resourceStats.computeIfAbsent(threadId, k -> new ArrayList<>());
+        // copy-on-write: other threads iterate this list (refresh, totals) while the owning thread adds an execution to it
+        final List<ThreadResourceInfo> threadResourceInfoList = resourceStats.computeIfAbsent(threadId, k -> new CopyOnWriteArrayList<>());
         // active thread entry should not be present in the list
         for (ThreadResourceInfo threadResourceInfo : threadResourceInfoList) {
             if (threadResourceInfo.getStatsType() == statsType && threadResourceInfo.isActive()) {

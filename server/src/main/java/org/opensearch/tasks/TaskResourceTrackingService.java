@@ -206,16 +206,15 @@ public class TaskResourceTrackingService implements RunnableTaskExecutionListene
     }
 
     private void refreshResourceStats(Task resourceAwareTask) {
-        try {
-            logger.debug("Refreshing resource stats for Task: {}", resourceAwareTask.getId());
-            List<Long> threadsWorkingOnTask = getThreadsWorkingOnTask(resourceAwareTask);
-            threadsWorkingOnTask.forEach(
-                threadId -> resourceAwareTask.updateThreadResourceStats(threadId, WORKER_STATS, getResourceUsageMetricsForThread(threadId))
-            );
-        } catch (IllegalStateException e) {
-            logger.debug("Resource stats already updated.");
+        logger.debug("Refreshing resource stats for Task: {}", resourceAwareTask.getId());
+        for (long threadId : getThreadsWorkingOnTask(resourceAwareTask)) {
+            try {
+                resourceAwareTask.updateThreadResourceStats(threadId, WORKER_STATS, getResourceUsageMetricsForThread(threadId));
+            } catch (IllegalStateException e) {
+                // the thread stopped working on the task after it was listed, and recorded its final usage; refresh the others
+                logger.debug("Resource stats already updated for thread [{}].", threadId);
+            }
         }
-
     }
 
     /**
