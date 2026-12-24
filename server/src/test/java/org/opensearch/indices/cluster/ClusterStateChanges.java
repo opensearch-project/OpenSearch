@@ -103,6 +103,7 @@ import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.env.Environment;
 import org.opensearch.env.TestEnvironment;
 import org.opensearch.index.IndexService;
+import org.opensearch.index.IndexSettings;
 import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.mapper.MappingTransformerRegistry;
 import org.opensearch.index.shard.IndexEventListener;
@@ -215,6 +216,7 @@ public class ClusterStateChanges {
                 IndexService indexService = mock(IndexService.class);
                 IndexMetadata indexMetadata = (IndexMetadata) invocationOnMock.getArguments()[0];
                 when(indexService.index()).thenReturn(indexMetadata.getIndex());
+                when(indexService.getIndexSettings()).thenReturn(new IndexSettings(indexMetadata, Settings.EMPTY));
                 MapperService mapperService = mock(MapperService.class);
                 when(indexService.mapperService()).thenReturn(mapperService);
                 when(mapperService.documentMapper()).thenReturn(null);
