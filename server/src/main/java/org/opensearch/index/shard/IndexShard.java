@@ -273,6 +273,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -506,6 +507,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             threadPool,
             this::getIndexer,
             indexSettings.isTranslogDurableInRemoteStore(),
+            this::isPrimaryMode,
             () -> getRemoteTranslogUploadBufferInterval(remoteStoreSettings::getClusterRemoteTranslogBufferInterval)
         );
         this.mergedSegmentTransferTracker = new MergedSegmentTransferTracker();
@@ -5711,24 +5713,29 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         Logger logger,
         ThreadPool threadPool,
         Supplier<Indexer> engineSupplier,
-        boolean bufferAsyncIoProcessor,
+        boolean remoteTranslogDurability,
+        BooleanSupplier primaryModeSupplier,
         Supplier<TimeValue> bufferIntervalSupplier
     ) {
-        assert bufferAsyncIoProcessor == false || Objects.nonNull(bufferIntervalSupplier)
-            : "If bufferAsyncIoProcessor is true, then the bufferIntervalSupplier needs to be non null";
+        assert remoteTranslogDurability == false || Objects.nonNull(bufferIntervalSupplier)
+            : "If remoteTranslogDurability is true, then the bufferIntervalSupplier needs to be non null";
         ThreadContext threadContext = threadPool.getThreadContext();
         CheckedConsumer<List<Tuple<Translog.Location, Consumer<Exception>>>, IOException> writeConsumer = candidates -> {
             try {
                 engineSupplier.get().translogManager().ensureTranslogSynced(candidates.stream().map(Tuple::v1));
             } catch (AlreadyClosedException ex) {
-                // that's fine since we already synced everything on engine close - this also is conform with the methods
-                // documentation
+                if (remoteTranslogDurability && primaryModeSupplier.getAsBoolean()) {
+                    // Closing a remote primary does not prove that pending locations reached remote storage.
+                    // Propagate the closure so the write listener fails instead of acknowledging them.
+                    throw ex;
+                }
+                // Replica and local translog close synchronously persist their current writer before closing.
             } catch (IOException ex) { // if this fails we are in deep shit - fail the request
                 logger.debug("failed to sync translog", ex);
                 throw ex;
             }
         };
-        if (bufferAsyncIoProcessor) {
+        if (remoteTranslogDurability) {
             return new BufferedAsyncIOProcessor<>(logger, 102400, threadContext, threadPool, bufferIntervalSupplier) {
                 @Override
                 protected void write(List<Tuple<Translog.Location, Consumer<Exception>>> candidates) throws IOException {
