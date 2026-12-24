@@ -28,14 +28,12 @@ import java.util.TreeMap;
  *       three rows. An absent field yields a single {@code null} row; an empty array yields none.</li>
  * </ul>
  *
- * <p>{@code list()}/{@code values()} over a LIST input and {@code dc()} over a LIST are known
- * gaps and are pinned with {@link AwaitsFix} so the suite documents them until the linked
- * issues are fixed.
+ * <p>{@code list()}/{@code values()} over a LIST input are known gaps and are pinned with
+ * {@link AwaitsFix} so the suite documents them until the linked issue is fixed.
  */
 public class MultiValueAggregationIT extends MultiValueRestTestCase {
 
     private static final String LIST_VALUES_OVER_LIST_ISSUE = "https://github.com/opensearch-project/OpenSearch/issues/23058";
-    private static final String DC_OVER_LIST_ISSUE = "https://github.com/opensearch-project/OpenSearch/issues/23059";
 
     /** Per-element document counts implied by the fixture (doc 1's duplicate {@code blue} counts once). */
     private static final Map<String, Long> EXPECTED_TAG_COUNTS = new TreeMap<>(
@@ -167,6 +165,17 @@ public class MultiValueAggregationIT extends MultiValueRestTestCase {
         }
     }
 
+    // ---- LIST-valued distinct-count input -----------------------------------------------------
+
+    public void testDistinctCountOfListField() throws Exception {
+        for (String index : List.of(ONE_SHARD_INDEX, TWO_SHARD_INDEX)) {
+            Map<String, Object> result = executePpl("source = " + index + " | stats dc(tags) as distinct_tags");
+            List<List<Object>> rows = rows(result);
+            assertEquals(1, rows.size());
+            assertEquals(index, 5L, ((Number) rows.get(0).get(column(result, "distinct_tags"))).longValue());
+        }
+    }
+
     // ---- known gaps: LIST-valued aggregate inputs -------------------------------------------
 
     @AwaitsFix(bugUrl = LIST_VALUES_OVER_LIST_ISSUE)
@@ -196,14 +205,6 @@ public class MultiValueAggregationIT extends MultiValueRestTestCase {
         assertEquals(sorted(List.of("blue", "blue", "red", "blue")), byRegion.get("us"));
         assertEquals(sorted(List.of("red", "green")), byRegion.get("eu"));
         assertEquals(sorted(List.of(UNICODE_A, UNICODE_B)), byRegion.get("ap"));
-    }
-
-    @AwaitsFix(bugUrl = DC_OVER_LIST_ISSUE)
-    public void testDistinctCountOfListField() throws Exception {
-        Map<String, Object> result = executePpl("source = " + ONE_SHARD_INDEX + " | stats dc(tags) as distinct_tags");
-        List<List<Object>> rows = rows(result);
-        assertEquals(1, rows.size());
-        assertEquals(5L, ((Number) rows.get(0).get(column(result, "distinct_tags"))).longValue());
     }
 
     private static String[] keyColumns(String ppl) {
