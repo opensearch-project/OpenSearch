@@ -242,22 +242,22 @@ public class ApproximatePointRangeQuery extends ApproximateQuery {
                 return true;
             }
 
-            private void intersectLeft(PointValues.PointTree pointTree, PointValues.IntersectVisitor visitor, long[] docCount)
+            private void intersectLeft(PointValues.PointTree pointTree, PointValues.IntersectVisitor visitor, long[] docCount, long limit)
                 throws IOException {
-                intersectLeft(visitor, pointTree, docCount);
+                intersectLeft(visitor, pointTree, docCount, limit);
                 assert pointTree.moveToParent() == false;
             }
 
-            private void intersectRight(PointValues.PointTree pointTree, PointValues.IntersectVisitor visitor, long[] docCount)
+            private void intersectRight(PointValues.PointTree pointTree, PointValues.IntersectVisitor visitor, long[] docCount, long limit)
                 throws IOException {
-                intersectRight(visitor, pointTree, docCount);
+                intersectRight(visitor, pointTree, docCount, limit);
                 assert pointTree.moveToParent() == false;
             }
 
             // custom intersect visitor to walk the left of the tree
-            public void intersectLeft(PointValues.IntersectVisitor visitor, PointValues.PointTree pointTree, long[] docCount)
+            public void intersectLeft(PointValues.IntersectVisitor visitor, PointValues.PointTree pointTree, long[] docCount, long limit)
                 throws IOException {
-                if (docCount[0] >= size) {
+                if (docCount[0] >= limit) {
                     return;
                 }
                 PointValues.Relation r = visitor.compare(pointTree.getMinPackedValue(), pointTree.getMaxPackedValue());
@@ -277,11 +277,11 @@ public class ApproximatePointRangeQuery extends ApproximateQuery {
                 // For CELL_INSIDE_QUERY, check if we can skip right child
                 if (r == PointValues.Relation.CELL_INSIDE_QUERY) {
                     long leftSize = pointTree.size();
-                    long needed = size - docCount[0];
+                    long needed = limit - docCount[0];
 
                     if (leftSize >= needed) {
                         // Process only left child
-                        intersectLeft(visitor, pointTree, docCount);
+                        intersectLeft(visitor, pointTree, docCount, limit);
                         pointTree.moveToParent();
                         return;
                     }
@@ -294,17 +294,17 @@ public class ApproximatePointRangeQuery extends ApproximateQuery {
                     pointTree.moveToChild();
                 }
                 // Process both children: left first, then right if needed
-                intersectLeft(visitor, pointTree, docCount);
-                if (docCount[0] < size && rightChild != null) {
-                    intersectLeft(visitor, rightChild, docCount);
+                intersectLeft(visitor, pointTree, docCount, limit);
+                if (docCount[0] < limit && rightChild != null) {
+                    intersectLeft(visitor, rightChild, docCount, limit);
                 }
                 pointTree.moveToParent();
             }
 
             // custom intersect visitor to walk the right of tree (from rightmost leaf going left)
-            public void intersectRight(PointValues.IntersectVisitor visitor, PointValues.PointTree pointTree, long[] docCount)
+            public void intersectRight(PointValues.IntersectVisitor visitor, PointValues.PointTree pointTree, long[] docCount, long limit)
                 throws IOException {
-                if (docCount[0] >= size) {
+                if (docCount[0] >= limit) {
                     return;
                 }
                 PointValues.Relation r = visitor.compare(pointTree.getMinPackedValue(), pointTree.getMaxPackedValue());
@@ -328,20 +328,20 @@ public class ApproximatePointRangeQuery extends ApproximateQuery {
                 // For CELL_INSIDE_QUERY, check if we can skip left child
                 if (r == PointValues.Relation.CELL_INSIDE_QUERY && hasRightChild) {
                     long rightSize = pointTree.size();
-                    long needed = size - docCount[0];
+                    long needed = limit - docCount[0];
                     if (rightSize >= needed) {
                         // Right child has all we need - only process right
-                        intersectRight(visitor, pointTree, docCount);
+                        intersectRight(visitor, pointTree, docCount, limit);
                         pointTree.moveToParent();
                         return;
                     }
                 }
                 // Process both children: right first (for DESC), then left if needed
                 if (hasRightChild) {
-                    intersectRight(visitor, pointTree, docCount);
+                    intersectRight(visitor, pointTree, docCount, limit);
                 }
-                if (docCount[0] < size) {
-                    intersectRight(visitor, leftChild, docCount);
+                if (docCount[0] < limit) {
+                    intersectRight(visitor, leftChild, docCount, limit);
                 }
                 pointTree.moveToParent();
             }
@@ -355,8 +355,11 @@ public class ApproximatePointRangeQuery extends ApproximateQuery {
                 if (checkValidPointValues(values) == false) {
                     return null;
                 }
+                // The traversal counts the points of deleted docs too, and the collector prunes those docs away afterwards,
+                // so we need to fetch size + deleted docs to not return fewer results than expected
+                final long limit = (long) size + reader.numDeletedDocs();
                 // values.size(): total points indexed, In most cases: values.size() ≈ number of documents (assuming single-valued fields)
-                if (size > values.size()) {
+                if (limit > values.size()) {
                     return pointRangeQueryWeight.scorerSupplier(context);
                 } else {
                     if (sortOrder == null || sortOrder.equals(SortOrder.ASC)) {
@@ -368,7 +371,7 @@ public class ApproximatePointRangeQuery extends ApproximateQuery {
 
                             @Override
                             public Scorer get(long leadCost) throws IOException {
-                                intersectLeft(values.getPointTree(), visitor, docCount);
+                                intersectLeft(values.getPointTree(), visitor, docCount, limit);
                                 DocIdSetIterator iterator = result.build().iterator();
                                 return new ConstantScoreScorer(score(), scoreMode, iterator);
                             }
@@ -384,10 +387,6 @@ public class ApproximatePointRangeQuery extends ApproximateQuery {
                             }
                         };
                     } else {
-                        // we need to fetch size + deleted docs since the collector will prune away deleted docs resulting in fewer results
-                        // than expected
-                        final int deletedDocs = reader.numDeletedDocs();
-                        size += deletedDocs;
                         return new ScorerSupplier() {
 
                             final DocIdSetBuilder result = new DocIdSetBuilder(reader.maxDoc(), values);
@@ -396,7 +395,7 @@ public class ApproximatePointRangeQuery extends ApproximateQuery {
 
                             @Override
                             public Scorer get(long leadCost) throws IOException {
-                                intersectRight(values.getPointTree(), visitor, docCount);
+                                intersectRight(values.getPointTree(), visitor, docCount, limit);
                                 DocIdSetIterator iterator = result.build().iterator();
                                 return new ConstantScoreScorer(score(), scoreMode, iterator);
                             }
