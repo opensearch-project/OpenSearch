@@ -18,13 +18,17 @@ import org.opensearch.index.IndexModule;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.index.MergeSchedulerConfig;
 import org.opensearch.index.engine.dataformat.MergeResult;
+import org.opensearch.index.engine.exec.WriterFileSet;
 import org.opensearch.index.merge.MergeStats;
 import org.opensearch.index.merge.MergeStatsTracker;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.io.IOException;
 import java.util.Collection;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -147,6 +151,10 @@ public class MergeScheduler {
      * {@link ThreadPool.Names#FORCE_MERGE} thread. Only one force merge
      * may execute per shard at a time — concurrent callers block until
      * the ongoing force merge completes.
+     * <p>
+     * The merge policy is asked again after each round until it has no merges left, as it may merge only
+     * some segments at once. Later rounds take only segments older than the first merged one, or written
+     * by the force merge, so segments refreshed meanwhile do not keep it going.
      *
      * @param maxNumSegment the maximum number of segments after the force merge
      */
@@ -160,13 +168,40 @@ public class MergeScheduler {
                 logger.debug("MergeScheduler is shutdown, skipping force merge");
                 return;
             }
+            final Set<Long> merged = new HashSet<>();
+            final Set<Long> written = new HashSet<>();
+            long firstWritten = Long.MAX_VALUE;
             Collection<OneMerge> oneMerges = mergeHandler.findForceMerges(maxNumSegment);
-            for (OneMerge oneMerge : oneMerges) {
+            while (oneMerges.isEmpty() == false) {
+                boolean reduced = false;
+                Iterator<OneMerge> toRun = oneMerges.iterator();
+                try {
+                    while (toRun.hasNext() && isShutdown.get() == false) {
+                        OneMerge oneMerge = toRun.next();
+                        for (WriterFileSet files : runMerge(oneMerge, false).getMergedWriterFileSet().values()) {
+                            written.add(files.writerGeneration());
+                            firstWritten = Math.min(firstWritten, files.writerGeneration());
+                        }
+                        oneMerge.getSegmentsToMerge().forEach(segment -> merged.add(segment.generation()));
+                        reduced |= oneMerge.getSegmentsToMerge().size() > 1;
+                    }
+                } finally {
+                    // give back the segments of the round's merges that did not run
+                    toRun.forEachRemaining(mergeHandler::onMergeFailure);
+                }
                 if (isShutdown.get()) {
                     logger.debug("MergeScheduler shutdown during force merge, aborting remaining merges");
-                    break;
+                    return;
                 }
-                runMerge(oneMerge);
+                if (reduced == false || isFrozen()) {
+                    break; // a round of single-segment rewrites, or a freeze, ends it
+                }
+                final long started = firstWritten;
+                oneMerges = mergeHandler.findForceMerges(
+                    maxNumSegment,
+                    segment -> merged.contains(segment.generation()) == false
+                        && (segment.generation() < started || written.contains(segment.generation()))
+                );
             }
         } finally {
             decrementAndFireDrainListeners();
@@ -339,7 +374,7 @@ public class MergeScheduler {
                     logger.debug("MergeScheduler is shutdown, skipping merge");
                     return;
                 }
-                runMerge(oneMerge);
+                runMerge(oneMerge, true);
             } catch (Exception e) {
                 // runMerge already invoked onMergeFailureCleanup; swallow to prevent
                 // uncaught exception on the merge thread pool.
@@ -362,8 +397,11 @@ public class MergeScheduler {
      * </ol>
      * By funnelling both background and force merges through this method, the lock
      * release guarantee is maintained in exactly one code path.
+     *
+     * @param registerMerges whether to register new background merges afterwards; a force merge's merges do not
+     * @return the applied merge result
      */
-    private void runMerge(OneMerge oneMerge) throws IOException {
+    private MergeResult runMerge(OneMerge oneMerge, boolean registerMerges) throws IOException {
         long totalSizeInBytes = oneMerge.getTotalSizeInBytes();
         long totalNumDocs = oneMerge.getTotalNumDocs();
         long timeNS = System.nanoTime();
@@ -372,9 +410,10 @@ public class MergeScheduler {
             mergeStatsTracker.beforeMerge(totalNumDocs, totalSizeInBytes);
             MergeResult mergeResult = mergeHandler.doMerge(oneMerge);
             applyMergeChanges.accept(mergeResult, oneMerge);
-            mergeHandler.onMergeFinished(oneMerge, isFrozen());
+            mergeHandler.onMergeFinished(oneMerge, registerMerges == false || isFrozen());
             tookMS = TimeValue.nsecToMSec((System.nanoTime() - timeNS));
             logger.info("Merge {} completed in {}ms, result: {}", oneMerge, tookMS, mergeResult.getMergedWriterFileSet());
+            return mergeResult;
         } catch (Exception e) {
             logger.error(new ParameterizedMessage("Merge failed for: {}", oneMerge), e);
             mergeHandler.onMergeFailure(oneMerge);

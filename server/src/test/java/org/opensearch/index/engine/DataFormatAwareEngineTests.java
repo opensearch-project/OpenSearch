@@ -19,6 +19,7 @@ import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.Directory;
 import org.opensearch.OpenSearchStatusException;
 import org.opensearch.Version;
+import org.opensearch.action.admin.indices.forcemerge.ForceMergeRequest;
 import org.opensearch.action.support.TransportActions;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.Nullable;
@@ -2505,6 +2506,38 @@ public class DataFormatAwareEngineTests extends OpenSearchTestCase {
         try (DataFormatAwareEngine engine = createDFAEngine(store, createTempDir())) {
             long cleanups = engine.unreferencedFileCleanUpsPerformed();
             assertTrue(cleanups >= 0);
+        }
+    }
+
+    /** A force merge without max_num_segments (-1) neither fails nor merges down to a number of segments. */
+    public void testForceMergeWithoutMaxNumSegmentsOnlyTriggersMerges() throws Exception {
+        Path translogPath = createTempDir();
+        String uuid = Translog.createEmptyTranslog(translogPath, SequenceNumbers.NO_OPS_PERFORMED, shardId, primaryTerm.get());
+        bootstrapStoreWithMetadata(store, uuid);
+
+        EngineConfig config = buildDFAEngineConfig(store, translogPath, List.of(), List.of());
+        try (DataFormatAwareEngine engine = new DataFormatAwareEngine(config)) {
+            for (int i = 0; i < 3; i++) {
+                engine.index(indexOp(createParsedDocWithInput(Integer.toString(i), null)));
+                engine.refresh("seed-" + i);
+            }
+
+            AtomicReference<Throwable> failure = new AtomicReference<>();
+            Thread fmThread = new Thread(() -> {
+                try {
+                    engine.forceMerge(false, ForceMergeRequest.Defaults.MAX_NUM_SEGMENTS, false, false, false, "test-force-merge");
+                } catch (Throwable t) {
+                    failure.set(t);
+                }
+            }, "force_merge-test");
+            fmThread.start();
+            fmThread.join(30_000);
+
+            assertNull("a force merge without max_num_segments must not fail", failure.get());
+            try (GatedCloseable<CatalogSnapshot> ref = engine.acquireSnapshot()) {
+                // too few segments for a background merge
+                assertThat("no merge down to a number of segments", ref.get().getSegments().size(), equalTo(3));
+            }
         }
     }
 

@@ -28,6 +28,7 @@ import java.util.Deque;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -102,9 +103,20 @@ public class MergeHandler {
      * @return a collection of merges to execute
      */
     public Collection<OneMerge> findForceMerges(int maxSegmentCount) {
+        return findForceMerges(maxSegmentCount, segment -> true);
+    }
+
+    /**
+     * As {@link #findForceMerges(int)}, over only the segments {@code inForceMerge} accepts.
+     *
+     * @param maxSegmentCount the maximum number of segments allowed after merging
+     * @param inForceMerge    the segments to plan over
+     * @return a collection of merges to execute
+     */
+    public Collection<OneMerge> findForceMerges(int maxSegmentCount, Predicate<Segment> inForceMerge) {
         List<OneMerge> oneMerges = new ArrayList<>();
         try (GatedCloseable<CatalogSnapshot> catalogSnapshotRef = snapshotSupplier.get()) {
-            List<Segment> segmentList = catalogSnapshotRef.get().getSegments();
+            List<Segment> segmentList = catalogSnapshotRef.get().getSegments().stream().filter(inForceMerge).toList();
             List<List<Segment>> mergeCandidates = mergePolicy.findForceMergeCandidates(segmentList, maxSegmentCount);
             for (List<Segment> mergeGroup : mergeCandidates) {
                 boolean hasConflict = false;
@@ -220,13 +232,14 @@ public class MergeHandler {
      * new merge candidates. If the catalog still contains the old source segments,
      * they may be incorrectly selected for another merge.
      *
-     * @param oneMerge the merge that finished
+     * @param oneMerge      the merge that finished
+     * @param skipNewMerges whether not to register new merges: the scheduler is frozen, or a force merge ran it
      * @see MergeScheduler — the production caller that enforces this ordering via
      *      {@code applyMergeChanges.accept(mergeResult, oneMerge)} before this call
      */
-    public synchronized void onMergeFinished(OneMerge oneMerge, boolean isFrozen) {
+    public synchronized void onMergeFinished(OneMerge oneMerge, boolean skipNewMerges) {
         removeMergingSegments(oneMerge);
-        if (isFrozen) {
+        if (skipNewMerges) {
             return;
         }
         findAndRegisterMerges();
