@@ -19,6 +19,7 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
@@ -27,6 +28,76 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
 
 public class RestParameterTests extends OpenSearchTestCase {
+
+    public void testDeclaredDefaults() {
+        var original = RestParameter.intParam("size");
+        var size = original.withMin(1).withMax(1000).withDefault(100);
+        var request = new FakeRestRequest();
+        assertNull(request.param(original));
+        assertEquals(new RestParameter.IntRange(1, 1000), size.constraint().orElseThrow());
+        assertEquals(100, size.defaultValue().orElseThrow().intValue());
+        assertEquals(100, request.param(size).intValue());
+        assertEquals(50, request.param(size, 50).intValue());
+        request.params().put("size", "20");
+        assertEquals(20, request.param(size, 50).intValue());
+        expectThrows(IllegalArgumentException.class, () -> size.withDefault(0));
+        expectThrows(IllegalArgumentException.class, () -> original.withDefault(10).withMax(9));
+        expectThrows(IllegalArgumentException.class, () -> original.withMax(5).withMin(6));
+        expectThrows(IllegalArgumentException.class, () -> RestParameter.intParam("id", Property.Path).withDefault(1));
+        var sort = RestParameter.stringParam("sort", Set.of("asc", "desc"));
+        assertEquals("asc", request.param(sort.withDefault("asc")));
+        expectThrows(IllegalArgumentException.class, () -> sort.withDefault("other"));
+    }
+
+    public void testArrayDefaultsAreIsolated() {
+        String[] values = { "original" };
+        var fields = RestParameter.stringArray("fields").withDefault(values);
+        values[0] = "changed";
+        fields.defaultValue().orElseThrow()[0] = "changed";
+        new FakeRestRequest().param(fields)[0] = "changed";
+        assertArrayEquals(new String[] { "original" }, new FakeRestRequest().param(fields));
+    }
+
+    public void testBoundedInteger() {
+        var size = RestParameter.intParam("size", 1, 1000);
+        var request = new FakeRestRequest();
+        assertEquals(new RestParameter.IntRange(1, 1000), size.constraint().orElseThrow());
+        assertTrue(RestParameter.intParam("size").constraint().isEmpty());
+        assertNull(request.param(size));
+        assertEquals(100, request.param(size, 100).intValue());
+        expectThrows(IllegalArgumentException.class, () -> request.param(size, 0));
+        for (int value : List.of(1, 1000)) {
+            request.params().put("size", Integer.toString(value));
+            assertEquals(value, request.param(size).intValue());
+        }
+        for (String raw : List.of("0", "-1", "1001", "2147483648", "", "abc")) {
+            request.params().put("size", raw);
+            var error = expectThrows(IllegalArgumentException.class, () -> request.param(size, 100));
+            assertThat(error.getMessage(), containsString("[size]"));
+        }
+        expectThrows(IllegalArgumentException.class, () -> RestParameter.intParam("size", 2, 1));
+    }
+
+    public void testAllowedStrings() {
+        var choices = new HashSet<>(Set.of("desc", "asc"));
+        var sort = RestParameter.stringParam("sort", choices);
+        choices.clear();
+        var request = new FakeRestRequest();
+        var allowed = (RestParameter.AllowedValues) sort.constraint().orElseThrow();
+        expectThrows(UnsupportedOperationException.class, () -> allowed.values().clear());
+        assertEquals("asc", request.param(sort, "asc"));
+        expectThrows(IllegalArgumentException.class, () -> request.param(sort, "ASC"));
+        for (String value : List.of("asc", "desc")) {
+            request.params().put("sort", value);
+            assertEquals(value, request.param(sort));
+        }
+        for (String raw : List.of("ASC", "random", "", " asc")) {
+            request.params().put("sort", raw);
+            var error = expectThrows(IllegalArgumentException.class, () -> request.param(sort));
+            assertThat(error.getMessage(), containsString("parameter [sort] must be one of [asc, desc]"));
+        }
+        expectThrows(IllegalArgumentException.class, () -> RestParameter.stringParam("sort", Set.of()));
+    }
 
     public void testRouteDeclarationsAreImmutable() {
         var parameter = RestParameter.simpleString("name");

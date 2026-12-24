@@ -15,7 +15,9 @@ import org.opensearch.core.common.unit.ByteSizeValue;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Function;
 
 import static org.opensearch.common.unit.TimeValue.parseTimeValue;
@@ -27,11 +29,11 @@ import static org.opensearch.core.common.unit.ByteSizeValue.parseBytesSizeValue;
  * <p>
  * An optional path segment is expressed by registering another route. A path parameter absent from
  * some of the handler's routes is declared only on the routes containing it, via {@link RestHandler.Route#parameters()}.
- * Query parameters
- * without {@link Property#Required} are optional and return {@code null} when absent. A handler can
+ * Optional parameters return their declared default or {@code null} when absent. A handler can
  * pass an action request's default to {@link RestRequest#param(RestParameter, Object)}.
  * <pre>{@code
  * static final RestParameter<String> INDEX = RestParameter.simpleString("index", Property.Path);
+ * static final RestParameter<Integer> SIZE = RestParameter.intParam("size").withMin(1).withMax(1000).withDefault(100);
  * static final RestParameter<Boolean> LOCAL = RestParameter.boolParam("local");
  * static final RestParameter<TimeValue> TIMEOUT = RestParameter.timeValue("timeout");
  *
@@ -47,7 +49,7 @@ import static org.opensearch.core.common.unit.ByteSizeValue.parseBytesSizeValue;
  * @opensearch.experimental
  */
 @ExperimentalApi
-public final class RestParameter<T> {
+public sealed class RestParameter<T> permits RestParameter.IntParameter {
 
     /**
      * How a parameter participates in the REST contract.
@@ -73,11 +75,63 @@ public final class RestParameter<T> {
         Deprecated
     }
 
+    /** A value constraint that can also be inspected without parsing a request. */
+    @ExperimentalApi
+    public sealed interface Constraint<T> permits IntRange, AllowedValues {
+        /** Reject a supplied value that does not satisfy this constraint. */
+        void validate(String key, T value);
+    }
+
+    /** Inclusive bounds for an integer parameter. */
+    @ExperimentalApi
+    public record IntRange(int minimum, int maximum) implements Constraint<Integer> {
+        public IntRange {
+            if (minimum > maximum) {
+                throw new IllegalArgumentException("minimum must not exceed maximum");
+            }
+        }
+
+        @Override
+        public void validate(String key, Integer value) {
+            if (value < minimum || value > maximum) {
+                throw new IllegalArgumentException(
+                    "parameter [" + key + "] must be between [" + minimum + "] and [" + maximum + "], got [" + value + "]"
+                );
+            }
+        }
+    }
+
+    /** An immutable set of case-sensitive string choices. */
+    @ExperimentalApi
+    public record AllowedValues(Set<String> values) implements Constraint<String> {
+        public AllowedValues {
+            if (values.isEmpty()) {
+                throw new IllegalArgumentException("allowed values must not be empty");
+            }
+            values = Collections.unmodifiableSet(new TreeSet<>(values));
+        }
+
+        @Override
+        public void validate(String key, String value) {
+            if (values.contains(value) == false) {
+                throw new IllegalArgumentException("parameter [" + key + "] must be one of " + values + ", got [" + value + "]");
+            }
+        }
+    }
+
+    private final T defaultValue;
     private final String key;
+    private final Constraint<T> constraint;
     private final Function<String, T> parser;
     private final Set<Property> properties;
 
     private RestParameter(String key, Function<String, T> parser, Property... properties) {
+        this(key, parser, null, properties);
+    }
+
+    private RestParameter(String key, Function<String, T> parser, Constraint<T> constraint, Property... properties) {
+        this.defaultValue = null;
+        this.constraint = constraint;
         if (key == null || key.isEmpty()) {
             throw new IllegalArgumentException("parameter key must not be empty");
         }
@@ -93,11 +147,91 @@ public final class RestParameter<T> {
         this.properties = Collections.unmodifiableSet(parsed);
     }
 
+    private RestParameter(RestParameter<T> source, Constraint<T> constraint, T defaultValue) {
+        this.key = source.key;
+        this.parser = source.parser;
+        this.properties = source.properties;
+        this.constraint = constraint;
+        if (defaultValue != null) {
+            if (isRequired()) {
+                throw new IllegalArgumentException("required parameter [" + key + "] cannot have a default");
+            }
+            if (constraint != null) {
+                constraint.validate(key, defaultValue);
+            }
+        }
+        this.defaultValue = copyDefault(defaultValue);
+    }
+
+    // The built-in string array parser is the only built-in parser returning a mutable value.
+    @SuppressWarnings("unchecked")
+    private static <T> T copyDefault(T value) {
+        return value instanceof String[] array ? (T) array.clone() : value;
+    }
+
+    /** Returns a new optional declaration with a validated default. Custom parser defaults must be immutable. */
+    public RestParameter<T> withDefault(T value) {
+        return new RestParameter<>(this, constraint, Objects.requireNonNull(value));
+    }
+
+    /** Returns the declared default, if any. */
+    public Optional<T> defaultValue() {
+        return Optional.ofNullable(copyDefault(defaultValue));
+    }
+
     /**
-     * A string parameter. Without {@link Property#Required}, a missing value returns {@code null}.
+     * An integer declaration with independently configurable inclusive bounds.
+     *
+     * @opensearch.experimental
+     */
+    @ExperimentalApi
+    public static final class IntParameter extends RestParameter<Integer> {
+        private IntParameter(String key) {
+            super(key, raw -> RestRequest.parseIntParam(key, raw));
+        }
+
+        private IntParameter(IntParameter source, IntRange range, Integer defaultValue) {
+            super(source, range, defaultValue);
+        }
+
+        private IntRange range() {
+            return (IntRange) super.constraint;
+        }
+
+        /** Returns a declaration with the given inclusive lower bound. */
+        public IntParameter withMin(int minimum) {
+            return new IntParameter(
+                this,
+                new IntRange(minimum, range() == null ? Integer.MAX_VALUE : range().maximum()),
+                super.defaultValue
+            );
+        }
+
+        /** Returns a declaration with the given inclusive upper bound. */
+        public IntParameter withMax(int maximum) {
+            return new IntParameter(
+                this,
+                new IntRange(range() == null ? Integer.MIN_VALUE : range().minimum(), maximum),
+                super.defaultValue
+            );
+        }
+
+        @Override
+        public IntParameter withDefault(Integer value) {
+            return new IntParameter(this, range(), Objects.requireNonNull(value));
+        }
+    }
+
+    /**
+     * A string parameter.
      */
     public static RestParameter<String> simpleString(String key, Property... properties) {
         return new RestParameter<>(key, Function.identity(), properties);
+    }
+
+    /** A string parameter accepting only the given case-sensitive values. */
+    public static RestParameter<String> stringParam(String key, Set<String> allowedValues, Property... properties) {
+        return new RestParameter<>(key, Function.identity(), new AllowedValues(allowedValues), properties);
     }
 
     /**
@@ -108,11 +242,21 @@ public final class RestParameter<T> {
         return new RestParameter<>(key, RestRequest::parseBooleanParam, properties);
     }
 
+    /** An optional integer parameter with fluent bounds. */
+    public static IntParameter intParam(String key) {
+        return new IntParameter(key);
+    }
+
     /**
      * An integer parameter.
      */
     public static RestParameter<Integer> intParam(String key, Property... properties) {
         return new RestParameter<>(key, raw -> RestRequest.parseIntParam(key, raw), properties);
+    }
+
+    /** An integer parameter with inclusive bounds. */
+    public static RestParameter<Integer> intParam(String key, int minimum, int maximum, Property... properties) {
+        return new RestParameter<>(key, raw -> RestRequest.parseIntParam(key, raw), new IntRange(minimum, maximum), properties);
     }
 
     /**
@@ -167,14 +311,26 @@ public final class RestParameter<T> {
     }
 
     /**
-     * Consumes and parses this parameter. A missing optional value returns {@code null}.
+     * Consumes and parses this parameter. Constraints apply to the effective value, including a non-null default.
      * Requiredness is validated in bulk by {@link BaseRestHandler}.
      *
      * @throws IllegalArgumentException if the value cannot be parsed
      */
-    T get(RestRequest request) {
+    T get(RestRequest request, T defaultValue) {
         String raw = request.param(key);
-        return raw == null ? null : parser.apply(raw);
+        T value = raw == null ? null : parser.apply(raw);
+        if (value == null) {
+            value = defaultValue == null ? copyDefault(this.defaultValue) : defaultValue;
+        }
+        if (constraint != null && value != null) {
+            constraint.validate(key, value);
+        }
+        return value;
+    }
+
+    /** Returns the declared value constraint, if any. */
+    public Optional<Constraint<T>> constraint() {
+        return Optional.ofNullable(constraint);
     }
 
     public String getKey() {
