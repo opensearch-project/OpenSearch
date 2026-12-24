@@ -152,7 +152,7 @@ public abstract class TopDocsCollectorContext extends QueryCollectorContext impl
             } else {
                 TotalHitCountCollector hitCountCollector = new TotalHitCountCollector();
                 // implicit total hit counts are valid only when there is no filter collector in the chain
-                this.hitCount = hasFilterCollector ? -1 : shortcutTotalHitCount(reader, query);
+                this.hitCount = hasFilterCollector ? -1 : shortcutTotalHitCountOrSkip(reader, query);
                 if (this.hitCount == -1) {
                     if (this.trackTotalHitsUpTo == SearchContext.TRACK_TOTAL_HITS_ACCURATE) {
                         this.collector = hitCountCollector;
@@ -463,7 +463,7 @@ public abstract class TopDocsCollectorContext extends QueryCollectorContext impl
                 hitCount = -1;
             } else {
                 // implicit total hit counts are valid only when there is no filter collector in the chain
-                this.hitCount = hasFilterCollector ? -1 : shortcutTotalHitCount(reader, query);
+                this.hitCount = hasFilterCollector ? -1 : shortcutTotalHitCountOrSkip(reader, query);
                 if (this.hitCount == -1) {
                     topDocsCollector = createCollector(sortAndFormats, numHits, searchAfter, trackTotalHitsUpTo);
                     topDocsSupplier = new CachedSupplier<>(topDocsCollector::topDocs);
@@ -758,6 +758,15 @@ public abstract class TopDocsCollectorContext extends QueryCollectorContext impl
      * or a {@link TermQuery} and the <code>reader</code> has no deletions,
      * -1 otherwise.
      */
+    /** Like {@link #shortcutTotalHitCount(IndexReader, Query)}, but returns -1 when the deadline passes meanwhile. */
+    static int shortcutTotalHitCountOrSkip(IndexReader reader, Query query) throws IOException {
+        try {
+            return shortcutTotalHitCount(reader, query);
+        } catch (QueryPhase.TimeExceededException e) {
+            return -1;
+        }
+    }
+
     static int shortcutTotalHitCount(IndexReader reader, Query query) throws IOException {
         while (true) {
             // remove wrappers that don't matter for counts
