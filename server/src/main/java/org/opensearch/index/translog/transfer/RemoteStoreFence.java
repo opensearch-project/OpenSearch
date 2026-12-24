@@ -197,6 +197,15 @@ public class RemoteStoreFence {
      * incumbent's path whose recorded owner it can never match.
      */
     private final boolean requireRecordedOwnership;
+    /**
+     * The most recent ownership transfer this instance attempted: target allocation id and the seq it was attempted
+     * at. Kept so that {@link #revertOwnership} can recognise a transfer that landed without this instance ever
+     * learning so (response lost AND the identity read-back failed) - the object then records the target at exactly
+     * this seq, written from this node, and the revert must treat that as "target never wrote" rather than "target
+     * took over".
+     */
+    private String pendingTransferTarget;
+    private long pendingTransferSeq = -1;
 
     public RemoteStoreFence(BlobContainer blobContainer, String ownerAllocationId, String ownerNodeId, ShardId shardId) {
         this(blobContainer, ownerAllocationId, ownerNodeId, shardId, false);
@@ -523,6 +532,17 @@ public class RemoteStoreFence {
         if (fenced) {
             throw fencedException(null);
         }
+        if (versionToken == null && requireRecordedOwnership) {
+            // A primary that has never uploaded holds no token: a relocation target does not seal (its source is still
+            // serving), the translog does not upload on open, and an idle shard never rolls a generation. Relocate such a
+            // copy again - a routine rebalance of idle shards - and without this it would be refused here, the abort
+            // path would find nothing to revert, and the shard would be failed as if the target had taken over. The
+            // chain is this copy's by RECORDED ownership (the previous source wrote our allocation id, or no object
+            // exists yet), which is exactly what a guarded claim verifies: it re-adopts a path recording us, creates
+            // one if absent, and refuses one recording anyone else. Only guarded instances bootstrap here; the
+            // unguarded seal instance never hands off.
+            claim(primaryTerm);
+        }
         if (versionToken == null || primaryTerm != term) {
             throw new TranslogFencedException(
                 String.format(
@@ -534,6 +554,8 @@ public class RemoteStoreFence {
             );
         }
         final long attemptedSeq = seq + 1;
+        pendingTransferTarget = targetAllocationId;
+        pendingTransferSeq = attemptedSeq;
         try {
             cas(primaryTerm, versionToken, attemptedSeq, targetAllocationId);
         } catch (BlobVersionConflictException e) {
@@ -559,13 +581,50 @@ public class RemoteStoreFence {
      *         effectively completed and this copy must stand down. Standing down is not a fencing error.
      */
     public synchronized boolean revertOwnership(long primaryTerm) throws IOException {
-        if (fenced || versionToken == null || primaryTerm != term) {
+        if (fenced) {
+            return false;
+        }
+        if (versionToken == null) {
+            // Nothing was ever handed over: the transfer failed before (or while) this copy claimed the chain, so the
+            // object cannot record the target and a guarded target cannot have adopted it. There is nothing to
+            // revert, and this copy may resume. Reporting false here would fail a healthy source for a handoff that
+            // never happened.
+            logger.info("Fence ownership at term [{}] was never handed over; nothing to revert, resuming", primaryTerm);
+            return true;
+        }
+        if (primaryTerm != term) {
             return false;
         }
         final long attemptedSeq = seq + 1;
         try {
             cas(primaryTerm, versionToken, attemptedSeq, ownerAllocationId);
         } catch (BlobVersionConflictException e) {
+            // The transfer itself may have landed unobserved: its response was lost AND the identity read-back in
+            // transferOwnershipTo failed, so this instance still holds the pre-transfer token. If the object records
+            // the TARGET at exactly the transfer's seq, written from THIS node, that is our transfer and the target has
+            // not written since - it never took over. Adopt that token and retry the revert once against it; a
+            // conflict on that retry is then genuine evidence the target wrote.
+            if (pendingTransferTarget != null && adoptOwnWriteIfItLanded(primaryTerm, pendingTransferSeq, pendingTransferTarget)) {
+                final long retriedSeq = seq + 1;
+                try {
+                    cas(primaryTerm, versionToken, retriedSeq, ownerAllocationId);
+                    logger.info("Fence ownership reclaimed at term [{}] after an aborted relocation handoff", primaryTerm);
+                    return true;
+                } catch (IOException retryFailure) {
+                    // The retried revert is ambiguous in the same two ways as any other fence write: it may have
+                    // landed with its response lost, which surfaces either as a transport error or - when the store
+                    // client re-sent it on its own - as a conflict. An object recording this copy at exactly the
+                    // retried seq, written from this node, is that revert.
+                    if (adoptOwnWriteIfItLanded(primaryTerm, retriedSeq, ownerAllocationId)) {
+                        logger.info("Fence ownership reclaimed at term [{}] after an aborted relocation handoff", primaryTerm);
+                        return true;
+                    }
+                    if (retryFailure instanceof BlobVersionConflictException == false) {
+                        throw retryFailure;
+                    }
+                    // fall through: the target did write after our transfer
+                }
+            }
             logger.info(
                 "Fence ownership at term [{}] is no longer ours - the target took it up, or a higher term swept it; standing down",
                 primaryTerm
