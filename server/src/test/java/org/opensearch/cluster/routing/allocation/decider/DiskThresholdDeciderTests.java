@@ -1300,6 +1300,98 @@ public class DiskThresholdDeciderTests extends OpenSearchAllocationTestCase {
         assertThat(result.routingTable().index("test").getShards().get(1).primaryShard().relocatingNodeId(), equalTo("node3"));
     }
 
+    public void testSingleDataNodeWithSearchNodeSkipsWatermarks() {
+        List<DiscoveryNode> nodes = List.of(node("node1", DiscoveryNodeRole.DATA_ROLE), node("node2", DiscoveryNodeRole.SEARCH_ROLE));
+        Decision decision = canRemainOnFullNode(nodes, "node1", false);
+        assertThat(decision.getExplanation(), decision.type(), equalTo(Decision.Type.YES));
+        assertThat(decision.getExplanation(), containsString("there is only a single data node present"));
+    }
+
+    public void testSingleSearchNodeWithManyDataNodesSkipsWatermarks() {
+        List<DiscoveryNode> nodes = List.of(
+            node("node1", DiscoveryNodeRole.DATA_ROLE),
+            node("node2", DiscoveryNodeRole.DATA_ROLE),
+            node("node3", DiscoveryNodeRole.SEARCH_ROLE)
+        );
+        Decision decision = canRemainOnFullNode(nodes, "node3", true);
+        assertThat(decision.getExplanation(), decision.type(), equalTo(Decision.Type.YES));
+        assertThat(decision.getExplanation(), containsString("there is only a single search node present"));
+    }
+
+    public void testManySearchNodesWithSingleDataNodeKeepWatermarks() {
+        List<DiscoveryNode> nodes = List.of(
+            node("node1", DiscoveryNodeRole.DATA_ROLE),
+            node("node2", DiscoveryNodeRole.SEARCH_ROLE),
+            node("node3", DiscoveryNodeRole.SEARCH_ROLE)
+        );
+        Decision decision = canRemainOnFullNode(nodes, "node2", true);
+        assertThat(decision.getExplanation(), decision.type(), equalTo(Decision.Type.NO));
+        assertThat(decision.getExplanation(), containsString("above the high watermark"));
+    }
+
+    private static DiscoveryNode node(String id, DiscoveryNodeRole role) {
+        return new DiscoveryNode("", id, buildNewFakeTransportAddress(), emptyMap(), singleton(role), Version.CURRENT);
+    }
+
+    /**
+     * Puts the primary of [test][0] on node1 and, when searchOnly is set, a search replica on shardNode. shardNode is 80% full,
+     * above the 70% high watermark, and every other node is empty. Returns whether the copy on shardNode can remain.
+     */
+    private Decision canRemainOnFullNode(List<DiscoveryNode> nodes, String shardNode, boolean searchOnly) {
+        Settings diskSettings = Settings.builder()
+            .put(DiskThresholdSettings.CLUSTER_ROUTING_ALLOCATION_DISK_THRESHOLD_ENABLED_SETTING.getKey(), true)
+            .put(DiskThresholdSettings.CLUSTER_ROUTING_ALLOCATION_LOW_DISK_WATERMARK_SETTING.getKey(), "60%")
+            .put(DiskThresholdSettings.CLUSTER_ROUTING_ALLOCATION_HIGH_DISK_WATERMARK_SETTING.getKey(), "70%")
+            .build();
+        Map<String, DiskUsage> usages = new HashMap<>();
+        for (DiscoveryNode node : nodes) {
+            long freeBytes = node.getId().equals(shardNode) ? 20 : 100;
+            usages.put(node.getId(), new DiskUsage(node.getId(), node.getName(), "/dev/null", 100, freeBytes));
+        }
+        Metadata metadata = Metadata.builder()
+            .put(
+                IndexMetadata.builder("test")
+                    .settings(settings(Version.CURRENT))
+                    .numberOfShards(1)
+                    .numberOfReplicas(0)
+                    .numberOfSearchReplicas(searchOnly ? 1 : 0)
+            )
+            .build();
+        ShardId shardId = new ShardId(metadata.index("test").getIndex(), 0);
+        ShardRouting primary = TestShardRouting.newShardRouting(shardId, "node1", null, true, false, ShardRoutingState.STARTED, null);
+        IndexShardRoutingTable.Builder shardTable = new IndexShardRoutingTable.Builder(shardId).addShard(primary);
+        ShardRouting target = primary;
+        if (searchOnly) {
+            target = TestShardRouting.newShardRouting(shardId, shardNode, null, false, true, ShardRoutingState.STARTED, null);
+            shardTable.addShard(target);
+        }
+        Map<String, Long> shardSizes = new HashMap<>();
+        shardSizes.put(shardId + "[p]", 40L);
+        shardSizes.put(shardId + "[r]", 40L);
+
+        DiscoveryNodes.Builder discoveryNodes = DiscoveryNodes.builder()
+            .add(node("cluster_manager", DiscoveryNodeRole.CLUSTER_MANAGER_ROLE));
+        nodes.forEach(discoveryNodes::add);
+        ClusterState clusterState = ClusterState.builder(ClusterName.CLUSTER_NAME_SETTING.getDefault(Settings.EMPTY))
+            .metadata(metadata)
+            .routingTable(
+                RoutingTable.builder().add(IndexRoutingTable.builder(shardId.getIndex()).addIndexShard(shardTable.build())).build()
+            )
+            .nodes(discoveryNodes)
+            .build();
+        RoutingAllocation routingAllocation = new RoutingAllocation(
+            null,
+            new RoutingNodes(clusterState),
+            clusterState,
+            new DevNullClusterInfo(usages, usages, shardSizes),
+            null,
+            System.nanoTime()
+        );
+        routingAllocation.debugDecision(true);
+        RoutingNode routingNode = new RoutingNode(shardNode, clusterState.nodes().get(shardNode), target);
+        return makeDecider(diskSettings).canRemain(target, routingNode, routingAllocation);
+    }
+
     public void testWatermarksEnabledForSingleDataNode() {
         Settings diskSettings = Settings.builder()
             .put(DiskThresholdSettings.ENABLE_FOR_SINGLE_DATA_NODE.getKey(), true)

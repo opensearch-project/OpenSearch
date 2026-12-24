@@ -40,6 +40,7 @@ import org.opensearch.cluster.DiskUsage;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.routing.IndexShardRoutingTable;
+import org.opensearch.cluster.routing.NodeGroup;
 import org.opensearch.cluster.routing.RecoverySource;
 import org.opensearch.cluster.routing.RoutingNode;
 import org.opensearch.cluster.routing.RoutingTable;
@@ -172,7 +173,7 @@ public class DiskThresholdDecider extends AllocationDecider {
         }
 
         Map<String, DiskUsage> usages = clusterInfo.getNodeMostAvailableDiskUsages();
-        final Decision decision = earlyTerminate(allocation, usages);
+        final Decision decision = earlyTerminate(allocation, usages, shardRouting);
         if (decision != null) {
             return decision;
         }
@@ -443,7 +444,7 @@ public class DiskThresholdDecider extends AllocationDecider {
 
         final ClusterInfo clusterInfo = allocation.clusterInfo();
         final Map<String, DiskUsage> usages = clusterInfo.getNodeLeastAvailableDiskUsages();
-        final Decision decision = earlyTerminate(allocation, usages);
+        final Decision decision = earlyTerminate(allocation, usages, shardRouting);
         if (decision != null) {
             return decision;
         }
@@ -605,18 +606,21 @@ public class DiskThresholdDecider extends AllocationDecider {
         return newUsage.getFreeDiskAsPercentage();
     }
 
-    private Decision earlyTerminate(RoutingAllocation allocation, final Map<String, DiskUsage> usages) {
+    private Decision earlyTerminate(RoutingAllocation allocation, final Map<String, DiskUsage> usages, ShardRouting shardRouting) {
         // Always allow allocation if the decider is disabled
         if (diskThresholdSettings.isEnabled() == false) {
             return allocation.decision(Decision.YES, NAME, "the disk threshold decider is disabled");
         }
 
-        // Allow allocation regardless if only a single data node is available
-        if (enableForSingleDataNode == false && allocation.nodes().getDataNodes().size() <= 1) {
+        // Allow allocation regardless if only a single node in the shard's node group is available
+        final NodeGroup nodeGroup = NodeGroup.of(shardRouting);
+        if (enableForSingleDataNode == false
+            && allocation.nodes().getDataNodes().values().stream().filter(n -> NodeGroup.of(n) == nodeGroup).count() <= 1) {
+            final String nodeKind = nodeGroup == NodeGroup.SEARCH ? "search" : "data";
             if (logger.isTraceEnabled()) {
-                logger.trace("only a single data node is present, allowing allocation");
+                logger.trace("only a single {} node is present, allowing allocation", nodeKind);
             }
-            return allocation.decision(Decision.YES, NAME, "there is only a single data node present");
+            return allocation.decision(Decision.YES, NAME, "there is only a single %s node present", nodeKind);
         }
 
         // Fail open there is no info available
