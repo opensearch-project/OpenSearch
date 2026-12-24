@@ -710,7 +710,9 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
 
     /**
      * Declare the Lucene filter while converting the request to a query, before DFS or query weights
-     * read statistics. The caller must also enforce the filter in the query it returns.
+     * read statistics. The caller must also enforce the filter in the query it returns. The declaration
+     * runs on the search thread while the request is parsed, before any weight exists, so slice threads
+     * of a concurrent segment search only read statistics after it.
      */
     void visibleSubsetFilter(Query filter) {
         if (visibleSubsetEnabled == false) {
