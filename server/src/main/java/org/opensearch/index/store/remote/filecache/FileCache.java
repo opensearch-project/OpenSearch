@@ -36,6 +36,8 @@ import java.util.stream.Stream;
 import static org.opensearch.env.NodeEnvironment.processDirectoryFiles;
 import static org.opensearch.index.store.remote.directory.RemoteSnapshotDirectoryFactory.LOCAL_STORE_LOCATION;
 import static org.opensearch.index.store.remote.utils.FileTypeUtils.INDICES_FOLDER_IDENTIFIER;
+import static org.opensearch.index.store.remote.utils.FileTypeUtils.isPartialDownloadFile;
+import static org.opensearch.index.store.remote.utils.FileTypeUtils.isRetiredFile;
 
 /**
  * File Cache (FC) is introduced to solve the problem that the local disk cannot hold
@@ -59,6 +61,7 @@ import static org.opensearch.index.store.remote.utils.FileTypeUtils.INDICES_FOLD
 public class FileCache implements RefCountedCache<Path, CachedIndexInput> {
     private static final Logger logger = LogManager.getLogger(FileCache.class);
     private final SegmentedCache<Path, CachedIndexInput> theCache;
+    private volatile boolean closedForRestart;
 
     private final CircuitBreaker circuitBreaker = null;
 
@@ -76,6 +79,22 @@ public class FileCache implements RefCountedCache<Path, CachedIndexInput> {
 
     public long capacity() {
         return theCache.capacity();
+    }
+
+    /** @return the number of segments the cache is split into; each is an independent LRU with its share of the capacity */
+    public int segmentCount() {
+        return theCache.segmentCount();
+    }
+
+    /**
+     * The index of the segment that holds {@code filePath}, in {@code [0, segmentCount())}; two keys share a segment,
+     * and so compete for its capacity, exactly when they get the same index.
+     *
+     * @param filePath the cache key
+     * @return the segment index
+     */
+    public int segmentIndexFor(Path filePath) {
+        return theCache.segmentIndexFor(filePath);
     }
 
     @Override
@@ -113,6 +132,18 @@ public class FileCache implements RefCountedCache<Path, CachedIndexInput> {
      */
     public void remove(final Path filePath) {
         theCache.remove(filePath);
+    }
+
+    /**
+     * Stops counting the bytes of a file whose entry the cache dropped while its owner still had to delete it; see
+     * {@link CachedIndexInput#isFileReleasedByOwner()}. Called by the owner once the file is deleted.
+     *
+     * @param filePath the key the entry was dropped from
+     * @param length   the bytes to stop counting
+     */
+    @Override
+    public void releaseOwed(final Path filePath, long length) {
+        theCache.releaseOwed(filePath, length);
     }
 
     @Override
@@ -205,7 +236,16 @@ public class FileCache implements RefCountedCache<Path, CachedIndexInput> {
 
     // To be used only in testing framework.
     public void closeIndexInputReferences() {
+        closedForRestart = true;
         theCache.closeIndexInputReferences();
+    }
+
+    /**
+     * Whether {@link #closeIndexInputReferences()} has closed this cache's entries as a node restart would. The files
+     * are meant to stay on disk from then on, so the owner of an entry closed that way must not delete its file.
+     */
+    public boolean isClosedForRestart() {
+        return closedForRestart;
     }
 
     /**
@@ -231,6 +271,16 @@ public class FileCache implements RefCountedCache<Path, CachedIndexInput> {
             }
         }).filter(Files::isRegularFile).forEach(path -> {
             try {
+                if (isPartialDownloadFile(path.getFileName().toString())) {
+                    // A download that never reached its rename: incomplete, so it is dropped rather than registered.
+                    Files.deleteIfExists(path);
+                    return;
+                }
+                if (isRetiredFile(path.getFileName().toString())) {
+                    // A file whose entry the cache had dropped and whose owner had not deleted it yet.
+                    Files.deleteIfExists(path);
+                    return;
+                }
                 put(path.toAbsolutePath(), new RestoredCachedIndexInput(Files.size(path)));
                 decRef(path.toAbsolutePath());
             } catch (IOException e) {
