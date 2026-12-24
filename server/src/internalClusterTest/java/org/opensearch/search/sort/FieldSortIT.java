@@ -2848,6 +2848,64 @@ public class FieldSortIT extends ParameterizedDynamicSettingsOpenSearchIntegTest
     }
 
     /**
+     * A sort by the sum of the values of a multi-valued field has the sum of the values of a document as its sort key. The skipping
+     * logic of the sort comparator compares single values with the bottom of the queue, so it would skip a document whose sum beats
+     * the bottom although none of its values does. The documents that belong in the page are indexed last, in the last segment.
+     */
+    public void testUnsignedLongSortBySumOfValuesMatchingMoreDocsThanTotalHitsThreshold() throws Exception {
+        final String index = "sum_unsigned_long";
+        assertAcked(
+            prepareCreate(index).setSettings(
+                Settings.builder()
+                    .put("index.number_of_shards", 1)
+                    .put("index.number_of_replicas", 0)
+                    .put("index.refresh_interval", -1)
+                    .put("index.merge.enabled", false)
+            ).setMapping("create_time", "type=unsigned_long", "inst_type", "type=keyword")
+        );
+        ensureGreen(index);
+
+        // 11,990 documents with the value 60 (sum 60) and, indexed last, 10 documents with the values 40 and 50 (sum 90)
+        final int withSingleValue = 11_990;
+        final int[] segmentSizes = { 6000, 5990, 10 };
+        int id = 0;
+        for (int segmentSize : segmentSizes) {
+            BulkRequestBuilder bulk = client().prepareBulk();
+            for (int end = id + segmentSize; id < end; id++) {
+                XContentBuilder source = jsonBuilder().startObject().field("inst_type", "1");
+                if (id < withSingleValue) {
+                    source.field("create_time", 60);
+                } else {
+                    source.field("create_time", List.of(40, 50));
+                }
+                bulk.add(client().prepareIndex(index).setId(Integer.toString(id)).setSource(source.endObject()));
+            }
+            assertFalse(bulk.get().hasFailures());
+            // one segment per batch, so the comparator builds a competitive iterator per segment
+            refresh(index);
+        }
+        assertThat(
+            client().admin().indices().prepareStats(index).setSegments(true).get().getPrimaries().getSegments().getCount(),
+            equalTo((long) segmentSizes.length)
+        );
+
+        SearchResponse response = client().prepareSearch(index)
+            .setQuery(termQuery("inst_type", "1"))
+            .setSize(10)
+            .addSort(SortBuilders.fieldSort("create_time").order(SortOrder.DESC).sortMode(SortMode.SUM))
+            .get();
+        assertNoFailures(response);
+        assertThat(response.getHits().getHits().length, equalTo(10));
+        for (int pos = 0; pos < 10; pos++) {
+            assertTrue(
+                "position=" + pos + " id=" + response.getHits().getAt(pos).getId(),
+                Integer.parseInt(response.getHits().getAt(pos).getId()) >= withSingleValue
+            );
+            assertThat(((Number) response.getHits().getAt(pos).getSortValues()[0]), equalTo(BigInteger.valueOf(90)));
+        }
+    }
+
+    /**
      * Indexes one segment per entry of {@code segmentSizes}, then checks the first page of an unsigned_long sort in both
      * orders and for every track_total_hits mode against the page computed from the indexed values.
      */
