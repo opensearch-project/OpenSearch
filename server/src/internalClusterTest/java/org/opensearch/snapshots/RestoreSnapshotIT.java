@@ -39,10 +39,15 @@ import org.opensearch.action.admin.indices.settings.get.GetSettingsResponse;
 import org.opensearch.action.admin.indices.template.delete.DeleteIndexTemplateRequestBuilder;
 import org.opensearch.action.admin.indices.template.get.GetIndexTemplatesResponse;
 import org.opensearch.action.index.IndexRequestBuilder;
+import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.ClusterStateUpdateTask;
 import org.opensearch.cluster.block.ClusterBlocks;
+import org.opensearch.cluster.metadata.IndexGraveyard;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.MappingMetadata;
+import org.opensearch.cluster.metadata.Metadata;
+import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.ValidationException;
 import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.Settings;
@@ -1552,6 +1557,7 @@ public class RestoreSnapshotIT extends AbstractSnapshotIntegTestCase {
 
         logger.info("--> delete index and restore with preserve_index_uuid");
         assertAcked(client.admin().indices().prepareDelete("test-idx"));
+        clearIndexGraveyard();
         RestoreSnapshotResponse restoreSnapshotResponse = client.admin()
             .cluster()
             .prepareRestoreSnapshot("test-repo", "test-snap")
@@ -1564,6 +1570,103 @@ public class RestoreSnapshotIT extends AbstractSnapshotIntegTestCase {
 
         assertThat(getIndexUuid("test-idx"), equalTo(originalUuid));
         assertDocCount("test-idx", 10L);
+    }
+
+    public void testRestoreWithPreserveIndexUuidThenSnapshotToSameRepository() throws Exception {
+        Client client = client();
+        createRepository("test-repo", "fs");
+        assertAcked(
+            prepareCreate("test-idx").setSettings(indexSettingsNoReplicas(1).put("index.refresh_interval", "5s"))
+                .setMapping("field1", "type=keyword")
+        );
+        ensureGreen();
+        indexRandomDocs("test-idx", 10);
+        final String originalUuid = getIndexUuid("test-idx");
+
+        logger.info("--> snapshot, delete index and restore with preserve_index_uuid, overriding refresh_interval");
+        createSnapshot("test-repo", "test-snap-1", Collections.singletonList("test-idx"));
+        assertAcked(client.admin().indices().prepareDelete("test-idx"));
+        clearIndexGraveyard();
+        RestoreSnapshotResponse restoreSnapshotResponse = client.admin()
+            .cluster()
+            .prepareRestoreSnapshot("test-repo", "test-snap-1")
+            .setIndices("test-idx")
+            .setIndexSettings(Settings.builder().put("index.refresh_interval", "7s"))
+            .setPreserveIndexUuid(true)
+            .setWaitForCompletion(true)
+            .get();
+        assertThat(restoreSnapshotResponse.getRestoreInfo().failedShards(), equalTo(0));
+        ensureGreen("test-idx");
+
+        logger.info("--> snapshot the restored index into the same repository");
+        createSnapshot("test-repo", "test-snap-2", Collections.singletonList("test-idx"));
+
+        logger.info("--> delete index and restore the second snapshot with preserve_index_uuid");
+        assertAcked(client.admin().indices().prepareDelete("test-idx"));
+        clearIndexGraveyard();
+        restoreSnapshotResponse = client.admin()
+            .cluster()
+            .prepareRestoreSnapshot("test-repo", "test-snap-2")
+            .setIndices("test-idx")
+            .setPreserveIndexUuid(true)
+            .setWaitForCompletion(true)
+            .get();
+        assertThat(restoreSnapshotResponse.getRestoreInfo().failedShards(), equalTo(0));
+        ensureGreen("test-idx");
+        assertThat(getIndexUuid("test-idx"), equalTo(originalUuid));
+        assertDocCount("test-idx", 10L);
+        GetSettingsResponse getSettingsResponse = client.admin().indices().prepareGetSettings("test-idx").get();
+        assertThat(getSettingsResponse.getSetting("test-idx", "index.refresh_interval"), equalTo("7s"));
+        MappingMetadata mappings = clusterAdmin().prepareState().get().getState().getMetadata().getIndices().get("test-idx").mapping();
+        assertThat(mappings.source().string(), containsString("keyword"));
+    }
+
+    // Renamed restore must write its own index metadata blob into the repository, not reuse the source index's blob.
+    public void testRestoreWithPreserveIndexUuidUnderNewNameThenSnapshotToSameRepository() throws Exception {
+        Client client = client();
+        createRepository("test-repo", "fs");
+        assertAcked(prepareCreate("test-idx").setSettings(indexSettingsNoReplicas(1).put("index.refresh_interval", "5s")));
+        ensureGreen();
+        indexRandomDocs("test-idx", 10);
+        final String originalUuid = getIndexUuid("test-idx");
+
+        logger.info("--> snapshot, delete index and restore with preserve_index_uuid under a new name, overriding refresh_interval");
+        createSnapshot("test-repo", "test-snap-1", Collections.singletonList("test-idx"));
+        assertAcked(client.admin().indices().prepareDelete("test-idx"));
+        clearIndexGraveyard();
+        RestoreSnapshotResponse restoreSnapshotResponse = client.admin()
+            .cluster()
+            .prepareRestoreSnapshot("test-repo", "test-snap-1")
+            .setIndices("test-idx")
+            .setRenamePattern("test-idx")
+            .setRenameReplacement("test-idx-copy")
+            .setIndexSettings(Settings.builder().put("index.refresh_interval", "7s"))
+            .setPreserveIndexUuid(true)
+            .setWaitForCompletion(true)
+            .get();
+        assertThat(restoreSnapshotResponse.getRestoreInfo().failedShards(), equalTo(0));
+        ensureGreen("test-idx-copy");
+        assertThat(getIndexUuid("test-idx-copy"), equalTo(originalUuid));
+
+        logger.info("--> snapshot the renamed index into the same repository");
+        createSnapshot("test-repo", "test-snap-2", Collections.singletonList("test-idx-copy"));
+
+        logger.info("--> delete the renamed index and restore the second snapshot with preserve_index_uuid");
+        assertAcked(client.admin().indices().prepareDelete("test-idx-copy"));
+        clearIndexGraveyard();
+        restoreSnapshotResponse = client.admin()
+            .cluster()
+            .prepareRestoreSnapshot("test-repo", "test-snap-2")
+            .setIndices("test-idx-copy")
+            .setPreserveIndexUuid(true)
+            .setWaitForCompletion(true)
+            .get();
+        assertThat(restoreSnapshotResponse.getRestoreInfo().failedShards(), equalTo(0));
+        ensureGreen("test-idx-copy");
+        assertThat(getIndexUuid("test-idx-copy"), equalTo(originalUuid));
+        assertDocCount("test-idx-copy", 10L);
+        GetSettingsResponse getSettingsResponse = client.admin().indices().prepareGetSettings("test-idx-copy").get();
+        assertThat(getSettingsResponse.getSetting("test-idx-copy", "index.refresh_interval"), equalTo("7s"));
     }
 
     public void testRestoreWithoutPreserveIndexUuidGeneratesNewUuid() {
@@ -1588,6 +1691,51 @@ public class RestoreSnapshotIT extends AbstractSnapshotIntegTestCase {
         ensureGreen("test-idx");
 
         assertThat(getIndexUuid("test-idx"), not(equalTo(originalUuid)));
+    }
+
+    public void testRestoreWithPreserveIndexUuidRejectsUuidInIndexGraveyard() {
+        Client client = client();
+        createRepository("test-repo", "fs");
+        createIndex("test-idx");
+        ensureGreen();
+        final String originalUuid = getIndexUuid("test-idx");
+
+        logger.info("--> snapshot");
+        createSnapshot("test-repo", "test-snap", Collections.singletonList("test-idx"));
+
+        logger.info("--> delete index, leaving a tombstone, and restore with preserve_index_uuid");
+        assertAcked(client.admin().indices().prepareDelete("test-idx"));
+        SnapshotRestoreException exception = expectThrows(
+            SnapshotRestoreException.class,
+            () -> client.admin()
+                .cluster()
+                .prepareRestoreSnapshot("test-repo", "test-snap")
+                .setIndices("test-idx")
+                .setPreserveIndexUuid(true)
+                .setWaitForCompletion(true)
+                .get()
+        );
+        assertThat(exception.getMessage(), containsString("index graveyard"));
+        assertThat(exception.getMessage(), containsString(originalUuid));
+        assertFalse(indexExists("test-idx"));
+
+        // The graveyard check matches by UUID, so a renamed restore must be rejected too.
+        logger.info("--> restore under a new name with preserve_index_uuid while the tombstone is present");
+        exception = expectThrows(
+            SnapshotRestoreException.class,
+            () -> client.admin()
+                .cluster()
+                .prepareRestoreSnapshot("test-repo", "test-snap")
+                .setIndices("test-idx")
+                .setRenamePattern("test-idx")
+                .setRenameReplacement("test-idx-copy")
+                .setPreserveIndexUuid(true)
+                .setWaitForCompletion(true)
+                .get()
+        );
+        assertThat(exception.getMessage(), containsString("index graveyard"));
+        assertThat(exception.getMessage(), containsString(originalUuid));
+        assertFalse(indexExists("test-idx-copy"));
     }
 
     public void testRestoreWithPreserveIndexUuidRejectsDuplicateUuid() {
@@ -1616,6 +1764,30 @@ public class RestoreSnapshotIT extends AbstractSnapshotIntegTestCase {
         assertThat(exception.getMessage(), containsString(originalUuid));
         assertThat(exception.getMessage(), containsString("[test-idx]"));
         assertFalse(indexExists("test-idx-copy"));
+    }
+
+    private void clearIndexGraveyard() {
+        final ClusterService clusterService = internalCluster().getCurrentClusterManagerNodeInstance(ClusterService.class);
+        final PlainActionFuture<Void> future = new PlainActionFuture<>();
+        clusterService.submitStateUpdateTask("clear-index-graveyard", new ClusterStateUpdateTask() {
+            @Override
+            public ClusterState execute(ClusterState currentState) {
+                return ClusterState.builder(currentState)
+                    .metadata(Metadata.builder(currentState.metadata()).indexGraveyard(IndexGraveyard.builder().build()))
+                    .build();
+            }
+
+            @Override
+            public void onFailure(String source, Exception e) {
+                future.onFailure(e);
+            }
+
+            @Override
+            public void clusterStateProcessed(String source, ClusterState oldState, ClusterState newState) {
+                future.onResponse(null);
+            }
+        });
+        future.actionGet();
     }
 
     private String getIndexUuid(String indexName) {

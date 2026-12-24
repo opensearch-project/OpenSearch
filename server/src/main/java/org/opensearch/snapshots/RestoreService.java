@@ -55,6 +55,7 @@ import org.opensearch.cluster.metadata.ComponentTemplate;
 import org.opensearch.cluster.metadata.ComposableIndexTemplate;
 import org.opensearch.cluster.metadata.DataStream;
 import org.opensearch.cluster.metadata.DataStreamMetadata;
+import org.opensearch.cluster.metadata.IndexGraveyard;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexTemplateMetadata;
 import org.opensearch.cluster.metadata.Metadata;
@@ -577,11 +578,14 @@ public class RestoreService implements ClusterStateApplier {
                                     final String restoredIndexUuid = request.preserveIndexUuid()
                                         ? validatePreservedIndexUuid(snapshotIndexMetadata, renamedIndexName, currentState)
                                         : UUIDs.randomBase64UUID();
-                                    indexMdBuilder.settings(
-                                        Settings.builder()
-                                            .put(snapshotIndexMetadata.getSettings())
-                                            .put(IndexMetadata.SETTING_INDEX_UUID, restoredIndexUuid)
-                                    );
+                                    final Settings.Builder newIndexSettingsBuilder = Settings.builder()
+                                        .put(snapshotIndexMetadata.getSettings())
+                                        .put(IndexMetadata.SETTING_INDEX_UUID, restoredIndexUuid);
+                                    if (request.preserveIndexUuid()) {
+                                        // new history uuid so repository metadata dedup does not reuse the source index's blob
+                                        newIndexSettingsBuilder.put(SETTING_HISTORY_UUID, UUIDs.randomBase64UUID());
+                                    }
+                                    indexMdBuilder.settings(newIndexSettingsBuilder);
                                     createIndexService.addRemoteStoreCustomMetadata(indexMdBuilder, false, currentState);
                                     shardLimitValidator.validateShardLimit(
                                         renamedIndexName,
@@ -884,6 +888,21 @@ public class RestoreService implements ClusterStateApplier {
                                         + "] is already used by index ["
                                         + existing.getIndex().getName()
                                         + "]"
+                                );
+                            }
+                        }
+                        // a live index sharing a tombstone's uuid makes nodes fail to apply cluster state on restart or join
+                        for (final IndexGraveyard.Tombstone tombstone : currentState.metadata().indexGraveyard().getTombstones()) {
+                            if (indexUuid.equals(tombstone.getIndex().getUUID())) {
+                                throw new SnapshotRestoreException(
+                                    snapshot,
+                                    "cannot restore index ["
+                                        + renamedIndexName
+                                        + "] with preserve_index_uuid because index uuid ["
+                                        + indexUuid
+                                        + "] belongs to deleted index ["
+                                        + tombstone.getIndex().getName()
+                                        + "] that is still in the index graveyard"
                                 );
                             }
                         }
