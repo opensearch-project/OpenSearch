@@ -90,6 +90,7 @@ import org.opensearch.common.settings.IndexScopedSettings;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.concurrent.AbstractRunnable;
+import org.opensearch.common.util.concurrent.AsyncIOProcessor;
 import org.opensearch.common.util.concurrent.AtomicArray;
 import org.opensearch.common.util.concurrent.BufferedAsyncIOProcessor;
 import org.opensearch.common.util.concurrent.ConcurrentCollections;
@@ -3283,6 +3284,59 @@ public class IndexShardTests extends IndexShardTestCase {
 
         closeShard(source, false);
         closeShards(target);
+    }
+
+    /**
+     * Without remote store fencing, a write whose translog sync meets a closed translog is still reported to its
+     * listener as a success: a local translog fsyncs on close, so "already closed" means "already synced". Only a
+     * fenced shard treats it as a failure, because a translog closed by a refused upload has synced nothing.
+     */
+    public void testWriteSyncAgainstAClosedTranslogIsReportedAsSuccessWithoutFencing() throws Exception {
+        IndexShard shard = newStartedShard(true);
+        try {
+            Engine.IndexResult result = indexDoc(shard, "_doc", "1");
+            Translog.Location location = result.getTranslogLocation();
+            assertNotNull(location);
+            Translog translog = getTranslog(shard);
+            translog.close();
+            expectThrows(AlreadyClosedException.class, () -> translog.ensureSynced(location));
+
+            AtomicReference<Exception> reported = new AtomicReference<>(new IllegalStateException("listener not called"));
+            CountDownLatch called = new CountDownLatch(1);
+            shard.sync(location, e -> {
+                reported.set(e);
+                called.countDown();
+            });
+            assertTrue(called.await(30, TimeUnit.SECONDS));
+            assertNull("the write listener was told the sync failed: " + reported.get(), reported.get());
+        } finally {
+            try {
+                closeShards(shard);
+            } catch (Exception e) {
+                // the translog was closed underneath the engine
+            }
+        }
+    }
+
+    /**
+     * Once a shard has closed, the translog sync processor cannot reach the translog at all: asking for the engine
+     * throws AlreadyClosedException. With remote store fencing that must fail the write, because a shard that closed
+     * after losing the fence synced nothing. Without fencing it is still reported as a success.
+     */
+    public void testTranslogSyncProcessorFailsAWriteItCannotConfirmOnlyUnderFencing() {
+        for (boolean fencingEnabled : new boolean[] { true, false }) {
+            AsyncIOProcessor<Translog.Location> processor = IndexShard.createTranslogSyncProcessor(logger, threadPool, () -> {
+                throw new AlreadyClosedException("engine is closed");
+            }, false, null, () -> fencingEnabled);
+            AtomicReference<Exception> reported = new AtomicReference<>(new IllegalStateException("listener not called"));
+            processor.put(new Translog.Location(1, 0, 1), reported::set);
+            if (fencingEnabled) {
+                assertTrue("reported: " + reported.get(), reported.get() instanceof IOException);
+                assertTrue(reported.get().getCause() instanceof AlreadyClosedException);
+            } else {
+                assertNull("reported: " + reported.get(), reported.get());
+            }
+        }
     }
 
     public void testSyncSegmentsFromGivenRemoteSegmentStore() throws IOException {
