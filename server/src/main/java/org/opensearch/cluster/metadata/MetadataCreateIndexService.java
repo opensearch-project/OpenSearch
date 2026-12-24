@@ -192,6 +192,8 @@ public class MetadataCreateIndexService {
     private final boolean forbidPrivateIndexSettings;
     private final Set<IndexSettingProvider> indexSettingProviders = new HashSet<>();
     private final List<IndexCreationValidator> indexCreationValidators = new ArrayList<>();
+    // upper-case ingestion source types with a registered writer; null until set, which skips that check
+    private volatile Set<String> ingestionWriterTypes;
     private final ClusterManagerTaskThrottler.ThrottlingKey createIndexTaskKey;
     private AwarenessReplicaBalance awarenessReplicaBalance;
 
@@ -252,6 +254,15 @@ public class MetadataCreateIndexService {
             throw new IllegalArgumentException("provider already added");
         }
         this.indexSettingProviders.add(provider);
+    }
+
+    /**
+     * Sets the ingestion source types whose plugins provide a writer, checked when writes are enabled on an index.
+     *
+     * @param ingestionWriterTypes the upper-case source types with a registered writer
+     */
+    public void setIngestionWriterTypes(Set<String> ingestionWriterTypes) {
+        this.ingestionWriterTypes = Set.copyOf(ingestionWriterTypes);
     }
 
     public void addIndexCreationValidator(IndexCreationValidator validator) {
@@ -666,6 +677,7 @@ public class MetadataCreateIndexService {
         // checked on the settings after templates, which can also set ingestion params
         validateIngestionWriteSettingsVersion(aggregatedIndexSettings, clusterState);
         validateIngestionWriteParams(aggregatedIndexSettings);
+        WriteEnabledIndexValidator.validate(aggregatedIndexSettings, ingestionWriterTypes);
 
         return tempMetadata;
     }
@@ -1960,6 +1972,7 @@ public class MetadataCreateIndexService {
      */
     static List<String> validateShrinkIndex(ClusterState state, String sourceIndex, String targetIndexName, Settings targetIndexSettings) {
         IndexMetadata sourceMetadata = validateResize(state, sourceIndex, targetIndexName, targetIndexSettings);
+        WriteEnabledIndexValidator.validateResize(sourceMetadata, targetIndexSettings, "shrink");
         assert IndexMetadata.INDEX_NUMBER_OF_SHARDS_SETTING.exists(targetIndexSettings);
         IndexMetadata.selectShrinkShards(0, sourceMetadata, IndexMetadata.INDEX_NUMBER_OF_SHARDS_SETTING.get(targetIndexSettings));
 
@@ -1990,11 +2003,13 @@ public class MetadataCreateIndexService {
 
     static void validateSplitIndex(ClusterState state, String sourceIndex, String targetIndexName, Settings targetIndexSettings) {
         IndexMetadata sourceMetadata = validateResize(state, sourceIndex, targetIndexName, targetIndexSettings);
+        WriteEnabledIndexValidator.validateResize(sourceMetadata, targetIndexSettings, "split");
         IndexMetadata.selectSplitShard(0, sourceMetadata, IndexMetadata.INDEX_NUMBER_OF_SHARDS_SETTING.get(targetIndexSettings));
     }
 
     static void validateCloneIndex(ClusterState state, String sourceIndex, String targetIndexName, Settings targetIndexSettings) {
         IndexMetadata sourceMetadata = validateResize(state, sourceIndex, targetIndexName, targetIndexSettings);
+        WriteEnabledIndexValidator.validateResize(sourceMetadata, targetIndexSettings, "clone");
         IndexMetadata.selectCloneShard(0, sourceMetadata, IndexMetadata.INDEX_NUMBER_OF_SHARDS_SETTING.get(targetIndexSettings));
     }
 
