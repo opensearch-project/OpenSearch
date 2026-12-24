@@ -44,6 +44,7 @@ import org.opensearch.common.util.concurrent.OpenSearchThreadPoolExecutor;
 import org.opensearch.core.common.breaker.CircuitBreaker;
 import org.opensearch.core.common.breaker.CircuitBreakingException;
 import org.opensearch.core.common.breaker.NoopCircuitBreaker;
+import org.opensearch.core.common.io.stream.StreamOutput;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchShardTarget;
@@ -156,6 +157,42 @@ public class QueryPhaseResultConsumerTests extends OpenSearchTestCase {
         assertEquals(1, searchProgressListener.onFinalReduce.get());
     }
 
+    public void testAggregationSerializationFailureCompletesShardCallback() {
+        SearchRequest request = new SearchRequest("index");
+        request.source(new SearchSourceBuilder().aggregation(AggregationBuilders.max("max").field("test")));
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        AtomicInteger callbacks = new AtomicInteger();
+        try (
+            QueryPhaseResultConsumer consumer = new QueryPhaseResultConsumer(
+                request,
+                executor,
+                new NoopCircuitBreaker(CircuitBreaker.REQUEST),
+                searchPhaseController,
+                SearchProgressListener.NOOP,
+                writableRegistry(),
+                2,
+                failure::set
+            )
+        ) {
+            QuerySearchResult result = getQuerySearchResult(0);
+            IllegalStateException error = new IllegalStateException("cannot serialize aggregation");
+            InternalMax max = new InternalMax("max", 23, DocValueFormat.RAW, null) {
+                @Override
+                protected void doWriteTo(StreamOutput out) {
+                    throw error;
+                }
+            };
+            result.aggregations(InternalAggregations.from(List.of(max)));
+            consumer.consumeResult(result, callbacks::incrementAndGet);
+
+            assertNull(result.aggregations());
+            assertTrue(result.hasConsumedTopDocs());
+            assertSame(error, failure.get());
+            assertEquals(1, callbacks.get());
+            assertSame(error, expectThrows(IllegalStateException.class, consumer::reduce));
+        }
+    }
+
     public void testCircuitBreakerTriggersBeforeBatchedReduce() {
         SearchRequest searchRequest = new SearchRequest("index");
         searchRequest.source(new SearchSourceBuilder().aggregation(AggregationBuilders.max("max").field("test")).size(1));
@@ -184,6 +221,8 @@ public class QueryPhaseResultConsumerTests extends OpenSearchTestCase {
         QuerySearchResult querySearchResult = getQuerySearchResult(7);
         querySearchResult.aggregations(InternalAggregations.from(List.of(new InternalMax("test", 23, DocValueFormat.RAW, null))));
         queryPhaseResultConsumer.consumeResult(querySearchResult, () -> {});
+        assertNull(querySearchResult.aggregations());
+        assertTrue(querySearchResult.hasConsumedTopDocs());
         assertThrows(CircuitBreakingException.class, queryPhaseResultConsumer::reduce);
     }
 
