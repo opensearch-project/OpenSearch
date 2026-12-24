@@ -60,6 +60,7 @@ import org.opensearch.cluster.routing.DelayedAllocationService;
 import org.opensearch.cluster.routing.RerouteService;
 import org.opensearch.cluster.routing.allocation.AllocationService;
 import org.opensearch.cluster.routing.allocation.ExistingShardsAllocator;
+import org.opensearch.cluster.routing.allocation.ResourceUsageThrottleTracker;
 import org.opensearch.cluster.routing.allocation.allocator.BalancedShardsAllocator;
 import org.opensearch.cluster.routing.allocation.allocator.ShardsAllocator;
 import org.opensearch.cluster.routing.allocation.decider.AllocationDecider;
@@ -68,9 +69,11 @@ import org.opensearch.cluster.routing.allocation.decider.AwarenessAllocationDeci
 import org.opensearch.cluster.routing.allocation.decider.ClusterRebalanceAllocationDecider;
 import org.opensearch.cluster.routing.allocation.decider.ConcurrentRebalanceAllocationDecider;
 import org.opensearch.cluster.routing.allocation.decider.ConcurrentRecoveriesAllocationDecider;
+import org.opensearch.cluster.routing.allocation.decider.CpuUsageAllocationDecider;
 import org.opensearch.cluster.routing.allocation.decider.DiskThresholdDecider;
 import org.opensearch.cluster.routing.allocation.decider.EnableAllocationDecider;
 import org.opensearch.cluster.routing.allocation.decider.FilterAllocationDecider;
+import org.opensearch.cluster.routing.allocation.decider.JvmMemoryUsageAllocationDecider;
 import org.opensearch.cluster.routing.allocation.decider.MaxRetryAllocationDecider;
 import org.opensearch.cluster.routing.allocation.decider.NodeLoadAwareAllocationDecider;
 import org.opensearch.cluster.routing.allocation.decider.NodeVersionAllocationDecider;
@@ -145,6 +148,7 @@ public class ClusterModule extends AbstractModule {
     private final List<ClusterPlugin> clusterPlugins;
     // pkg private for tests
     final Collection<AllocationDecider> deciderList;
+    private final ResourceUsageThrottleTracker resourceUsageThrottleTracker = new ResourceUsageThrottleTracker();
     final ShardsAllocator shardsAllocator;
     private final ClusterManagerMetrics clusterManagerMetrics;
     private final Class<? extends ShardStateAction> shardStateActionClass;
@@ -160,7 +164,12 @@ public class ClusterModule extends AbstractModule {
         Class<? extends ShardStateAction> shardStateActionClass
     ) {
         this.clusterPlugins = clusterPlugins;
-        this.deciderList = createAllocationDeciders(settings, clusterService.getClusterSettings(), clusterPlugins);
+        this.deciderList = createAllocationDeciders(
+            settings,
+            clusterService.getClusterSettings(),
+            clusterPlugins,
+            resourceUsageThrottleTracker
+        );
         this.allocationDeciders = new AllocationDeciders(deciderList);
         this.shardsAllocator = createShardsAllocator(settings, clusterService.getClusterSettings(), clusterPlugins);
         this.clusterService = clusterService;
@@ -387,6 +396,16 @@ public class ClusterModule extends AbstractModule {
         ClusterSettings clusterSettings,
         List<ClusterPlugin> clusterPlugins
     ) {
+        // no ResourceUsageMonitor reads this tracker; only ClusterModule's own tracker is wired to the monitor
+        return createAllocationDeciders(settings, clusterSettings, clusterPlugins, new ResourceUsageThrottleTracker());
+    }
+
+    private static Collection<AllocationDecider> createAllocationDeciders(
+        Settings settings,
+        ClusterSettings clusterSettings,
+        List<ClusterPlugin> clusterPlugins,
+        ResourceUsageThrottleTracker resourceUsageThrottleTracker
+    ) {
         // collect deciders by class so that we can detect duplicates
         Map<Class, AllocationDecider> deciders = new LinkedHashMap<>();
         addAllocationDecider(deciders, new MaxRetryAllocationDecider());
@@ -405,6 +424,8 @@ public class ClusterModule extends AbstractModule {
         addAllocationDecider(deciders, new SameShardAllocationDecider(settings, clusterSettings));
         addAllocationDecider(deciders, new DiskThresholdDecider(settings, clusterSettings));
         addAllocationDecider(deciders, new WarmDiskThresholdDecider(settings, clusterSettings));
+        addAllocationDecider(deciders, new CpuUsageAllocationDecider(settings, clusterSettings, resourceUsageThrottleTracker));
+        addAllocationDecider(deciders, new JvmMemoryUsageAllocationDecider(settings, clusterSettings, resourceUsageThrottleTracker));
         addAllocationDecider(deciders, new ThrottlingAllocationDecider(settings, clusterSettings));
         addAllocationDecider(deciders, new ShardsLimitAllocationDecider(settings, clusterSettings));
         addAllocationDecider(deciders, new AwarenessAllocationDecider(settings, clusterSettings));
@@ -463,6 +484,13 @@ public class ClusterModule extends AbstractModule {
         if (resolvers.put(customResolver.getClass(), customResolver) != null) {
             throw new IllegalArgumentException("Cannot specify expression resolver [" + customResolver.getClass().getName() + "] twice");
         }
+    }
+
+    /**
+     * Returns the tracker in which the resource usage allocation deciders record, per node, the unassigned shards they throttled.
+     */
+    public ResourceUsageThrottleTracker getResourceUsageThrottleTracker() {
+        return resourceUsageThrottleTracker;
     }
 
     public AllocationService getAllocationService() {
