@@ -39,12 +39,62 @@ import org.opensearch.test.OpenSearchTestCase;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
 
 public class DotExpanderProcessorTests extends OpenSearchTestCase {
+
+    public void testWildcardExpandsOnlyTopLevelDottedFields() throws Exception {
+        Map<String, Object> source = new HashMap<>();
+        source.put("host.name", "node");
+        source.put("host.os.name", "linux");
+        source.put("status", 200);
+        source.put("nested", Map.of("a.b", 1));
+        IngestDocument document = new IngestDocument(source, Collections.emptyMap());
+
+        new DotExpanderProcessor("_tag", null, null, "*").execute(document);
+
+        assertEquals(
+            Map.of("host", Map.of("name", "node", "os", Map.of("name", "linux")), "status", 200, "nested", Map.of("a.b", 1)),
+            document.getSourceAndMetadata()
+        );
+    }
+
+    public void testWildcardWithPathAppendsToExistingValues() throws Exception {
+        Map<String, Object> inner = new HashMap<>();
+        inner.put("a", new HashMap<>(Map.of("b", 1)));
+        inner.put("a.b", 2);
+        inner.put("a.c", 3);
+        Map<String, Object> source = new HashMap<>(Map.of("outer", inner, "other.key", 4));
+        IngestDocument document = new IngestDocument(source, Collections.emptyMap());
+
+        new DotExpanderProcessor("_tag", null, "outer", "*").execute(document);
+
+        assertEquals(Map.of("outer", Map.of("a", Map.of("b", List.of(1, 2), "c", 3)), "other.key", 4), document.getSourceAndMetadata());
+    }
+
+    public void testWildcardSkipsInvalidDottedFields() throws Exception {
+        Map<String, Object> source = new HashMap<>(Map.of(".a", 1, "a.", 2, "a..b", 3, "a.b", 4));
+        IngestDocument document = new IngestDocument(source, Collections.emptyMap());
+
+        new DotExpanderProcessor("_tag", null, null, "*").execute(document);
+
+        assertEquals(Map.of(".a", 1, "a.", 2, "a..b", 3, "a", Map.of("b", 4)), document.getSourceAndMetadata());
+    }
+
+    public void testWildcardRejectsConflictingPaths() {
+        Map<String, Object> source = new LinkedHashMap<>();
+        source.put("a.b.c", 1);
+        source.put("a.b", 2);
+        IngestDocument document = new IngestDocument(source, Collections.emptyMap());
+        DotExpanderProcessor processor = new DotExpanderProcessor("_tag", null, null, "*");
+
+        Exception e = expectThrows(IllegalArgumentException.class, () -> processor.execute(document));
+        assertThat(e.getMessage(), equalTo("cannot expend [a.b.c], because [a.b] is not an object field, but a value field"));
+    }
 
     public void testEscapeFields() throws Exception {
         Map<String, Object> source = new HashMap<>();
