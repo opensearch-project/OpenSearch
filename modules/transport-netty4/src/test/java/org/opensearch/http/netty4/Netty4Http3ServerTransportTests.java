@@ -51,21 +51,38 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.SimpleChannelInboundHandler;
+import io.netty.channel.socket.ChannelOutputShutdownException;
 import io.netty.handler.codec.TooLongFrameException;
 import io.netty.handler.codec.http.DefaultFullHttpRequest;
+import io.netty.handler.codec.http.DefaultHttpContent;
+import io.netty.handler.codec.http.DefaultHttpRequest;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.HttpMethod;
+import io.netty.handler.codec.http.HttpObjectAggregator;
+import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http2.Http2SecurityUtil;
+import io.netty.handler.codec.http2.HttpConversionUtil;
+import io.netty.handler.codec.http3.Http3;
+import io.netty.handler.codec.http3.Http3FrameToHttpObjectCodec;
+import io.netty.handler.codec.http3.Http3RequestStreamInitializer;
+import io.netty.handler.codec.quic.QuicChannel;
+import io.netty.handler.codec.quic.QuicStreamChannel;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.util.InsecureTrustManagerFactory;
 import io.netty.pkitesting.CertificateBuilder.Algorithm;
@@ -190,6 +207,92 @@ public class Netty4Http3ServerTransportTests extends OpenSearchTestCase {
         final Settings settings = createBuilderWithPort().put(key, maxContentLength + "b").build();
         final int contentLength = randomIntBetween(maxContentLength + 1, Integer.MAX_VALUE);
         runExpectHeaderTest(settings, HttpHeaderValues.CONTINUE.toString(), contentLength, HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE);
+    }
+
+    public void testOversizedUploadGetsCompleteResponseAndKeepsConnectionUsable() throws Exception {
+        assumeThat("HTTP/3 is not available on this arch/platform", Http3Utils.isHttp3Available(), is(true));
+
+        final int limit = 1024;
+        final Settings settings = createBuilderWithPort().put(HttpTransportSettings.SETTING_HTTP_MAX_CONTENT_LENGTH.getKey(), limit + "b")
+            .build();
+        final AtomicInteger dispatched = new AtomicInteger();
+        final HttpServerTransport.Dispatcher dispatcher = dispatcherBuilderWithDefaults().withDispatchRequest(
+            (request, channel, context) -> {
+                dispatched.incrementAndGet();
+                channel.sendResponse(new BytesRestResponse(OK, ""));
+            }
+        ).build();
+        try (
+            Netty4Http3ServerTransport transport = new Netty4Http3ServerTransport(
+                settings,
+                networkService,
+                bigArrays,
+                threadPool,
+                xContentRegistry(),
+                dispatcher,
+                clusterSettings,
+                new SharedGroupFactory(settings),
+                secureHttpTransportSettingsProvider,
+                NoopTracer.INSTANCE
+            );
+            Netty4HttpClient client = Netty4HttpClient.http3()
+        ) {
+            transport.start();
+            final TransportAddress remoteAddress = randomFrom(transport.boundAddress().boundAddresses());
+            final QuicChannel connection = client.connectHttp3(remoteAddress.address());
+            try {
+                final CompletableFuture<HttpResponseStatus> oversizedResponse = new CompletableFuture<>();
+                final QuicStreamChannel upload = openResponseStream(connection, oversizedResponse);
+                upload.writeAndFlush(withHttp3Origin(new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST, "/upload"))).sync();
+                upload.writeAndFlush(new DefaultHttpContent(Unpooled.wrappedBuffer(new byte[limit / 2]))).sync();
+                final ChannelFuture crossingLimit = upload.writeAndFlush(new DefaultHttpContent(Unpooled.wrappedBuffer(new byte[limit])));
+                assertTrue("The upload write must complete", crossingLimit.await(10, TimeUnit.SECONDS));
+                if (crossingLimit.isSuccess() == false) {
+                    assertThat(crossingLimit.cause(), instanceOf(ChannelOutputShutdownException.class));
+                }
+
+                // Keep the upload open. The response aggregator can complete only once the peer sends its FIN.
+                assertEquals(HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE, oversizedResponse.get(10, TimeUnit.SECONDS));
+                assertEquals(0, dispatched.get());
+
+                final CompletableFuture<HttpResponseStatus> siblingResponse = new CompletableFuture<>();
+                final QuicStreamChannel sibling = openResponseStream(connection, siblingResponse);
+                sibling.writeAndFlush(withHttp3Origin(new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/sibling"))).sync();
+                assertEquals(HttpResponseStatus.OK, siblingResponse.get(10, TimeUnit.SECONDS));
+                assertEquals(1, dispatched.get());
+
+            } finally {
+                connection.close().awaitUninterruptibly();
+            }
+        }
+    }
+
+    private static HttpRequest withHttp3Origin(HttpRequest request) {
+        request.headers().set(HttpHeaderNames.HOST, "localhost");
+        request.headers().set(HttpConversionUtil.ExtensionHeaderNames.SCHEME.text(), "https");
+        return request;
+    }
+
+    private static QuicStreamChannel openResponseStream(QuicChannel connection, CompletableFuture<HttpResponseStatus> response)
+        throws InterruptedException {
+        return Http3.newRequestStream(connection, new Http3RequestStreamInitializer() {
+            @Override
+            protected void initRequestStream(QuicStreamChannel channel) {
+                channel.pipeline().addLast(new Http3FrameToHttpObjectCodec(false));
+                channel.pipeline().addLast(new HttpObjectAggregator(1024));
+                channel.pipeline().addLast(new SimpleChannelInboundHandler<FullHttpResponse>() {
+                    @Override
+                    protected void channelRead0(ChannelHandlerContext ctx, FullHttpResponse message) {
+                        response.complete(message.status());
+                    }
+
+                    @Override
+                    public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+                        response.completeExceptionally(cause);
+                    }
+                });
+            }
+        }).sync().getNow();
     }
 
     /**
