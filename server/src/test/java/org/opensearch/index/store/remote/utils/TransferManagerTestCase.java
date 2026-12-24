@@ -13,7 +13,9 @@ import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.MMapDirectory;
 import org.apache.lucene.store.SimpleFSLockFactory;
+import org.opensearch.common.util.CancellableThreads;
 import org.opensearch.index.store.remote.file.CleanerDaemonThreadLeakFilter;
+import org.opensearch.index.store.remote.filecache.CachedIndexInput;
 import org.opensearch.index.store.remote.filecache.FileCache;
 import org.opensearch.index.store.remote.filecache.FileCacheFactory;
 import org.opensearch.test.OpenSearchTestCase;
@@ -23,15 +25,19 @@ import org.junit.After;
 import org.junit.Before;
 
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -334,6 +340,207 @@ public abstract class TransferManagerTestCase extends OpenSearchTestCase {
         transferManager.fetchBlobAsync(blobFetchRequest).join();
         waitUntil(() -> fileCache.getRef(blobFetchRequest.getFilePath()) == 1, 10, TimeUnit.SECONDS);
         assertEquals(Optional.of(1), Optional.of(fileCache.getRef(blobFetchRequest.getFilePath())));
+    }
+
+    public void testCancelledAsyncDownloadLeavesNoEntryOrFile() throws Exception {
+        // A download started under a cancellation handle and then cancelled while its read blocks: the future fails
+        // with the cancellation, and the cache entry and the partial file are removed as for any failed download.
+        final CountDownLatch latch = new CountDownLatch(1);
+        mockWaitForLatchReader(latch);
+        List<BlobFetchRequest.BlobPart> blobParts = new ArrayList<>();
+        blobParts.add(new BlobFetchRequest.BlobPart("blocking-blob", 0, EIGHT_MB));
+        BlobFetchRequest request = BlobFetchRequest.builder().fileName("cancelled-file").directory(directory).blobParts(blobParts).build();
+        CancellableThreads cancellableThreads = new CancellableThreads();
+        try {
+            CompletableFuture<IndexInput> future = transferManager.fetchBlobAsync(request, cancellableThreads);
+            assertFalse(future.isDone());
+            cancellableThreads.cancel("test");
+            ExecutionException failure = expectThrows(ExecutionException.class, () -> future.get(30, TimeUnit.SECONDS));
+            Throwable cause = failure.getCause();
+            while (cause != null && cause instanceof CancellableThreads.ExecutionCancelledException == false) {
+                cause = cause.getCause();
+            }
+            assertNotNull("the future fails with the cancellation", cause);
+            assertBusy(() -> {
+                MatcherAssert.assertThat(fileCache.usage(), equalTo(0L));
+                MatcherAssert.assertThat(fileCache.activeUsage(), equalTo(0L));
+                assertNull(fileCache.get(request.getFilePath()));
+                assertFalse(Files.exists(request.getFilePath()));
+            });
+        } finally {
+            latch.countDown();
+        }
+    }
+
+    public void testAtomicWriteRenamesACompleteFileIntoPlace() throws Exception {
+        // The download is written next to the final path and renamed to it once complete: afterwards only the final
+        // file exists and it is served from the cache like any other.
+        List<BlobFetchRequest.BlobPart> blobParts = new ArrayList<>();
+        blobParts.add(new BlobFetchRequest.BlobPart("blob", 0, EIGHT_MB));
+        BlobFetchRequest request = BlobFetchRequest.builder()
+            .fileName("atomic-file")
+            .directory(directory)
+            .blobParts(blobParts)
+            .atomicWrite(true)
+            .build();
+        try (IndexInput indexInput = transferManager.fetchBlobAsync(request).get(30, TimeUnit.SECONDS).clone()) {
+            assertIndexInputIsFunctional(indexInput);
+        }
+        assertTrue(Files.exists(request.getFilePath()));
+        assertEquals("no temp file is left behind", List.of(), tempFiles());
+        MatcherAssert.assertThat(fileCache.usage(), equalTo((long) EIGHT_MB));
+    }
+
+    public void testAtomicWriteFailureLeavesNeitherTempNorFinalFile() throws Exception {
+        // A download that fails mid-way never reaches the rename: the final path is untouched, the temp file is deleted
+        // and the cache entry is removed as for any failed download.
+        mockExceptionWhileReading();
+        List<BlobFetchRequest.BlobPart> blobParts = new ArrayList<>();
+        blobParts.add(new BlobFetchRequest.BlobPart("failure-blob", 0, EIGHT_MB));
+        BlobFetchRequest request = BlobFetchRequest.builder()
+            .fileName("atomic-failure")
+            .directory(directory)
+            .blobParts(blobParts)
+            .atomicWrite(true)
+            .build();
+        expectThrows(IOException.class, () -> transferManager.fetchBlob(request));
+        assertFalse(Files.exists(request.getFilePath()));
+        assertEquals(List.of(), tempFiles());
+        assertNull(fileCache.get(request.getFilePath()));
+        MatcherAssert.assertThat(fileCache.usage(), equalTo(0L));
+    }
+
+    public void testEachAtomicDownloadWritesToATempFileOfItsOwn() {
+        BlobFetchRequest request = BlobFetchRequest.builder()
+            .fileName("atomic-names")
+            .directory(directory)
+            .blobParts(List.of(new BlobFetchRequest.BlobPart("blob", 0, EIGHT_MB)))
+            .atomicWrite(true)
+            .build();
+        Path first = request.newTempFilePath();
+        Path second = request.newTempFilePath();
+        assertNotEquals("two downloads of one file never share a temp file", first, second);
+        for (Path temp : List.of(first, second)) {
+            assertEquals("next to the final file", request.getFilePath().getParent(), temp.getParent());
+            assertTrue("recognised as an in-flight download", FileTypeUtils.isPartialDownloadFile(temp.getFileName().toString()));
+        }
+    }
+
+    public void testAnEntryIsDownloadingOnlyWhileItsDownloadIsInFlight() throws Exception {
+        // The cache holds a download's entry from the moment the download is asked for, before any file is in place.
+        // Such an entry reports itself as downloading until the download has finished.
+        assertFalse(TransferManager.isDownloading(null));
+        final CountDownLatch latch = new CountDownLatch(1);
+        mockWaitForLatchReader(latch);
+        BlobFetchRequest request = BlobFetchRequest.builder()
+            .fileName("atomic-in-flight")
+            .directory(directory)
+            .blobParts(List.of(new BlobFetchRequest.BlobPart("blocking-blob", 0, EIGHT_MB)))
+            .atomicWrite(true)
+            .build();
+        Path key = request.getFilePath();
+        final CompletableFuture<IndexInput> future;
+        final CachedIndexInput entry;
+        try {
+            future = transferManager.fetchBlobAsync(request);
+            entry = fileCache.get(key);
+            assertNotNull(entry);
+            fileCache.decRef(key);
+            assertTrue("in flight", TransferManager.isDownloading(entry));
+            assertFalse("no file in place yet", Files.exists(key));
+        } finally {
+            latch.countDown();
+        }
+        future.get(30, TimeUnit.SECONDS);
+        assertFalse("finished", TransferManager.isDownloading(entry));
+        assertTrue(Files.exists(key));
+    }
+
+    public void testASupersededAtomicDownloadNeitherPublishesNorRemovesTheNewerOne() throws Exception {
+        // A download blocks on its read. Its cache entry is removed, and a second download of the same file starts,
+        // completes and publishes. When the first one resumes it is stale: it must not rename its bytes over the
+        // published file, delete it, or remove the second download's cache entry.
+        final CountDownLatch latch = new CountDownLatch(1);
+        mockWaitForLatchReader(latch);
+        BlobFetchRequest stale = BlobFetchRequest.builder()
+            .fileName("atomic-superseded")
+            .directory(directory)
+            .blobParts(List.of(new BlobFetchRequest.BlobPart("blocking-blob", 0, EIGHT_MB)))
+            .atomicWrite(true)
+            .build();
+        BlobFetchRequest current = BlobFetchRequest.builder()
+            .fileName("atomic-superseded")
+            .directory(directory)
+            .blobParts(List.of(new BlobFetchRequest.BlobPart("blob", 0, EIGHT_MB)))
+            .atomicWrite(true)
+            .build();
+        Path key = current.getFilePath();
+        try {
+            CompletableFuture<IndexInput> staleFuture = transferManager.fetchBlobAsync(stale);
+            assertFalse(staleFuture.isDone());
+            fileCache.remove(key); // the stale download's entry leaves the cache while it still runs
+
+            try (IndexInput indexInput = transferManager.fetchBlobAsync(current).get(30, TimeUnit.SECONDS).clone()) {
+                assertIndexInputIsFunctional(indexInput);
+            }
+            assertTrue(Files.exists(key));
+            CachedIndexInput published = fileCache.get(key);
+            assertNotNull(published);
+            fileCache.decRef(key);
+
+            latch.countDown();
+            ExecutionException failure = expectThrows(ExecutionException.class, () -> staleFuture.get(30, TimeUnit.SECONDS));
+            assertTrue(failure.getCause().toString(), failure.getCause().getMessage().contains("superseded"));
+
+            assertTrue("the published file is untouched", Files.exists(key));
+            CachedIndexInput after = fileCache.get(key);
+            assertSame("the newer download still owns the key", published, after);
+            fileCache.decRef(key);
+            try (IndexInput indexInput = after.getIndexInput().clone()) {
+                assertIndexInputIsFunctional(indexInput);
+            }
+            assertEquals("the stale download deleted its own temp file", List.of(), tempFiles());
+            MatcherAssert.assertThat(fileCache.usage(), equalTo((long) EIGHT_MB));
+        } finally {
+            latch.countDown();
+        }
+    }
+
+    public void testAnAtomicDownloadWhoseEntryWasRemovedPublishesNothing() throws Exception {
+        // A download blocks on its read and its cache entry is removed. When it resumes no entry owns the key, so it
+        // must fail without leaving a file the cache does not track.
+        final CountDownLatch latch = new CountDownLatch(1);
+        mockWaitForLatchReader(latch);
+        BlobFetchRequest request = BlobFetchRequest.builder()
+            .fileName("atomic-removed")
+            .directory(directory)
+            .blobParts(List.of(new BlobFetchRequest.BlobPart("blocking-blob", 0, EIGHT_MB)))
+            .atomicWrite(true)
+            .build();
+        Path key = request.getFilePath();
+        final CompletableFuture<IndexInput> future;
+        try {
+            future = transferManager.fetchBlobAsync(request);
+            assertFalse(future.isDone());
+            fileCache.remove(key);
+        } finally {
+            latch.countDown();
+        }
+        ExecutionException failure = expectThrows(ExecutionException.class, () -> future.get(30, TimeUnit.SECONDS));
+        assertTrue(failure.getCause().toString(), failure.getCause().getMessage().contains("superseded"));
+
+        assertFalse("nothing is published", Files.exists(key));
+        assertNull("the key stays absent", fileCache.get(key));
+        assertEquals(List.of(), tempFiles());
+        MatcherAssert.assertThat(fileCache.usage(), equalTo(0L));
+        MatcherAssert.assertThat(fileCache.activeUsage(), equalTo(0L));
+    }
+
+    /** The in-flight download temp files in the test directory. */
+    private List<String> tempFiles() throws IOException {
+        try (Stream<Path> files = Files.list(directory.getDirectory())) {
+            return files.map(file -> file.getFileName().toString()).filter(FileTypeUtils::isPartialDownloadFile).sorted().toList();
+        }
     }
 
     protected abstract void initializeTransferManager() throws IOException;
