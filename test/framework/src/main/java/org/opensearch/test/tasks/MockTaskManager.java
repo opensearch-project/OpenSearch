@@ -43,6 +43,7 @@ import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.tasks.Task;
 import org.opensearch.tasks.TaskAwareRequest;
 import org.opensearch.tasks.TaskManager;
+import org.opensearch.tasks.TaskOutcome;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.util.Collection;
@@ -88,8 +89,8 @@ public class MockTaskManager extends TaskManager {
     }
 
     @Override
-    public Task unregister(Task task) {
-        Task removedTask = super.unregister(task);
+    public Task unregister(Task task, TaskOutcome outcome) {
+        Task removedTask = super.unregister(task, outcome);
         if (removedTask != null) {
             for (MockTaskManagerListener listener : listeners) {
                 try {
