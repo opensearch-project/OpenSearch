@@ -31,17 +31,24 @@
 
 package org.opensearch.index.engine;
 
+import org.apache.lucene.index.LiveIndexWriterConfig;
+import org.apache.lucene.sandbox.index.MergeOnFlushMergePolicy;
 import org.opensearch.action.admin.indices.stats.IndicesStatsResponse;
 import org.opensearch.action.bulk.BulkRequestBuilder;
 import org.opensearch.action.bulk.BulkResponse;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.index.IndexSettings;
+import org.opensearch.index.shard.IndexShard;
+import org.opensearch.index.shard.OpenSearchMergePolicy;
+import org.opensearch.indices.IndicesService;
 import org.opensearch.test.OpenSearchIntegTestCase;
 import org.opensearch.test.OpenSearchIntegTestCase.ClusterScope;
 import org.opensearch.test.OpenSearchIntegTestCase.Scope;
 import org.opensearch.transport.client.Requests;
 
 import static org.opensearch.common.xcontent.XContentFactory.jsonBuilder;
+import static org.opensearch.index.shard.IndexShardTestCase.getEngine;
 import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertAcked;
 import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertNoFailures;
 import static org.hamcrest.Matchers.equalTo;
@@ -50,6 +57,40 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 @ClusterScope(supportsDedicatedMasters = false, numDataNodes = 1, scope = Scope.SUITE)
 public class InternalEngineMergeIT extends OpenSearchIntegTestCase {
+
+    public void testUpdateMergeOnFlushOnOpenIndex() throws Exception {
+        String index = "dynamic-merge-on-flush";
+        String enabled = IndexSettings.INDEX_MERGE_ON_FLUSH_ENABLED.getKey();
+        String waitTime = IndexSettings.INDEX_MERGE_ON_FLUSH_MAX_FULL_FLUSH_MERGE_WAIT_TIME.getKey();
+        assertAcked(
+            prepareCreate(index).setSettings(
+                Settings.builder()
+                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                    .put(enabled, false)
+                    .put(waitTime, "7s")
+                    .put(IndexSettings.INDEX_MERGE_ON_FLUSH_POLICY.getKey(), "merge-on-flush")
+            )
+        );
+        ensureGreen(index);
+        IndicesService indicesService = internalCluster().getDataNodeInstance(IndicesService.class);
+        IndexShard shard = indicesService.indexServiceSafe(resolveIndex(index)).getShard(0);
+        InternalEngine engine = (InternalEngine) getEngine(shard);
+        LiveIndexWriterConfig writerConfig = engine.getCurrentIndexWriterConfig();
+        assertEquals(0L, writerConfig.getMaxFullFlushMergeWaitMillis());
+        assertTrue(((OpenSearchMergePolicy) writerConfig.getMergePolicy()).getDelegate() instanceof MergeOnFlushMergePolicy);
+
+        assertAcked(client().admin().indices().prepareUpdateSettings(index).setSettings(Settings.builder().put(enabled, true)));
+        assertBusy(() -> assertEquals(7000L, writerConfig.getMaxFullFlushMergeWaitMillis()));
+
+        assertAcked(client().admin().indices().prepareUpdateSettings(index).setSettings(Settings.builder().put(waitTime, "3s")));
+        assertBusy(() -> assertEquals(3000L, writerConfig.getMaxFullFlushMergeWaitMillis()));
+
+        assertAcked(client().admin().indices().prepareUpdateSettings(index).setSettings(Settings.builder().put(enabled, false)));
+        assertBusy(() -> assertEquals(0L, writerConfig.getMaxFullFlushMergeWaitMillis()));
+        assertSame(engine, getEngine(shard));
+        assertSame(writerConfig, engine.getCurrentIndexWriterConfig());
+    }
 
     public void testMergesHappening() throws Exception {
         final int numOfShards = randomIntBetween(1, 5);

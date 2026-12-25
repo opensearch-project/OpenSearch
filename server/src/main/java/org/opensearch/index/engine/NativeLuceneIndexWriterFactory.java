@@ -40,6 +40,12 @@ import java.util.function.UnaryOperator;
  */
 public class NativeLuceneIndexWriterFactory implements IndexWriterFactory {
 
+    static void updateMergeOnFlushWaitTime(IndexWriterConfig config, IndexSettings indexSettings) {
+        config.setMaxFullFlushMergeWaitMillis(
+            indexSettings.isMergeOnFlushEnabled() ? indexSettings.getMaxFullFlushMergeWaitTime().millis() : 0L
+        );
+    }
+
     @Override
     public IndexWriter createWriter(Directory directory, IndexWriterConfig config) throws IOException {
         if (Assertions.ENABLED) {
@@ -178,20 +184,14 @@ public class NativeLuceneIndexWriterFactory implements IndexWriterFactory {
                 // to enable it.
                 mergePolicy = new ShuffleForcedMergePolicy(mergePolicy);
             }
-            if (engineConfig.getIndexSettings().isMergeOnFlushEnabled()) {
-                final long maxFullFlushMergeWaitMillis = engineConfig.getIndexSettings().getMaxFullFlushMergeWaitTime().millis();
-                if (maxFullFlushMergeWaitMillis > 0) {
-                    iwc.setMaxFullFlushMergeWaitMillis(maxFullFlushMergeWaitMillis);
-                    final Optional<UnaryOperator<MergePolicy>> mergeOnFlushPolicy = engineConfig.getIndexSettings().getMergeOnFlushPolicy();
-                    if (mergeOnFlushPolicy.isPresent()) {
-                        mergePolicy = mergeOnFlushPolicy.get().apply(mergePolicy);
-                    }
-                }
-            } else {
-                // Disable merge on refresh
-                iwc.setMaxFullFlushMergeWaitMillis(0);
+            IndexSettings indexSettings = engineConfig.getIndexSettings();
+            updateMergeOnFlushWaitTime(iwc, indexSettings);
+            // Install the policy even when disabled so it is available when enabled on this writer.
+            final Optional<UnaryOperator<MergePolicy>> mergeOnFlushPolicy = indexSettings.getMergeOnFlushPolicy();
+            if (mergeOnFlushPolicy.isPresent()) {
+                mergePolicy = mergeOnFlushPolicy.get().apply(mergePolicy);
             }
-            iwc.setCheckPendingFlushUpdate(engineConfig.getIndexSettings().isCheckPendingFlushEnabled());
+            iwc.setCheckPendingFlushUpdate(indexSettings.isCheckPendingFlushEnabled());
             iwc.setMergePolicy(new OpenSearchMergePolicy(mergePolicy));
             iwc.setSimilarity(engineConfig.getSimilarity());
             iwc.setRAMBufferSizeMB(engineConfig.getIndexingBufferSize().getMbFrac());
@@ -215,7 +215,6 @@ public class NativeLuceneIndexWriterFactory implements IndexWriterFactory {
             if (engineConfig.getLeafSorter() != null) {
                 iwc.setLeafSorter(engineConfig.getLeafSorter()); // The default segment search order
             }
-            IndexSettings indexSettings = engineConfig.getIndexSettings();
             if (indexSettings.isDocumentReplication() == false
                 && (indexSettings.isSegRepLocalEnabled() || indexSettings.isRemoteStoreEnabled())) {
                 assert null != engineConfig.getIndexReaderWarmer();
