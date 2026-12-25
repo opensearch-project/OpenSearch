@@ -130,7 +130,7 @@ public class TransportActionTests extends OpenSearchTestCase {
     }
 
     /**
-     * M1: when the delegate's onResponse throws synchronously, RequestFilterChain.proceed re-invokes
+     * When the delegate's onResponse throws synchronously, RequestFilterChain.proceed re-invokes
      * the wrapper's onFailure. Completion must still fire exactly once.
      */
     public void testCompletionFiresOnceWhenDelegateOnResponseThrows() {
@@ -175,7 +175,7 @@ public class TransportActionTests extends OpenSearchTestCase {
     }
 
     /**
-     * M1 symmetric variant: when the delegate's onFailure throws synchronously, the same re-entry
+     * Symmetric variant: when the delegate's onFailure throws synchronously, the same re-entry
      * occurs. Completion must still fire exactly once.
      */
     public void testCompletionFiresOnceWhenDelegateOnFailureThrows() {
