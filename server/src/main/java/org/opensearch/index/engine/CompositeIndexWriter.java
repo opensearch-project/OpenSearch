@@ -545,9 +545,15 @@ public class CompositeIndexWriter implements DocumentIndexWriter {
         deletePreviousVersionsForUpdatedDocuments();
         Directory directoryToCombine;
         for (CompositeIndexWriter.DisposableIndexWriter childDisposableWriter : markForRefreshIndexWritersMap.values()) {
-            directoryToCombine = childDisposableWriter.getIndexWriter().getDirectory();
-            childDisposableWriter.getIndexWriter().close();
-            long pendingNumDocsByOldChildWriter = childDisposableWriter.getIndexWriter().getPendingNumDocs();
+            IndexWriter childWriter = childDisposableWriter.getIndexWriter();
+            directoryToCombine = childWriter.getDirectory();
+            // Apply the latest settings before the child commits on close.
+            NativeLuceneIndexWriterFactory.updateMergeOnFlushWaitTime(
+                (IndexWriterConfig) childWriter.getConfig(),
+                engineConfig.getIndexSettings()
+            );
+            childWriter.close();
+            long pendingNumDocsByOldChildWriter = childWriter.getPendingNumDocs();
             accumulatingIndexWriter.addIndexes(directoryToCombine);
             Path childDirectoryPath = getLocalFSDirectory(directoryToCombine).getDirectory();
             IOUtils.closeWhileHandlingException(directoryToCombine);
