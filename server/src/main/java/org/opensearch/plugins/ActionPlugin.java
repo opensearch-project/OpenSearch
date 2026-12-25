@@ -53,6 +53,7 @@ import org.opensearch.core.common.Strings;
 import org.opensearch.rest.RestController;
 import org.opensearch.rest.RestHandler;
 import org.opensearch.rest.RestHeaderDefinition;
+import org.opensearch.tasks.TaskManager;
 
 import java.util.Collection;
 import java.util.Collections;
@@ -110,6 +111,17 @@ public interface ActionPlugin {
      * ActionType filters added by this plugin.
      */
     default List<ActionFilter> getActionFilters() {
+        return Collections.emptyList();
+    }
+
+    /**
+     * Task event listeners added by this plugin. Each is registered with the node's
+     * {@link org.opensearch.tasks.TaskManager} at startup and notified of task completion and
+     * response delivery. Left unannotated like {@link #getActionFilters()}: marking it
+     * {@code @ExperimentalApi} makes the API annotation processor require its return type
+     * {@code TaskManager.TaskEventListeners}, and in turn {@code CancellableTask}, to be annotated.
+     */
+    default List<TaskManager.TaskEventListeners> getTaskEventListeners() {
         return Collections.emptyList();
     }
 

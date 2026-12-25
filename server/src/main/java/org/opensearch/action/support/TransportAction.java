@@ -47,7 +47,9 @@ import org.opensearch.core.tasks.TaskId;
 import org.opensearch.tasks.Task;
 import org.opensearch.tasks.TaskListener;
 import org.opensearch.tasks.TaskManager;
+import org.opensearch.tasks.TaskOutcome;
 
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -107,21 +109,44 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
         ThreadContext.StoredContext storedContext = taskManager.taskExecutionStarted(task);
         try {
             execute(task, request, new ActionListener<Response>() {
+                // Guards the task-manager side effects so they run at most once per wrapper: if the
+                // delegate throws synchronously, RequestFilterChain.proceed re-invokes this wrapper's
+                // onFailure, which must still forward to the delegate but not unregister or fire again.
+                private final AtomicBoolean taskEventsFired = new AtomicBoolean();
+
                 @Override
                 public void onResponse(Response response) {
+                    boolean fire = taskEventsFired.compareAndSet(false, true);
                     try {
-                        Releasables.close(unregisterChildNode, () -> taskManager.unregister(task));
+                        if (fire) {
+                            Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, TaskOutcome.SUCCESS));
+                        }
                     } finally {
-                        listener.onResponse(response);
+                        try {
+                            listener.onResponse(response);
+                        } finally {
+                            if (fire) {
+                                taskManager.onTaskResponseDelivered(task);
+                            }
+                        }
                     }
                 }
 
                 @Override
                 public void onFailure(Exception e) {
+                    boolean fire = taskEventsFired.compareAndSet(false, true);
                     try {
-                        Releasables.close(unregisterChildNode, () -> taskManager.unregister(task));
+                        if (fire) {
+                            Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, TaskOutcome.failure(e)));
+                        }
                     } finally {
-                        listener.onFailure(e);
+                        try {
+                            listener.onFailure(e);
+                        } finally {
+                            if (fire) {
+                                taskManager.onTaskResponseDelivered(task);
+                            }
+                        }
                     }
                 }
             });
@@ -148,21 +173,41 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
         ThreadContext.StoredContext storedContext = taskManager.taskExecutionStarted(task);
         try {
             execute(task, request, new ActionListener<Response>() {
+                private final AtomicBoolean taskEventsFired = new AtomicBoolean();
+
                 @Override
                 public void onResponse(Response response) {
+                    boolean fire = taskEventsFired.compareAndSet(false, true);
                     try {
-                        Releasables.close(unregisterChildNode, () -> taskManager.unregister(task));
+                        if (fire) {
+                            Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, TaskOutcome.SUCCESS));
+                        }
                     } finally {
-                        listener.onResponse(task, response);
+                        try {
+                            listener.onResponse(task, response);
+                        } finally {
+                            if (fire) {
+                                taskManager.onTaskResponseDelivered(task);
+                            }
+                        }
                     }
                 }
 
                 @Override
                 public void onFailure(Exception e) {
+                    boolean fire = taskEventsFired.compareAndSet(false, true);
                     try {
-                        Releasables.close(unregisterChildNode, () -> taskManager.unregister(task));
+                        if (fire) {
+                            Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, TaskOutcome.failure(e)));
+                        }
                     } finally {
-                        listener.onFailure(task, e);
+                        try {
+                            listener.onFailure(task, e);
+                        } finally {
+                            if (fire) {
+                                taskManager.onTaskResponseDelivered(task);
+                            }
+                        }
                     }
                 }
             });
