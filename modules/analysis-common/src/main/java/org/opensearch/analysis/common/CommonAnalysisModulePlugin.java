@@ -369,6 +369,7 @@ public class CommonAnalysisModulePlugin extends Plugin implements AnalysisPlugin
     @Override
     public Map<String, AnalysisProvider<CharFilterFactory>> getCharFilters() {
         Map<String, AnalysisProvider<CharFilterFactory>> filters = new TreeMap<>();
+        filters.put("cjk_width", CJKWidthCharFilterFactory::new);
         filters.put("html_strip", HtmlStripCharFilterFactory::new);
         filters.put("pattern_replace", requiresAnalysisSettings(PatternReplaceCharFilterFactory::new));
         filters.put("mapping", requiresAnalysisSettings(MappingCharFilterFactory::new));

@@ -87,3 +87,23 @@
     - match:  { tokens.0.token: "寿司" }
     - match:  { tokens.1.token: "susi" }
     - match:  { tokens.2.token: "sushi" }
+---
+"Hiragana uppercase filter":
+    - do:
+        indices.analyze:
+          body:
+            text:         ちょっとまって
+            tokenizer:    keyword
+            filter:       [hiragana_uppercase]
+    - length: { tokens: 1 }
+    - match:  { tokens.0.token: ちよつとまつて }
+---
+"Katakana uppercase filter":
+    - do:
+        indices.analyze:
+          body:
+            text:         ストップウォッチ
+            tokenizer:    keyword
+            filter:       [katakana_uppercase]
+    - length: { tokens: 1 }
+    - match:  { tokens.0.token: ストツプウオツチ }
