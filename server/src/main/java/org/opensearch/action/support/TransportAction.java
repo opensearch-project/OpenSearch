@@ -111,7 +111,7 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
             execute(task, request, new ActionListener<Response>() {
                 // Guards the task-manager side effects so they run at most once per wrapper: if the
                 // delegate throws synchronously, RequestFilterChain.proceed re-invokes this wrapper's
-                // onFailure, which must still forward to the delegate but not unregister or fire again.
+                // onFailure, which must still forward to the delegate but not unregister again.
                 private final AtomicBoolean taskEventsFired = new AtomicBoolean();
 
                 @Override
@@ -122,13 +122,7 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
                             Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, TaskOutcome.SUCCESS));
                         }
                     } finally {
-                        try {
-                            listener.onResponse(response);
-                        } finally {
-                            if (fire) {
-                                taskManager.onTaskResponseDelivered(task);
-                            }
-                        }
+                        listener.onResponse(response);
                     }
                 }
 
@@ -140,13 +134,7 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
                             Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, TaskOutcome.failure(e)));
                         }
                     } finally {
-                        try {
-                            listener.onFailure(e);
-                        } finally {
-                            if (fire) {
-                                taskManager.onTaskResponseDelivered(task);
-                            }
-                        }
+                        listener.onFailure(e);
                     }
                 }
             });
@@ -183,13 +171,7 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
                             Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, TaskOutcome.SUCCESS));
                         }
                     } finally {
-                        try {
-                            listener.onResponse(task, response);
-                        } finally {
-                            if (fire) {
-                                taskManager.onTaskResponseDelivered(task);
-                            }
-                        }
+                        listener.onResponse(task, response);
                     }
                 }
 
@@ -201,13 +183,7 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
                             Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, TaskOutcome.failure(e)));
                         }
                     } finally {
-                        try {
-                            listener.onFailure(task, e);
-                        } finally {
-                            if (fire) {
-                                taskManager.onTaskResponseDelivered(task);
-                            }
-                        }
+                        listener.onFailure(task, e);
                     }
                 }
             });

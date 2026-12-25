@@ -320,36 +320,6 @@ public class TaskManagerTests extends OpenSearchTestCase {
         assertTrue("a listener overriding only the legacy callback must still be notified", legacyCalled.get());
     }
 
-    public void testOnTaskResponseDeliveredNotifiesListeners() {
-        final TaskManager taskManager = taskManagerOnNode("local");
-        final AtomicReference<Task> delivered = new AtomicReference<>();
-        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
-            @Override
-            public void onTaskResponseDelivered(Task task) {
-                delivered.set(task);
-            }
-        });
-        final Task task = taskManager.register("transport", "test", new CancellableRequest("1"));
-        taskManager.unregister(task, TaskOutcome.SUCCESS);
-        taskManager.onTaskResponseDelivered(task);
-
-        assertSame(task, delivered.get());
-    }
-
-    public void testOnTaskResponseDeliveredSwallowsListenerException() {
-        final TaskManager taskManager = taskManagerOnNode("local");
-        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
-            @Override
-            public void onTaskResponseDelivered(Task task) {
-                throw new RuntimeException("listener boom");
-            }
-        });
-        final Task task = taskManager.register("transport", "test", new CancellableRequest("1"));
-        taskManager.unregister(task, TaskOutcome.SUCCESS);
-        // Must not propagate: the delegate listener has already returned.
-        taskManager.onTaskResponseDelivered(task);
-    }
-
     public void testCompletionListenerExceptionDoesNotSkipUnregistration() {
         final TaskManager taskManager = taskManagerOnNode("local");
         final TaskResourceTrackingService trackingService = new TaskResourceTrackingService(

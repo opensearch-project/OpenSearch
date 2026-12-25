@@ -117,7 +117,7 @@ public interface ActionPlugin {
     /**
      * Task event listeners added by this plugin. Each is registered with the node's
      * {@link org.opensearch.tasks.TaskManager} at startup and notified of task completion and
-     * response delivery. Left unannotated like {@link #getActionFilters()}: marking it
+     * cancellation. Left unannotated like {@link #getActionFilters()}: marking it
      * {@code @ExperimentalApi} makes the API annotation processor require its return type
      * {@code TaskManager.TaskEventListeners}, and in turn {@code CancellableTask}, to be annotated.
      */

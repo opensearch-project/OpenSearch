@@ -158,7 +158,7 @@ public class TaskManager implements ClusterStateApplier {
      *
      * The interface is left unannotated: marking it {@code @ExperimentalApi} makes the API annotation
      * processor require {@code CancellableTask} (referenced by {@link #onTaskCancelled}) to be annotated
-     * too. The new methods below carry {@code @ExperimentalApi} individually.
+     * too. The new method below carries {@code @ExperimentalApi} individually.
      */
     public interface TaskEventListeners {
         default void onTaskCancelled(CancellableTask task) {}
@@ -176,20 +176,6 @@ public class TaskManager implements ClusterStateApplier {
         default void onTaskCompleted(Task task, @Nullable TaskOutcome outcome) {
             onTaskCompleted(task);
         }
-
-        /**
-         * Invoked after the listener passed to {@code TransportAction#execute(Request, ActionListener)} or its
-         * {@code TaskListener} variant has returned, including when it threw. Runs on that same thread, after the
-         * task is unregistered and after {@link #onTaskCompleted(Task, TaskOutcome)}. Fires once per such
-         * {@code execute} call, so actions executed through a node client from inside another action fire it too;
-         * filter on {@link Task#getAction()} or the parent task id. Tasks registered by a transport request handler
-         * do not fire it. If the listener forks or chains further calls, the response may not have been sent yet.
-         * It is not reached by overriding {@link TaskManager#unregister(Task, TaskOutcome)}.
-         *
-         * @opensearch.experimental
-         */
-        @ExperimentalApi
-        default void onTaskResponseDelivered(Task task) {}
     }
 
     public void addTaskEventListeners(TaskEventListeners taskEventListeners) {
@@ -331,8 +317,7 @@ public class TaskManager implements ClusterStateApplier {
      * Unregister the task, carrying its {@link TaskOutcome} to the completion listeners. {@code outcome}
      * is {@code null} when the caller does not know it (every caller other than the
      * {@code TransportAction#execute(Request, ...)} wrappers). This is the method a subclass overrides to observe
-     * unregistration (see MockTaskManager);
-     * it does not observe {@link TaskEventListeners#onTaskResponseDelivered}, which is a separate event.
+     * unregistration (see MockTaskManager).
      */
     public Task unregister(Task task, @Nullable TaskOutcome outcome) {
         logger.trace("unregister task for id: {}", task.getId());
@@ -367,21 +352,6 @@ public class TaskManager implements ClusterStateApplier {
             }
         } else {
             return tasks.remove(task.getId());
-        }
-    }
-
-    /**
-     * Notify listeners that the listener passed to {@code TransportAction#execute} has returned. Runs on the
-     * caller's thread after the task is unregistered; a listener exception is logged and swallowed rather than
-     * surfaced to the caller.
-     */
-    public void onTaskResponseDelivered(Task task) {
-        for (TaskEventListeners taskEventListener : taskEventListeners) {
-            try {
-                taskEventListener.onTaskResponseDelivered(task);
-            } catch (Exception e) {
-                logger.error("task event listener failed on response delivered for task [{}]", task.getId(), e);
-            }
         }
     }
 

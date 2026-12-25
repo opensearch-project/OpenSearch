@@ -26,14 +26,12 @@ import org.junit.Before;
 
 import java.io.IOException;
 import java.util.Collections;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Tests the task-event wiring {@link TransportAction#execute} adds: the outcome passed to
- * {@code unregister} and {@code onTaskResponseDelivered} fired after the delegate listener, including
- * on the path where the delegate throws.
+ * {@code unregister}, fired once including on the path where the delegate throws.
  */
 public class TransportActionTests extends OpenSearchTestCase {
 
@@ -76,54 +74,35 @@ public class TransportActionTests extends OpenSearchTestCase {
         };
     }
 
-    public void testResponseDeliveredFiresOnceAfterDelegateCarryingSuccessOutcome() {
+    public void testSuccessOutcomeIsCarriedToCompletion() {
         TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
         AtomicReference<TaskOutcome> outcome = new AtomicReference<>();
-        AtomicInteger delivered = new AtomicInteger();
-        AtomicBoolean delegateRanBeforeEvent = new AtomicBoolean(false);
-        AtomicBoolean delegateRan = new AtomicBoolean(false);
         taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
             @Override
             public void onTaskCompleted(Task task, TaskOutcome o) {
                 outcome.set(o);
-            }
-
-            @Override
-            public void onTaskResponseDelivered(Task task) {
-                delivered.incrementAndGet();
-                delegateRanBeforeEvent.set(delegateRan.get());
             }
         });
 
         action(taskManager, false).execute(new TestRequest(), new ActionListener<>() {
             @Override
-            public void onResponse(TestResponse response) {
-                delegateRan.set(true);
-            }
+            public void onResponse(TestResponse response) {}
 
             @Override
             public void onFailure(Exception e) {}
         });
 
-        assertEquals("response-delivered fires exactly once", 1, delivered.get());
-        assertTrue("response-delivered fires after the delegate listener", delegateRanBeforeEvent.get());
         assertNotNull(outcome.get());
         assertTrue("success outcome is carried to completion", outcome.get().isSuccess());
     }
 
-    public void testResponseDeliveredCarriesFailureOutcome() {
+    public void testFailureOutcomeIsCarriedToCompletion() {
         TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
         AtomicReference<TaskOutcome> outcome = new AtomicReference<>();
-        AtomicInteger delivered = new AtomicInteger();
         taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
             @Override
             public void onTaskCompleted(Task task, TaskOutcome o) {
                 outcome.set(o);
-            }
-
-            @Override
-            public void onTaskResponseDelivered(Task task) {
-                delivered.incrementAndGet();
             }
         });
 
@@ -135,65 +114,29 @@ public class TransportActionTests extends OpenSearchTestCase {
             public void onFailure(Exception e) {}
         });
 
-        assertEquals(1, delivered.get());
         assertNotNull(outcome.get());
         assertFalse(outcome.get().isSuccess());
         assertTrue(outcome.get().getFailure() instanceof IllegalStateException);
     }
 
-    public void testResponseDeliveredFiresEvenWhenDelegateThrows() {
-        TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
-        AtomicInteger delivered = new AtomicInteger();
-        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
-            @Override
-            public void onTaskResponseDelivered(Task task) {
-                delivered.incrementAndGet();
-            }
-        });
-
-        try {
-            action(taskManager, false).execute(new TestRequest(), new ActionListener<>() {
-                @Override
-                public void onResponse(TestResponse response) {
-                    throw new RuntimeException("delegate onResponse failed");
-                }
-
-                @Override
-                public void onFailure(Exception e) {
-                    throw new RuntimeException("delegate onFailure failed");
-                }
-            });
-        } catch (RuntimeException expected) {
-            // the delegate's onFailure throw propagates out; the event still fired exactly once
-        }
-
-        assertEquals("response-delivered fires exactly once even when the delegate throws", 1, delivered.get());
-    }
-
-    /** Registers a listener counting onTaskCompleted(Task, TaskOutcome) and onTaskResponseDelivered. */
-    private static void register(TaskManager taskManager, AtomicInteger completed, AtomicInteger delivered) {
+    /** Registers a listener counting onTaskCompleted(Task, TaskOutcome). */
+    private static void register(TaskManager taskManager, AtomicInteger completed) {
         taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
             @Override
             public void onTaskCompleted(Task task, TaskOutcome o) {
                 completed.incrementAndGet();
-            }
-
-            @Override
-            public void onTaskResponseDelivered(Task task) {
-                delivered.incrementAndGet();
             }
         });
     }
 
     /**
      * M1: when the delegate's onResponse throws synchronously, RequestFilterChain.proceed re-invokes
-     * the wrapper's onFailure. The task-manager side effects must still fire exactly once.
+     * the wrapper's onFailure. Completion must still fire exactly once.
      */
-    public void testCompletionAndDeliveredFireOnceWhenDelegateOnResponseThrows() {
+    public void testCompletionFiresOnceWhenDelegateOnResponseThrows() {
         TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
         AtomicInteger completed = new AtomicInteger();
-        AtomicInteger delivered = new AtomicInteger();
-        register(taskManager, completed, delivered);
+        register(taskManager, completed);
 
         action(taskManager, false).execute(new TestRequest(), new ActionListener<>() {
             @Override
@@ -208,15 +151,13 @@ public class TransportActionTests extends OpenSearchTestCase {
         });
 
         assertEquals("onTaskCompleted fires once", 1, completed.get());
-        assertEquals("onTaskResponseDelivered fires once", 1, delivered.get());
     }
 
     /** Same as above for the {@link TaskListener} execute overload. */
-    public void testCompletionAndDeliveredFireOnceWhenDelegateOnResponseThrows_taskListener() {
+    public void testCompletionFiresOnceWhenDelegateOnResponseThrows_taskListener() {
         TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
         AtomicInteger completed = new AtomicInteger();
-        AtomicInteger delivered = new AtomicInteger();
-        register(taskManager, completed, delivered);
+        register(taskManager, completed);
 
         action(taskManager, false).execute(new TestRequest(), new TaskListener<TestResponse>() {
             @Override
@@ -231,18 +172,16 @@ public class TransportActionTests extends OpenSearchTestCase {
         });
 
         assertEquals("onTaskCompleted fires once", 1, completed.get());
-        assertEquals("onTaskResponseDelivered fires once", 1, delivered.get());
     }
 
     /**
      * M1 symmetric variant: when the delegate's onFailure throws synchronously, the same re-entry
-     * occurs. The task-manager side effects must still fire exactly once.
+     * occurs. Completion must still fire exactly once.
      */
-    public void testCompletionAndDeliveredFireOnceWhenDelegateOnFailureThrows() {
+    public void testCompletionFiresOnceWhenDelegateOnFailureThrows() {
         TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
         AtomicInteger completed = new AtomicInteger();
-        AtomicInteger delivered = new AtomicInteger();
-        register(taskManager, completed, delivered);
+        register(taskManager, completed);
 
         try {
             action(taskManager, true).execute(new TestRequest(), new ActionListener<>() {
@@ -259,7 +198,6 @@ public class TransportActionTests extends OpenSearchTestCase {
         }
 
         assertEquals("onTaskCompleted fires once", 1, completed.get());
-        assertEquals("onTaskResponseDelivered fires once", 1, delivered.get());
     }
 
     public void testCompletionListenerExceptionDoesNotReachCaller() {
