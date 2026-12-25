@@ -34,6 +34,7 @@ package org.opensearch.tasks;
 
 import org.opensearch.Version;
 import org.opensearch.action.admin.cluster.node.tasks.TransportTasksActionTests;
+import org.opensearch.action.search.SearchTask;
 import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
@@ -41,6 +42,7 @@ import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.lease.Releasables;
+import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.concurrent.ConcurrentCollections;
@@ -346,6 +348,71 @@ public class TaskManagerTests extends OpenSearchTestCase {
         taskManager.unregister(task, TaskOutcome.SUCCESS);
         // Must not propagate: the delegate listener has already returned.
         taskManager.onTaskResponseDelivered(task);
+    }
+
+    public void testCompletionListenerExceptionDoesNotSkipUnregistration() {
+        final TaskManager taskManager = taskManagerOnNode("local");
+        final TaskResourceTrackingService trackingService = new TaskResourceTrackingService(
+            Settings.EMPTY,
+            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS),
+            threadPool
+        );
+        assumeTrue("thread allocated memory tracking is unsupported on this JVM", trackingService.isTaskResourceTrackingSupported());
+        trackingService.setTaskResourceTrackingEnabled(true);
+        taskManager.setTaskResourceTrackingService(trackingService);
+        final AtomicBoolean secondListenerCalled = new AtomicBoolean(false);
+        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+            @Override
+            public void onTaskCompleted(Task task, TaskOutcome outcome) {
+                throw new RuntimeException("listener boom");
+            }
+        });
+        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+            @Override
+            public void onTaskCompleted(Task task, TaskOutcome outcome) {
+                secondListenerCalled.set(true);
+            }
+        });
+        final Task task = taskManager.register("transport", "test", new TransportRequest() {
+            @Override
+            public Task createTask(long id, String type, String action, TaskId parentTaskId, Map<String, String> headers) {
+                return new SearchTask(id, type, action, () -> "test", parentTaskId, headers);
+            }
+        });
+        trackingService.startTracking(task);
+        assertTrue(trackingService.getResourceAwareTasks().containsKey(task.getId()));
+
+        assertSame(task, taskManager.unregister(task, TaskOutcome.SUCCESS));
+
+        assertTrue(secondListenerCalled.get());
+        assertNull(taskManager.getTask(task.getId()));
+        assertFalse(trackingService.getResourceAwareTasks().containsKey(task.getId()));
+    }
+
+    public void testCancellationListenerExceptionDoesNotSkipCancellation() {
+        final TaskManager taskManager = taskManagerOnNode("local");
+        final AtomicBoolean secondListenerCalled = new AtomicBoolean(false);
+        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+            @Override
+            public void onTaskCancelled(CancellableTask task) {
+                throw new RuntimeException("listener boom");
+            }
+        });
+        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+            @Override
+            public void onTaskCancelled(CancellableTask task) {
+                secondListenerCalled.set(true);
+            }
+        });
+        final CancellableTask task = (CancellableTask) taskManager.register("transport", "test", new CancellableRequest("1"));
+        final AtomicBoolean cancellationNotified = new AtomicBoolean(false);
+
+        taskManager.cancel(task, "test", () -> cancellationNotified.set(true));
+
+        assertTrue(secondListenerCalled.get());
+        assertTrue(task.isCancelled());
+        taskManager.unregister(task);
+        assertTrue(cancellationNotified.get());
     }
 
     /** A task manager on a node with id {@code nodeId}, as it is once the node has applied a cluster state. */

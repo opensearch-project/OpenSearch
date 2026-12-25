@@ -261,4 +261,32 @@ public class TransportActionTests extends OpenSearchTestCase {
         assertEquals("onTaskCompleted fires once", 1, completed.get());
         assertEquals("onTaskResponseDelivered fires once", 1, delivered.get());
     }
+
+    public void testCompletionListenerExceptionDoesNotReachCaller() {
+        TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
+        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+            @Override
+            public void onTaskCompleted(Task task, TaskOutcome outcome) {
+                throw new RuntimeException("listener boom");
+            }
+        });
+        AtomicInteger responses = new AtomicInteger();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+
+        action(taskManager, false).execute(new TestRequest(), new ActionListener<>() {
+            @Override
+            public void onResponse(TestResponse response) {
+                responses.incrementAndGet();
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                failure.set(e);
+            }
+        });
+
+        assertEquals(1, responses.get());
+        assertNull(failure.get());
+        assertTrue(taskManager.getTasks().isEmpty());
+    }
 }

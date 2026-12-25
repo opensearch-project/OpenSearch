@@ -305,17 +305,13 @@ public class TaskManager implements ClusterStateApplier {
      */
     public void cancel(CancellableTask task, String reason, Runnable listener) {
         CancellableTaskHolder holder = cancellableTasks.get(task.getId());
-        List<Exception> exceptions = new ArrayList<>();
         for (TaskEventListeners taskEventListener : taskEventListeners) {
             try {
                 taskEventListener.onTaskCancelled(task);
             } catch (Exception e) {
-                exceptions.add(e);
+                logger.error("task event listener failed on task cancelled for task [{}]", task.getId(), e);
             }
         }
-        // Throwing exception in case any of the cancellation listener results into exception.
-        // Should we just swallow such exceptions?
-        ExceptionsHelper.maybeThrowRuntimeAndSuppress(exceptions);
         if (holder != null) {
             logger.trace("cancelling task with id {}", task.getId());
             holder.cancel(reason, listener);
@@ -340,15 +336,13 @@ public class TaskManager implements ClusterStateApplier {
      */
     public Task unregister(Task task, @Nullable TaskOutcome outcome) {
         logger.trace("unregister task for id: {}", task.getId());
-        List<Exception> exceptions = new ArrayList<>();
         for (TaskEventListeners taskEventListener : taskEventListeners) {
             try {
                 taskEventListener.onTaskCompleted(task, outcome);
             } catch (Exception e) {
-                exceptions.add(e);
+                logger.error("task event listener failed on task completed for task [{}]", task.getId(), e);
             }
         }
-        ExceptionsHelper.maybeThrowRuntimeAndSuppress(exceptions);
 
         // Decrement the task's self-thread as part of unregistration.
         task.decrementResourceTrackingThreads();
