@@ -43,11 +43,15 @@ public class IgnoreDynamicBeyondLimitIT extends OpenSearchIntegTestCase {
     }
 
     private void createIndexWithLimit(int limit, int shards) {
+        createIndexWithLimit(limit, shards, 0);
+    }
+
+    private void createIndexWithLimit(int limit, int shards, int replicas) {
         createIndex(
             "index",
             Settings.builder()
                 .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, shards)
-                .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, replicas)
                 .put(INDEX_MAPPING_TOTAL_FIELDS_LIMIT_SETTING.getKey(), limit)
                 .put(INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey(), true)
                 .build()
@@ -64,19 +68,31 @@ public class IgnoreDynamicBeyondLimitIT extends OpenSearchIntegTestCase {
 
     /** Every document is there. A field is either mapped and searchable, or named in {@code _ignored} of its document. */
     private void assertEachFieldIsMappedOrIgnored(int docs, int limit) {
-        refresh("index");
-        assertHitCount(client().prepareSearch("index").setSize(0).setTrackTotalHits(true).get(), docs);
+        assertEachFieldIsMappedOrIgnored(docs, limit, "_primary");
+    }
 
+    /** The same, on each of the given copies of the shards: they must agree on every field of every document. */
+    private void assertEachFieldIsMappedOrIgnored(int docs, int limit, String... copies) {
+        refresh("index");
         final Set<String> mapped = mappedFields();
         assertThat(mapped.size(), equalTo(limit));
-        for (int i = 0; i < docs; i++) {
-            final String field = "field" + i;
-            final boolean isMapped = mapped.contains(field);
-            assertHitCount(client().prepareSearch("index").setQuery(QueryBuilders.existsQuery(field)).get(), isMapped ? 1 : 0);
-            assertHitCount(
-                client().prepareSearch("index").setQuery(QueryBuilders.termQuery(IgnoredFieldMapper.NAME, field)).get(),
-                isMapped ? 0 : 1
-            );
+        for (String copy : copies) {
+            assertHitCount(client().prepareSearch("index").setPreference(copy).setSize(0).setTrackTotalHits(true).get(), docs);
+            for (int i = 0; i < docs; i++) {
+                final String field = "field" + i;
+                final boolean isMapped = mapped.contains(field);
+                assertHitCount(
+                    client().prepareSearch("index").setPreference(copy).setQuery(QueryBuilders.existsQuery(field)).get(),
+                    isMapped ? 1 : 0
+                );
+                assertHitCount(
+                    client().prepareSearch("index")
+                        .setPreference(copy)
+                        .setQuery(QueryBuilders.termQuery(IgnoredFieldMapper.NAME, field))
+                        .get(),
+                    isMapped ? 0 : 1
+                );
+            }
         }
     }
 
@@ -176,8 +192,21 @@ public class IgnoreDynamicBeyondLimitIT extends OpenSearchIntegTestCase {
     public void testManyDocumentsCompeteForFewFields() throws Throwable {
         final int limit = 8;
         createIndexWithLimit(limit);
+        indexDocumentsWithAFieldOfTheirOwn(32);
+        assertEachFieldIsMappedOrIgnored(32, limit);
+    }
 
-        final Thread[] indexThreads = new Thread[32];
+    public void testManyDocumentsCompeteForFewFieldsWithReplicas() throws Throwable {
+        internalCluster().ensureAtLeastNumDataNodes(2);
+        final int limit = 8;
+        createIndexWithLimit(limit, 2, 1);
+        indexDocumentsWithAFieldOfTheirOwn(32);
+        // a replica has indexed and left out the same fields as its primary
+        assertEachFieldIsMappedOrIgnored(32, limit, "_primary", "_replica");
+    }
+
+    private void indexDocumentsWithAFieldOfTheirOwn(int docs) throws Throwable {
+        final Thread[] indexThreads = new Thread[docs];
         final CountDownLatch startLatch = new CountDownLatch(1);
         final AtomicReference<Throwable> error = new AtomicReference<>();
         for (int i = 0; i < indexThreads.length; ++i) {
@@ -202,6 +231,5 @@ public class IgnoreDynamicBeyondLimitIT extends OpenSearchIntegTestCase {
         if (error.get() != null) {
             throw error.get();
         }
-        assertEachFieldIsMappedOrIgnored(indexThreads.length, limit);
     }
 }
