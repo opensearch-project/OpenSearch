@@ -32,12 +32,15 @@
 
 package org.opensearch.action.resync;
 
+import org.opensearch.Version;
+import org.opensearch.action.support.replication.ReplicatedWriteRequest;
 import org.opensearch.common.io.stream.BytesStreamOutput;
 import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.translog.Translog;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.test.VersionUtils;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -51,6 +54,9 @@ public class ResyncReplicationRequestTests extends OpenSearchTestCase {
         final Translog.Index index = new Translog.Index("id", 0, randomNonNegativeLong(), randomNonNegativeLong(), bytes, null, -1);
         final ShardId shardId = new ShardId(new Index("index", "uuid"), 0);
         final ResyncReplicationRequest before = new ResyncReplicationRequest(shardId, 42L, 100, new Translog.Operation[] { index });
+        if (randomBoolean()) {
+            before.setMappingVersionOnPrimary(randomNonNegativeLong());
+        }
 
         final BytesStreamOutput out = new BytesStreamOutput();
         before.writeTo(out);
@@ -59,6 +65,29 @@ public class ResyncReplicationRequestTests extends OpenSearchTestCase {
         final ResyncReplicationRequest after = new ResyncReplicationRequest(in);
 
         assertThat(after, equalTo(before));
+    }
+
+    public void testMappingVersionOnPrimaryAndNodesBeforeItWasAdded() throws IOException {
+        final byte[] bytes = "{}".getBytes(StandardCharsets.UTF_8);
+        final Translog.Index index = new Translog.Index("id", 0, randomNonNegativeLong(), randomNonNegativeLong(), bytes, null, -1);
+        final ShardId shardId = new ShardId(new Index("index", "uuid"), 0);
+        final Version olderNode = VersionUtils.getPreviousVersion(Version.V_3_11_0);
+        final ResyncReplicationRequest request = new ResyncReplicationRequest(shardId, 42L, 100, new Translog.Operation[] { index });
+        assertEquals(ReplicatedWriteRequest.UNSET_MAPPING_VERSION, request.getMappingVersionOnPrimary());
+        request.setMappingVersionOnPrimary(randomNonNegativeLong());
+
+        // to an older node the version is left out, and the rest of the request is read as before
+        final BytesStreamOutput out = new BytesStreamOutput();
+        out.setVersion(olderNode);
+        request.writeTo(out);
+        final StreamInput in = out.bytes().streamInput();
+        in.setVersion(olderNode);
+        final ResyncReplicationRequest read = new ResyncReplicationRequest(in);
+        assertEquals(0, in.available());
+        assertEquals(ReplicatedWriteRequest.UNSET_MAPPING_VERSION, read.getMappingVersionOnPrimary());
+        assertEquals(42L, read.getTrimAboveSeqNo());
+        assertEquals(100L, read.getMaxSeenAutoIdTimestampOnPrimary());
+        assertEquals(1, read.getOperations().length);
     }
 
     public void testContractBetweenEqualsAndHashCode() {

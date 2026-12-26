@@ -32,6 +32,8 @@
 
 package org.opensearch.action.bulk;
 
+import org.apache.lucene.index.Term;
+import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.opensearch.OpenSearchException;
 import org.opensearch.Version;
@@ -47,8 +49,10 @@ import org.opensearch.action.support.ActionTestUtils;
 import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.action.support.TransportActions;
 import org.opensearch.action.support.WriteRequest.RefreshPolicy;
+import org.opensearch.action.support.replication.ReplicatedWriteRequest;
 import org.opensearch.action.support.replication.ReplicationMode;
 import org.opensearch.action.support.replication.ReplicationTask;
+import org.opensearch.action.support.replication.TransportReplicationAction;
 import org.opensearch.action.support.replication.TransportReplicationAction.PrimaryResult;
 import org.opensearch.action.support.replication.TransportReplicationAction.ReplicaResponse;
 import org.opensearch.action.support.replication.TransportWriteAction.WritePrimaryResult;
@@ -65,6 +69,7 @@ import org.opensearch.common.compress.CompressedXContent;
 import org.opensearch.common.lucene.uid.Versions;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.core.index.Index;
@@ -80,6 +85,7 @@ import org.opensearch.index.engine.Engine;
 import org.opensearch.index.engine.EngineException;
 import org.opensearch.index.engine.VersionConflictEngineException;
 import org.opensearch.index.mapper.DocumentMapper;
+import org.opensearch.index.mapper.IgnoredFieldMapper;
 import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.mapper.Mapping;
 import org.opensearch.index.mapper.MetadataFieldMapper;
@@ -418,6 +424,102 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
         BulkItemResponse primaryResponse = context.getBulkShardRequest().items()[0].primaryResponse();
         assertTrue(primaryResponse.isFailed());
         assertThat(primaryResponse.getFailureMessage(), containsString("Limit of total fields [1] has been exceeded"));
+    }
+
+    private static Settings ignoreDynamicBeyondLimit(long limit) {
+        return Settings.builder()
+            .put(MapperService.INDEX_MAPPING_TOTAL_FIELDS_LIMIT_SETTING.getKey(), limit)
+            .put(MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey(), true)
+            .build();
+    }
+
+    private BulkShardRequest requestThatThePrimarySendsToReplicas(IndexShard primary) throws Exception {
+        BulkItemRequest[] items = new BulkItemRequest[] {
+            new BulkItemRequest(0, new IndexRequest("index").id("id").source(Requests.INDEX_CONTENT_TYPE)) };
+        PlainActionFuture<PrimaryResult<BulkShardRequest, BulkShardResponse>> result = PlainActionFuture.newFuture();
+        TransportShardBulkAction.performOnPrimary(
+            new BulkShardRequest(shardId, RefreshPolicy.NONE, items),
+            primary,
+            null,
+            threadPool::absoluteTimeInMillis,
+            new NoopMappingUpdatePerformer(),
+            listener -> listener.onResponse(null),
+            result,
+            threadPool,
+            Names.WRITE
+        );
+        return result.actionGet(TimeValue.timeValueSeconds(10)).replicaRequest();
+    }
+
+    public void testPrimarySendsItsMappingVersionWithTheSetting() throws Exception {
+        IndexShard primary = newStartedShard(true, ignoreDynamicBeyondLimit(10));
+        // a later mapping version than the one the index was created with
+        updateMappings(
+            primary,
+            IndexMetadata.builder(primary.indexSettings().getIndexMetadata())
+                .putMapping("{\"properties\":{\"a\":{\"type\":\"long\"}}}")
+                .mappingVersion(7)
+                .build()
+        );
+
+        assertThat(requestThatThePrimarySendsToReplicas(primary).mappingVersionOnPrimary(), equalTo(7L));
+        closeShards(primary);
+    }
+
+    public void testPrimaryDoesNotSendItsMappingVersionWithoutTheSetting() throws Exception {
+        IndexShard primary = newStartedShard(true);
+
+        assertThat(
+            requestThatThePrimarySendsToReplicas(primary).mappingVersionOnPrimary(),
+            equalTo(ReplicatedWriteRequest.UNSET_MAPPING_VERSION)
+        );
+        closeShards(primary);
+    }
+
+    /** A request as a replica receives it: one document with a field that is not mapped, already indexed by the primary. */
+    private BulkShardRequest requestWithAnUnmappedFieldFor(IndexShard replica) {
+        IndexRequest indexRequest = new IndexRequest("index").id("id").source(Requests.INDEX_CONTENT_TYPE, "b", 3);
+        BulkItemResponse primaryResponse = new BulkItemResponse(
+            0,
+            DocWriteRequest.OpType.INDEX,
+            new IndexResponse(replica.shardId(), "id", 0, replica.getOperationPrimaryTerm(), 1, true)
+        );
+        return new BulkShardRequest(
+            replica.shardId(),
+            RefreshPolicy.NONE,
+            new BulkItemRequest[] { new BulkItemRequest(0, indexRequest, primaryResponse) }
+        );
+    }
+
+    public void testReplicaLeavesOutWhatThePrimaryLeftOut() throws Exception {
+        // The replica has room for the field. That happens when the limit is raised after the primary has parsed the document.
+        IndexShard replica = newStartedShard(false, ignoreDynamicBeyondLimit(10));
+        BulkShardRequest request = requestWithAnUnmappedFieldFor(replica);
+        // the primary says which mapping it had: the field is not in it, so the primary has left the field out
+        request.mappingVersionOnPrimary(replica.indexSettings().getIndexMetadata().getMappingVersion());
+
+        assertNotNull(TransportShardBulkAction.performOnReplica(request, replica));
+
+        assertDocCount(replica, 1);
+        assertNull(replica.mapperService().fieldType("b"));
+        replica.refresh("test");
+        try (Engine.Searcher searcher = replica.acquireSearcher("test")) {
+            assertEquals(1, searcher.count(new TermQuery(new Term(IgnoredFieldMapper.NAME, "b"))));
+        }
+        closeShards(replica);
+    }
+
+    public void testReplicaAsksForTheFieldWhenThePrimaryDidNotSendItsMappingVersion() throws Exception {
+        // Without the mapping version of the primary the replica counts for itself, sees room, and waits for a mapping update.
+        IndexShard replica = newStartedShard(false, ignoreDynamicBeyondLimit(10));
+        BulkShardRequest request = requestWithAnUnmappedFieldFor(replica);
+
+        TransportReplicationAction.RetryOnReplicaException e = expectThrows(
+            TransportReplicationAction.RetryOnReplicaException.class,
+            () -> TransportShardBulkAction.performOnReplica(request, replica)
+        );
+        assertThat(e.getMessage(), containsString("Mappings are not available on the replica yet"));
+        closeShards(replica);
     }
 
     public void testExecuteBulkIndexRequestWithErrorWhileUpdatingMapping() throws Exception {
@@ -1916,6 +2018,7 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             );
             when(shard.getFailedIndexResult(any(OpenSearchRejectedExecutionException.class), anyLong())).thenCallRealMethod();
             when(shard.mapperService()).thenReturn(mock(MapperService.class));
+            when(shard.indexSettings()).thenReturn(new IndexSettings(indexMetadata(), Settings.EMPTY));
 
             items[0] = randomlySetIgnoredPrimaryResponse(items[0]);
 

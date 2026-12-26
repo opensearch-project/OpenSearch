@@ -10,10 +10,14 @@ package org.opensearch.index.mapper;
 
 import org.opensearch.action.DocWriteResponse;
 import org.opensearch.action.index.IndexResponse;
+import org.opensearch.action.support.clustermanager.AcknowledgedResponse;
 import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.core.index.Index;
 import org.opensearch.index.query.QueryBuilders;
+import org.opensearch.indices.IndicesService;
 import org.opensearch.indices.recovery.PeerRecoveryTargetService;
 import org.opensearch.plugins.Plugin;
 import org.opensearch.test.OpenSearchIntegTestCase;
@@ -38,7 +42,7 @@ import static org.hamcrest.Matchers.equalTo;
 /**
  * With {@link MapperService#INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING} only the primary decides whether a dynamic field
  * is kept. These tests hold the cluster state back on one node, so that the primary and another copy of the shard do not have
- * the same mapping when they parse a document, and check that the other copy still follows the primary.
+ * the same settings or the same mapping when they parse a document, and check that the other copy still follows the primary.
  */
 @OpenSearchIntegTestCase.ClusterScope(scope = OpenSearchIntegTestCase.Scope.TEST, numDataNodes = 0, numClientNodes = 0)
 public class IgnoreDynamicBeyondLimitDisruptionIT extends OpenSearchIntegTestCase {
@@ -76,6 +80,13 @@ public class IgnoreDynamicBeyondLimitDisruptionIT extends OpenSearchIntegTestCas
         return properties == null ? Set.of() : properties.keySet();
     }
 
+    private long totalFieldsLimitOn(String node, Index index) {
+        return internalCluster().getInstance(IndicesService.class, node)
+            .indexServiceSafe(index)
+            .getIndexSettings()
+            .getMappingTotalFieldsLimit();
+    }
+
     /** On both copies: {@code docs} documents, of which {@code with} have the field indexed and {@code without} have it left out. */
     private void assertFieldOnBothCopies(String field, int docs, int with, int without) {
         refresh("index");
@@ -87,6 +98,53 @@ public class IgnoreDynamicBeyondLimitDisruptionIT extends OpenSearchIntegTestCas
                 without
             );
         }
+    }
+
+    /**
+     * The primary leaves out a field because its mapping is full. The limit has been raised, and the replica knows, but the
+     * primary does not yet. A replica that counted for itself would see room for the field, ask for a mapping update that
+     * nobody has requested, and wait for it without a timeout.
+     */
+    public void testLimitRaisedWhileAWriteIsOnItsWayToTheReplica() throws Exception {
+        final String clusterManager = internalCluster().startClusterManagerOnlyNode();
+        final String primaryNode = internalCluster().startDataOnlyNode();
+        createIndexOnTheOnlyDataNode(1);
+        final String replicaNode = internalCluster().startDataOnlyNode();
+        assertAcked(client().admin().indices().prepareUpdateSettings("index").setSettings(oneReplica()));
+        ensureGreen("index");
+        // [a] fills the mapping
+        client().prepareIndex("index").setId("1").setSource("a", 1).get();
+        assertEquals(Set.of("a"), mappedFields());
+        final Index index = resolveIndex("index");
+
+        // the node of the primary stops applying cluster states, so it does not learn that the limit is raised
+        final BlockClusterStateProcessing disruption = new BlockClusterStateProcessing(primaryNode, random());
+        internalCluster().setDisruptionScheme(disruption);
+        disruption.startDisrupting();
+        final ActionFuture<AcknowledgedResponse> limitRaised = client(clusterManager).admin()
+            .indices()
+            .prepareUpdateSettings("index")
+            .setSettings(Settings.builder().put(INDEX_MAPPING_TOTAL_FIELDS_LIMIT_SETTING.getKey(), 10))
+            .execute();
+        assertBusy(() -> assertThat(totalFieldsLimitOn(replicaNode, index), equalTo(10L)));
+        assertThat(totalFieldsLimitOn(primaryNode, index), equalTo(1L));
+
+        // the primary has no room for [b]. The replica has.
+        final IndexResponse response = client(primaryNode).prepareIndex("index")
+            .setId("2")
+            .setSource("a", 2, "b", 3)
+            .execute()
+            .actionGet(TimeValue.timeValueSeconds(30));
+        assertThat(response.getResult(), equalTo(DocWriteResponse.Result.CREATED));
+        assertThat(response.getShardInfo().getSuccessful(), equalTo(2));
+
+        disruption.stopDisrupting();
+        limitRaised.actionGet(TimeValue.timeValueSeconds(30));
+        ensureGreen("index");
+
+        assertEquals(Set.of("a"), mappedFields());
+        assertFieldOnBothCopies("a", 2, 2, 0);
+        assertFieldOnBothCopies("b", 2, 0, 1);
     }
 
     /**

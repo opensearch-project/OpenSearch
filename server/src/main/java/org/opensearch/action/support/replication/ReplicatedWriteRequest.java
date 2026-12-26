@@ -50,6 +50,11 @@ import java.io.IOException;
  * @opensearch.internal
  */
 public abstract class ReplicatedWriteRequest<R extends ReplicatedWriteRequest<R>> extends ReplicationRequest<R> implements WriteRequest<R> {
+
+    /**
+     * The value of a mapping version that a primary did not set.
+     */
+    public static final long UNSET_MAPPING_VERSION = -1L;
     private RefreshPolicy refreshPolicy = RefreshPolicy.NONE;
 
     /**

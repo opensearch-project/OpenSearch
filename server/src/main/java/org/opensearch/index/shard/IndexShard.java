@@ -3362,11 +3362,25 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
     }
 
     public Engine.Result applyTranslogOperation(Translog.Operation operation, Engine.Operation.Origin origin) throws IOException {
-        return applyTranslogOperation(getIndexer(), operation, origin);
+        return applyTranslogOperation(getIndexer(), operation, origin, mayAddDynamicFields(origin));
     }
 
-    private Engine.Result applyTranslogOperation(Indexer engine, Translog.Operation operation, Engine.Operation.Origin origin)
+    /**
+     * Applies a translog operation, saying whether it may add fields to the mapping: see
+     * {@link SourceToParse#mayAddDynamicFields(boolean)}. A replica passes {@code false} for an operation of a primary that
+     * has sent its mapping version, once this shard has that mapping.
+     */
+    public Engine.Result applyTranslogOperation(Translog.Operation operation, Engine.Operation.Origin origin, boolean mayAddDynamicFields)
         throws IOException {
+        return applyTranslogOperation(getIndexer(), operation, origin, mayAddDynamicFields);
+    }
+
+    private Engine.Result applyTranslogOperation(
+        Indexer engine,
+        Translog.Operation operation,
+        Engine.Operation.Origin origin,
+        boolean mayAddDynamicFields
+    ) throws IOException {
         // If a translog op is replayed on the primary (eg. ccr), we need to use external instead of null for its version type.
         final VersionType versionType = (origin == Engine.Operation.Origin.PRIMARY) ? VersionType.EXTERNAL : null;
         final Engine.Result result;
@@ -3392,7 +3406,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                         index.source(),
                         MediaTypeRegistry.xContentType(index.source()),
                         index.routing()
-                    ).mayAddDynamicFields(mayAddDynamicFields(origin)),
+                    ).mayAddDynamicFields(mayAddDynamicFields),
                     index.id()
                 );
                 break;
@@ -3442,7 +3456,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         while ((operation = snapshot.next()) != null) {
             try {
                 logger.trace("[translog] recover op {}", operation);
-                Engine.Result result = applyTranslogOperation(engine, operation, origin);
+                Engine.Result result = applyTranslogOperation(engine, operation, origin, mayAddDynamicFields(origin));
                 switch (result.getResultType()) {
                     case FAILURE:
                         throw result.getFailure();

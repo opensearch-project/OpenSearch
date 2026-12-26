@@ -49,6 +49,7 @@ import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.ChannelActionListener;
 import org.opensearch.action.support.TransportIndicesResolvingAction;
 import org.opensearch.action.support.WriteRequest;
+import org.opensearch.action.support.replication.ReplicatedWriteRequest;
 import org.opensearch.action.support.replication.ReplicationMode;
 import org.opensearch.action.support.replication.ReplicationOperation;
 import org.opensearch.action.support.replication.ReplicationTask;
@@ -626,6 +627,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
                 } else {
                     requestForResult = bulkShardRequest;
                 }
+                requestForResult.mappingVersionOnPrimary(mappingVersionForReplicas(context.getPrimary()));
 
                 ActionListener.completeWith(
                     listener,
@@ -964,6 +966,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
     @Override
     protected void dispatchedShardOperationOnReplica(BulkShardRequest request, IndexShard replica, ActionListener<ReplicaResult> listener) {
         ActionListener.completeWith(listener, () -> {
+            ensureMappingOfPrimaryIsApplied(replica, request.mappingVersionOnPrimary());
             final Translog.Location location = performOnReplica(request, replica);
             return new WriteReplicaResult<>(request, location, null, replica, logger);
         });
@@ -976,6 +979,8 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
 
     public static Translog.Location performOnReplica(BulkShardRequest request, IndexShard replica) throws Exception {
         Translog.Location location = null;
+        // A primary that sends its mapping version has left out the dynamic fields that did not fit. The replica follows it.
+        final boolean mayAddDynamicFields = request.mappingVersionOnPrimary() == ReplicatedWriteRequest.UNSET_MAPPING_VERSION;
         for (int i = 0; i < request.items().length; i++) {
             final BulkItemRequest item = request.items()[i];
             final BulkItemResponse response = item.primaryResponse();
@@ -1003,7 +1008,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
                     continue; // ignore replication as it's a noop
                 }
                 assert response.getResponse().getSeqNo() != SequenceNumbers.UNASSIGNED_SEQ_NO;
-                operationResult = performOpOnReplica(response.getResponse(), item.request(), replica);
+                operationResult = performOpOnReplica(response.getResponse(), item.request(), replica, mayAddDynamicFields);
             }
             assert operationResult != null : "operation result must never be null";
             location = syncOperationResultOrThrow(operationResult, location);
@@ -1014,7 +1019,8 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
     private static Engine.Result performOpOnReplica(
         DocWriteResponse primaryResponse,
         DocWriteRequest<?> docWriteRequest,
-        IndexShard replica
+        IndexShard replica,
+        boolean mayAddDynamicFields
     ) throws Exception {
         final Engine.Result result;
         switch (docWriteRequest.opType()) {
@@ -1029,7 +1035,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
                     indexRequest.getContentType(),
                     indexRequest.routing(),
                     indexRequest.extraFieldValues()
-                );
+                ).mayAddDynamicFields(mayAddDynamicFields);
                 result = replica.applyIndexOperationOnReplica(
                     primaryResponse.getId(),
                     primaryResponse.getSeqNo(),

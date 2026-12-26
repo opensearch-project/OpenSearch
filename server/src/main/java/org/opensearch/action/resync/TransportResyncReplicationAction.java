@@ -33,6 +33,7 @@ package org.opensearch.action.resync;
 
 import org.apache.logging.log4j.message.ParameterizedMessage;
 import org.opensearch.action.support.ActionFilters;
+import org.opensearch.action.support.replication.ReplicatedWriteRequest;
 import org.opensearch.action.support.replication.ReplicationOperation;
 import org.opensearch.action.support.replication.ReplicationResponse;
 import org.opensearch.action.support.replication.TransportReplicationAction;
@@ -149,10 +150,11 @@ public class TransportResyncReplicationAction extends TransportWriteAction<
         IndexShard primary,
         ActionListener<PrimaryResult<ResyncReplicationRequest, ResyncReplicationResponse>> listener
     ) {
-        ActionListener.completeWith(
-            listener,
-            () -> new WritePrimaryResult<>(performOnPrimary(request), new ResyncReplicationResponse(), null, null, primary, logger)
-        );
+        ActionListener.completeWith(listener, () -> {
+            // the operations are in the translog of this primary: it has indexed them with a mapping it still has
+            request.setMappingVersionOnPrimary(mappingVersionForReplicas(primary));
+            return new WritePrimaryResult<>(performOnPrimary(request), new ResyncReplicationResponse(), null, null, primary, logger);
+        });
     }
 
     @Override
@@ -171,6 +173,7 @@ public class TransportResyncReplicationAction extends TransportWriteAction<
         ActionListener<ReplicaResult> listener
     ) {
         ActionListener.completeWith(listener, () -> {
+            ensureMappingOfPrimaryIsApplied(replica, request.getMappingVersionOnPrimary());
             Translog.Location location = performOnReplica(request, replica);
             return new WriteReplicaResult<>(request, location, null, replica, logger);
         });
@@ -189,8 +192,14 @@ public class TransportResyncReplicationAction extends TransportWriteAction<
          * append-only requests with timestamp (sources of these operations) that are replicated; otherwise we may have duplicates.
          */
         replica.updateMaxUnsafeAutoIdTimestamp(request.getMaxSeenAutoIdTimestampOnPrimary());
+        // A primary that sends its mapping version has left out the dynamic fields that did not fit. The replica follows it.
+        final boolean mayAddDynamicFields = request.getMappingVersionOnPrimary() == ReplicatedWriteRequest.UNSET_MAPPING_VERSION;
         for (Translog.Operation operation : request.getOperations()) {
-            final Engine.Result operationResult = replica.applyTranslogOperation(operation, Engine.Operation.Origin.REPLICA);
+            final Engine.Result operationResult = replica.applyTranslogOperation(
+                operation,
+                Engine.Operation.Origin.REPLICA,
+                mayAddDynamicFields
+            );
             if (operationResult.getResultType() == Engine.Result.Type.MAPPING_UPDATE_REQUIRED) {
                 throw new TransportReplicationAction.RetryOnReplicaException(
                     replica.shardId(),

@@ -34,11 +34,13 @@ package org.opensearch.action.bulk;
 
 import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.RamUsageEstimator;
+import org.opensearch.Version;
 import org.opensearch.action.support.replication.ReplicatedWriteRequest;
 import org.opensearch.action.support.replication.ReplicationRequest;
 import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.common.io.stream.StreamOutput;
 import org.opensearch.core.index.shard.ShardId;
+import org.opensearch.index.mapper.MapperService;
 
 import java.io.IOException;
 import java.util.HashSet;
@@ -56,10 +58,15 @@ public class BulkShardRequest extends ReplicatedWriteRequest<BulkShardRequest> i
 
     private final BulkItemRequest[] items;
 
+    private long mappingVersionOnPrimary = UNSET_MAPPING_VERSION;
+
     public BulkShardRequest(StreamInput in) throws IOException {
         super(in);
         final ShardId itemShardId = shardId;
         items = in.readArray(i -> i.readOptionalWriteable(inpt -> new BulkItemRequest(itemShardId, inpt)), BulkItemRequest[]::new);
+        if (in.getVersion().onOrAfter(Version.V_3_11_0)) {
+            mappingVersionOnPrimary = in.readZLong();
+        }
     }
 
     public BulkShardRequest(ShardId shardId, RefreshPolicy refreshPolicy, BulkItemRequest[] items) {
@@ -83,11 +90,28 @@ public class BulkShardRequest extends ReplicatedWriteRequest<BulkShardRequest> i
         }
         BulkShardRequest bulkShardRequest = new BulkShardRequest(shardId, getRefreshPolicy(), newRequests);
         cloneProperties(bulkShardRequest);
+        bulkShardRequest.mappingVersionOnPrimary = mappingVersionOnPrimary;
         return bulkShardRequest;
     }
 
     public BulkItemRequest[] items() {
         return items;
+    }
+
+    /**
+     * The mapping version of the index on the primary after it has executed this request, or
+     * {@link #UNSET_MAPPING_VERSION} if the primary did not set it.
+     * <p>
+     * A primary sets it for an index with {@link MapperService#INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING}. On such
+     * an index the primary leaves out a dynamic field that does not fit the mapping. A replica cannot tell that from the
+     * request. It waits until it has applied this mapping version, and then leaves out every field that is not mapped.
+     */
+    public long mappingVersionOnPrimary() {
+        return mappingVersionOnPrimary;
+    }
+
+    public void mappingVersionOnPrimary(long mappingVersionOnPrimary) {
+        this.mappingVersionOnPrimary = mappingVersionOnPrimary;
     }
 
     @Override
@@ -122,6 +146,9 @@ public class BulkShardRequest extends ReplicatedWriteRequest<BulkShardRequest> i
                 o.writeBoolean(false);
             }
         }, items);
+        if (out.getVersion().onOrAfter(Version.V_3_11_0)) {
+            out.writeZLong(mappingVersionOnPrimary);
+        }
     }
 
     @Override

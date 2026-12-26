@@ -11,6 +11,9 @@ package org.opensearch.index.shard;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.TermQuery;
 import org.opensearch.Version;
+import org.opensearch.action.resync.ResyncReplicationRequest;
+import org.opensearch.action.resync.TransportResyncReplicationAction;
+import org.opensearch.action.support.replication.TransportReplicationAction;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.routing.RecoverySource;
@@ -19,9 +22,12 @@ import org.opensearch.common.settings.Settings;
 import org.opensearch.index.engine.Engine;
 import org.opensearch.index.mapper.IgnoredFieldMapper;
 import org.opensearch.index.mapper.MapperService;
+import org.opensearch.index.seqno.SequenceNumbers;
+import org.opensearch.index.translog.Translog;
 import org.opensearch.indices.recovery.RecoveryState;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 
 import static java.util.Collections.emptyMap;
 import static java.util.Collections.emptySet;
@@ -90,6 +96,53 @@ public class IgnoreDynamicBeyondLimitRecoveryTests extends IndexShardTestCase {
         assertNull(restarted.mapperService().fieldType("b"));
         assertEquals(1, documentsThatLostField(restarted, "b"));
         closeShards(restarted);
+    }
+
+    public void testResyncLeavesOutWhatThePrimaryLeftOut() throws Exception {
+        // the replica has room for [b], as it has when the limit is raised after the primary has parsed the document
+        final IndexShard replica = newStartedShard(
+            false,
+            Settings.builder()
+                .put(MapperService.INDEX_MAPPING_TOTAL_FIELDS_LIMIT_SETTING.getKey(), 10)
+                .put(MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey(), true)
+                .build()
+        );
+        final Translog.Index operation = new Translog.Index(
+            "1",
+            0,
+            replica.getOperationPrimaryTerm(),
+            1,
+            "{\"b\": 3}".getBytes(StandardCharsets.UTF_8),
+            null,
+            -1
+        );
+
+        // a primary that does not send its mapping version: the replica counts for itself and asks for the field
+        final ResyncReplicationRequest withoutVersion = new ResyncReplicationRequest(
+            replica.shardId(),
+            SequenceNumbers.UNASSIGNED_SEQ_NO,
+            -1,
+            new Translog.Operation[] { operation }
+        );
+        expectThrows(
+            TransportReplicationAction.RetryOnReplicaException.class,
+            () -> TransportResyncReplicationAction.performOnReplica(withoutVersion, replica)
+        );
+
+        // a primary that sends it has left the field out, and so does the replica
+        final ResyncReplicationRequest withVersion = new ResyncReplicationRequest(
+            replica.shardId(),
+            SequenceNumbers.UNASSIGNED_SEQ_NO,
+            -1,
+            new Translog.Operation[] { operation }
+        );
+        withVersion.setMappingVersionOnPrimary(replica.indexSettings().getIndexMetadata().getMappingVersion());
+        assertNotNull(TransportResyncReplicationAction.performOnReplica(withVersion, replica));
+
+        assertDocCount(replica, 1);
+        assertNull(replica.mapperService().fieldType("b"));
+        assertEquals(1, documentsThatLostField(replica, "b"));
+        closeShards(replica);
     }
 
     public void testPeerRecoveryAfterTheLimitWasRaised() throws IOException {
