@@ -33,6 +33,7 @@
 package org.opensearch.search.aggregations.bucket.terms;
 
 import org.opensearch.common.lease.Releasable;
+import org.opensearch.common.lease.Releasables;
 import org.opensearch.common.util.BigArrays;
 import org.opensearch.common.util.LongArray;
 import org.opensearch.common.util.LongLongHash;
@@ -236,6 +237,11 @@ public abstract class LongKeyedBucketOrds implements Releasable {
         private final LongLongHash ords;
         private long maxOwningBucketOrd = -1;
         private LongArray bucketOrdsCounts;
+        private boolean hasEnumerated;
+        // Lazily-built intrusive per-owningBucketOrd singly-linked list storing (ord + 1) so 0 marks empty/end.
+        private LongArray headOrd;
+        private LongArray tailOrd;
+        private LongArray nextOrd;
 
         public FromMany(BigArrays bigArrays) {
             this.bigArrays = bigArrays;
@@ -254,6 +260,9 @@ public abstract class LongKeyedBucketOrds implements Releasable {
                     bucketOrdsCounts = bigArrays.grow(bucketOrdsCounts, owningBucketOrd + 1);
                 }
                 bucketOrdsCounts.increment(owningBucketOrd, 1);
+                if (headOrd != null) {
+                    appendToOwningBucketIndex(owningBucketOrd, ord);
+                }
             }
             return ord;
         }
@@ -270,7 +279,7 @@ public abstract class LongKeyedBucketOrds implements Releasable {
 
         @Override
         public long bucketsInOrd(long owningBucketOrd) {
-            if (owningBucketOrd >= bucketOrdsCounts.size()) {
+            if (owningBucketOrd < 0 || owningBucketOrd >= bucketOrdsCounts.size()) {
                 return 0;
             }
             return bucketOrdsCounts.get(owningBucketOrd);
@@ -288,7 +297,72 @@ public abstract class LongKeyedBucketOrds implements Releasable {
 
         @Override
         public BucketOrdsEnum ordsEnum(long owningBucketOrd) {
-            // TODO it'd be faster to iterate many ords at once rather than one at a time
+            if (bucketsInOrd(owningBucketOrd) == 0) {
+                return BucketOrdsEnum.EMPTY;
+            }
+            if (maxOwningBucketOrd == 0) {
+                return new BucketOrdsEnum() {
+                    private long ord = -1;
+                    private long value;
+
+                    @Override
+                    public boolean next() {
+                        ord++;
+                        if (ord >= ords.size()) {
+                            return false;
+                        }
+                        value = ords.getKey2(ord);
+                        return true;
+                    }
+
+                    @Override
+                    public long value() {
+                        return value;
+                    }
+
+                    @Override
+                    public long ord() {
+                        return ord;
+                    }
+                };
+            }
+            if (headOrd == null) {
+                if (hasEnumerated == false) {
+                    hasEnumerated = true;
+                    return linearOrdsEnum(owningBucketOrd);
+                }
+                buildOwningBucketIndex();
+            }
+            final long firstEncodedOrd = headOrd.get(owningBucketOrd);
+            return new BucketOrdsEnum() {
+                private long nextEncodedOrd = firstEncodedOrd;
+                private long ord = -1;
+                private long value;
+
+                @Override
+                public boolean next() {
+                    if (nextEncodedOrd == 0) {
+                        return false;
+                    }
+                    ord = nextEncodedOrd - 1;
+                    value = ords.getKey2(ord);
+                    nextEncodedOrd = nextOrd.get(ord);
+                    return true;
+                }
+
+                @Override
+                public long value() {
+                    return value;
+                }
+
+                @Override
+                public long ord() {
+                    return ord;
+                }
+            };
+        }
+
+        private BucketOrdsEnum linearOrdsEnum(long owningBucketOrd) {
             return new BucketOrdsEnum() {
                 private long ord = -1;
                 private long value;
@@ -319,10 +393,60 @@ public abstract class LongKeyedBucketOrds implements Releasable {
             };
         }
 
+        private void buildOwningBucketIndex() {
+            long size = ords.size();
+            long owningSize = maxOwningBucketOrd + 1;
+            LongArray newHeadOrd = null;
+            LongArray newTailOrd = null;
+            LongArray newNextOrd = null;
+            boolean success = false;
+            try {
+                newHeadOrd = bigArrays.newLongArray(owningSize, true);
+                newTailOrd = bigArrays.newLongArray(owningSize, true);
+                newNextOrd = bigArrays.newLongArray(size, true);
+                for (long ord = 0; ord < size; ord++) {
+                    long owningOrd = ords.getKey1(ord);
+                    long encodedOrd = ord + 1;
+                    long prevTail = newTailOrd.get(owningOrd);
+                    if (prevTail == 0) {
+                        newHeadOrd.set(owningOrd, encodedOrd);
+                    } else {
+                        newNextOrd.set(prevTail - 1, encodedOrd);
+                    }
+                    newTailOrd.set(owningOrd, encodedOrd);
+                }
+                this.headOrd = newHeadOrd;
+                this.tailOrd = newTailOrd;
+                this.nextOrd = newNextOrd;
+                success = true;
+            } finally {
+                if (success == false) {
+                    Releasables.close(newHeadOrd, newTailOrd, newNextOrd);
+                }
+            }
+        }
+
+        private void appendToOwningBucketIndex(long owningBucketOrd, long ord) {
+            if (owningBucketOrd >= headOrd.size()) {
+                headOrd = bigArrays.grow(headOrd, owningBucketOrd + 1);
+                tailOrd = bigArrays.grow(tailOrd, owningBucketOrd + 1);
+            }
+            if (ord >= nextOrd.size()) {
+                nextOrd = bigArrays.grow(nextOrd, ord + 1);
+            }
+            long encodedOrd = ord + 1;
+            long prevTail = tailOrd.get(owningBucketOrd);
+            if (prevTail == 0) {
+                headOrd.set(owningBucketOrd, encodedOrd);
+            } else {
+                nextOrd.set(prevTail - 1, encodedOrd);
+            }
+            tailOrd.set(owningBucketOrd, encodedOrd);
+        }
+
         @Override
         public void close() {
-            ords.close();
-            bucketOrdsCounts.close();
+            Releasables.close(ords, bucketOrdsCounts, headOrd, tailOrd, nextOrd);
         }
     }
 }

@@ -407,26 +407,18 @@ public abstract class BucketsAggregator extends AggregatorBase {
                 bucketOrdsToCollect[b++] = ordsEnum.ord();
             }
         }
+        assert b == bucketOrdsToCollect.length : "Collected [" + b + "] bucket ords, expected [" + bucketOrdsToCollect.length + "]";
         InternalAggregations[] subAggregationResults = buildSubAggsForBuckets(bucketOrdsToCollect);
 
         InternalAggregation[] results = new InternalAggregation[owningBucketOrds.length];
         b = 0;
         for (int ordIdx = 0; ordIdx < owningBucketOrds.length; ordIdx++) {
-            List<B> buckets = new ArrayList<>((int) bucketOrds.size());
-            LongKeyedBucketOrds.BucketOrdsEnum ordsEnum = bucketOrds.ordsEnum(owningBucketOrds[ordIdx]);
-            while (ordsEnum.next()) {
-                if (bucketOrdsToCollect[b] != ordsEnum.ord()) {
-                    throw new AggregationExecutionException(
-                        "Iteration order of ["
-                            + bucketOrds
-                            + "] changed without mutating. ["
-                            + ordsEnum.ord()
-                            + "] should have been ["
-                            + bucketOrdsToCollect[b]
-                            + "]"
-                    );
-                }
-                buckets.add(bucketBuilder.build(ordsEnum.value(), bucketDocCount(ordsEnum.ord()), subAggregationResults[b++]));
+            int bucketsForOrd = (int) bucketOrds.bucketsInOrd(owningBucketOrds[ordIdx]);
+            List<B> buckets = new ArrayList<>(bucketsForOrd);
+            for (int i = 0; i < bucketsForOrd; i++) {
+                long ord = bucketOrdsToCollect[b];
+                buckets.add(bucketBuilder.build(bucketOrds.get(ord), bucketDocCount(ord), subAggregationResults[b]));
+                b++;
             }
             results[ordIdx] = resultBuilder.build(owningBucketOrds[ordIdx], buckets);
         }

@@ -40,17 +40,25 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
+import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.MockBigArrays;
+import org.opensearch.common.util.MockPageCacheRecycler;
 import org.opensearch.core.common.breaker.CircuitBreaker;
 import org.opensearch.core.indices.breaker.NoneCircuitBreakerService;
 import org.opensearch.index.mapper.NumberFieldMapper;
 import org.opensearch.search.aggregations.AggregatorFactories;
 import org.opensearch.search.aggregations.AggregatorTestCase;
+import org.opensearch.search.aggregations.CardinalityUpperBound;
 import org.opensearch.search.aggregations.InternalAggregation;
 import org.opensearch.search.aggregations.LeafBucketCollector;
 import org.opensearch.search.aggregations.MultiBucketConsumerService;
+import org.opensearch.search.aggregations.bucket.terms.LongKeyedBucketOrds;
 import org.opensearch.search.internal.SearchContext;
 
 import java.io.IOException;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
 import static org.opensearch.search.aggregations.MultiBucketConsumerService.DEFAULT_MAX_BUCKETS;
 
@@ -137,6 +145,45 @@ public class BucketsAggregatorTests extends AggregatorTestCase {
         assertEquals(mergeAggregator.getDocCounts().size(), 10); // Confirm that the 10 other buckets were deleted
         for (int i = 0; i < 10; i++) {
             assertEquals(mergeAggregator.getDocCounts().get(i), i == 5 ? sum : 0);
+        }
+    }
+
+    public void testBuildAggregationsForVariableBuckets() throws IOException {
+        BucketsAggregator agg = buildMergeAggregator();
+        try (
+            LongKeyedBucketOrds bucketOrds = LongKeyedBucketOrds.build(
+                new MockBigArrays(new MockPageCacheRecycler(Settings.EMPTY), new NoneCircuitBreakerService()),
+                CardinalityUpperBound.MANY
+            )
+        ) {
+            long o0 = bucketOrds.add(0, 100L);
+            long o1 = bucketOrds.add(2, 200L);
+            long o2 = bucketOrds.add(0, 300L);
+            long o3 = bucketOrds.add(2, 400L);
+            long o4 = bucketOrds.add(2, 500L);
+            agg.grow(5);
+            agg.incrementBucketDocCount(o0, 11);
+            agg.incrementBucketDocCount(o1, 22);
+            agg.incrementBucketDocCount(o2, 33);
+            agg.incrementBucketDocCount(o3, 44);
+            agg.incrementBucketDocCount(o4, 55);
+
+            Map<Long, List<String>> built = new HashMap<>();
+            long[] owningOrds = new long[] { 0, 1, 2 };
+            InternalAggregation[] results = agg.buildAggregationsForVariableBuckets(
+                owningOrds,
+                bucketOrds,
+                (bucketValue, docCount, subAggs) -> bucketValue + ":" + docCount,
+                (owningOrd, buckets) -> {
+                    built.put(owningOrd, buckets);
+                    return null;
+                }
+            );
+
+            assertEquals(3, results.length);
+            assertEquals(List.of("100:11", "300:33"), built.get(0L));
+            assertEquals(List.of(), built.get(1L));
+            assertEquals(List.of("200:22", "400:44", "500:55"), built.get(2L));
         }
     }
 }

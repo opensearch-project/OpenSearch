@@ -195,4 +195,23 @@ public class LongKeyedBucketOrdsBenchmark {
             }
         }
     }
+
+    @Benchmark
+    public void benchmarkOrdsEnumFromMany(Blackhole bh) {
+        try (LongKeyedBucketOrds ords = LongKeyedBucketOrds.build(bigArrays, CardinalityUpperBound.MANY)) {
+            for (long b = 0; b < DISTINCT_VALUES; b++) {
+                for (long p = 0; p < 1000; p++) {
+                    ords.add(p, b * 1000L + p);
+                }
+            }
+            long sum = 0;
+            for (long p = 0; p < 1000; p++) {
+                LongKeyedBucketOrds.BucketOrdsEnum ordsEnum = ords.ordsEnum(p);
+                while (ordsEnum.next()) {
+                    sum += ordsEnum.ord() + ordsEnum.value();
+                }
+            }
+            bh.consume(sum);
+        }
+    }
 }
