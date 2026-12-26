@@ -91,8 +91,10 @@ import org.opensearch.index.SegmentReplicationPressureService;
 import org.opensearch.index.engine.Engine;
 import org.opensearch.index.engine.VersionConflictEngineException;
 import org.opensearch.index.get.GetResult;
+import org.opensearch.index.mapper.DocumentMapper;
 import org.opensearch.index.mapper.MapperException;
 import org.opensearch.index.mapper.MapperService;
+import org.opensearch.index.mapper.Mapping;
 import org.opensearch.index.mapper.SourceToParse;
 import org.opensearch.index.remote.RemoteStorePressureService;
 import org.opensearch.index.seqno.SequenceNumbers;
@@ -716,6 +718,8 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
         final long version = context.getRequestToExecute().version();
         final boolean isDelete = context.getRequestToExecute().opType() == DocWriteRequest.OpType.DELETE;
         final Engine.Result result;
+        // Taken before the document is parsed, to tell later whether the mapping on this node has changed since.
+        final DocumentMapper mapperBeforeParsing = currentMapper(primary);
         if (isDelete) {
             final DeleteRequest request = context.getRequestToExecute();
             result = primary.applyDeleteOperationOnPrimary(
@@ -755,6 +759,13 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
                         MapperService.MergeReason.MAPPING_UPDATE_PREFLIGHT
                     );
             } catch (Exception e) {
+                if (lostRoomForDynamicFields(primary, mapperBeforeParsing, result.getRequiredMappingUpdate())) {
+                    // The mapping on this node gained fields while the document was being parsed, and the fields this
+                    // document adds no longer fit. Parse it again: the parser leaves out what does not fit.
+                    context.markAsRequiringMappingUpdate();
+                    context.resetForExecutionForRetry();
+                    return true;
+                }
                 logger.info(() -> new ParameterizedMessage("{} mapping update rejected by primary", primary.shardId()), e);
                 onComplete(exceptionToResult(e, primary, isDelete, version), context, updateResult);
                 return true;
@@ -796,6 +807,32 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
             onComplete(result, context, updateResult);
         }
         return true;
+    }
+
+    /**
+     * With {@link MapperService#INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING}, a document only asks for the dynamic fields
+     * that fit the mapping it was parsed with. This is {@code true} when the mapping has changed since then and the fields no
+     * longer fit, in which case the document is parsed again rather than rejected. An unchanged mapping is never a reason
+     * to parse again, so a document cannot be retried without the mapping having moved.
+     */
+    private static boolean lostRoomForDynamicFields(IndexShard primary, DocumentMapper mapperBeforeParsing, Mapping mappingUpdate) {
+        final MapperService mapperService = primary.mapperService();
+        if (mapperService == null
+            || mapperService.getIndexSettings().isMappingIgnoreDynamicBeyondLimit() == false
+            || mapperService.documentMapper() == mapperBeforeParsing) {
+            return false;
+        }
+        try {
+            return mapperService.exceedsTotalFieldsLimit(mappingUpdate);
+        } catch (Exception e) {
+            // the update cannot be merged for another reason, which the caller reports
+            return false;
+        }
+    }
+
+    private static DocumentMapper currentMapper(IndexShard primary) {
+        final MapperService mapperService = primary.mapperService();
+        return mapperService == null ? null : mapperService.documentMapper();
     }
 
     private static Engine.Result exceptionToResult(Exception e, IndexShard primary, boolean isDelete, long version) {

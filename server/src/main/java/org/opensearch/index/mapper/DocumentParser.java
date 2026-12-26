@@ -1091,6 +1091,11 @@ final class DocumentParser {
                             context.path()
                         );
                         objectMapper = builder.build(builderContext);
+                        if (context.admitDynamicMapper(objectMapper) == false) {
+                            // no room left in the mapping for this object: read everything up to end object
+                            context.parser().skipChildren();
+                            break;
+                        }
                         context.addDynamicMapper(objectMapper);
                         context.path().add(currentFieldName);
                         parseObjectOrField(context, objectMapper);
@@ -1179,10 +1184,15 @@ final class DocumentParser {
                                 mapper = builder.build(builderContext);
                                 assert mapper != null;
                                 if (parsesArrayValue(mapper)) {
-                                    context.addDynamicMapper(mapper);
-                                    context.path().add(arrayFieldName);
-                                    parseObjectOrField(context, mapper);
-                                    context.path().remove();
+                                    if (context.admitDynamicMapper(mapper)) {
+                                        context.addDynamicMapper(mapper);
+                                        context.path().add(arrayFieldName);
+                                        parseObjectOrField(context, mapper);
+                                        context.path().remove();
+                                    } else {
+                                        // no room left in the mapping for this field: read everything up to end array
+                                        context.parser().skipChildren();
+                                    }
                                 } else {
                                     parseNonDynamicArray(context, parentMapper, lastFieldName, arrayFieldName);
                                 }
@@ -1349,6 +1359,10 @@ final class DocumentParser {
         if (templateBuilder != null) {
             Mapper.BuilderContext templateBuilderContext = new Mapper.BuilderContext(context.indexSettings().getSettings(), context.path());
             Mapper templateMapper = templateBuilder.build(templateBuilderContext);
+            if (context.admitDynamicMapper(templateMapper) == false) {
+                // no room left in the mapping for this field. Its value has been consumed into the buffer above.
+                return true;
+            }
             context.addDynamicMapper(templateMapper);
             try (
                 XContentParser replayParser = contentType.xContent()
@@ -1458,6 +1472,10 @@ final class DocumentParser {
         Mapper.Builder<?> builder = typeParser.parse(resolvedFieldName, inferredFieldMapping, parserContext);
         Mapper.BuilderContext builderContext = new Mapper.BuilderContext(context.indexSettings().getSettings(), context.path());
         Mapper inferredMapper = builder.build(builderContext);
+        if (context.admitDynamicMapper(inferredMapper) == false) {
+            // no room left in the mapping for this field. Its value has been consumed into the buffer above.
+            return true;
+        }
         context.addDynamicMapper(inferredMapper);
 
         // Replay buffered content through the new mapper
@@ -1831,6 +1849,13 @@ final class DocumentParser {
         }
         final Mapper.BuilderContext builderContext = new Mapper.BuilderContext(context.indexSettings().getSettings(), context.path());
         Mapper mapper = builder.build(builderContext);
+        if (context.admitDynamicMapper(mapper) == false) {
+            // no room left in the mapping for this field: consume its value to keep the parser in a consistent state
+            if (token == XContentParser.Token.START_OBJECT || token == XContentParser.Token.START_ARRAY) {
+                context.parser().skipChildren();
+            }
+            return;
+        }
         context.addDynamicMapper(mapper);
 
         parseObjectOrField(context, mapper);
@@ -2061,6 +2086,13 @@ final class DocumentParser {
                                     + context.path().pathAsText(paths[i])
                                     + "]) through `copy_to` or dots in field names"
                             );
+                        }
+                        if (context.admitDynamicMapper(mapper) == false) {
+                            // No room left in the mapping for this object, so nothing can be created below it either.
+                            // Hand the caller a parent that is not dynamic: it then skips the field as under dynamic:false.
+                            ObjectMapper.Builder notDynamic = new ObjectMapper.Builder(paths[i]).enabled(true);
+                            notDynamic.dynamic(ObjectMapper.Dynamic.FALSE);
+                            return new Tuple<>(pathsAdded, (ObjectMapper) notDynamic.build(builderContext));
                         }
                         context.addDynamicMapper(mapper);
                         break;

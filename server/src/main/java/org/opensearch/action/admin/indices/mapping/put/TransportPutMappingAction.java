@@ -144,7 +144,7 @@ public class TransportPutMappingAction extends TransportClusterManagerNodeAction
 
             final ActionListener<String> mappingTransformListener = ActionListener.wrap(transformedMapping -> {
                 request.source(transformedMapping, MediaTypeRegistry.JSON);
-                performMappingUpdate(concreteIndices, request, listener, metadataMappingService);
+                performMappingUpdate(concreteIndices, request, listener, metadataMappingService, false);
             }, listener::onFailure);
 
             mappingTransformerRegistry.applyTransformers(request.source(), null, mappingTransformListener);
@@ -191,11 +191,12 @@ public class TransportPutMappingAction extends TransportClusterManagerNodeAction
         Index[] concreteIndices,
         PutMappingRequest request,
         ActionListener<AcknowledgedResponse> listener,
-        MetadataMappingService metadataMappingService
+        MetadataMappingService metadataMappingService,
+        boolean dynamicUpdate
     ) {
         PutMappingClusterStateUpdateRequest updateRequest = new PutMappingClusterStateUpdateRequest(request.source()).indices(
             concreteIndices
-        ).ackTimeout(request.timeout()).clusterManagerNodeTimeout(request.clusterManagerNodeTimeout());
+        ).ackTimeout(request.timeout()).clusterManagerNodeTimeout(request.clusterManagerNodeTimeout()).dynamicUpdate(dynamicUpdate);
 
         metadataMappingService.putMapping(updateRequest, new ActionListener<ClusterStateUpdateResponse>() {
 

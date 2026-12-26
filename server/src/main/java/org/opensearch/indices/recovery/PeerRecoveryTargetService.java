@@ -539,6 +539,22 @@ public class PeerRecoveryTargetService implements IndexEventListener {
             };
             final IndexMetadata indexMetadata = clusterService.state().metadata().index(request.shardId().getIndex());
             final long mappingVersionOnTarget = indexMetadata != null ? indexMetadata.getMappingVersion() : 0L;
+            if (mappingVersionOnTarget < request.mappingVersionOnPrimary()
+                && recoveryTarget.indexShard().indexSettings().isMappingIgnoreDynamicBeyondLimit()) {
+                // On such an index the target never adds a field while it replays operations. It leaves out what is not mapped,
+                // as the primary did. With a mapping older than the primary's it would also leave out fields that the primary
+                // has mapped, so it waits for that mapping first.
+                retryOnMappingException.accept(
+                    new MapperException(
+                        "mapping version ["
+                            + mappingVersionOnTarget
+                            + "] on the recovery target is older than ["
+                            + request.mappingVersionOnPrimary()
+                            + "] on the primary"
+                    )
+                );
+                return;
+            }
             recoveryTarget.indexTranslogOperations(
                 request.operations(),
                 request.totalTranslogOps(),

@@ -3392,7 +3392,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                         index.source(),
                         MediaTypeRegistry.xContentType(index.source()),
                         index.routing()
-                    ),
+                    ).mayAddDynamicFields(mayAddDynamicFields(origin)),
                     index.id()
                 );
                 break;
@@ -3419,6 +3419,16 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                 throw new IllegalStateException("No operation defined for [" + operation + "]");
         }
         return result;
+    }
+
+    /**
+     * Whether a translog operation that is applied with the given origin may add fields to the mapping. An operation that
+     * is replayed from the local translog, or from the primary in a peer recovery, was indexed before with a mapping that is
+     * part of the mapping this shard has now, so it must not: see {@link SourceToParse#mayAddDynamicFields(boolean)}. A
+     * replica may be behind the primary's mapping. It still asks for the fields it lacks, and is retried when they arrive.
+     */
+    private static boolean mayAddDynamicFields(Engine.Operation.Origin origin) {
+        return origin == Engine.Operation.Origin.PRIMARY || origin == Engine.Operation.Origin.REPLICA;
     }
 
     /**

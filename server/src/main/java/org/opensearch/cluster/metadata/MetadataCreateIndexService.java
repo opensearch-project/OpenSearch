@@ -1225,7 +1225,30 @@ public class MetadataCreateIndexService {
         validateTranslogDurabilitySettings(request.settings(), clusterSettings, settings);
         validateSearchOnlyReplicasSettings(indexSettings);
         validateIndexTotalPrimaryShardsPerNodeSetting(indexSettings);
+        validateIgnoreDynamicBeyondLimitVersion(indexSettings, currentState);
         return indexSettings;
+    }
+
+    /**
+     * Rejects {@link MapperService#INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING} while a node in the cluster is older
+     * than the version that introduced it. Such a node does not leave out a field that does not fit. As a replica it would
+     * ask for the field instead, and wait for a mapping update that the primary never requested.
+     */
+    static void validateIgnoreDynamicBeyondLimitVersion(Settings settings, ClusterState state) {
+        if (MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.exists(settings)) {
+            Version minNodeVersion = state.nodes().getMinNodeVersion();
+            if (minNodeVersion.before(Version.V_3_11_0)) {
+                throw new IllegalArgumentException(
+                    "["
+                        + MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey()
+                        + "] requires all nodes in the cluster to be on version ["
+                        + Version.V_3_11_0
+                        + "] or later, but the minimum node version is ["
+                        + minNodeVersion
+                        + "]"
+                );
+            }
+        }
     }
 
     private static void validateSearchOnlyReplicasSettings(Settings indexSettings) {

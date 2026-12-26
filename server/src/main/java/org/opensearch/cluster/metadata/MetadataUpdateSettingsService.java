@@ -419,6 +419,8 @@ public class MetadataUpdateSettingsService {
                     }
                     // an update can add write settings during a rolling upgrade
                     MetadataCreateIndexService.validateIngestionWriteSettingsVersion(normalizedSettings, currentState);
+                    // the setting is not dynamic, but it can be set on a closed index
+                    MetadataCreateIndexService.validateIgnoreDynamicBeyondLimitVersion(normalizedSettings, currentState);
                     boolean changed = false;
                     // increment settings versions
                     for (final String index : actualIndices) {

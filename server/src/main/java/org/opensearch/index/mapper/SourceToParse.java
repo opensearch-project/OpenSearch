@@ -61,6 +61,8 @@ public class SourceToParse {
 
     private final ExtraFieldValues extraFieldValues;
 
+    private boolean mayAddDynamicFields = true;
+
     public SourceToParse(String index, String id, BytesReference source, MediaType mediaType, @Nullable String routing) {
         this(index, id, source, mediaType, routing, ExtraFieldValues.EMPTY);
     }
@@ -109,6 +111,27 @@ public class SourceToParse {
 
     public ExtraFieldValues extraFieldValues() {
         return this.extraFieldValues;
+    }
+
+    /**
+     * Whether a field of this source that is not mapped yet may be added to the mapping. {@code true} unless
+     * {@link #mayAddDynamicFields(boolean)} says otherwise.
+     */
+    public boolean mayAddDynamicFields() {
+        return this.mayAddDynamicFields;
+    }
+
+    /**
+     * Set to {@code false} for an operation that a primary has already indexed and that is applied again, from the translog
+     * or in a peer recovery. The mapping it was indexed with is part of the mapping of now, so a field that is not mapped
+     * now was left out then, and has to be left out again.
+     * <p>
+     * Only an index with {@link MapperService#INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING} leaves fields out for want
+     * of room, so only such an index takes this into account.
+     */
+    public SourceToParse mayAddDynamicFields(boolean mayAddDynamicFields) {
+        this.mayAddDynamicFields = mayAddDynamicFields;
+        return this;
     }
 
     /**

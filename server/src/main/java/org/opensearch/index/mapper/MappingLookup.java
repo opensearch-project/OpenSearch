@@ -225,8 +225,28 @@ public final class MappingLookup implements Iterable<Mapper> {
         checkNestedLimit(settings.getMappingNestedFieldsLimit());
     }
 
+    /**
+     * The number of mappers that count towards {@link MapperService#INDEX_MAPPING_TOTAL_FIELDS_LIMIT_SETTING}: every field,
+     * including multi-fields and aliases, and every object. Metadata fields do not count.
+     */
+    long totalFieldsCount() {
+        return fieldMappers.size() + objectMappers.size() - metadataFieldCount;
+    }
+
+    /**
+     * The number of entries that {@code mapper} adds to {@link #totalFieldsCount()} when it is new to the mapping: the mapper
+     * itself and everything below it, such as the multi-fields of a field or the properties of an object.
+     */
+    static int countTowardsTotalFieldsLimit(Mapper mapper) {
+        int count = 1;
+        for (Mapper child : mapper) {
+            count += countTowardsTotalFieldsLimit(child);
+        }
+        return count;
+    }
+
     private void checkFieldLimit(long limit) {
-        if (fieldMappers.size() + objectMappers.size() - metadataFieldCount > limit) {
+        if (totalFieldsCount() > limit) {
             throw new IllegalArgumentException("Limit of total fields [" + limit + "] has been exceeded");
         }
     }

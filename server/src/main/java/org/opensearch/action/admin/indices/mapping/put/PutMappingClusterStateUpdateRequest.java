@@ -43,11 +43,26 @@ public class PutMappingClusterStateUpdateRequest extends IndicesClusterStateUpda
 
     private String source;
 
+    private boolean dynamicUpdate;
+
     public PutMappingClusterStateUpdateRequest(String source) {
         this.source = source;
     }
 
     public String source() {
         return source;
+    }
+
+    /**
+     * Whether a shard asked for this update because a document brought fields that are not mapped yet, as opposed to a
+     * user calling the put mapping API.
+     */
+    public boolean dynamicUpdate() {
+        return dynamicUpdate;
+    }
+
+    public PutMappingClusterStateUpdateRequest dynamicUpdate(boolean dynamicUpdate) {
+        this.dynamicUpdate = dynamicUpdate;
+        return this;
     }
 }
