@@ -8,22 +8,31 @@
 
 package org.opensearch.repositories.gcs;
 
+import org.opensearch.cli.SuppressForbidden;
 import org.opensearch.core.common.Strings;
 
-import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Proxy;
 
-public record ProxySettings(Proxy.Type type, InetAddress host, int port, String username, String password) {
+public record ProxySettings(Proxy.Type type, InetSocketAddress socketAddress, String username, char[] password) {
 
-    public static final ProxySettings NO_PROXY_SETTINGS = new ProxySettings(Proxy.Type.DIRECT, null, -1, null, null);
+    public static final ProxySettings NO_PROXY_SETTINGS = new ProxySettings(Proxy.Type.DIRECT, null, null, null);
 
-    public boolean authenticated() {
-        return Strings.isNullOrEmpty(username) == false && Strings.isNullOrEmpty(password) == false;
+    @SuppressForbidden(reason = "the method is using to set up proxy host, it can be resolved and not resolved")
+    public String host() {
+        return socketAddress.isUnresolved() ? socketAddress.getHostString() : socketAddress.getAddress().getHostAddress();
     }
 
-    public InetSocketAddress socketAddress() {
-        return new InetSocketAddress(host, port);
+    public int port() {
+        return socketAddress.getPort();
+    }
+
+    public boolean authenticated() {
+        return Strings.isNullOrEmpty(username) == false && hasPassword();
+    }
+
+    private boolean hasPassword() {
+        return password != null && password.length != 0;
     }
 
     @Override
@@ -32,13 +41,13 @@ public record ProxySettings(Proxy.Type type, InetAddress host, int port, String 
             + "type="
             + type
             + ", host="
-            + host
+            + host()
             + ", port="
-            + port
+            + socketAddress.getPort()
             + ", username="
             + (Strings.hasText(username) ? "****" : null)
             + ", password="
-            + (Strings.hasText(password) ? "****" : null)
+            + (hasPassword() ? "****" : null)
             + "]";
     }
 }

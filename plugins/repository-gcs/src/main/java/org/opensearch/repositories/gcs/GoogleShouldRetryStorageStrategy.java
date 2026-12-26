@@ -12,6 +12,7 @@ import com.google.api.gax.retrying.ResultRetryAlgorithm;
 import com.google.api.gax.retrying.TimedAttemptSettings;
 import com.google.cloud.BaseService;
 import com.google.cloud.storage.StorageRetryStrategy;
+import org.apache.hc.core5.http.NoHttpResponseException;
 import org.opensearch.ExceptionsHelper;
 
 import java.net.SocketException;
@@ -45,6 +46,9 @@ public class GoogleShouldRetryStorageStrategy implements StorageRetryStrategy {
                 return true;
             }
             if (nonNull(ExceptionsHelper.unwrap(prevThrowable, SocketException.class))) {
+                return true;
+            }
+            if (nonNull(ExceptionsHelper.unwrap(prevThrowable, NoHttpResponseException.class))) {
                 return true;
             }
             return resultRetryAlgorithm.shouldRetry(prevThrowable, prevResponse);

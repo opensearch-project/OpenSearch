@@ -48,8 +48,6 @@ import org.hamcrest.MatcherAssert;
 import org.hamcrest.Matchers;
 
 import java.io.IOException;
-import java.net.Proxy;
-import java.net.URI;
 import java.net.URISyntaxException;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
@@ -111,14 +109,6 @@ public class GoogleCloudStorageServiceTests extends OpenSearchTestCase {
         MatcherAssert.assertThat(storage.getOptions().getHost(), Matchers.is(endpoint));
         MatcherAssert.assertThat(storage.getOptions().getProjectId(), Matchers.is(projectIdName));
         MatcherAssert.assertThat(storage.getOptions().getTransportOptions(), Matchers.instanceOf(HttpTransportOptions.class));
-        MatcherAssert.assertThat(
-            ((HttpTransportOptions) storage.getOptions().getTransportOptions()).getConnectTimeout(),
-            Matchers.is((int) connectTimeValue.millis())
-        );
-        MatcherAssert.assertThat(
-            ((HttpTransportOptions) storage.getOptions().getTransportOptions()).getReadTimeout(),
-            Matchers.is((int) readTimeValue.millis())
-        );
         MatcherAssert.assertThat(storage.getOptions().getCredentials(), Matchers.instanceOf(Credentials.class));
     }
 
@@ -201,12 +191,6 @@ public class GoogleCloudStorageServiceTests extends OpenSearchTestCase {
         return BytesReference.toBytes(BytesReference.bytes(serviceAccountBuilder));
     }
 
-    public void testToTimeout() {
-        assertEquals(-1, GoogleCloudStorageService.toTimeout(null).intValue());
-        assertEquals(-1, GoogleCloudStorageService.toTimeout(TimeValue.ZERO).intValue());
-        assertEquals(0, GoogleCloudStorageService.toTimeout(TimeValue.MINUS_ONE).intValue());
-    }
-
     /**
      * The following method test the Google Application Default Credential instead of
      * using service account file.
@@ -256,35 +240,6 @@ public class GoogleCloudStorageServiceTests extends OpenSearchTestCase {
         MatcherAssert.assertThat(exception.getMessage(), containsString("Your default credentials were not found"));
     }
 
-    public void testCustomTruststoreConfiguration() throws Exception {
-        final var truststorePath = getDataPath("/google.p12");
-        final var clientName = "gcs1";
-        final var secureSettings = new MockSecureSettings();
-        secureSettings.setString("gcs.client.gcs1.truststore.password", "notasecret");
-
-        final var settings = Settings.builder()
-            .setSecureSettings(secureSettings)
-            .put("gcs.client.gcs1.truststore.path", truststorePath.toString())
-            .put("gcs.client.gcs1.truststore.type", "PKCS12")
-            .build();
-
-        final var service = new GoogleCloudStorageService();
-        service.refreshAndClearCache(GoogleCloudStorageClientSettings.load(settings));
-
-        final var clientSettings = GoogleCloudStorageClientSettings.getClientSettings(settings, clientName);
-        final var truststoreSettings = clientSettings.truststoreSettings();
-        assertNotNull(truststoreSettings);
-        assertTrue(truststoreSettings.isConfigured());
-        assertEquals(truststorePath.toString(), truststoreSettings.path().toString());
-        assertEquals("notasecret", truststoreSettings.password().toString());
-        assertEquals("PKCS12", truststoreSettings.type());
-
-        // Verify that a client can be created with the custom truststore
-        final var statsCollector = new GoogleCloudStorageOperationsStats("bucket");
-        final var storage = service.client(clientName, "repo", statsCollector);
-        assertNotNull(storage);
-    }
-
     /**
      * Creates a Settings.Builder with secure settings for one or more GCS clients.
      * Override in subclasses (e.g., FIPS tests) to automatically add required settings
@@ -304,17 +259,7 @@ public class GoogleCloudStorageServiceTests extends OpenSearchTestCase {
      * @throws URISyntaxException
      */
     private GoogleCloudStorageClientSettings getGCSClientSettingsWithoutCredentials() throws URISyntaxException {
-        return new GoogleCloudStorageClientSettings(
-            null,
-            endpoint,
-            projectIdName,
-            connectTimeValue,
-            readTimeValue,
-            applicationName,
-            new URI(""),
-            new ProxySettings(Proxy.Type.DIRECT, null, 0, null, null),
-            TruststoreSettings.NO_TRUSTSTORE_SETTINGS
-        );
+        return new GoogleCloudStorageClientSettings(null, endpoint, projectIdName, applicationName, null);
     }
 
 }
