@@ -33,6 +33,11 @@ dependencies {
   }
   internalClusterTestImplementation "org.rnorth.duct-tape:duct-tape:${versions.ducttape}"
   internalClusterTestImplementation 'org.awaitility:awaitility:4.2.0'
+
+  // In FIPS mode the test JVMs only have the providers declared in fips_java.security, so TLS (S3, Testcontainers) needs
+  // BouncyCastle FIPS on the test classpath: the same jars a FIPS distribution has in lib/. internalClusterTest inherits
+  // them from the test runtime classpath.
+  testFipsRuntimeOnly libs.bundles.bouncycastle
 }
 
 configurations.named("internalClusterTestRuntimeClasspath").configure {

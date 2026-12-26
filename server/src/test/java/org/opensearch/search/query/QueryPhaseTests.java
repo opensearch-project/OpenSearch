@@ -221,7 +221,7 @@ public class QueryPhaseTests extends IndexShardTestCase {
             w.deleteDocuments(new Term("delete", "yes"));
         }
         final IndexReader reader = w.getReader();
-        Query matchAll = new MatchAllDocsQuery();
+        Query matchAll = MatchAllDocsQuery.INSTANCE;
         Query matchAllCsq = new ConstantScoreQuery(matchAll);
         Query tq = new TermQuery(new Term("foo", "bar"));
         Query tCsq = new ConstantScoreQuery(tq);
@@ -267,13 +267,13 @@ public class QueryPhaseTests extends IndexShardTestCase {
 
         TestSearchContext context = new TestSearchContext(null, indexShard, newEarlyTerminationContextSearcher(reader, 0, executor));
         context.setTask(new SearchShardTask(123L, "", "", "", null, Collections.emptyMap()));
-        context.parsedQuery(new ParsedQuery(new MatchAllDocsQuery()));
+        context.parsedQuery(new ParsedQuery(MatchAllDocsQuery.INSTANCE));
 
         QueryPhase.executeInternal(context.withCleanQueryResult(), queryPhaseSearcher);
         assertEquals(1, context.queryResult().topDocs().topDocs.totalHits.value());
 
         context.setSearcher(newContextSearcher(reader, executor));
-        context.parsedPostFilter(new ParsedQuery(new MatchNoDocsQuery()));
+        context.parsedPostFilter(new ParsedQuery(MatchNoDocsQuery.INSTANCE));
         QueryPhase.executeInternal(context.withCleanQueryResult(), queryPhaseSearcher);
         assertEquals(0, context.queryResult().topDocs().topDocs.totalHits.value());
         reader.close();
@@ -297,7 +297,7 @@ public class QueryPhaseTests extends IndexShardTestCase {
         TestSearchContext context = new TestSearchContext(null, indexShard, newContextSearcher(reader, executor));
         context.setTask(new SearchShardTask(123L, "", "", "", null, Collections.emptyMap()));
 
-        context.parsedQuery(new ParsedQuery(new MatchAllDocsQuery()));
+        context.parsedQuery(new ParsedQuery(MatchAllDocsQuery.INSTANCE));
         context.terminateAfter(1);
         context.setSize(10);
         for (int i = 0; i < 10; i++) {
@@ -321,7 +321,7 @@ public class QueryPhaseTests extends IndexShardTestCase {
 
         IndexReader reader = DirectoryReader.open(dir);
         TestSearchContext context = new TestSearchContext(null, indexShard, newEarlyTerminationContextSearcher(reader, 0, executor));
-        context.parsedQuery(new ParsedQuery(new MatchAllDocsQuery()));
+        context.parsedQuery(new ParsedQuery(MatchAllDocsQuery.INSTANCE));
         context.setSize(0);
         context.setTask(new SearchShardTask(123L, "", "", "", null, Collections.emptyMap()));
         QueryPhase.executeInternal(context.withCleanQueryResult(), queryPhaseSearcher);
@@ -347,7 +347,7 @@ public class QueryPhaseTests extends IndexShardTestCase {
         IndexReader reader = DirectoryReader.open(dir);
         TestSearchContext context = new TestSearchContext(null, indexShard, newContextSearcher(reader, executor));
         context.setTask(new SearchShardTask(123L, "", "", "", null, Collections.emptyMap()));
-        context.parsedQuery(new ParsedQuery(new MatchAllDocsQuery()));
+        context.parsedQuery(new ParsedQuery(MatchAllDocsQuery.INSTANCE));
 
         QueryPhase.executeInternal(context.withCleanQueryResult(), queryPhaseSearcher);
         QuerySearchResult results = context.queryResult();
@@ -370,7 +370,7 @@ public class QueryPhaseTests extends IndexShardTestCase {
         IndexReader reader = DirectoryReader.open(dir);
         ScrollContext scrollContext = new ScrollContext();
         TestSearchContext context = new TestSearchContext(null, indexShard, newContextSearcher(reader, executor), scrollContext);
-        context.parsedQuery(new ParsedQuery(new MatchAllDocsQuery()));
+        context.parsedQuery(new ParsedQuery(MatchAllDocsQuery.INSTANCE));
         context.sort(new SortAndFormats(sort, new DocValueFormat[] { DocValueFormat.RAW }));
         scrollContext.lastEmittedDoc = null;
         scrollContext.maxScore = Float.NaN;
@@ -414,7 +414,7 @@ public class QueryPhaseTests extends IndexShardTestCase {
         final IndexReader reader = DirectoryReader.open(dir);
         TestSearchContext context = new TestSearchContext(null, indexShard, newContextSearcher(reader, executor));
         context.setTask(new SearchShardTask(123L, "", "", "", null, Collections.emptyMap()));
-        context.parsedQuery(new ParsedQuery(new MatchAllDocsQuery()));
+        context.parsedQuery(new ParsedQuery(MatchAllDocsQuery.INSTANCE));
         if (this.executor != null) {
             context.setConcurrentSegmentSearchEnabled(true);
         }
@@ -570,7 +570,7 @@ public class QueryPhaseTests extends IndexShardTestCase {
 
         final IndexReader reader = DirectoryReader.open(dir);
         TestSearchContext context = new TestSearchContext(null, indexShard, newContextSearcher(reader, executor));
-        context.parsedQuery(new ParsedQuery(new MatchAllDocsQuery()));
+        context.parsedQuery(new ParsedQuery(MatchAllDocsQuery.INSTANCE));
         context.setSize(1);
         context.setTask(new SearchShardTask(123L, "", "", "", null, Collections.emptyMap()));
         context.sort(new SortAndFormats(sort, new DocValueFormat[] { DocValueFormat.RAW }));
@@ -650,7 +650,7 @@ public class QueryPhaseTests extends IndexShardTestCase {
         for (SortAndFormats searchSortAndFormat : searchSortAndFormats) {
             ScrollContext scrollContext = new ScrollContext();
             TestSearchContext context = new TestSearchContext(null, indexShard, newContextSearcher(reader, executor), scrollContext);
-            context.parsedQuery(new ParsedQuery(new MatchAllDocsQuery()));
+            context.parsedQuery(new ParsedQuery(MatchAllDocsQuery.INSTANCE));
             scrollContext.lastEmittedDoc = null;
             scrollContext.maxScore = Float.NaN;
             scrollContext.totalHits = null;
@@ -780,7 +780,7 @@ public class QueryPhaseTests extends IndexShardTestCase {
         SortAndFormats longDateSortAndFormats = new SortAndFormats(longDateSort, new DocValueFormat[] { DocValueFormat.RAW, dateFormat });
         SortAndFormats dateSortAndFormats = new SortAndFormats(dateSort, new DocValueFormat[] { dateFormat });
         SortAndFormats dateLongSortAndFormats = new SortAndFormats(dateLongSort, new DocValueFormat[] { dateFormat, DocValueFormat.RAW });
-        ParsedQuery query = new ParsedQuery(new MatchAllDocsQuery());
+        ParsedQuery query = new ParsedQuery(MatchAllDocsQuery.INSTANCE);
         SearchShardTask task = new SearchShardTask(123L, "", "", "", null, Collections.emptyMap());
 
         // 1. Test a sort on long field
@@ -884,15 +884,15 @@ public class QueryPhaseTests extends IndexShardTestCase {
 
     public void testMaxScoreQueryVisitor() {
         BitSetProducer producer = context -> new FixedBitSet(1);
-        Query query = new OpenSearchToParentBlockJoinQuery(new MatchAllDocsQuery(), producer, ScoreMode.Avg, "nested");
+        Query query = new OpenSearchToParentBlockJoinQuery(MatchAllDocsQuery.INSTANCE, producer, ScoreMode.Avg, "nested");
         assertTrue(hasInfMaxScore(query));
 
-        query = new OpenSearchToParentBlockJoinQuery(new MatchAllDocsQuery(), producer, ScoreMode.None, "nested");
+        query = new OpenSearchToParentBlockJoinQuery(MatchAllDocsQuery.INSTANCE, producer, ScoreMode.None, "nested");
         assertFalse(hasInfMaxScore(query));
 
         for (Occur occur : Occur.values()) {
             query = new BooleanQuery.Builder().add(
-                new OpenSearchToParentBlockJoinQuery(new MatchAllDocsQuery(), producer, ScoreMode.Avg, "nested"),
+                new OpenSearchToParentBlockJoinQuery(MatchAllDocsQuery.INSTANCE, producer, ScoreMode.Avg, "nested"),
                 occur
             ).build();
             if (occur == Occur.MUST) {
@@ -903,7 +903,7 @@ public class QueryPhaseTests extends IndexShardTestCase {
 
             query = new BooleanQuery.Builder().add(
                 new BooleanQuery.Builder().add(
-                    new OpenSearchToParentBlockJoinQuery(new MatchAllDocsQuery(), producer, ScoreMode.Avg, "nested"),
+                    new OpenSearchToParentBlockJoinQuery(MatchAllDocsQuery.INSTANCE, producer, ScoreMode.Avg, "nested"),
                     occur
                 ).build(),
                 occur
@@ -916,7 +916,7 @@ public class QueryPhaseTests extends IndexShardTestCase {
 
             query = new BooleanQuery.Builder().add(
                 new BooleanQuery.Builder().add(
-                    new OpenSearchToParentBlockJoinQuery(new MatchAllDocsQuery(), producer, ScoreMode.Avg, "nested"),
+                    new OpenSearchToParentBlockJoinQuery(MatchAllDocsQuery.INSTANCE, producer, ScoreMode.Avg, "nested"),
                     occur
                 ).build(),
                 Occur.FILTER
@@ -925,7 +925,7 @@ public class QueryPhaseTests extends IndexShardTestCase {
 
             query = new BooleanQuery.Builder().add(
                 new BooleanQuery.Builder().add(new SpanTermQuery(new Term("field", "foo")), occur)
-                    .add(new OpenSearchToParentBlockJoinQuery(new MatchAllDocsQuery(), producer, ScoreMode.Avg, "nested"), occur)
+                    .add(new OpenSearchToParentBlockJoinQuery(MatchAllDocsQuery.INSTANCE, producer, ScoreMode.Avg, "nested"), occur)
                     .build(),
                 occur
             ).build();

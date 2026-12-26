@@ -34,6 +34,8 @@ package org.opensearch.search.aggregations.bucket;
 import org.apache.lucene.geo.GeoEncodingUtils;
 import org.apache.lucene.util.SloppyMath;
 import org.opensearch.OpenSearchParseException;
+import org.opensearch.common.Nullable;
+import org.opensearch.common.geo.GeoBoundingBox;
 import org.opensearch.common.geo.GeoPoint;
 import org.opensearch.common.geo.GeoShapeDocValue;
 import org.opensearch.common.util.OpenSearchSloppyMath;
@@ -297,16 +299,35 @@ public final class GeoTileUtils {
      * @return {@link List} of {@link Long}
      */
     public static List<Long> encodeShape(final GeoShapeDocValue geoShapeDocValue, final int precision) {
-        final GeoShapeDocValue.BoundingRectangle boundingRectangle = geoShapeDocValue.getBoundingRectangle();
-        // generate all the grid long values that this shape intersects.
+        return encodeShape(geoShapeDocValue, precision, null);
+    }
+
+    /**
+     * Same as {@link #encodeShape(GeoShapeDocValue, int)}, but returns only the tiles that overlap the bounds.
+     *
+     * @param bounds {@link Rectangle} that may cross the dateline, or {@code null} for no bounds
+     */
+    public static List<Long> encodeShape(final GeoShapeDocValue geoShapeDocValue, final int precision, @Nullable final Rectangle bounds) {
+        final GeoShapeDocValue.BoundingRectangle shapeBounds = geoShapeDocValue.getBoundingRectangle();
+        // Generate the grid values for cells that intersect the shape and overlap the bounds, if supplied.
         final long totalTilesAtPrecision = 1L << checkPrecisionRange(precision);
-        int maxXTile = getXTile(boundingRectangle.getMaxX(), totalTilesAtPrecision);
-        int minXTile = getXTile(boundingRectangle.getMinX(), totalTilesAtPrecision);
+        int maxXTile = getXTile(shapeBounds.getMaxX(), totalTilesAtPrecision);
+        int minXTile = getXTile(shapeBounds.getMinX(), totalTilesAtPrecision);
         // as tuples in tiles are x,y and y(lat) increases from north to south in tiles, so for minYTile we need to
         // take maxY and for maxYTile we need to take minY.
-        int minYTile = getYTile(boundingRectangle.getMaxY(), totalTilesAtPrecision);
-        int maxYTile = getYTile(boundingRectangle.getMinY(), totalTilesAtPrecision);
+        int minYTile = getYTile(shapeBounds.getMaxY(), totalTilesAtPrecision);
+        int maxYTile = getYTile(shapeBounds.getMinY(), totalTilesAtPrecision);
         final List<Long> encodedValues = new ArrayList<>();
+        if (bounds != null) {
+            // Walk only the tiles inside the bounds. One extra tile on each side covers a bound that rounding maps to the adjacent tile.
+            minYTile = Math.max(minYTile, getYTile(bounds.getMaxY(), totalTilesAtPrecision) - 1);
+            maxYTile = Math.min(maxYTile, getYTile(bounds.getMinY(), totalTilesAtPrecision) + 1);
+            // Bounds that cross the dateline reach both ends of the tile row, so the shape's x range is kept.
+            if (bounds.getMinX() <= bounds.getMaxX()) {
+                minXTile = Math.max(minXTile, getXTile(bounds.getMinX(), totalTilesAtPrecision) - 1);
+                maxXTile = Math.min(maxXTile, getXTile(bounds.getMaxX(), totalTilesAtPrecision) + 1);
+            }
+        }
         for (int x = minXTile; x <= maxXTile; x++) {
             for (int y = minYTile; y <= maxYTile; y++) {
                 // Convert the precision, x , y to encoded value.
@@ -314,7 +335,8 @@ public final class GeoTileUtils {
                 // Convert encoded value to rectangle
                 final Rectangle tileRectangle = toBoundingBox(encodedValue);
                 // check to see if the GeoShape is intersecting with the rectangle.
-                if (geoShapeDocValue.isIntersectingRectangle(tileRectangle)) {
+                if ((bounds == null || GeoBoundingBox.cellOverlapsBounds(tileRectangle, bounds))
+                    && geoShapeDocValue.isIntersectingRectangle(tileRectangle)) {
                     encodedValues.add(encodedValue);
                 }
             }

@@ -169,7 +169,7 @@ public class StarTreeNestedAggregatorTests extends DateHistogramAggregatorTestCa
         );
         supportedDimensions.put(new OrdinalDimension(KEYWORD_FIELD), KEYWORD_FIELD_TYPE);
 
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
         QueryBuilder queryBuilder = null;
 
         ValuesSourceAggregationBuilder[] aggBuilders = {
@@ -188,7 +188,7 @@ public class StarTreeNestedAggregatorTests extends DateHistogramAggregatorTestCa
         );
         // 3-LEVELS [BUCKET -> BUCKET -> METRIC]
         for (ValuesSourceAggregationBuilder aggregationBuilder : aggBuilders) {
-            query = new MatchAllDocsQuery();
+            query = MatchAllDocsQuery.INSTANCE;
             queryBuilder = null;
             for (Supplier<ValuesSourceAggregationBuilder<?>> outerSupplier : aggregationSuppliers) {
                 for (Supplier<ValuesSourceAggregationBuilder<?>> innerSupplier : aggregationSuppliers) {
@@ -239,7 +239,7 @@ public class StarTreeNestedAggregatorTests extends DateHistogramAggregatorTestCa
 
         // 4-LEVELS [BUCKET -> BUCKET -> BUCKET -> METRIC]
         for (ValuesSourceAggregationBuilder aggregationBuilder : aggBuilders) {
-            query = new MatchAllDocsQuery();
+            query = MatchAllDocsQuery.INSTANCE;
             queryBuilder = null;
             for (Supplier<ValuesSourceAggregationBuilder<?>> outermostSupplier : aggregationSuppliers) {
                 for (Supplier<ValuesSourceAggregationBuilder<?>> middleSupplier : aggregationSuppliers) {

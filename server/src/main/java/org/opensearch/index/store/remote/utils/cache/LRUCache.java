@@ -317,18 +317,15 @@ class LRUCache<K, V> implements RefCountedCache<K, V> {
 
         try {
             Node<K, V> node = data.get(key);
-            if (node != null && (node.pinned == true)) {
-
+            if (node != null && node.pinned) {
                 node.pinned = false;
+                statsCounter.recordPinnedUsage(node.value, node.weight, true);
 
                 if (node.evictable()) {
-                    // if it becomes evictable, we should add it to eviction list
                     lru.put(node.key, node);
+                    evict();
                 }
-
-                statsCounter.recordPinnedUsage(node.value, node.weight, true);
             }
-
         } finally {
             lock.unlock();
         }

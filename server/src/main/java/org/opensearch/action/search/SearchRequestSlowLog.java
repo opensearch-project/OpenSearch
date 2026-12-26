@@ -147,7 +147,13 @@ public final class SearchRequestSlowLog extends SearchRequestOperationsListener 
     protected void onRequestStart(SearchRequestContext searchRequestContext) {}
 
     @Override
-    protected void onRequestEnd(SearchPhaseContext context, SearchRequestContext searchRequestContext) {
+    protected void onRequestEnd(SearchRequestContext searchRequestContext) {
+        // The slow log describes the search that ran on the coordinator node. For a cross-cluster search that minimizes
+        // roundtrips and also targets local indices, that is the search of the local indices, while took covers the whole request.
+        final SearchPhaseContext context = searchRequestContext.getPhaseContext();
+        if (context == null) {
+            return;
+        }
         long tookInNanos = System.nanoTime() - searchRequestContext.getAbsoluteStartNanos();
 
         if (warnThreshold >= 0 && tookInNanos > warnThreshold && level.isLevelEnabledFor(SlowLogLevel.WARN)) {
@@ -169,7 +175,7 @@ public final class SearchRequestSlowLog extends SearchRequestOperationsListener 
     static final class SearchRequestSlowLogMessage extends OpenSearchLogMessage {
 
         SearchRequestSlowLogMessage(SearchPhaseContext context, long tookInNanos, SearchRequestContext searchRequestContext) {
-            super(prepareMap(context, tookInNanos, searchRequestContext), message(context, tookInNanos, searchRequestContext));
+            super(prepareMap(context, tookInNanos, searchRequestContext), "{}", message(context, tookInNanos, searchRequestContext));
         }
 
         private static Map<String, Object> prepareMap(

@@ -58,7 +58,8 @@ public class WorkloadGroupThrottleTracker {
     }
 
     /**
-     * Current in-flight count for a bucket, or 0 if the bucket has no active requests. Package-private for tests.
+     * Current in-flight count for a bucket, or 0 if the bucket has no active requests. The node-permit hand-off reads it
+     * to decide whether a closing permit's slot may pass to a waiting request under the current node_limit.
      * Note this returns 0 both for an absent bucket and for one that is present with a zero count; use
      * {@link #bucketCount()} to distinguish them.
      */

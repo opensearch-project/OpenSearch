@@ -158,6 +158,15 @@ public interface TranslogManager extends Closeable {
      */
     Releasable drainSync();
 
+    /**
+     * Uploads pending translog operations and drains further syncs for a primary relocation hand-off.
+     * The returned releasable resumes syncs if the hand-off fails.
+     */
+    default Releasable syncAndDrainForRelocation() throws IOException {
+        syncTranslog();
+        return drainSync();
+    }
+
     Translog.TranslogGeneration getTranslogGeneration();
 
     /**

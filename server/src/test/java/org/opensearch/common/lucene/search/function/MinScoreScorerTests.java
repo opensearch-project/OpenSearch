@@ -82,7 +82,7 @@ public class MinScoreScorerTests extends LuceneTestCase {
     }
 
     private static Weight fakeWeight() {
-        return new Weight(new MatchAllDocsQuery()) {
+        return new Weight(MatchAllDocsQuery.INSTANCE) {
 
             @Override
             public Explanation explain(LeafReaderContext context, int doc) throws IOException {

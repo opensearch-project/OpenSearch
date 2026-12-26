@@ -1235,7 +1235,7 @@ public abstract class AggregatorTestCase extends OpenSearchTestCase {
                     // TODO in the future we can make this more explicit with expectThrows(), when the exceptions are standardized
                     AssertionError failure = null;
                     try {
-                        searchAndReduce(indexSearcher, new MatchAllDocsQuery(), aggregationBuilder, fieldType);
+                        searchAndReduce(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregationBuilder, fieldType);
                         if (supportedVSTypes.contains(vst) == false || unsupportedMappedFieldTypes.contains(fieldType.typeName())) {
                             failure = new AssertionError(
                                 "Aggregator ["
@@ -1420,10 +1420,12 @@ public abstract class AggregatorTestCase extends OpenSearchTestCase {
             ThreadPool.terminate(aggTestThreadPool, 10, java.util.concurrent.TimeUnit.SECONDS);
             aggTestThreadPool = null;
         }
+        // last, so that a failed check does not leave anything open
+        afterClose();
     }
 
     /**
-     * Hook for checking things after all {@link Aggregator}s have been closed.
+     * Hook for checking things after all {@link Aggregator}s have been closed. It is called at the end of every test.
      */
     protected void afterClose() {}
 

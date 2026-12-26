@@ -51,9 +51,12 @@ import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.Bits;
 import org.opensearch.Version;
 import org.opensearch.common.Nullable;
+import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.script.ScoreScript;
 import org.opensearch.script.ScoreScript.ExplanationHolder;
 import org.opensearch.script.Script;
+import org.opensearch.script.ScriptException;
+import org.opensearch.search.query.QueryPhase;
 
 import java.io.IOException;
 import java.util.Objects;
@@ -64,6 +67,30 @@ import java.util.Objects;
  * @opensearch.internal
  */
 public class ScriptScoreQuery extends Query {
+
+    /**
+     * Runs a {@link ScoreScript} and lets a search timeout or task cancellation thrown while the script executes
+     * surface as the exception core expects, instead of a script error. A script engine such as Painless wraps every
+     * exception thrown while a script runs in a {@link ScriptException}; core's segment loop turns a
+     * {@link QueryPhase.TimeExceededException} into partial results and a {@link TaskCancelledException} into a
+     * cancelled task, but it does not unwrap a {@code ScriptException} around them. Only those two causes are
+     * unwrapped; every other script error is rethrown unchanged.
+     */
+    static double executeScript(ScoreScript scoreScript, ExplanationHolder explanation) {
+        try {
+            return scoreScript.execute(explanation);
+        } catch (ScriptException e) {
+            final Throwable cause = e.getCause();
+            if (cause instanceof QueryPhase.TimeExceededException) {
+                throw (QueryPhase.TimeExceededException) cause;
+            }
+            if (cause instanceof TaskCancelledException) {
+                throw (TaskCancelledException) cause;
+            }
+            throw e;
+        }
+    }
+
     private final Query subQuery;
     private final Script script;
     private final ScoreScript.LeafFactory scriptBuilder;
@@ -182,15 +209,15 @@ public class ScriptScoreQuery extends Query {
                 if (subQueryExplanation.isMatch() == false) {
                     return subQueryExplanation;
                 }
+                Scorer subQueryScorer = subQueryWeight.scorer(context);
+                if (subQueryScorer == null) {
+                    // The sub-query explains this document as a match but produces no scorer for this segment.
+                    // scorerSupplier() treats that state as "no matches on this segment", so report no match
+                    // instead of dereferencing a null scorer.
+                    return Explanation.noMatch("sub-query produced no scorer for this segment", subQueryExplanation);
+                }
                 ExplanationHolder explanationHolder = new ExplanationHolder();
-                Scorer scorer = new ScriptScorer(
-                    this,
-                    makeScoreScript(context),
-                    subQueryWeight.scorer(context),
-                    subQueryScoreMode,
-                    1f,
-                    explanationHolder
-                );
+                Scorer scorer = new ScriptScorer(this, makeScoreScript(context), subQueryScorer, subQueryScoreMode, 1f, explanationHolder);
                 int newDoc = scorer.iterator().advance(doc);
                 assert doc == newDoc; // subquery should have already matched above
                 float score = scorer.score(); // score without boost
@@ -306,7 +333,7 @@ public class ScriptScoreQuery extends Query {
         public float score() throws IOException {
             int docId = docID();
             scoreScript.setDocument(docId);
-            float score = (float) scoreScript.execute(explanation);
+            float score = (float) executeScript(scoreScript, explanation);
             if (score < 0f || Float.isNaN(score)) {
                 throw new IllegalArgumentException(
                     "script_score script returned an invalid score ["
@@ -377,7 +404,7 @@ public class ScriptScoreQuery extends Query {
         @Override
         public float score() throws IOException {
             scoreScript.setDocument(docId);
-            float score = (float) scoreScript.execute(explanation);
+            float score = (float) executeScript(scoreScript, explanation);
             if (score < 0f || Float.isNaN(score)) {
                 throw new IllegalArgumentException(
                     "script_score script returned an invalid score ["

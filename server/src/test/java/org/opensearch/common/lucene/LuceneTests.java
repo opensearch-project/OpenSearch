@@ -380,7 +380,7 @@ public class LuceneTests extends OpenSearchTestCase {
         try (DirectoryReader reader = w.getReader()) {
             // match_all does not match anything on an empty index
             IndexSearcher searcher = newSearcher(reader);
-            assertFalse(Lucene.exists(searcher, new MatchAllDocsQuery()));
+            assertFalse(Lucene.exists(searcher, MatchAllDocsQuery.INSTANCE));
         }
 
         Document doc = new Document();
@@ -391,7 +391,7 @@ public class LuceneTests extends OpenSearchTestCase {
 
         try (DirectoryReader reader = w.getReader()) {
             IndexSearcher searcher = newSearcher(reader);
-            assertTrue(Lucene.exists(searcher, new MatchAllDocsQuery()));
+            assertTrue(Lucene.exists(searcher, MatchAllDocsQuery.INSTANCE));
             assertFalse(Lucene.exists(searcher, new TermQuery(new Term("baz", "bar"))));
             assertTrue(Lucene.exists(searcher, new TermQuery(new Term("foo", "bar"))));
         }
@@ -538,7 +538,9 @@ public class LuceneTests extends OpenSearchTestCase {
     public void testWrapAllDocsLive() throws Exception {
         Directory dir = newDirectory();
         IndexWriterConfig config = newIndexWriterConfig().setSoftDeletesField(Lucene.SOFT_DELETES_FIELD)
-            .setMergePolicy(new SoftDeletesRetentionMergePolicy(Lucene.SOFT_DELETES_FIELD, MatchAllDocsQuery::new, newMergePolicy()));
+            .setMergePolicy(
+                new SoftDeletesRetentionMergePolicy(Lucene.SOFT_DELETES_FIELD, () -> MatchAllDocsQuery.INSTANCE, newMergePolicy())
+            );
         IndexWriter writer = new IndexWriter(dir, config);
         int numDocs = between(1, 10);
         Set<String> liveDocs = new HashSet<>();
@@ -567,7 +569,7 @@ public class LuceneTests extends OpenSearchTestCase {
             assertThat(reader.numDocs(), equalTo(liveDocs.size()));
             IndexSearcher searcher = new IndexSearcher(reader);
             Set<String> actualDocs = new HashSet<>();
-            TopDocs topDocs = searcher.search(new MatchAllDocsQuery(), Integer.MAX_VALUE);
+            TopDocs topDocs = searcher.search(MatchAllDocsQuery.INSTANCE, Integer.MAX_VALUE);
             for (ScoreDoc scoreDoc : topDocs.scoreDocs) {
                 actualDocs.add(storedFields.document(scoreDoc.doc).get("id"));
             }
@@ -579,7 +581,9 @@ public class LuceneTests extends OpenSearchTestCase {
     public void testWrapLiveDocsNotExposeAbortedDocuments() throws Exception {
         Directory dir = newDirectory();
         IndexWriterConfig config = newIndexWriterConfig().setSoftDeletesField(Lucene.SOFT_DELETES_FIELD)
-            .setMergePolicy(new SoftDeletesRetentionMergePolicy(Lucene.SOFT_DELETES_FIELD, MatchAllDocsQuery::new, newMergePolicy()))
+            .setMergePolicy(
+                new SoftDeletesRetentionMergePolicy(Lucene.SOFT_DELETES_FIELD, () -> MatchAllDocsQuery.INSTANCE, newMergePolicy())
+            )
             .setMaxFullFlushMergeWaitMillis(0);
         IndexWriter writer = new IndexWriter(dir, config);
         int numDocs = between(1, 10);
@@ -613,7 +617,7 @@ public class LuceneTests extends OpenSearchTestCase {
             assertThat(reader.numDocs(), equalTo(liveDocs.size()));
             IndexSearcher searcher = new IndexSearcher(reader);
             List<String> actualDocs = new ArrayList<>();
-            TopDocs topDocs = searcher.search(new MatchAllDocsQuery(), Integer.MAX_VALUE);
+            TopDocs topDocs = searcher.search(MatchAllDocsQuery.INSTANCE, Integer.MAX_VALUE);
             for (ScoreDoc scoreDoc : topDocs.scoreDocs) {
                 actualDocs.add(storedFields.document(scoreDoc.doc).get("id"));
             }

@@ -58,6 +58,7 @@ public interface Writeable {
         private static final Map<Class<?>, Writer<?>> WRITER_REGISTRY = new ConcurrentHashMap<>();
         private static final Map<Class<?>, Class<?>> WRITER_CUSTOM_CLASS_MAP = new ConcurrentHashMap<>();
         private static final Map<Byte, Reader<?>> READER_REGISTRY = new ConcurrentHashMap<>();
+        private static volatile boolean genericFastPathOverridden = false;
 
         /**
          * registers a streamable writer
@@ -68,6 +69,19 @@ public interface Writeable {
             if (WRITER_REGISTRY.putIfAbsent(clazz, writer) != null) {
                 throw new IllegalArgumentException("Streamable writer already registered for type [" + clazz.getName() + "]");
             }
+            if (StreamOutput.GENERIC_FAST_PATH_TYPES.contains(clazz)) {
+                genericFastPathOverridden = true;
+            }
+        }
+
+        static boolean isGenericFastPathOverridden() {
+            return genericFastPathOverridden;
+        }
+
+        // visible for testing
+        static void unregisterWriter(final Class<?> clazz) {
+            WRITER_REGISTRY.remove(clazz);
+            genericFastPathOverridden = WRITER_REGISTRY.keySet().stream().anyMatch(StreamOutput.GENERIC_FAST_PATH_TYPES::contains);
         }
 
         /**

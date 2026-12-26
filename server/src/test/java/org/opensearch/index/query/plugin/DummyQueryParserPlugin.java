@@ -54,7 +54,7 @@ public class DummyQueryParserPlugin extends Plugin implements SearchPlugin {
     }
 
     public static class DummyQuery extends Query {
-        private final Query matchAllDocsQuery = new MatchAllDocsQuery();
+        private final Query matchAllDocsQuery = MatchAllDocsQuery.INSTANCE;
 
         @Override
         public String toString(String field) {

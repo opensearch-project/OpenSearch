@@ -93,7 +93,7 @@ public class AvgBucketAggregatorTests extends AggregatorTestCase {
      * `reduce()` needed for testing this
      */
     public void testSameAggNames() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
 
         AvgAggregationBuilder avgBuilder = new AvgAggregationBuilder("foo").field(VALUE_FIELD);
         DateHistogramAggregationBuilder histo = new DateHistogramAggregationBuilder("histo").calendarInterval(DateHistogramInterval.YEAR)

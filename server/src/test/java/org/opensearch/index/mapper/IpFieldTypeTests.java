@@ -379,11 +379,11 @@ public class IpFieldTypeTests extends FieldTypeTestCase {
         );
 
         // Upper bound is the min IP and is not inclusive
-        assertEquals(new MatchNoDocsQuery(), ft.rangeQuery("::", "::", true, false, null, null, null, null));
+        assertEquals(MatchNoDocsQuery.INSTANCE, ft.rangeQuery("::", "::", true, false, null, null, null, null));
 
         // Lower bound is the max IP and is not inclusive
         assertEquals(
-            new MatchNoDocsQuery(),
+            MatchNoDocsQuery.INSTANCE,
             ft.rangeQuery(
                 "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
                 "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",

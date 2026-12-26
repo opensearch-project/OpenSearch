@@ -67,6 +67,16 @@ public interface IndicesRequest {
     }
 
     /**
+     * Determines whether the request can name indices of remote clusters, written as {@code cluster:index}, as a
+     * cross-cluster search does. When {@code true}, layers that resolve or authorize the indices of the request, such
+     * as security, should treat such names as indices of the remote cluster, which checks them, and not as names of
+     * local indices. When {@code false}, every name is a name of this cluster.
+     */
+    default boolean supportsRemoteIndices() {
+        return false;
+    }
+
+    /**
      * Replaceable interface.
      *
      * @opensearch.internal

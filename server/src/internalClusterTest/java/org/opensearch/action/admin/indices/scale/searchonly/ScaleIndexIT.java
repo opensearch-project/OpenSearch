@@ -206,6 +206,31 @@ public class ScaleIndexIT extends RemoteStoreBaseIntegTestCase {
     }
 
     /**
+     * Tests that a scale-down request rejected by validation leaves the index as it was.
+     */
+    public void testRejectedScaleDownLeavesIndexUnchanged() throws Exception {
+        internalCluster().startClusterManagerOnlyNode();
+        internalCluster().startDataOnlyNode();
+
+        createIndex(
+            TEST_INDEX,
+            Settings.builder().put(indexSettings()).put(SETTING_NUMBER_OF_SHARDS, 1).put(SETTING_NUMBER_OF_REPLICAS, 0).build()
+        );
+        ensureGreen(TEST_INDEX);
+        assertAcked(client().admin().indices().prepareScaleSearchOnly(TEST_INDEX, true).get());
+
+        // The index is already search-only, so a second scale-down is rejected
+        expectThrows(IllegalStateException.class, () -> client().admin().indices().prepareScaleSearchOnly(TEST_INDEX, true).get());
+
+        // Wait for the cluster manager to finish processing the rejected request
+        ensureGreen(TEST_INDEX);
+
+        // The rejected request must not leave the temporary scale-down block behind
+        ClusterState state = client().admin().cluster().prepareState().get().getState();
+        assertEquals(Set.of(IndexMetadata.INDEX_SEARCH_ONLY_BLOCK), state.blocks().indices().get(TEST_INDEX));
+    }
+
+    /**
      * Scenario 1: Tests search-only replicas recovery with persistent data directory
      * and cluster.remote_store.state.enabled=false
      */

@@ -86,7 +86,7 @@ public abstract class ConstantFieldType extends MappedFieldType {
         if (matches(pattern, false, context)) {
             return Queries.newMatchAllQuery();
         } else {
-            return new MatchNoDocsQuery();
+            return MatchNoDocsQuery.INSTANCE;
         }
     }
 
@@ -96,7 +96,7 @@ public abstract class ConstantFieldType extends MappedFieldType {
         if (matches(pattern, true, context)) {
             return Queries.newMatchAllQuery();
         } else {
-            return new MatchNoDocsQuery();
+            return MatchNoDocsQuery.INSTANCE;
         }
     }
 
@@ -109,7 +109,7 @@ public abstract class ConstantFieldType extends MappedFieldType {
                 return Queries.newMatchAllQuery();
             }
         }
-        return new MatchNoDocsQuery();
+        return MatchNoDocsQuery.INSTANCE;
     }
 
     @Override
@@ -123,7 +123,7 @@ public abstract class ConstantFieldType extends MappedFieldType {
         if (matches(pattern, caseInsensitive, context)) {
             return Queries.newMatchAllQuery();
         } else {
-            return new MatchNoDocsQuery();
+            return MatchNoDocsQuery.INSTANCE;
         }
     }
 
@@ -137,7 +137,7 @@ public abstract class ConstantFieldType extends MappedFieldType {
         if (matches(value, caseInsensitive, context)) {
             return Queries.newMatchAllQuery();
         } else {
-            return new MatchNoDocsQuery();
+            return MatchNoDocsQuery.INSTANCE;
         }
     }
 }

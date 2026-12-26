@@ -213,7 +213,7 @@ public class Bitmap64IndexQuery extends Query implements Accountable {
 
     @Override
     public Query rewrite(IndexSearcher searcher) throws IOException {
-        if (bitmap.isEmpty()) return new MatchNoDocsQuery();
+        if (bitmap.isEmpty()) return MatchNoDocsQuery.INSTANCE;
         return super.rewrite(searcher);
     }
 

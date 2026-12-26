@@ -272,7 +272,7 @@ public class GoogleCloudStorageServiceTests extends OpenSearchTestCase {
         service.refreshAndClearCache(GoogleCloudStorageClientSettings.load(settings));
 
         final var clientSettings = GoogleCloudStorageClientSettings.getClientSettings(settings, clientName);
-        final var truststoreSettings = clientSettings.getTruststoreSettings();
+        final var truststoreSettings = clientSettings.truststoreSettings();
         assertNotNull(truststoreSettings);
         assertTrue(truststoreSettings.isConfigured());
         assertEquals(truststorePath.toString(), truststoreSettings.path().toString());

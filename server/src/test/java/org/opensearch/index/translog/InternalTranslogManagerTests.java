@@ -27,6 +27,10 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 import static org.opensearch.index.seqno.SequenceNumbers.NO_OPS_PERFORMED;
 import static org.opensearch.index.translog.TranslogDeletionPolicies.createTranslogDeletionPolicy;
 import static org.hamcrest.Matchers.equalTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class InternalTranslogManagerTests extends TranslogManagerTestCase {
 
@@ -58,6 +62,43 @@ public class InternalTranslogManagerTests extends TranslogManagerTestCase {
             assertFalse("no fence means nothing can have superseded us", translogManager.isRemoteStoreFenceSuperseded());
             translogManager.transferFenceOwnership("target-allocation"); // no fence to hand over: a no-op, never a failure
             assertTrue("no fence means an aborted handoff may resume", translogManager.revertFenceOwnership());
+        } finally {
+            translogManager.close();
+        }
+    }
+
+    public void testSyncAndDrainForRelocationReleasesDrainWhenPostSyncListenerFails() throws IOException {
+        final Translog translog = mock(Translog.class);
+        final AtomicBoolean drainReleased = new AtomicBoolean();
+        when(translog.getGeneration()).thenReturn(new Translog.TranslogGeneration(translogUUID, 1));
+        when(translog.syncAndDrainForRelocation()).thenReturn(() -> drainReleased.set(true));
+        final TranslogFactory translogFactory = mock(TranslogFactory.class);
+        when(translogFactory.newTranslog(any(), anyString(), any(), any(), any(), any(), any(), any())).thenReturn(translog);
+        final RuntimeException listenerFailure = new RuntimeException("simulated post-sync listener failure");
+        final InternalTranslogManager translogManager = new InternalTranslogManager(
+            new TranslogConfig(shardId, primaryTranslogDir, INDEX_SETTINGS, BigArrays.NON_RECYCLING_INSTANCE, "", false),
+            primaryTerm,
+            () -> SequenceNumbers.NO_OPS_PERFORMED,
+            createTranslogDeletionPolicy(INDEX_SETTINGS),
+            shardId,
+            new ReleasableLock(new ReentrantReadWriteLock().readLock()),
+            () -> new LocalCheckpointTracker(NO_OPS_PERFORMED, NO_OPS_PERFORMED),
+            translogUUID,
+            new TranslogEventListener() {
+                @Override
+                public void onAfterTranslogSync() {
+                    throw listenerFailure;
+                }
+            },
+            () -> {},
+            translogFactory,
+            () -> Boolean.TRUE,
+            TranslogOperationHelper.DEFAULT
+        );
+        try {
+            RuntimeException actual = expectThrows(RuntimeException.class, translogManager::syncAndDrainForRelocation);
+            assertSame(listenerFailure, actual);
+            assertTrue("relocation drain was not released after listener failure", drainReleased.get());
         } finally {
             translogManager.close();
         }

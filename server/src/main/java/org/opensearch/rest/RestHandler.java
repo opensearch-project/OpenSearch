@@ -32,6 +32,7 @@
 
 package org.opensearch.rest;
 
+import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.core.xcontent.XContent;
 import org.opensearch.rest.RestRequest.Method;
@@ -39,6 +40,7 @@ import org.opensearch.transport.client.node.NodeClient;
 
 import java.util.Collections;
 import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -217,6 +219,7 @@ public interface RestHandler {
         protected final String path;
         protected final Method method;
         private final Set<Property> properties;
+        private final List<RestParameter<?>> parameters;
 
         /**
          * Properties that describe how a route should be handled.
@@ -235,11 +238,56 @@ public interface RestHandler {
         }
 
         public Route(Method method, String path, Property... properties) {
+            this(method, path, List.of(), properties);
+        }
+
+        /**
+         * Creates a route with parameter declarations. Declarations supplement consumption-based validation;
+         * they are not an exhaustive allow-list. Declared parameters must still be consumed by the handler.
+         * @param method HTTP method
+         * @param path registered path template
+         * @param parameters parameter declarations for this route
+         * @param properties route properties
+         */
+        @ExperimentalApi
+        public Route(Method method, String path, List<RestParameter<?>> parameters, Property... properties) {
+            this.parameters = List.copyOf(parameters);
+            validateParameters(method, path, this.parameters);
             this.path = path;
             this.method = method;
             EnumSet<Property> routeProperties = EnumSet.noneOf(Property.class);
             Collections.addAll(routeProperties, Objects.requireNonNull(properties, "Route properties must not be null"));
             this.properties = Collections.unmodifiableSet(routeProperties);
+        }
+
+        private static void validateParameters(Method method, String path, List<RestParameter<?>> parameters) {
+            if (parameters.isEmpty()) {
+                return;
+            }
+            Set<String> keys = new HashSet<>();
+            List<String> segments = List.of(path.split("/"));
+            for (RestParameter<?> parameter : parameters) {
+                String key = parameter.getKey();
+                if (keys.add(key) == false) {
+                    throw new IllegalArgumentException(
+                        "route [" + method + " " + path + "] declares parameter [" + key + "] more than once"
+                    );
+                }
+                if (parameter.isPath() != segments.contains("{" + key + "}")) {
+                    throw new IllegalArgumentException(
+                        "parameter [" + key + "] has inconsistent path metadata for route [" + method + " " + path + "]"
+                    );
+                }
+            }
+        }
+
+        /**
+         * Returns this route's immutable parameter declarations, also available without a live request.
+         * @return parameter declarations
+         */
+        @ExperimentalApi
+        public List<RestParameter<?>> parameters() {
+            return parameters;
         }
 
         public String getPath() {
@@ -294,7 +342,13 @@ public interface RestHandler {
         private final String deprecationMessage;
 
         public DeprecatedRoute(Method method, String path, String deprecationMessage) {
-            super(method, path);
+            this(method, path, deprecationMessage, List.of());
+        }
+
+        /** Creates a deprecated route with its own parameter declarations. */
+        @ExperimentalApi
+        public DeprecatedRoute(Method method, String path, String deprecationMessage, List<RestParameter<?>> parameters) {
+            super(method, path, parameters);
             this.deprecationMessage = deprecationMessage;
         }
 
@@ -323,7 +377,19 @@ public interface RestHandler {
          * @param deprecatedPath deprecated path
          */
         public ReplacedRoute(Method method, String path, Method deprecatedMethod, String deprecatedPath) {
-            super(method, path);
+            this(method, path, deprecatedMethod, deprecatedPath, List.of());
+        }
+
+        /** Creates a replacement route whose parameter declarations also apply to its deprecated route. */
+        @ExperimentalApi
+        public ReplacedRoute(
+            Method method,
+            String path,
+            Method deprecatedMethod,
+            String deprecatedPath,
+            List<RestParameter<?>> parameters
+        ) {
+            super(method, path, parameters);
             this.deprecatedMethod = deprecatedMethod;
             this.deprecatedPath = deprecatedPath;
         }
@@ -346,7 +412,9 @@ public interface RestHandler {
          * @param deprecatedPrefix deprecated prefix
          */
         public ReplacedRoute(Route route, String prefix, String deprecatedPrefix) {
-            this(route.getMethod(), prefix + route.getPath(), deprecatedPrefix + route.getPath());
+            super(route.getMethod(), prefix + route.getPath(), route.parameters(), route.properties.toArray(new Property[0]));
+            this.deprecatedMethod = route.getMethod();
+            this.deprecatedPath = deprecatedPrefix + route.getPath();
         }
 
         public String getDeprecatedPath() {

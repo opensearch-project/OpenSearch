@@ -300,16 +300,18 @@ public class BlobStoreTransferService implements TransferService {
         blobStore.blobContainer((BlobPath) path).deleteBlobsIgnoringIfNotExists(fileNames);
     }
 
+    // The async methods below must always complete the listener exactly once: callers such as the deleted-index
+    // translog cleanup keep per-shard state reserved until they hear back, and an exception that escaped to the pool's
+    // uncaught handler (BlobStoreException, AlreadyClosedException, an SDK runtime exception) would leave that state
+    // reserved for good. ActionListener.completeWith routes failures of the work to onFailure without also catching
+    // exceptions thrown by the listener's own onResponse.
+
     @Override
     public void deleteBlobsAsync(String threadpoolName, Iterable<String> path, List<String> fileNames, ActionListener<Void> listener) {
-        threadPool.executor(threadpoolName).execute(() -> {
-            try {
-                deleteBlobs(path, fileNames);
-                listener.onResponse(null);
-            } catch (IOException e) {
-                listener.onFailure(e);
-            }
-        });
+        threadPool.executor(threadpoolName).execute(() -> ActionListener.completeWith(listener, () -> {
+            deleteBlobs(path, fileNames);
+            return null;
+        }));
     }
 
     @Override
@@ -319,14 +321,10 @@ public class BlobStoreTransferService implements TransferService {
 
     @Override
     public void deleteAsync(String threadpoolName, Iterable<String> path, ActionListener<Void> listener) {
-        threadPool.executor(threadpoolName).execute(() -> {
-            try {
-                delete(path);
-                listener.onResponse(null);
-            } catch (IOException e) {
-                listener.onFailure(e);
-            }
-        });
+        threadPool.executor(threadpoolName).execute(() -> ActionListener.completeWith(listener, () -> {
+            delete(path);
+            return null;
+        }));
     }
 
     @Override
@@ -341,13 +339,7 @@ public class BlobStoreTransferService implements TransferService {
 
     @Override
     public void listFoldersAsync(String threadpoolName, Iterable<String> path, ActionListener<Set<String>> listener) {
-        threadPool.executor(threadpoolName).execute(() -> {
-            try {
-                listener.onResponse(listFolders(path));
-            } catch (IOException e) {
-                listener.onFailure(e);
-            }
-        });
+        threadPool.executor(threadpoolName).execute(() -> ActionListener.completeWith(listener, () -> listFolders(path)));
     }
 
     public void listAllInSortedOrder(Iterable<String> path, String filenamePrefix, int limit, ActionListener<List<BlobMetadata>> listener) {
@@ -365,7 +357,18 @@ public class BlobStoreTransferService implements TransferService {
         int limit,
         ActionListener<List<BlobMetadata>> listener
     ) {
-        threadPool.executor(threadpoolName).execute(() -> { listAllInSortedOrder(path, filenamePrefix, limit, listener); });
+        threadPool.executor(threadpoolName).execute(() -> {
+            // BlobContainer#listBlobsByPrefixInSortedOrder completes the listener itself (on success and on failure);
+            // only resolving the container is unguarded, so only that part is wrapped here.
+            final BlobContainer blobContainer;
+            try {
+                blobContainer = blobStore.blobContainer((BlobPath) path);
+            } catch (Exception e) {
+                listener.onFailure(e);
+                return;
+            }
+            blobContainer.listBlobsByPrefixInSortedOrder(filenamePrefix, limit, LEXICOGRAPHIC, listener);
+        });
     }
 
     private static long computeChecksum(byte[] bytes, String resourceDescription) throws ChecksumCombinationException {

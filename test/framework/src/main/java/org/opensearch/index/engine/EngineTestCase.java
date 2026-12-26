@@ -206,7 +206,7 @@ public abstract class EngineTestCase extends OpenSearchTestCase {
         }
         try (Engine.Searcher searcher = engine.acquireSearcher("test")) {
             final TotalHitCountCollector collector = new TotalHitCountCollector();
-            searcher.search(new MatchAllDocsQuery(), collector);
+            searcher.search(MatchAllDocsQuery.INSTANCE, collector);
             assertThat(collector.getTotalHits(), equalTo(numDocs));
         }
     }
@@ -1180,7 +1180,7 @@ public abstract class EngineTestCase extends OpenSearchTestCase {
         }
         try (Engine.Searcher searcher = engine.acquireSearcher("test")) {
             final TotalHitCountCollector collector = new TotalHitCountCollector();
-            searcher.search(new MatchAllDocsQuery(), collector);
+            searcher.search(MatchAllDocsQuery.INSTANCE, collector);
             assertThat(collector.getTotalHits(), equalTo(numDocs));
         }
     }

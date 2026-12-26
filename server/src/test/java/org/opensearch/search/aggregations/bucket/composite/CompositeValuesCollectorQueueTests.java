@@ -380,12 +380,12 @@ public class CompositeValuesCollectorQueueTests extends AggregatorTestCase {
                         size,
                         last
                     );
-                    final SortedDocsProducer docsProducer = sources[0].createSortedDocsProducerOrNull(reader, new MatchAllDocsQuery());
+                    final SortedDocsProducer docsProducer = sources[0].createSortedDocsProducerOrNull(reader, MatchAllDocsQuery.INSTANCE);
                     for (LeafReaderContext leafReaderContext : reader.leaves()) {
                         if (docsProducer != null && withProducer) {
                             assertEquals(
                                 DocIdSet.EMPTY,
-                                docsProducer.processLeaf(new MatchAllDocsQuery(), queue, leafReaderContext, false)
+                                docsProducer.processLeaf(MatchAllDocsQuery.INSTANCE, queue, leafReaderContext, false)
                             );
                         } else {
                             final LeafBucketCollector leafCollector = new LeafBucketCollector() {

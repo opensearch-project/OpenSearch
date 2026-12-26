@@ -35,6 +35,7 @@ package org.opensearch.indices;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.DataStream;
 import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.routing.RoutingPool;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.ValidationException;
@@ -70,9 +71,14 @@ import static org.opensearch.cluster.metadata.IndexMetadata.INDEX_NUMBER_OF_SHAR
 public class ShardLimitValidator {
 
     public static final String SETTING_MAX_SHARDS_PER_CLUSTER_KEY = "cluster.routing.allocation.total_shards_limit";
+    public static final int DEFAULT_MAX_SHARDS_PER_NODE = 1000;
+    /**
+     * Default per warm node shard limit, four times the per node limit for local shards.
+     */
+    public static final int DEFAULT_MAX_REMOTE_CAPABLE_SHARDS_PER_NODE = 4 * DEFAULT_MAX_SHARDS_PER_NODE;
     public static final Setting<Integer> SETTING_CLUSTER_MAX_SHARDS_PER_NODE = Setting.intSetting(
         "cluster.max_shards_per_node",
-        1000,
+        DEFAULT_MAX_SHARDS_PER_NODE,
         1,
         new MaxShardPerNodeLimitValidator(),
         Setting.Property.Dynamic,
@@ -90,7 +96,7 @@ public class ShardLimitValidator {
 
     public static final Setting<Integer> SETTING_CLUSTER_MAX_REMOTE_CAPABLE_SHARDS_PER_NODE = Setting.intSetting(
         "cluster.max_remote_capable_shards_per_node",
-        1000,
+        DEFAULT_MAX_REMOTE_CAPABLE_SHARDS_PER_NODE,
         1,
         new MaxRemoteCapableShardPerNodeLimitValidator(),
         Setting.Property.Dynamic,
@@ -343,9 +349,19 @@ public class ShardLimitValidator {
                 state.getMetadata().getTotalOpenIndexShards(),
                 getShardLimitPerNode(),
                 getShardLimitPerCluster(),
-                state.getNodes().getDataNodes().size(),
+                getLocalOnlyNodeCount(state),
                 shardPool
             );
+    }
+
+    /**
+     * Counts the data nodes that can hold {@link RoutingPool#LOCAL_ONLY} shards. When no data node can hold them, it
+     * counts all data nodes, so that the limit still applies and does not fall back to the cluster setup case.
+     */
+    private static int getLocalOnlyNodeCount(ClusterState state) {
+        final Map<String, DiscoveryNode> dataNodes = state.getNodes().getDataNodes();
+        final int localOnlyNodes = (int) dataNodes.values().stream().filter(RoutingPool::canHoldLocalOnlyShards).count();
+        return localOnlyNodes > 0 ? localOnlyNodes : dataNodes.size();
     }
 
     // package-private for testing

@@ -28,6 +28,8 @@
  * under the License.
  */
 
+import org.opensearch.gradle.info.BuildParams
+
 apply plugin: 'opensearch.testclusters'
 apply plugin: 'opensearch.standalone-rest-test'
 apply plugin: 'opensearch.rest-test'
@@ -51,5 +53,9 @@ integTest {
   doFirst {
     delete(repo)
     repo.mkdirs()
+  }
+  // FIPS test clusters require a keystore password, so reloading secure settings without one fails (as in rest-api-spec)
+  if (BuildParams.inFipsJvm) {
+    systemProperty 'tests.rest.denylist', ['nodes.reload_secure_settings/11_no_password/*'].join(",")
   }
 }

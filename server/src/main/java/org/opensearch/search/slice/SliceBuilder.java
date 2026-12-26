@@ -299,7 +299,7 @@ public class SliceBuilder implements Writeable, ToXContentObject {
 
             if (numSlicesInShard == 1) {
                 // this shard has only one slice so we must check all the documents
-                return new MatchAllDocsQuery();
+                return MatchAllDocsQuery.INSTANCE;
             }
             // get the new slice id for this shard
             int shardSlice = id / numShards;
@@ -310,7 +310,7 @@ public class SliceBuilder implements Writeable, ToXContentObject {
         }
         // the number of shards is greater than the number of slices. If we target this shard, we target all of it.
 
-        return new MatchAllDocsQuery();
+        return MatchAllDocsQuery.INSTANCE;
     }
 
     /**

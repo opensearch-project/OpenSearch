@@ -15,6 +15,7 @@ import org.opensearch.cluster.metadata.RepositoryMetadata;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.blobstore.AsyncMultiStreamBlobContainer;
 import org.opensearch.common.blobstore.BlobContainer;
+import org.opensearch.common.blobstore.BlobMetadata;
 import org.opensearch.common.blobstore.BlobPath;
 import org.opensearch.common.blobstore.BlobStore;
 import org.opensearch.common.blobstore.DeleteResult;
@@ -61,11 +62,13 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 import static org.opensearch.index.translog.transfer.TranslogTransferManager.CHECKPOINT_FILE_DATA_KEY;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
@@ -94,6 +97,49 @@ public class BlobStoreTransferServiceTests extends OpenSearchTestCase {
         );
         TransferService transferService = new BlobStoreTransferService(repository.blobStore(), threadPool);
         transferService.uploadBlob(transferFileSnapshot, repository.basePath(), WritePriority.HIGH, null);
+    }
+
+    /**
+     * Every async method must complete its listener even when the blob store throws an unchecked exception (for
+     * example {@code BlobStoreException} or {@code AlreadyClosedException}). Callers such as the deleted-index translog
+     * cleanup hold per-shard state until the listener fires; an exception that escaped to the pool's uncaught handler
+     * would leave that state held for good.
+     */
+    public void testAsyncMethodsReportRuntimeExceptionsToListener() throws Exception {
+        BlobStore blobStore = mock(BlobStore.class);
+        when(blobStore.blobContainer(any())).thenThrow(new IllegalStateException("blob store is closed"));
+        BlobStoreTransferService transferService = new BlobStoreTransferService(blobStore, threadPool);
+        BlobPath path = repository.basePath();
+
+        this.<Void>assertFailsWithRuntimeException(
+            listener -> transferService.deleteBlobsAsync(ThreadPool.Names.GENERIC, path, List.of("f"), listener)
+        );
+        this.<Void>assertFailsWithRuntimeException(listener -> transferService.deleteAsync(ThreadPool.Names.GENERIC, path, listener));
+        this.<Set<String>>assertFailsWithRuntimeException(
+            listener -> transferService.listFoldersAsync(ThreadPool.Names.GENERIC, path, listener)
+        );
+        this.<List<BlobMetadata>>assertFailsWithRuntimeException(
+            listener -> transferService.listAllInSortedOrderAsync(ThreadPool.Names.GENERIC, path, "metadata", Integer.MAX_VALUE, listener)
+        );
+    }
+
+    private <T> void assertFailsWithRuntimeException(Consumer<ActionListener<T>> call) throws Exception {
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        call.accept(new ActionListener<>() {
+            @Override
+            public void onResponse(T response) {
+                latch.countDown();
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                failure.set(e);
+                latch.countDown();
+            }
+        });
+        assertTrue("listener was never completed", latch.await(10, TimeUnit.SECONDS));
+        assertThat(failure.get(), instanceOf(IllegalStateException.class));
     }
 
     public void testUploadBlobFromByteArray() throws IOException {

@@ -85,7 +85,7 @@ public class ProfileScorerTests extends OpenSearchTestCase {
     }
 
     public void testPropagateMinCompetitiveScore() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
         Weight weight = query.createWeight(new IndexSearcher(new MultiReader()), ScoreMode.TOP_SCORES, 1f);
         FakeScorer fakeScorer = new FakeScorer(weight);
         QueryProfileBreakdown profile = new QueryProfileBreakdown(ProfileMetricUtil.getDefaultQueryProfileMetrics());
@@ -95,7 +95,7 @@ public class ProfileScorerTests extends OpenSearchTestCase {
     }
 
     public void testPropagateMaxScore() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
         Weight weight = query.createWeight(new IndexSearcher(new MultiReader()), ScoreMode.TOP_SCORES, 1f);
         FakeScorer fakeScorer = new FakeScorer(weight);
         QueryProfileBreakdown profile = new QueryProfileBreakdown(ProfileMetricUtil.getDefaultQueryProfileMetrics());
@@ -106,7 +106,7 @@ public class ProfileScorerTests extends OpenSearchTestCase {
     }
 
     public void testGetDelegate() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
         Weight weight = query.createWeight(new IndexSearcher(new MultiReader()), ScoreMode.TOP_SCORES, 1f);
         FakeScorer fakeScorer = new FakeScorer(weight);
         QueryProfileBreakdown profile = new QueryProfileBreakdown(ProfileMetricUtil.getDefaultQueryProfileMetrics());
@@ -118,7 +118,7 @@ public class ProfileScorerTests extends OpenSearchTestCase {
 
     @SuppressWarnings("unchecked")
     public void testImplementsProfilingWrapper() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
         Weight weight = query.createWeight(new IndexSearcher(new MultiReader()), ScoreMode.TOP_SCORES, 1f);
         FakeScorer fakeScorer = new FakeScorer(weight);
         QueryProfileBreakdown profile = new QueryProfileBreakdown(ProfileMetricUtil.getDefaultQueryProfileMetrics());
@@ -136,7 +136,7 @@ public class ProfileScorerTests extends OpenSearchTestCase {
         // Simulate nested profiling: a scorer wrapped in two ProfileScorer layers.
         // This tests that a plugin can iteratively unwrap through multiple profiling
         // layers via a generic Scorable reference (as received in LeafCollector.setScorer())
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
         Weight weight = query.createWeight(new IndexSearcher(new MultiReader()), ScoreMode.TOP_SCORES, 1f);
         FakeScorer fakeScorer = new FakeScorer(weight);
         QueryProfileBreakdown innerProfile = new QueryProfileBreakdown(ProfileMetricUtil.getDefaultQueryProfileMetrics());
@@ -162,7 +162,7 @@ public class ProfileScorerTests extends OpenSearchTestCase {
     }
 
     public void testGetChildren_delegatesToWrappedScorer() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
         Weight weight = query.createWeight(new IndexSearcher(new MultiReader()), ScoreMode.TOP_SCORES, 1f);
         FakeScorer fakeScorer = new FakeScorer(weight);
         QueryProfileBreakdown profile = new QueryProfileBreakdown(ProfileMetricUtil.getDefaultQueryProfileMetrics());

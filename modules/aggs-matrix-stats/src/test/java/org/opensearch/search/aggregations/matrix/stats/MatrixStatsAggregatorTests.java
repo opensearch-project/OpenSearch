@@ -70,7 +70,7 @@ public class MatrixStatsAggregatorTests extends AggregatorTestCase {
                 MatrixStatsAggregationBuilder aggBuilder = new MatrixStatsAggregationBuilder("my_agg").fields(
                     Collections.singletonList("field")
                 );
-                InternalMatrixStats stats = searchAndReduce(searcher, new MatchAllDocsQuery(), aggBuilder, ft);
+                InternalMatrixStats stats = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, aggBuilder, ft);
                 assertNull(stats.getStats());
                 assertEquals(0L, stats.getDocCount());
             }
@@ -89,7 +89,7 @@ public class MatrixStatsAggregatorTests extends AggregatorTestCase {
                 MatrixStatsAggregationBuilder aggBuilder = new MatrixStatsAggregationBuilder("my_agg").fields(
                     Collections.singletonList("bogus")
                 );
-                InternalMatrixStats stats = searchAndReduce(searcher, new MatchAllDocsQuery(), aggBuilder, ft);
+                InternalMatrixStats stats = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, aggBuilder, ft);
                 assertNull(stats.getStats());
                 assertEquals(0L, stats.getDocCount());
             }
@@ -124,7 +124,7 @@ public class MatrixStatsAggregatorTests extends AggregatorTestCase {
                 MatrixStatsAggregationBuilder aggBuilder = new MatrixStatsAggregationBuilder("my_agg").fields(
                     Arrays.asList(fieldA, fieldB)
                 );
-                InternalMatrixStats stats = searchAndReduce(searcher, new MatchAllDocsQuery(), aggBuilder, ftA, ftB);
+                InternalMatrixStats stats = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, aggBuilder, ftA, ftB);
                 multiPassStats.assertNearlyEqual(stats);
                 assertTrue(MatrixAggregationInspectionHelper.hasValue(stats));
             }
@@ -151,8 +151,8 @@ public class MatrixStatsAggregatorTests extends AggregatorTestCase {
                 MatrixStatsAggregationBuilder minAgg = new MatrixStatsAggregationBuilder("min_agg").fields(Collections.singletonList(field))
                     .multiValueMode(MultiValueMode.MIN);
 
-                InternalMatrixStats avgStats = searchAndReduce(searcher, new MatchAllDocsQuery(), avgAgg, ft);
-                InternalMatrixStats minStats = searchAndReduce(searcher, new MatchAllDocsQuery(), minAgg, ft);
+                InternalMatrixStats avgStats = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, avgAgg, ft);
+                InternalMatrixStats minStats = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, minAgg, ft);
 
                 double avg = avgStats.getMean(field);
                 double min = minStats.getMean(field);

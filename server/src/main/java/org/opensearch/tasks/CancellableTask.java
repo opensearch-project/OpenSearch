@@ -32,11 +32,17 @@
 
 package org.opensearch.tasks;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.apache.logging.log4j.message.ParameterizedMessage;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.SetOnce;
+import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.tasks.TaskId;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 import static org.opensearch.search.SearchService.NO_TIMEOUT;
@@ -47,6 +53,8 @@ import static org.opensearch.search.SearchService.NO_TIMEOUT;
  * @opensearch.internal
  */
 public abstract class CancellableTask extends Task {
+
+    private static final Logger logger = LogManager.getLogger(CancellableTask.class);
 
     private static class CancelledInfo {
         String reason;
@@ -68,6 +76,9 @@ public abstract class CancellableTask extends Task {
 
     private final SetOnce<CancelledInfo> cancelledInfo = new SetOnce<>();
     private final TimeValue cancelAfterTimeInterval;
+
+    // Guarded by this. The callbacks waiting for cancellation, null until the first is added and again once cancellation runs them.
+    private List<Runnable> onCancelledCallbacks;
 
     public CancellableTask(long id, String type, String action, String description, TaskId parentTaskId, Map<String, String> headers) {
         this(id, type, action, description, parentTaskId, headers, NO_TIMEOUT);
@@ -92,7 +103,61 @@ public abstract class CancellableTask extends Task {
     public void cancel(String reason) {
         assert reason != null;
         if (cancelledInfo.trySet(new CancelledInfo(reason))) {
-            onCancelled();
+            try {
+                onCancelled();
+            } finally {
+                runOnCancelledCallbacks();
+            }
+        }
+    }
+
+    /**
+     * Registers a callback that runs once when this task is cancelled. If the task is already cancelled, the callback runs
+     * right away on the calling thread. Otherwise it runs on the cancelling thread after {@link #onCancelled()}, even if that
+     * throws, so it should be quick. Callbacks never run under this task's lock, and one that throws is logged and does not
+     * stop the others.
+     *
+     * @param callback the callback to run on cancellation
+     * @return a {@link Releasable} that removes the callback. A callback that cancellation has already picked up still runs.
+     */
+    public Releasable addOnCancelledCallback(Runnable callback) {
+        // Checked under the lock that cancellation takes the callbacks with, so each callback runs exactly once, either
+        // from cancel or below.
+        synchronized (this) {
+            if (isCancelled() == false) {
+                if (onCancelledCallbacks == null) {
+                    onCancelledCallbacks = new ArrayList<>();
+                }
+                onCancelledCallbacks.add(callback);
+                return () -> removeOnCancelledCallback(callback);
+            }
+        }
+        runOnCancelledCallback(callback);
+        return () -> {};
+    }
+
+    private synchronized void removeOnCancelledCallback(Runnable callback) {
+        if (onCancelledCallbacks != null) {
+            onCancelledCallbacks.remove(callback);
+        }
+    }
+
+    private void runOnCancelledCallbacks() {
+        final List<Runnable> callbacks;
+        synchronized (this) {
+            callbacks = onCancelledCallbacks;
+            onCancelledCallbacks = null;
+        }
+        if (callbacks != null) {
+            callbacks.forEach(this::runOnCancelledCallback);
+        }
+    }
+
+    private void runOnCancelledCallback(Runnable callback) {
+        try {
+            callback.run();
+        } catch (Exception e) {
+            logger.warn(() -> new ParameterizedMessage("failed to run a cancellation callback of task [{}]", getId()), e);
         }
     }
 

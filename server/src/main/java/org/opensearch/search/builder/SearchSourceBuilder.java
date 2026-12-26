@@ -1222,6 +1222,45 @@ public final class SearchSourceBuilder implements Writeable, ToXContentObject, R
     }
 
     /**
+     * A copy of {@code source} safe for a caller that may call one of its additive setters ({@link #sort},
+     * {@link #indexBoost}, {@link #addRescorer}, {@link #fetchField}, {@link #docValueField},
+     * {@link #scriptField}, {@link #derivedField}, {@link #aggregation}, {@link #storedField}, ...).
+     * <p>
+     * {@link #shallowCopy()} does not give that safety: it assigns every one of those methods' backing
+     * collections to the copy by reference, not by value, so adding to one on the copy adds to
+     * {@code source}'s own too -- a caller that meant to leave {@code source} untouched has in fact
+     * changed it. This method copies each such collection instead, so the copy's own additions never
+     * reach {@code source}. Two of them are not lists but hold one: {@link #aggregations()} adds through
+     * an {@link AggregatorFactories.Builder} and {@link #storedFields()} through a
+     * {@link StoredFieldsContext}, so the copy gets one of its own
+     * ({@link AggregatorFactories.Builder#shallowCopy}, {@link StoredFieldsContext#StoredFieldsContext})
+     * rather than {@code source}'s.
+     * <p>
+     * What the copied collections hold is not itself copied: an aggregation, sort, rescorer or derived
+     * field both sources hold is the very same builder instance, so code that attached state to one of
+     * them before the search started still finds the same instance on the copy afterwards. Neither are
+     * {@link #query()}, {@link #postFilter()} and {@link #slice()}, which stay the instances
+     * {@code source} holds for the same reason; no additive setter adds through them. A caller that
+     * replaces any of these wholesale (as opposed to mutating it in place) is unaffected either way,
+     * since replacing sets a new reference on the copy without touching {@code source}'s.
+     */
+    public static SearchSourceBuilder copyForRewrite(SearchSourceBuilder source) {
+        SearchSourceBuilder copy = source.shallowCopy();
+        copy.sorts = source.sorts == null ? null : new ArrayList<>(source.sorts);
+        copy.rescoreBuilders = source.rescoreBuilders == null ? null : new ArrayList<>(source.rescoreBuilders);
+        copy.indexBoosts = new ArrayList<>(source.indexBoosts);
+        copy.fetchFields = source.fetchFields == null ? null : new ArrayList<>(source.fetchFields);
+        copy.docValueFields = source.docValueFields == null ? null : new ArrayList<>(source.docValueFields);
+        copy.scriptFields = source.scriptFields == null ? null : new ArrayList<>(source.scriptFields);
+        copy.derivedFields = source.derivedFields == null ? null : new ArrayList<>(source.derivedFields);
+        copy.extBuilders = new ArrayList<>(source.extBuilders);
+        copy.stats = source.stats == null ? null : new ArrayList<>(source.stats);
+        copy.aggregations = source.aggregations == null ? null : source.aggregations.shallowCopy();
+        copy.storedFieldsContext = source.storedFieldsContext == null ? null : new StoredFieldsContext(source.storedFieldsContext);
+        return copy;
+    }
+
+    /**
      * Create a shallow copy of this source replaced {@link #queryBuilder}, {@link #postQueryBuilder}, and {@link #sliceBuilder}. Used by
      * {@link #rewrite(QueryRewriteContext)}}.
      */

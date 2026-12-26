@@ -157,6 +157,8 @@ public class RestoreSnapshotRequest extends ClusterManagerNodeRequest<RestoreSna
 
     private boolean attachToDataStream = false;
 
+    private boolean preserveIndexUuid = false;
+
     public RestoreSnapshotRequest() {}
 
     /**
@@ -206,6 +208,9 @@ public class RestoreSnapshotRequest extends ClusterManagerNodeRequest<RestoreSna
         if (in.getVersion().onOrAfter(Version.V_3_8_0)) {
             attachToDataStream = in.readBoolean();
         }
+        if (in.getVersion().onOrAfter(Version.V_3_11_0)) {
+            preserveIndexUuid = in.readBoolean();
+        }
     }
 
     @Override
@@ -245,6 +250,9 @@ public class RestoreSnapshotRequest extends ClusterManagerNodeRequest<RestoreSna
         if (out.getVersion().onOrAfter(Version.V_3_8_0)) {
             out.writeBoolean(attachToDataStream);
         }
+        if (out.getVersion().onOrAfter(Version.V_3_11_0)) {
+            out.writeBoolean(preserveIndexUuid);
+        }
     }
 
     @Override
@@ -276,6 +284,12 @@ public class RestoreSnapshotRequest extends ClusterManagerNodeRequest<RestoreSna
                     "rename_replacement string size exceeds max allowed size of %s bytes",
                     MetadataCreateIndexService.MAX_INDEX_NAME_BYTES
                 ),
+                validationException
+            );
+        }
+        if (preserveIndexUuid && storageType == StorageType.REMOTE_SNAPSHOT) {
+            validationException = addValidationError(
+                "preserve_index_uuid is not supported with storage_type [" + StorageType.REMOTE_SNAPSHOT + "]",
                 validationException
             );
         }
@@ -732,6 +746,26 @@ public class RestoreSnapshotRequest extends ClusterManagerNodeRequest<RestoreSna
     }
 
     /**
+     * When {@code true}, a restored index that does not exist in the cluster keeps the index UUID recorded in the
+     * snapshot instead of a newly generated one. The restore fails if the snapshot has no index UUID or if another
+     * index in the cluster already uses that UUID. Defaults to {@code false}.
+     *
+     * @param preserveIndexUuid whether restored indices keep the index UUID from the snapshot
+     * @return this request
+     */
+    public RestoreSnapshotRequest preserveIndexUuid(boolean preserveIndexUuid) {
+        this.preserveIndexUuid = preserveIndexUuid;
+        return this;
+    }
+
+    /**
+     * Returns whether restored indices keep the index UUID recorded in the snapshot.
+     */
+    public boolean preserveIndexUuid() {
+        return preserveIndexUuid;
+    }
+
+    /**
      * Parses restore definition
      *
      * @param source restore definition
@@ -824,6 +858,8 @@ public class RestoreSnapshotRequest extends ClusterManagerNodeRequest<RestoreSna
                 aliasWriteIndexPolicy(AliasWriteIndexPolicy.fromString((String) entry.getValue()));
             } else if (name.equals("attach_to_data_stream")) {
                 attachToDataStream(nodeBooleanValue(entry.getValue(), "attach_to_data_stream"));
+            } else if (name.equals("preserve_index_uuid")) {
+                preserveIndexUuid(nodeBooleanValue(entry.getValue(), "preserve_index_uuid"));
             } else {
                 if (IndicesOptions.isIndicesOptions(name) == false) {
                     throw new IllegalArgumentException("Unknown parameter " + name);
@@ -883,6 +919,7 @@ public class RestoreSnapshotRequest extends ClusterManagerNodeRequest<RestoreSna
         }
         builder.field("alias_write_index_policy", aliasWriteIndexPolicy.name().toLowerCase(Locale.ROOT));
         builder.field("attach_to_data_stream", attachToDataStream);
+        builder.field("preserve_index_uuid", preserveIndexUuid);
         builder.endObject();
         return builder;
     }
@@ -916,7 +953,8 @@ public class RestoreSnapshotRequest extends ClusterManagerNodeRequest<RestoreSna
             && Objects.equals(sourceRemoteStoreRepository, that.sourceRemoteStoreRepository)
             && Objects.equals(sourceRemoteTranslogRepository, that.sourceRemoteTranslogRepository)
             && aliasWriteIndexPolicy == that.aliasWriteIndexPolicy
-            && attachToDataStream == that.attachToDataStream;
+            && attachToDataStream == that.attachToDataStream
+            && preserveIndexUuid == that.preserveIndexUuid;
         return equals;
     }
 
@@ -941,7 +979,8 @@ public class RestoreSnapshotRequest extends ClusterManagerNodeRequest<RestoreSna
             sourceRemoteStoreRepository,
             sourceRemoteTranslogRepository,
             aliasWriteIndexPolicy,
-            attachToDataStream
+            attachToDataStream,
+            preserveIndexUuid
         );
         result = 31 * result + Arrays.hashCode(indices);
         result = 31 * result + Arrays.hashCode(ignoreIndexSettings);

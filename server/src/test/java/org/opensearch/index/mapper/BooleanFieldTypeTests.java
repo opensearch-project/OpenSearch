@@ -114,9 +114,9 @@ public class BooleanFieldTypeTests extends FieldTypeTestCase {
 
         assertEquals(new TermQuery(new Term("field", "F")), ft.rangeQuery(false, true, true, false, null));
 
-        assertEquals(new MatchNoDocsQuery(), ft.rangeQuery(false, true, false, false, null));
+        assertEquals(MatchNoDocsQuery.INSTANCE, ft.rangeQuery(false, true, false, false, null));
 
-        assertEquals(new MatchNoDocsQuery(), ft.rangeQuery(false, true, false, false, null));
+        assertEquals(MatchNoDocsQuery.INSTANCE, ft.rangeQuery(false, true, false, false, null));
 
         assertEquals(new TermQuery(new Term("field", "F")), ft.rangeQuery(false, false, true, true, null));
 

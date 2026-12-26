@@ -47,6 +47,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.message.ParameterizedMessage;
 import org.opensearch.common.collect.MapBuilder;
+import org.opensearch.common.crypto.FipsApprovedOnlyMode;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.common.settings.SecureString;
@@ -60,7 +61,6 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
-import java.security.Security;
 import java.util.Enumeration;
 import java.util.Map;
 
@@ -141,7 +141,7 @@ public class GoogleCloudStorageService {
             }
 
             logger.debug(
-                () -> new ParameterizedMessage("creating GCS client with client_name [{}], endpoint [{}]", clientName, settings.getHost())
+                () -> new ParameterizedMessage("creating GCS client with client_name [{}], endpoint [{}]", clientName, settings.endpoint())
             );
             final Storage storage = createClient(settings, stats);
             clientCache = MapBuilder.newMapBuilder(clientCache).put(repositoryName, storage).immutableMap();
@@ -169,8 +169,8 @@ public class GoogleCloudStorageService {
 
         final HttpTransportOptions httpTransportOptions = new HttpTransportOptions(
             HttpTransportOptions.newBuilder()
-                .setConnectTimeout(toTimeout(clientSettings.getConnectTimeout()))
-                .setReadTimeout(toTimeout(clientSettings.getReadTimeout()))
+                .setConnectTimeout(toTimeout(clientSettings.connectTimeout()))
+                .setReadTimeout(toTimeout(clientSettings.readTimeout()))
                 .setHttpTransportFactory(() -> httpTransport)
         ) {
 
@@ -194,20 +194,20 @@ public class GoogleCloudStorageService {
         return AccessController.doPrivilegedChecked(() -> {
             try {
                 final NetHttpTransport.Builder builder = new NetHttpTransport.Builder();
-                final TruststoreSettings truststoreSettings = clientSettings.getTruststoreSettings();
+                final TruststoreSettings truststoreSettings = clientSettings.truststoreSettings();
                 builder.trustCertificates(loadTrustStore(truststoreSettings));
 
-                final ProxySettings proxySettings = clientSettings.getProxySettings();
+                final ProxySettings proxySettings = clientSettings.proxySettings();
                 if (proxySettings != ProxySettings.NO_PROXY_SETTINGS) {
-                    if (proxySettings.isAuthenticated()) {
+                    if (proxySettings.authenticated()) {
                         Authenticator.setDefault(new Authenticator() {
                             @Override
                             protected PasswordAuthentication getPasswordAuthentication() {
-                                return new PasswordAuthentication(proxySettings.getUsername(), proxySettings.getPassword().toCharArray());
+                                return new PasswordAuthentication(proxySettings.username(), proxySettings.password().toCharArray());
                             }
                         });
                     }
-                    builder.setProxy(new Proxy(proxySettings.getType(), proxySettings.getAddress()));
+                    builder.setProxy(new Proxy(proxySettings.type(), proxySettings.socketAddress()));
                 }
                 return builder.build();
             } catch (GeneralSecurityException e) {
@@ -231,7 +231,7 @@ public class GoogleCloudStorageService {
                 SecurityUtils.loadKeyStore(certTrustStore, trustStoreStream, truststorePassword.toString());
             }
             logger.debug("Loaded custom truststore from path: {} with type: {}", truststorePath, truststoreType);
-        } else if (Security.getProvider("BCFIPS") != null) {
+        } else if (FipsApprovedOnlyMode.isActive()) {
             // FIPS mode is active: create FIPS-compliant (BCFKS) truststore with Google default certs
             certTrustStore = createFipsCompliantGoogleTrustStore();
             logger.debug("Using FIPS-compliant Google default certificate trust store");
@@ -252,28 +252,28 @@ public class GoogleCloudStorageService {
             .setTransportOptions(httpTransportOptions)
             .setHeaderProvider(() -> {
                 final MapBuilder<String, String> mapBuilder = MapBuilder.newMapBuilder();
-                if (Strings.hasLength(clientSettings.getApplicationName())) {
-                    mapBuilder.put("user-agent", clientSettings.getApplicationName());
+                if (Strings.hasLength(clientSettings.applicationName())) {
+                    mapBuilder.put("user-agent", clientSettings.applicationName());
                 }
                 return mapBuilder.immutableMap();
             })
             .setStorageRetryStrategy(new GoogleShouldRetryStorageStrategy());
-        if (Strings.hasLength(clientSettings.getHost())) {
-            storageOptionsBuilder.setHost(clientSettings.getHost());
+        if (Strings.hasLength(clientSettings.endpoint())) {
+            storageOptionsBuilder.setHost(clientSettings.endpoint());
         }
-        if (Strings.hasLength(clientSettings.getProjectId())) {
-            storageOptionsBuilder.setProjectId(clientSettings.getProjectId());
+        if (Strings.hasLength(clientSettings.resolvedProjectId())) {
+            storageOptionsBuilder.setProjectId(clientSettings.resolvedProjectId());
         }
-        if (clientSettings.getCredential() == null) {
+        if (clientSettings.credential() == null) {
             logger.info("\"Application Default Credentials\" will be in use");
             final GoogleCredentials credentials = googleApplicationDefaultCredentials.get();
             if (credentials != null) {
                 storageOptionsBuilder.setCredentials(credentials);
             }
         } else {
-            ServiceAccountCredentials serviceAccountCredentials = clientSettings.getCredential();
+            ServiceAccountCredentials serviceAccountCredentials = clientSettings.credential();
             // override token server URI
-            final URI tokenServerUri = clientSettings.getTokenUri();
+            final URI tokenServerUri = clientSettings.tokenUri();
             if (Strings.hasLength(tokenServerUri.toString())) {
                 // Rebuild the service account credentials in order to use a custom Token url.
                 // This is mostly used for testing purpose.
@@ -281,7 +281,7 @@ public class GoogleCloudStorageService {
             }
             storageOptionsBuilder.setCredentials(serviceAccountCredentials);
         }
-        return AccessController.doPrivileged(() -> storageOptionsBuilder.build());
+        return AccessController.doPrivileged(storageOptionsBuilder::build);
     }
 
     /**

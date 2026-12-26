@@ -1,0 +1,71 @@
+{
+  "ingestion.index":{
+    "documentation":{
+      "url":"https://opensearch.org/docs/latest/api-reference/document-apis/pull-based-ingestion/",
+      "description":"Writes one document to the stream of a write-enabled pull-based index."
+    },
+    "stability":"experimental",
+    "url":{
+      "paths":[
+        {
+          "path":"/{index}/ingestion/_doc/{id}",
+          "methods":[
+            "PUT",
+            "POST"
+          ],
+          "parts":{
+            "id":{
+              "type":"string",
+              "description":"Document ID"
+            },
+            "index":{
+              "type":"string",
+              "description":"The pull-based index to write to, or an alias with a write index"
+            }
+          }
+        },
+        {
+          "path":"/{index}/ingestion/_doc",
+          "methods":[
+            "POST"
+          ],
+          "parts":{
+            "index":{
+              "type":"string",
+              "description":"The pull-based index to write to, or an alias with a write index"
+            }
+          }
+        }
+      ]
+    },
+    "params":{
+      "routing":{
+        "type":"string",
+        "description":"Specific routing value"
+      },
+      "pipeline":{
+        "type":"string",
+        "description":"The pipeline id to preprocess the document with before it is written"
+      },
+      "version":{
+        "type":"number",
+        "description":"Explicit version number for concurrency control"
+      },
+      "version_type":{
+        "type":"enum",
+        "options":[
+          "external"
+        ],
+        "description":"Version type; pull-based indices support only external versions"
+      },
+      "timeout":{
+        "type":"time",
+        "description":"How long to wait for the stream to acknowledge the write"
+      }
+    },
+    "body":{
+      "description":"The document",
+      "required":true
+    }
+  }
+}

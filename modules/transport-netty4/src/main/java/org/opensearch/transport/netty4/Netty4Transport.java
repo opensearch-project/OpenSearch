@@ -347,6 +347,15 @@ public class Netty4Transport extends TcpTransport {
         }, serverBootstraps::clear, () -> clientBootstrap = null);
     }
 
+    @Override
+    protected int[] eventLoopPendingTasks() {
+        SharedGroupFactory.SharedGroup group = sharedGroup;
+        if (group == null) {
+            return null;
+        }
+        return Netty4Utils.collectPendingTasks(group.getLowLevelGroup());
+    }
+
     protected class ClientChannelInitializer extends ChannelInitializer<Channel> {
 
         @Override

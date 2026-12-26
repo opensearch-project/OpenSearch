@@ -55,6 +55,7 @@ import org.opensearch.cluster.metadata.ComponentTemplate;
 import org.opensearch.cluster.metadata.ComposableIndexTemplate;
 import org.opensearch.cluster.metadata.DataStream;
 import org.opensearch.cluster.metadata.DataStreamMetadata;
+import org.opensearch.cluster.metadata.IndexGraveyard;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexTemplateMetadata;
 import org.opensearch.cluster.metadata.Metadata;
@@ -573,11 +574,18 @@ public class RestoreService implements ClusterStateApplier {
                                     IndexMetadata.Builder indexMdBuilder = IndexMetadata.builder(snapshotIndexMetadata)
                                         .state(IndexMetadata.State.OPEN)
                                         .index(renamedIndexName);
-                                    indexMdBuilder.settings(
-                                        Settings.builder()
-                                            .put(snapshotIndexMetadata.getSettings())
-                                            .put(IndexMetadata.SETTING_INDEX_UUID, UUIDs.randomBase64UUID())
-                                    );
+                                    // preserve_index_uuid keeps the snapshot's index UUID, otherwise a fresh one is generated
+                                    final String restoredIndexUuid = request.preserveIndexUuid()
+                                        ? validatePreservedIndexUuid(snapshotIndexMetadata, renamedIndexName, currentState)
+                                        : UUIDs.randomBase64UUID();
+                                    final Settings.Builder newIndexSettingsBuilder = Settings.builder()
+                                        .put(snapshotIndexMetadata.getSettings())
+                                        .put(IndexMetadata.SETTING_INDEX_UUID, restoredIndexUuid);
+                                    if (request.preserveIndexUuid()) {
+                                        // new history uuid so repository metadata dedup does not reuse the source index's blob
+                                        newIndexSettingsBuilder.put(SETTING_HISTORY_UUID, UUIDs.randomBase64UUID());
+                                    }
+                                    indexMdBuilder.settings(newIndexSettingsBuilder);
                                     createIndexService.addRemoteStoreCustomMetadata(indexMdBuilder, false, currentState);
                                     shardLimitValidator.validateShardLimit(
                                         renamedIndexName,
@@ -844,6 +852,68 @@ public class RestoreService implements ClusterStateApplier {
                             String.join(",", request.indices())
                         );
                         return settingsBuilder.build();
+                    }
+
+                    private String validatePreservedIndexUuid(
+                        IndexMetadata snapshotIndexMetadata,
+                        String renamedIndexName,
+                        ClusterState currentState
+                    ) {
+                        // remote segment and translog paths are keyed by index uuid, so reusing one can collide with old remote data
+                        if (isRemoteStoreBackedRestore(snapshotIndexMetadata, currentState)) {
+                            throw new SnapshotRestoreException(
+                                snapshot,
+                                "cannot restore index ["
+                                    + renamedIndexName
+                                    + "] with preserve_index_uuid: not supported for remote-store backed indices"
+                            );
+                        }
+                        final String indexUuid = snapshotIndexMetadata.getIndexUUID();
+                        if (indexUuid == null || IndexMetadata.INDEX_UUID_NA_VALUE.equals(indexUuid)) {
+                            throw new SnapshotRestoreException(
+                                snapshot,
+                                "cannot restore index ["
+                                    + renamedIndexName
+                                    + "] with preserve_index_uuid because the snapshot has no index uuid"
+                            );
+                        }
+                        for (final IndexMetadata existing : currentState.metadata().indices().values()) {
+                            if (indexUuid.equals(existing.getIndexUUID())) {
+                                throw new SnapshotRestoreException(
+                                    snapshot,
+                                    "cannot restore index ["
+                                        + renamedIndexName
+                                        + "] with preserve_index_uuid because index uuid ["
+                                        + indexUuid
+                                        + "] is already used by index ["
+                                        + existing.getIndex().getName()
+                                        + "]"
+                                );
+                            }
+                        }
+                        // a live index sharing a tombstone's uuid makes nodes fail to apply cluster state on restart or join
+                        for (final IndexGraveyard.Tombstone tombstone : currentState.metadata().indexGraveyard().getTombstones()) {
+                            if (indexUuid.equals(tombstone.getIndex().getUUID())) {
+                                throw new SnapshotRestoreException(
+                                    snapshot,
+                                    "cannot restore index ["
+                                        + renamedIndexName
+                                        + "] with preserve_index_uuid because index uuid ["
+                                        + indexUuid
+                                        + "] belongs to deleted index ["
+                                        + tombstone.getIndex().getName()
+                                        + "] that is still in the index graveyard"
+                                );
+                            }
+                        }
+                        return indexUuid;
+                    }
+
+                    private boolean isRemoteStoreBackedRestore(IndexMetadata snapshotIndexMetadata, ClusterState currentState) {
+                        return snapshotIndexMetadata.getSettings().getAsBoolean(SETTING_REMOTE_STORE_ENABLED, false)
+                            || RemoteStoreNodeAttribute.isRemoteDataAttributePresent(clusterService.getSettings())
+                            || currentState.nodes().getNodes().values().stream().anyMatch(DiscoveryNode::isRemoteSegmentStoreNode)
+                            || RemoteStoreNodeService.isMigratingToRemoteStore(clusterSettings);
                     }
 
                     private void populateIgnoredShards(String index, final Set<Integer> ignoreShards) {

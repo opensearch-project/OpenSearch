@@ -75,6 +75,19 @@ public class OpenSearchVegasLimitTests extends OpenSearchTestCase {
         assertTrue("drop should not increase limit: before=" + before + " after=" + after, after <= before);
     }
 
+    public void testLimitRecoversFromOne() {
+        // Regression test for #24030: LOG10(1) was 0, so alpha/beta/threshold and the
+        // increase step were all 0 and a limit that fell to 1 could never grow again.
+        // A large probeMultiplier keeps the random probe from resetting the baseline.
+        OpenSearchVegasLimit limit = OpenSearchVegasLimit.newBuilder().initialLimit(1).maxConcurrency(200).probeMultiplier(100000).build();
+        long baseRtt = TimeUnit.MILLISECONDS.toNanos(10);
+        limit.onSample(0, baseRtt, 1, false); // record noload baseline
+        assertEquals(1, limit.getLimit());
+
+        limit.onSample(0, baseRtt, 1, false); // healthy sample at the baseline RTT
+        assertTrue("limit should recover from 1, was " + limit.getLimit(), limit.getLimit() > 1);
+    }
+
     // -------------------------------------------------------------------------
     // upDriftFactor > 1 widens the no-drift window
     // -------------------------------------------------------------------------

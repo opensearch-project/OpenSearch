@@ -123,7 +123,7 @@ public class IpRangeAggregatorTests extends AggregatorTestCase {
             MappedFieldType fieldType = new IpFieldMapper.IpFieldType("field");
             try (IndexReader reader = w.getReader()) {
                 IndexSearcher searcher = new IndexSearcher(reader);
-                InternalBinaryRange range = searchAndReduce(searcher, new MatchAllDocsQuery(), builder, fieldType);
+                InternalBinaryRange range = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, builder, fieldType);
                 assertEquals(numRanges, range.getBuckets().size());
                 for (int i = 0; i < range.getBuckets().size(); i++) {
                     Tuple<BytesRef, BytesRef> expected = requestedRanges[i];
@@ -156,7 +156,7 @@ public class IpRangeAggregatorTests extends AggregatorTestCase {
                 .missing("192.168.100.42"); // Apparently we expect a string here
             try (IndexReader reader = w.getReader()) {
                 IndexSearcher searcher = new IndexSearcher(reader);
-                InternalBinaryRange range = searchAndReduce(searcher, new MatchAllDocsQuery(), builder, (MappedFieldType) null);
+                InternalBinaryRange range = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, builder, (MappedFieldType) null);
                 assertEquals(1, range.getBuckets().size());
             }
         }
@@ -174,10 +174,9 @@ public class IpRangeAggregatorTests extends AggregatorTestCase {
                 .missing(1234);
             try (IndexReader reader = w.getReader()) {
                 IndexSearcher searcher = new IndexSearcher(reader);
-                expectThrows(
-                    IllegalArgumentException.class,
-                    () -> { searchAndReduce(searcher, new MatchAllDocsQuery(), builder, (MappedFieldType) null); }
-                );
+                expectThrows(IllegalArgumentException.class, () -> {
+                    searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, builder, (MappedFieldType) null);
+                });
             }
         }
     }

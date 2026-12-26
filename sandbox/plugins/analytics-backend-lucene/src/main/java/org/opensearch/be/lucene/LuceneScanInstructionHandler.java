@@ -80,7 +80,7 @@ final class LuceneScanInstructionHandler implements FragmentInstructionHandler<S
     private Decoded decodeFragmentBytes(ShardScanExecutionContext shardCtx, IndexSearcher searcher) {
         byte[] bytes = shardCtx.getFragmentBytes();
         if (bytes == null || bytes.length == 0) {
-            return new Decoded(new MatchAllDocsQuery(), java.util.List.of());
+            return new Decoded(MatchAllDocsQuery.INSTANCE, java.util.List.of());
         }
         try (StreamInput rawInput = StreamInput.wrap(bytes)) {
             StreamInput input = new NamedWriteableAwareStreamInput(rawInput, shardCtx.getNamedWriteableRegistry());
@@ -95,7 +95,7 @@ final class LuceneScanInstructionHandler implements FragmentInstructionHandler<S
                 // the Lucene-driver scan path (count + non-count) executed by LuceneSearchExecEngine.
                 filterQuery = LuceneQueryConversionUtils.rewriteFieldExistsForSecondary(queryBuilder.toQuery(qsc));
             } else {
-                filterQuery = new MatchAllDocsQuery();
+                filterQuery = MatchAllDocsQuery.INSTANCE;
             }
             return new Decoded(filterQuery, columnNames);
         } catch (IOException e) {

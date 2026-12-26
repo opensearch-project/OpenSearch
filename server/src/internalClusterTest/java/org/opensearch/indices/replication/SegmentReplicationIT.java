@@ -29,6 +29,7 @@ import org.opensearch.action.admin.indices.alias.Alias;
 import org.opensearch.action.admin.indices.flush.FlushRequest;
 import org.opensearch.action.admin.indices.forcemerge.ForceMergeRequest;
 import org.opensearch.action.admin.indices.forcemerge.ForceMergeResponse;
+import org.opensearch.action.admin.indices.recovery.RecoveryResponse;
 import org.opensearch.action.admin.indices.stats.IndicesStatsRequest;
 import org.opensearch.action.admin.indices.stats.IndicesStatsResponse;
 import org.opensearch.action.get.GetResponse;
@@ -70,6 +71,7 @@ import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.index.IndexModule;
+import org.opensearch.index.IndexSettings;
 import org.opensearch.index.ReplicationStats;
 import org.opensearch.index.SegmentReplicationPerGroupStats;
 import org.opensearch.index.SegmentReplicationPressureService;
@@ -79,9 +81,12 @@ import org.opensearch.index.engine.Engine;
 import org.opensearch.index.engine.EngineConfig;
 import org.opensearch.index.engine.NRTReplicationReaderManager;
 import org.opensearch.index.shard.IndexShard;
+import org.opensearch.index.store.Store;
 import org.opensearch.index.store.StoreFileMetadata;
 import org.opensearch.indices.recovery.FileChunkRequest;
+import org.opensearch.indices.recovery.RecoveryState;
 import org.opensearch.indices.replication.checkpoint.PublishCheckpointAction;
+import org.opensearch.indices.replication.common.ReplicationLuceneIndex;
 import org.opensearch.indices.replication.common.ReplicationType;
 import org.opensearch.node.NodeClosedException;
 import org.opensearch.search.SearchService;
@@ -445,6 +450,111 @@ public class SegmentReplicationIT extends SegmentReplicationBaseIT {
 
         flushAndRefresh(INDEX_NAME);
         waitForSearchableDocs(initialDocCount, replica, primary);
+        verifyStoreContent();
+    }
+
+    public void testPeerRecoveryReusesUnchangedFilesAfterUpdates() throws Exception {
+        assumeFalse("this test exercises local peer recovery rather than remote-store recovery", segmentReplicationWithRemoteEnabled());
+
+        final String primaryNode = internalCluster().startDataOnlyNode();
+        createIndex(
+            INDEX_NAME,
+            Settings.builder()
+                .put(indexSettings())
+                .put(IndexSettings.PLUGGABLE_DATAFORMAT_ENABLED_SETTING.getKey(), false)
+                .put("index.refresh_interval", -1)
+                .build()
+        );
+        ensureYellowAndNoInitializingShards(INDEX_NAME);
+        assertFalse(getIndexShard(primaryNode, INDEX_NAME).indexSettings().isPluggableDataFormatEnabled());
+
+        final int documentCount = 500;
+        final String payload = randomAlphaOfLength(256);
+        for (int document = 0; document < documentCount; document++) {
+            client(primaryNode).prepareIndex(INDEX_NAME).setId(Integer.toString(document)).setSource("payload", payload).get();
+        }
+        final ForceMergeResponse forceMergeResponse = client().admin()
+            .indices()
+            .prepareForceMerge(INDEX_NAME)
+            .setMaxNumSegments(1)
+            .setFlush(true)
+            .get();
+        assertThat(forceMergeResponse.getFailedShards(), is(0));
+        assertThat(getLatestSegmentInfos(getIndexShard(primaryNode, INDEX_NAME)).size(), is(1));
+        refresh(INDEX_NAME);
+
+        final String replicaNode = internalCluster().startDataOnlyNode();
+        ensureGreen(INDEX_NAME);
+        waitForSearchableDocs(documentCount, primaryNode, replicaNode);
+        final Store.MetadataSnapshot replicaBeforeRestart = getIndexShard(replicaNode, INDEX_NAME).snapshotStoreMetadata();
+        final AtomicReference<Store.MetadataSnapshot> primaryAfterUpdates = new AtomicReference<>();
+
+        internalCluster().restartNode(replicaNode, new InternalTestCluster.RestartCallback() {
+            @Override
+            public Settings onNodeStopped(String nodeName) throws Exception {
+                client().admin()
+                    .indices()
+                    .prepareUpdateSettings(INDEX_NAME)
+                    .setSettings(
+                        Settings.builder()
+                            .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                            .put(IndexSettings.INDEX_TRANSLOG_RETENTION_AGE_SETTING.getKey(), -1)
+                            .put(IndexSettings.INDEX_TRANSLOG_RETENTION_SIZE_SETTING.getKey(), -1)
+                            .put(IndexSettings.INDEX_SOFT_DELETES_RETENTION_OPERATIONS_SETTING.getKey(), 0)
+                            .put(IndexSettings.INDEX_SOFT_DELETES_RETENTION_LEASE_PERIOD_SETTING.getKey(), "0s")
+                    )
+                    .get();
+                ensureGreen(INDEX_NAME);
+                client(primaryNode).prepareIndex(INDEX_NAME).setId("0").setSource("payload", payload, "updated", true).get();
+                final IndexShard primaryShard = getIndexShard(primaryNode, INDEX_NAME);
+                assertBusy(() -> assertThat(primaryShard.getLastKnownGlobalCheckpoint(), equalTo(primaryShard.getLocalCheckpoint())));
+                assertBusy(() -> {
+                    primaryShard.syncRetentionLeases();
+                    assertThat(primaryShard.getRetentionLeases().leases().size(), equalTo(1));
+                });
+                client().admin().indices().prepareFlush(INDEX_NAME).setForce(true).get();
+                // Advance the soft-deletes retention boundary so this restart must use file-based recovery.
+                client().admin().indices().prepareFlush(INDEX_NAME).setForce(true).get();
+                refresh(INDEX_NAME);
+                primaryAfterUpdates.set(primaryShard.snapshotStoreMetadata());
+                client().admin()
+                    .indices()
+                    .prepareUpdateSettings(INDEX_NAME)
+                    .setSettings(Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 1))
+                    .get();
+                ensureYellowAndNoInitializingShards(INDEX_NAME);
+                return super.onNodeStopped(nodeName);
+            }
+        });
+
+        ensureGreen(INDEX_NAME);
+        waitForSearchableDocs(documentCount, primaryNode, replicaNode);
+
+        final RecoveryResponse recoveryResponse = client().admin().indices().prepareRecoveries(INDEX_NAME).get();
+        final RecoveryState replicaRecovery = recoveryResponse.shardRecoveryStates()
+            .get(INDEX_NAME)
+            .stream()
+            .filter(state -> state.getPrimary() == false && state.getTargetNode().getName().equals(replicaNode))
+            .findFirst()
+            .orElseThrow();
+        final Set<String> expectedReusedFiles = primaryAfterUpdates.get().asMap().values().stream().filter(file -> {
+            final StoreFileMetadata replicaFile = replicaBeforeRestart.get(file.name());
+            return replicaFile != null && replicaFile.isSame(file);
+        }).map(StoreFileMetadata::name).collect(Collectors.toSet());
+        final Set<String> locallyReusedFiles = primaryAfterUpdates.get().recoveryDiff(replicaBeforeRestart).identical.stream()
+            .map(StoreFileMetadata::name)
+            .collect(Collectors.toSet());
+        final Set<String> actualReusedFiles = replicaRecovery.getIndex()
+            .fileDetails()
+            .stream()
+            .filter(ReplicationLuceneIndex.FileMetadata::reused)
+            .map(ReplicationLuceneIndex.FileMetadata::name)
+            .collect(Collectors.toSet());
+
+        assertFalse("the fixture must contain reusable files", expectedReusedFiles.isEmpty());
+        assertEquals("peer recovery should reuse every unchanged file", expectedReusedFiles, actualReusedFiles);
+        assertEquals("the source diff should reuse every unchanged file", expectedReusedFiles, locallyReusedFiles);
+        assertThat("segment replicas cannot replay translog operations", replicaRecovery.getTranslog().recoveredOperations(), equalTo(0));
         verifyStoreContent();
     }
 

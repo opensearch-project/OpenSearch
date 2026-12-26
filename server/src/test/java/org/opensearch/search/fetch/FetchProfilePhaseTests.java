@@ -174,7 +174,7 @@ public class FetchProfilePhaseTests extends IndexShardTestCase {
         private List<FieldAndFormat> fetchFields = Collections.emptyList();
 
         private ParsedQuery parsedQuery = null;
-        private Query query = new MatchAllDocsQuery();
+        private Query query = MatchAllDocsQuery.INSTANCE;
 
         private SearchHighlightContext highlightContext = null;
         private QueryShardContext externalQueryShardContext = null;
@@ -404,7 +404,7 @@ public class FetchProfilePhaseTests extends IndexShardTestCase {
 
         try (IndexReader reader = DirectoryReader.open(dir)) {
             IndexSearcher searcher = new IndexSearcher(reader);
-            TopDocs topDocs = searcher.search(new MatchAllDocsQuery(), maxResults);
+            TopDocs topDocs = searcher.search(MatchAllDocsQuery.INSTANCE, maxResults);
 
             int[] docIds = new int[Math.min(maxResults, topDocs.scoreDocs.length)];
             for (int i = 0; i < docIds.length; i++) {
@@ -470,7 +470,7 @@ public class FetchProfilePhaseTests extends IndexShardTestCase {
 
             try (IndexReader reader = DirectoryReader.open(dir)) {
                 QueryShardContext qsc = mock(QueryShardContext.class);
-                ParsedQuery pq = new ParsedQuery(new MatchAllDocsQuery(), Map.of("named", new MatchAllDocsQuery()));
+                ParsedQuery pq = new ParsedQuery(MatchAllDocsQuery.INSTANCE, Map.of("named", MatchAllDocsQuery.INSTANCE));
 
                 // Create a search context with only explain enabled
                 SearchContext context = new SearchContextBuilder(reader, docIds, indexShard).withSourceLoading()
@@ -507,7 +507,7 @@ public class FetchProfilePhaseTests extends IndexShardTestCase {
 
             try (IndexReader reader = DirectoryReader.open(dir)) {
                 QueryShardContext qsc = mock(QueryShardContext.class);
-                ParsedQuery pq = new ParsedQuery(new MatchAllDocsQuery());
+                ParsedQuery pq = new ParsedQuery(MatchAllDocsQuery.INSTANCE);
 
                 // Create a search context with only source loading enabled
                 SearchContext context = new SearchContextBuilder(reader, docIds, indexShard).withSourceLoading()  // Enable source loading
@@ -543,7 +543,7 @@ public class FetchProfilePhaseTests extends IndexShardTestCase {
 
             try (IndexReader reader = DirectoryReader.open(dir)) {
                 QueryShardContext qsc = mock(QueryShardContext.class);
-                ParsedQuery pq = new ParsedQuery(new MatchAllDocsQuery());
+                ParsedQuery pq = new ParsedQuery(MatchAllDocsQuery.INSTANCE);
 
                 // Create a search context with doc values enabled
                 SearchContext context = new SearchContextBuilder(reader, docIds, indexShard).withSourceLoading()
@@ -580,7 +580,7 @@ public class FetchProfilePhaseTests extends IndexShardTestCase {
 
             try (IndexReader reader = DirectoryReader.open(dir)) {
                 QueryShardContext qsc = mock(QueryShardContext.class);
-                ParsedQuery pq = new ParsedQuery(new MatchAllDocsQuery());
+                ParsedQuery pq = new ParsedQuery(MatchAllDocsQuery.INSTANCE);
 
                 // Create a search context with fetch fields enabled
                 SearchContext context = new SearchContextBuilder(reader, docIds, indexShard).withSourceLoading()
@@ -617,7 +617,7 @@ public class FetchProfilePhaseTests extends IndexShardTestCase {
 
             try (IndexReader reader = DirectoryReader.open(dir)) {
                 QueryShardContext qsc = mock(QueryShardContext.class);
-                ParsedQuery pq = new ParsedQuery(new MatchAllDocsQuery());
+                ParsedQuery pq = new ParsedQuery(MatchAllDocsQuery.INSTANCE);
 
                 // Create a search context with version enabled
                 SearchContext context = new SearchContextBuilder(reader, docIds, indexShard).withSourceLoading()
@@ -654,7 +654,7 @@ public class FetchProfilePhaseTests extends IndexShardTestCase {
 
             try (IndexReader reader = DirectoryReader.open(dir)) {
                 QueryShardContext qsc = mock(QueryShardContext.class);
-                ParsedQuery pq = new ParsedQuery(new MatchAllDocsQuery());
+                ParsedQuery pq = new ParsedQuery(MatchAllDocsQuery.INSTANCE);
 
                 // Create a search context with sequence number and primary term enabled
                 SearchContext context = new SearchContextBuilder(reader, docIds, indexShard).withSourceLoading()
@@ -693,7 +693,7 @@ public class FetchProfilePhaseTests extends IndexShardTestCase {
                 QueryShardContext qsc = mock(QueryShardContext.class);
 
                 // Create a parsed query with named queries for the MatchedQueriesPhase to extract
-                ParsedQuery pq = new ParsedQuery(new MatchAllDocsQuery(), Map.of("test_query", new MatchAllDocsQuery()));
+                ParsedQuery pq = new ParsedQuery(MatchAllDocsQuery.INSTANCE, Map.of("test_query", MatchAllDocsQuery.INSTANCE));
 
                 // Create a search context with the parsed query containing named queries
                 SearchContext context = new SearchContextBuilder(reader, docIds, indexShard).withSourceLoading()
@@ -729,7 +729,7 @@ public class FetchProfilePhaseTests extends IndexShardTestCase {
 
             try (IndexReader reader = DirectoryReader.open(dir)) {
                 QueryShardContext qsc = mock(QueryShardContext.class);
-                ParsedQuery pq = new ParsedQuery(new MatchAllDocsQuery());
+                ParsedQuery pq = new ParsedQuery(MatchAllDocsQuery.INSTANCE);
 
                 // Create highlight builder with stub highlighter
                 HighlightBuilder hb = new HighlightBuilder();
@@ -773,7 +773,7 @@ public class FetchProfilePhaseTests extends IndexShardTestCase {
 
             try (IndexReader reader = DirectoryReader.open(dir)) {
                 QueryShardContext qsc = mock(QueryShardContext.class);
-                ParsedQuery pq = new ParsedQuery(new MatchAllDocsQuery());
+                ParsedQuery pq = new ParsedQuery(MatchAllDocsQuery.INSTANCE);
 
                 // Create a search context with score tracking enabled
                 SearchContext context = new SearchContextBuilder(reader, docIds, indexShard).withSourceLoading()
@@ -810,7 +810,7 @@ public class FetchProfilePhaseTests extends IndexShardTestCase {
 
             try (IndexReader reader = DirectoryReader.open(dir)) {
                 QueryShardContext qsc = mock(QueryShardContext.class);
-                ParsedQuery pq = new ParsedQuery(new MatchAllDocsQuery());
+                ParsedQuery pq = new ParsedQuery(MatchAllDocsQuery.INSTANCE);
 
                 SearchContext context = new SearchContextBuilder(reader, docIds, indexShard).withSourceLoading()
                     .withStoredFields("_source")
@@ -905,7 +905,7 @@ public class FetchProfilePhaseTests extends IndexShardTestCase {
 
             try (IndexReader reader = DirectoryReader.open(dir)) {
                 QueryShardContext qsc = mock(QueryShardContext.class);
-                ParsedQuery pq = new ParsedQuery(new MatchAllDocsQuery());
+                ParsedQuery pq = new ParsedQuery(MatchAllDocsQuery.INSTANCE);
 
                 // Create the main search context
                 SearchContext mainContext = new SearchContextBuilder(reader, docIds, indexShard).withSourceLoading()

@@ -41,19 +41,19 @@ import org.opensearch.common.util.concurrent.ConcurrentCollections;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.shard.IndexShard;
 import org.opensearch.index.shard.IndexShardClosedException;
+import org.opensearch.index.shard.IndexShardState;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.ConcurrentMap;
 import java.util.stream.Collectors;
 
 /**
- * This class holds a collection of all on going replication events on the current node (i.e., the node is the target node
- * of those events). The class is used to guarantee concurrent semantics such that once an event was done/cancelled/failed
+ * This class holds a collection of all ongoing replication events on the current node (i.e., the node is the target node
+ * of those events). The class is used to guarantee concurrent semantics such that once an event was done/canceled/failed
  * no other thread will be able to find it. Last, the {@link ReplicationRef} inner class verifies that temporary files
- * and store will only be cleared once on going usage is finished.
+ * and store will only be cleared once ongoing usage is finished.
  *
  * @opensearch.internal
  */
@@ -85,9 +85,11 @@ public class ReplicationCollection<T extends ReplicationTarget> {
             if (isPresent) {
                 throw new ReplicationFailedException("Shard " + target.shardId() + " is already replicating");
             } else {
-                return start(target, activityTimeout);
+                register(target);
             }
         }
+        monitorOrCancelIfShardClosed(target, activityTimeout);
+        return target.getId();
     }
 
     /**
@@ -96,14 +98,28 @@ public class ReplicationCollection<T extends ReplicationTarget> {
      * @return the id of the new target event.
      */
     public long start(T target, TimeValue activityTimeout) {
-        startInternal(target, activityTimeout);
+        register(target);
+        monitorOrCancelIfShardClosed(target, activityTimeout);
         return target.getId();
     }
 
-    private void startInternal(T target, TimeValue activityTimeout) {
+    private void register(T target) {
         T existingTarget = onGoingTargetEvents.putIfAbsent(target.getId(), target);
         assert existingTarget == null : "found two Target instances with the same id";
         logger.trace("started {}", target.description());
+    }
+
+    /**
+     * Starts the monitor of a target that was just registered, or cancels the target if its shard has closed. A closing shard
+     * cancels the targets it finds registered. A target that registers after that would hold the store open with nothing left
+     * to end it. The target is registered before this check, so a concurrent close either finds it or is seen here. This runs
+     * outside the lock of the collection, as {@link #cancelForShard} cancels: a cancel notifies the listener and can close the store.
+     */
+    private void monitorOrCancelIfShardClosed(T target, TimeValue activityTimeout) {
+        if (target.indexShard.state() == IndexShardState.CLOSED) {
+            cancel(target.getId(), "shard closed");
+            return;
+        }
         threadPool.schedule(
             new ReplicationMonitor(target.getId(), target.lastAccessTime(), activityTimeout),
             activityTimeout,
@@ -132,8 +148,9 @@ public class ReplicationCollection<T extends ReplicationTarget> {
                 }
 
                 newTarget = (T) oldTarget.retryCopy();
-                startInternal(newTarget, activityTimeout);
+                register(newTarget);
             }
+            monitorOrCancelIfShardClosed(newTarget, activityTimeout);
 
             // Closes the current target
             boolean successfulReset = oldTarget.reset(newTarget.cancellableThreads());
@@ -171,7 +188,7 @@ public class ReplicationCollection<T extends ReplicationTarget> {
     public ReplicationRef<T> get(long id) {
         T status = onGoingTargetEvents.get(id);
         if (status != null && status.tryIncRef()) {
-            return new ReplicationRef<T>(status);
+            return new ReplicationRef<>(status);
         }
         return null;
     }
@@ -232,17 +249,17 @@ public class ReplicationCollection<T extends ReplicationTarget> {
      *
      * @param reason       reason for cancellation
      * @param shardId      shardId for which to cancel targets
-     * @return true if a target was cancelled
+     * @return true if a target was canceled
      */
     public boolean cancelForShard(ShardId shardId, String reason) {
         boolean cancelled = false;
         List<T> matchedTargets = new ArrayList<>();
         synchronized (onGoingTargetEvents) {
-            for (Iterator<T> it = onGoingTargetEvents.values().iterator(); it.hasNext();) {
-                T status = it.next();
-                if (status.indexShard().shardId().equals(shardId)) {
+            for (T status : onGoingTargetEvents.values()) {
+                // Targets can be concurrently removed and released by markAsDone/fail/cancel, so avoid indexShard(), which
+                // throws once the ref count drops to 0, and only cancel targets this call removed.
+                if (status.shardId().equals(shardId) && onGoingTargetEvents.remove(status.getId(), status)) {
                     matchedTargets.add(status);
-                    it.remove();
                 }
             }
         }
@@ -280,9 +297,9 @@ public class ReplicationCollection<T extends ReplicationTarget> {
         final List<T> replicationTargetList = onGoingTargetEvents.values()
             .stream()
             .filter(t -> t.indexShard.shardId().equals(shardId))
-            .collect(Collectors.toList());
+            .toList();
         assert replicationTargetList.size() <= 1 : "More than one on-going replication targets";
-        return replicationTargetList.size() > 0 ? replicationTargetList.get(0) : null;
+        return replicationTargetList.isEmpty() == false ? replicationTargetList.getFirst() : null;
     }
 
     /**
@@ -332,7 +349,7 @@ public class ReplicationCollection<T extends ReplicationTarget> {
         }
 
         @Override
-        protected void doRun() throws Exception {
+        protected void doRun() {
             T status = onGoingTargetEvents.get(id);
             if (status == null) {
                 logger.trace("[monitor] no status found for [{}], shutting down", id);

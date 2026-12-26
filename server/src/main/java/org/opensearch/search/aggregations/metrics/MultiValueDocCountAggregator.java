@@ -117,7 +117,6 @@ public class MultiValueDocCountAggregator extends NumericMetricsAggregator.Singl
             @Override
             public void collect(int doc, long bucket) throws IOException {
                 counts = bigArrays.grow(counts, bucket + 1);
-                int i = values.docValueCount();
                 if (values.advanceExact(doc) && values.docValueCount() > 1) {
                     counts.increment(bucket, 1);
                 }

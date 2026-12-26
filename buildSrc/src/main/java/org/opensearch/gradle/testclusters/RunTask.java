@@ -51,6 +51,7 @@ import java.util.Map;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 /**
  * Implementation of the "run" Gradle task used in run.gradle
@@ -135,6 +136,20 @@ public class RunTask extends DefaultTestClustersTask {
         return dataDir.toString();
     }
 
+    /**
+     * The seed hosts of a cluster's nodes. A cluster numbered from an offset joins the cluster another build runs on the
+     * default ports, so it seeds from that build's nodes, which listen on 9300 up to 9300 + offset - 1; otherwise the
+     * nodes seed from their own first node. {@code -Dtests.opensearch.discovery.seed_hosts} overrides these seeds.
+     */
+    static String seedHosts(int firstNodeIndex, String firstNodeTransportPort) {
+        if (firstNodeIndex == 0) {
+            return LOCALHOST_ADDRESS_PREFIX + firstNodeTransportPort;
+        }
+        return IntStream.range(0, firstNodeIndex)
+            .mapToObj(i -> LOCALHOST_ADDRESS_PREFIX + (DEFAULT_TRANSPORT_PORT + i))
+            .collect(Collectors.joining(","));
+    }
+
     @Override
     public void beforeStart() {
         int debugPort = DEFAULT_DEBUG_PORT;
@@ -168,6 +183,12 @@ public class RunTask extends DefaultTestClustersTask {
         }
 
         for (OpenSearchCluster cluster : getClusters()) {
+            if (cluster.getFirstNodeIndex() > 0 && transportPortOverridden) {
+                throw new GradleException(
+                    "-PstartNode cannot be combined with tests.opensearch.transport.port: nodes numbered from an offset take their "
+                        + "transport ports from the offset and join the cluster on the default ports"
+                );
+            }
             // A cluster numbered from an offset is another build's nodes joining the one on the default ports, so its
             // ports start at the same offset: node <cluster>-N listens on 9200 + N and 9300 + N.
             if (!httpPortOverridden) {
@@ -184,7 +205,8 @@ public class RunTask extends DefaultTestClustersTask {
             String firstNodeTransportPort = String.valueOf(transportPort);
             firstNode.setTransportPort(firstNodeTransportPort);
             transportPort++;
-            firstNode.setting("discovery.seed_hosts", LOCALHOST_ADDRESS_PREFIX + firstNodeTransportPort);
+            String seedHosts = seedHosts(cluster.getFirstNodeIndex(), firstNodeTransportPort);
+            firstNode.setting("discovery.seed_hosts", seedHosts);
             cluster.setPreserveDataDir(preserveData);
             for (OpenSearchNode node : cluster.getNodes()) {
                 if (node != firstNode) {
@@ -192,7 +214,7 @@ public class RunTask extends DefaultTestClustersTask {
                     httpPort++;
                     node.setTransportPort(String.valueOf(transportPort));
                     transportPort++;
-                    node.setting("discovery.seed_hosts", LOCALHOST_ADDRESS_PREFIX + firstNodeTransportPort);
+                    node.setting("discovery.seed_hosts", seedHosts);
                 }
                 additionalSettings.forEach(node::setting);
                 if (dataDir != null) {

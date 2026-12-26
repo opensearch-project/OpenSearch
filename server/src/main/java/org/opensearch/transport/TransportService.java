@@ -86,6 +86,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -1187,12 +1188,29 @@ public class TransportService extends AbstractLifecycleComponent
         )
     );
 
+    private volatile Set<String> additionalActionPrefixes = Set.of();
+
+    /**
+     * Sets the complete set of additional action name prefixes at bootstrap, before plugin handlers are constructed.
+     * Prefixes include the trailing {@code :} added by the action module.
+     */
+    public void setAdditionalActionPrefixes(Set<String> prefixes) {
+        additionalActionPrefixes = Set.copyOf(prefixes);
+    }
+
     protected void validateActionName(String actionName) {
         // TODO we should makes this a hard validation and throw an exception but we need a good way to add backwards layer
         // for it. Maybe start with a deprecation layer
-        if (isValidActionName(actionName) == false) {
-            logger.warn("invalid action name [" + actionName + "] must start with one of: " + TransportService.VALID_ACTION_PREFIXES);
+        Set<String> prefixes = additionalActionPrefixes;
+        if (isValidActionName(actionName) == false && matchesCustomActionPrefix(actionName, prefixes) == false) {
+            Set<String> validPrefixes = new TreeSet<>(VALID_ACTION_PREFIXES);
+            validPrefixes.addAll(prefixes);
+            logger.warn("invalid action name [{}] must start with one of: {}", actionName, validPrefixes);
         }
+    }
+
+    private static boolean matchesCustomActionPrefix(String actionName, Set<String> prefixes) {
+        return prefixes.stream().anyMatch(prefix -> actionName.length() > prefix.length() && actionName.startsWith(prefix));
     }
 
     /**

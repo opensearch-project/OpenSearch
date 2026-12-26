@@ -181,7 +181,7 @@ public class SeqNoFieldMapper extends MetadataFieldMapper {
                 l = parse(lowerTerm);
                 if (includeLower == false) {
                     if (l == Long.MAX_VALUE) {
-                        return new MatchNoDocsQuery();
+                        return MatchNoDocsQuery.INSTANCE;
                     }
                     ++l;
                 }
@@ -190,7 +190,7 @@ public class SeqNoFieldMapper extends MetadataFieldMapper {
                 u = parse(upperTerm);
                 if (includeUpper == false) {
                     if (u == Long.MIN_VALUE) {
-                        return new MatchNoDocsQuery();
+                        return MatchNoDocsQuery.INSTANCE;
                     }
                     --u;
                 }

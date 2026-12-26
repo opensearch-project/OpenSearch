@@ -74,7 +74,7 @@ public class VectorGeoShapeQueryProcessor {
         queryShape.visit(visitor);
         final List<LatLonGeometry> geometries = visitor.geometries();
         if (geometries.size() == 0) {
-            return new MatchNoDocsQuery();
+            return MatchNoDocsQuery.INSTANCE;
         }
         return LatLonShape.newGeometryQuery(fieldName, relation.getLuceneRelation(), geometries.toArray(new LatLonGeometry[0]));
     }

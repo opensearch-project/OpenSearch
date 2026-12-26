@@ -93,7 +93,7 @@ public class SumAggregatorTests extends AggregatorTestCase {
     private static final String FIELD_SCRIPT_NAME = "field_script";
 
     public void testNoDocs() throws IOException {
-        testAggregation(new MatchAllDocsQuery(), iw -> {
+        testAggregation(MatchAllDocsQuery.INSTANCE, iw -> {
             // Intentionally not writing any docs
         }, count -> {
             assertEquals(0L, count.getValue(), 0d);
@@ -102,7 +102,7 @@ public class SumAggregatorTests extends AggregatorTestCase {
     }
 
     public void testNoMatchingField() throws IOException {
-        testAggregation(new MatchAllDocsQuery(), iw -> {
+        testAggregation(MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new NumericDocValuesField("wrong_number", 7)));
             iw.addDocument(singleton(new NumericDocValuesField("wrong_number", 1)));
         }, count -> {
@@ -112,7 +112,7 @@ public class SumAggregatorTests extends AggregatorTestCase {
     }
 
     public void testNumericDocValues() throws IOException {
-        testAggregation(new MatchAllDocsQuery(), iw -> {
+        testAggregation(MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new NumericDocValuesField(FIELD_NAME, 1)));
             iw.addDocument(singleton(new NumericDocValuesField(FIELD_NAME, 2)));
             iw.addDocument(singleton(new NumericDocValuesField(FIELD_NAME, 1)));
@@ -162,7 +162,7 @@ public class SumAggregatorTests extends AggregatorTestCase {
     public void testStringField() throws IOException {
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> {
             testAggregation(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 iw -> { iw.addDocument(singleton(new SortedDocValuesField(FIELD_NAME, new BytesRef("1")))); },
                 count -> {
                     assertEquals(0L, count.getValue(), 0d);
@@ -209,7 +209,7 @@ public class SumAggregatorTests extends AggregatorTestCase {
     }
 
     private void verifySummationOfDoubles(double[] values, double expected, double delta) throws IOException {
-        testAggregation(sum("_name").field(FIELD_NAME), new MatchAllDocsQuery(), iw -> {
+        testAggregation(sum("_name").field(FIELD_NAME), MatchAllDocsQuery.INSTANCE, iw -> {
             /*
              * The sum agg uses a Kahan sumation on the shard to limit
              * floating point errors. But it doesn't ship the sums to the
@@ -266,7 +266,7 @@ public class SumAggregatorTests extends AggregatorTestCase {
 
                 final IndexSearcher searcher = newSearcher(multiReader, true, true);
 
-                final InternalSum internalSum = searchAndReduce(searcher, new MatchAllDocsQuery(), builder, fieldType);
+                final InternalSum internalSum = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, builder, fieldType);
                 assertEquals(sum, internalSum.getValue(), 0d);
                 assertTrue(AggregationInspectionHelper.hasValue(internalSum));
             }
@@ -341,7 +341,7 @@ public class SumAggregatorTests extends AggregatorTestCase {
 
         testAggregation(
             sum("_name").field(aggField.name()).missing(missingValue),
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             writer -> writer.addDocuments(docs),
             internalSum -> {
                 assertEquals(finalSum, internalSum.getValue(), 0d);
@@ -384,7 +384,7 @@ public class SumAggregatorTests extends AggregatorTestCase {
 
         testAggregation(
             builder,
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             writer -> writer.addDocuments(docs),
             internalSum -> verify.apply(finalSum, docs, internalSum),
             fieldType
@@ -450,7 +450,7 @@ public class SumAggregatorTests extends AggregatorTestCase {
                 AggregatorFactories factories = AggregatorFactories.builder()
                     .addAggregator(new SumAggregationBuilder("test").field(FIELD_NAME))
                     .build(
-                        createSearchContext(searcher, createIndexSettings(), new MatchAllDocsQuery(), null, defaultFieldType())
+                        createSearchContext(searcher, createIndexSettings(), MatchAllDocsQuery.INSTANCE, null, defaultFieldType())
                             .getQueryShardContext(),
                         null
                     );

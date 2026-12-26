@@ -90,7 +90,7 @@ public class CumulativeSumAggregatorTests extends AggregatorTestCase {
     private static final List<Integer> datasetValues = Arrays.asList(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
 
     public void testSimple() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
 
         DateHistogramAggregationBuilder aggBuilder = new DateHistogramAggregationBuilder("histo");
         aggBuilder.calendarInterval(DateHistogramInterval.DAY).field(HISTO_FIELD);
@@ -113,7 +113,7 @@ public class CumulativeSumAggregatorTests extends AggregatorTestCase {
      * First value from a derivative is null, so this makes sure the cusum can handle that
      */
     public void testDerivative() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
 
         DateHistogramAggregationBuilder aggBuilder = new DateHistogramAggregationBuilder("histo");
         aggBuilder.calendarInterval(DateHistogramInterval.DAY).field(HISTO_FIELD);
@@ -143,7 +143,7 @@ public class CumulativeSumAggregatorTests extends AggregatorTestCase {
     }
 
     public void testCount() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
 
         DateHistogramAggregationBuilder aggBuilder = new DateHistogramAggregationBuilder("histo");
         aggBuilder.dateHistogramInterval(DateHistogramInterval.DAY).field(HISTO_FIELD);
@@ -163,7 +163,7 @@ public class CumulativeSumAggregatorTests extends AggregatorTestCase {
     }
 
     public void testDocCount() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
 
         int numDocs = randomIntBetween(6, 20);
         int interval = randomIntBetween(2, 5);
@@ -212,7 +212,7 @@ public class CumulativeSumAggregatorTests extends AggregatorTestCase {
     }
 
     public void testMetric() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
 
         int numDocs = randomIntBetween(6, 20);
         int interval = randomIntBetween(2, 5);
@@ -273,7 +273,7 @@ public class CumulativeSumAggregatorTests extends AggregatorTestCase {
         int numValueBuckets = ((maxRandomValue - minRandomValue) / interval) + 1;
         long[] valueCounts = new long[numValueBuckets];
 
-        Query query = new MatchNoDocsQuery();
+        Query query = MatchNoDocsQuery.INSTANCE;
 
         HistogramAggregationBuilder aggBuilder = new HistogramAggregationBuilder("histo").field(VALUE_FIELD).interval(interval);
         aggBuilder.subAggregation(new SumAggregationBuilder("sum").field(VALUE_FIELD));

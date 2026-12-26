@@ -373,7 +373,7 @@ public abstract class AbstractGeometryQueryBuilder<QB extends AbstractGeometryQu
         final MappedFieldType fieldType = context.fieldMapper(fieldName);
         if (fieldType == null) {
             if (ignoreUnmapped) {
-                return new MatchNoDocsQuery();
+                return MatchNoDocsQuery.INSTANCE;
             } else {
                 throw new QueryShardException(context, "failed to find type for field [" + fieldName + "]");
             }

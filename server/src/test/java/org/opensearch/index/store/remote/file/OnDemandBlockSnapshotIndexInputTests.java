@@ -78,6 +78,30 @@ public class OnDemandBlockSnapshotIndexInputTests extends OpenSearchTestCase {
         runAllTestsFor(22);
     }
 
+    public void testZeroPartSizeReadsSingleBlob() throws IOException {
+        verifySingleBlobRead(ByteSizeValue.ZERO);
+    }
+
+    public void testNegativePartSizeReadsSingleBlob() throws IOException {
+        verifySingleBlobRead(new ByteSizeValue(-1));
+    }
+
+    private void verifySingleBlobRead(ByteSizeValue partSize) throws IOException {
+        var metadata = new StoreFileMetadata(FILE_NAME, FILE_SIZE, "", Version.LATEST);
+        var info = new BlobStoreIndexShardSnapshot.FileInfo("blob", metadata, partSize);
+        try (
+            FSDirectory directory = new MMapDirectory(path, lockFactory);
+            var input = new OnDemandBlockSnapshotIndexInput(info, directory, transferManager)
+        ) {
+            var parts = input.getBlobParts(4096, 6144);
+            assertEquals(1, parts.size());
+            var part = parts.getFirst();
+            assertEquals("blob", part.getBlobName());
+            assertEquals(4096, part.getPosition());
+            assertEquals(2048, part.getLength());
+        }
+    }
+
     public void testChunkedRepositoryWithBlockSizeGreaterThanChunkSize() throws IOException {
         verifyChunkedRepository(
             new ByteSizeValue(8, ByteSizeUnit.KB).getBytes(), // block Size

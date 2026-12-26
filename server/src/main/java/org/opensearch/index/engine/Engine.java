@@ -40,6 +40,7 @@ import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.SegmentCommitInfo;
@@ -1160,16 +1161,13 @@ public abstract class Engine implements LifecycleAware, Closeable {
         // first, go over and compute the search ones...
         try (Searcher searcher = acquireSearcher("segments", SearcherScope.EXTERNAL)) {
             for (LeafReaderContext ctx : searcher.getIndexReader().getContext().leaves()) {
-                fillSegmentInfo(Lucene.segmentReader(ctx.reader()), verbose, true, segments);
+                fillSegmentInfo(ctx.reader(), verbose, true, segments);
             }
         }
 
         try (Searcher searcher = acquireSearcher("segments", SearcherScope.INTERNAL)) {
             for (LeafReaderContext ctx : searcher.getIndexReader().getContext().leaves()) {
-                SegmentReader segmentReader = Lucene.segmentReader(ctx.reader());
-                if (segments.containsKey(segmentReader.getSegmentName()) == false) {
-                    fillSegmentInfo(segmentReader, verbose, false, segments);
-                }
+                fillSegmentInfo(ctx.reader(), verbose, false, segments);
             }
         }
 
@@ -1204,13 +1202,17 @@ public abstract class Engine implements LifecycleAware, Closeable {
         return segmentsArr;
     }
 
-    private void fillSegmentInfo(SegmentReader segmentReader, boolean verbose, boolean search, Map<String, Segment> segments) {
-        SegmentCommitInfo info = segmentReader.getSegmentInfo();
+    private void fillSegmentInfo(LeafReader reader, boolean verbose, boolean search, Map<String, Segment> segments) {
+        SegmentCommitInfo info = Lucene.segmentReader(reader).getSegmentInfo();
+        if (search == false && segments.containsKey(info.info.name)) {
+            return;
+        }
         assert segments.containsKey(info.info.name) == false;
         Segment segment = new Segment(info.info.name);
         segment.search = search;
-        segment.docCount = segmentReader.numDocs();
-        segment.delDocCount = segmentReader.numDeletedDocs();
+        // Unwrapping the reader for segment metadata can remove the soft-delete filter.
+        segment.docCount = reader.numDocs();
+        segment.delDocCount = reader.numDeletedDocs();
         segment.version = info.info.getVersion();
         segment.compound = info.info.getUseCompoundFile();
         try {

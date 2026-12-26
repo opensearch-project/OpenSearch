@@ -252,7 +252,7 @@ public class StatsAggregatorTests extends AggregatorTestCase {
             ) {
 
                 final IndexSearcher searcher = new IndexSearcher(multiReader);
-                final InternalStats stats = searchAndReduce(searcher, new MatchAllDocsQuery(), builder, ft);
+                final InternalStats stats = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, builder, ft);
 
                 assertEquals(expected.count, stats.getCount(), 0);
                 assertEquals(expected.sum, stats.getSum(), TOLERANCE);
@@ -428,7 +428,7 @@ public class StatsAggregatorTests extends AggregatorTestCase {
             try (IndexReader reader = indexWriter.getReader()) {
                 IndexSearcher searcher = new IndexSearcher(reader);
                 final MappedFieldType[] fieldTypesArray = fieldTypes.toArray(new MappedFieldType[0]);
-                final InternalStats stats = searchAndReduce(searcher, new MatchAllDocsQuery(), builder, fieldTypesArray);
+                final InternalStats stats = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, builder, fieldTypesArray);
                 verify.accept(stats);
             }
         }
@@ -529,7 +529,7 @@ public class StatsAggregatorTests extends AggregatorTestCase {
                 AggregatorFactories factories = AggregatorFactories.builder()
                     .addAggregator(new StatsAggregationBuilder("test").field("value"))
                     .build(
-                        createSearchContext(searcher, createIndexSettings(), new MatchAllDocsQuery(), null, fieldType)
+                        createSearchContext(searcher, createIndexSettings(), MatchAllDocsQuery.INSTANCE, null, fieldType)
                             .getQueryShardContext(),
                         null
                     );

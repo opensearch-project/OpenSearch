@@ -1018,7 +1018,7 @@ public class NumberFieldTypeTests extends FieldTypeTestCase {
         Directory dir = newDirectory();
         IndexWriter w = new IndexWriter(dir, new IndexWriterConfig());
         DirectoryReader reader = DirectoryReader.open(w);
-        assertEquals(new MatchNoDocsQuery(), ft.bitmapQuery(bitmap).rewrite(newSearcher(reader)));
+        assertEquals(MatchNoDocsQuery.INSTANCE, ft.bitmapQuery(bitmap).rewrite(newSearcher(reader)));
         reader.close();
         w.close();
         dir.close();
@@ -1058,7 +1058,7 @@ public class NumberFieldTypeTests extends FieldTypeTestCase {
         IndexWriter w = new IndexWriter(dir, new IndexWriterConfig());
         DirectoryReader reader = DirectoryReader.open(w);
 
-        assertEquals(new MatchNoDocsQuery(), ft.bitmapQuery(bitmap).rewrite(newSearcher(reader)));
+        assertEquals(MatchNoDocsQuery.INSTANCE, ft.bitmapQuery(bitmap).rewrite(newSearcher(reader)));
 
         reader.close();
         w.close();

@@ -17,14 +17,16 @@ import java.io.Closeable;
  * Produces messages to the partitions of a pull-based index's stream. Shard N reads partition N, so a message
  * written to partition N is indexed by shard N.
  *
- * <p>Implementations must be thread-safe: writes for the same index may arrive concurrently.
+ * <p>Implementations must be thread-safe: writes for the same index may arrive concurrently. {@link #write} must not
+ * block the calling thread, and {@link #close} completes or fails the writes still pending.
  */
 @ExperimentalApi
 public interface IngestionWriter extends Closeable {
 
     /**
      * Produces one message to a partition. The listener completes once the stream has acknowledged the message,
-     * with the message's position in that partition, or fails if the message could not be written.
+     * with the message's position in that partition, or fails if the message could not be written. The listener may be
+     * called on the stream client's own thread; callers keep the work done there short.
      *
      * @param partition the partition to write to
      * @param key       the message key

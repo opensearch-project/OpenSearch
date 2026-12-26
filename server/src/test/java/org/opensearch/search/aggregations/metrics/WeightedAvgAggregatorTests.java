@@ -69,7 +69,7 @@ public class WeightedAvgAggregatorTests extends AggregatorTestCase {
         MultiValuesSourceFieldConfig weightConfig = new MultiValuesSourceFieldConfig.Builder().setFieldName("weight_field").build();
         WeightedAvgAggregationBuilder aggregationBuilder = new WeightedAvgAggregationBuilder("_name").value(valueConfig)
             .weight(weightConfig);
-        testCase(new MatchAllDocsQuery(), aggregationBuilder, iw -> {
+        testCase(MatchAllDocsQuery.INSTANCE, aggregationBuilder, iw -> {
             // Intentionally not writing any docs
         }, avg -> {
             assertEquals(Double.NaN, avg.getValue(), 0);
@@ -82,7 +82,7 @@ public class WeightedAvgAggregatorTests extends AggregatorTestCase {
         MultiValuesSourceFieldConfig weightConfig = new MultiValuesSourceFieldConfig.Builder().setFieldName("weight_field").build();
         WeightedAvgAggregationBuilder aggregationBuilder = new WeightedAvgAggregationBuilder("_name").value(valueConfig)
             .weight(weightConfig);
-        testCase(new MatchAllDocsQuery(), aggregationBuilder, iw -> {
+        testCase(MatchAllDocsQuery.INSTANCE, aggregationBuilder, iw -> {
             iw.addDocument(singleton(new SortedNumericDocValuesField("wrong_number", 7)));
             iw.addDocument(singleton(new SortedNumericDocValuesField("wrong_number", 3)));
         }, avg -> {
@@ -96,7 +96,7 @@ public class WeightedAvgAggregatorTests extends AggregatorTestCase {
         MultiValuesSourceFieldConfig weightConfig = new MultiValuesSourceFieldConfig.Builder().setFieldName("weight_field").build();
         WeightedAvgAggregationBuilder aggregationBuilder = new WeightedAvgAggregationBuilder("_name").value(valueConfig)
             .weight(weightConfig);
-        testCase(new MatchAllDocsQuery(), aggregationBuilder, iw -> {
+        testCase(MatchAllDocsQuery.INSTANCE, aggregationBuilder, iw -> {
             iw.addDocument(singleton(new SortedNumericDocValuesField("value_field", 7)));
             iw.addDocument(singleton(new SortedNumericDocValuesField("value_field", 3)));
         }, avg -> {
@@ -110,7 +110,7 @@ public class WeightedAvgAggregatorTests extends AggregatorTestCase {
         MultiValuesSourceFieldConfig weightConfig = new MultiValuesSourceFieldConfig.Builder().setFieldName("weight_field").build();
         WeightedAvgAggregationBuilder aggregationBuilder = new WeightedAvgAggregationBuilder("_name").value(valueConfig)
             .weight(weightConfig);
-        testCase(new MatchAllDocsQuery(), aggregationBuilder, iw -> {
+        testCase(MatchAllDocsQuery.INSTANCE, aggregationBuilder, iw -> {
             iw.addDocument(singleton(new SortedNumericDocValuesField("weight_field", 7)));
             iw.addDocument(singleton(new SortedNumericDocValuesField("weight_field", 3)));
         }, avg -> {
@@ -124,7 +124,7 @@ public class WeightedAvgAggregatorTests extends AggregatorTestCase {
         MultiValuesSourceFieldConfig weightConfig = new MultiValuesSourceFieldConfig.Builder().setFieldName("weight_field").build();
         WeightedAvgAggregationBuilder aggregationBuilder = new WeightedAvgAggregationBuilder("_name").value(valueConfig)
             .weight(weightConfig);
-        testCase(new MatchAllDocsQuery(), aggregationBuilder, iw -> {
+        testCase(MatchAllDocsQuery.INSTANCE, aggregationBuilder, iw -> {
             iw.addDocument(
                 Arrays.asList(new SortedNumericDocValuesField("value_field", 7), new SortedNumericDocValuesField("weight_field", 1))
             );
@@ -145,7 +145,7 @@ public class WeightedAvgAggregatorTests extends AggregatorTestCase {
         MultiValuesSourceFieldConfig weightConfig = new MultiValuesSourceFieldConfig.Builder().setFieldName("weight_field").build();
         WeightedAvgAggregationBuilder aggregationBuilder = new WeightedAvgAggregationBuilder("_name").value(valueConfig)
             .weight(weightConfig);
-        testCase(new MatchAllDocsQuery(), aggregationBuilder, iw -> {
+        testCase(MatchAllDocsQuery.INSTANCE, aggregationBuilder, iw -> {
             iw.addDocument(
                 Arrays.asList(new SortedNumericDocValuesField("value_field", 7), new SortedNumericDocValuesField("weight_field", 2))
             );
@@ -300,7 +300,7 @@ public class WeightedAvgAggregatorTests extends AggregatorTestCase {
         MultiValuesSourceFieldConfig weightConfig = new MultiValuesSourceFieldConfig.Builder().setFieldName("weight_field").build();
         WeightedAvgAggregationBuilder aggregationBuilder = new WeightedAvgAggregationBuilder("_name").value(valueConfig)
             .weight(weightConfig);
-        testCase(new MatchAllDocsQuery(), aggregationBuilder, iw -> {
+        testCase(MatchAllDocsQuery.INSTANCE, aggregationBuilder, iw -> {
             iw.addDocument(Collections.singletonList(new SortedNumericDocValuesField("weight_field", 2)));
             iw.addDocument(Collections.singletonList(new SortedNumericDocValuesField("weight_field", 3)));
             iw.addDocument(Collections.singletonList(new SortedNumericDocValuesField("weight_field", 4)));
@@ -318,7 +318,7 @@ public class WeightedAvgAggregatorTests extends AggregatorTestCase {
             .build();
         WeightedAvgAggregationBuilder aggregationBuilder = new WeightedAvgAggregationBuilder("_name").value(valueConfig)
             .weight(weightConfig);
-        testCase(new MatchAllDocsQuery(), aggregationBuilder, iw -> {
+        testCase(MatchAllDocsQuery.INSTANCE, aggregationBuilder, iw -> {
             iw.addDocument(Collections.singletonList(new SortedNumericDocValuesField("value_field", 2)));
             iw.addDocument(Collections.singletonList(new SortedNumericDocValuesField("value_field", 3)));
             iw.addDocument(Collections.singletonList(new SortedNumericDocValuesField("value_field", 4)));
@@ -339,7 +339,7 @@ public class WeightedAvgAggregatorTests extends AggregatorTestCase {
 
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> testCase(new MatchAllDocsQuery(), aggregationBuilder, iw -> {
+            () -> testCase(MatchAllDocsQuery.INSTANCE, aggregationBuilder, iw -> {
                 iw.addDocument(
                     Arrays.asList(new SortedNumericDocValuesField("value_field", 2), new SortedNumericDocValuesField("weight_field", 1))
                 );
@@ -364,7 +364,7 @@ public class WeightedAvgAggregatorTests extends AggregatorTestCase {
 
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> testCase(new MatchAllDocsQuery(), aggregationBuilder, iw -> {
+            () -> testCase(MatchAllDocsQuery.INSTANCE, aggregationBuilder, iw -> {
                 iw.addDocument(
                     Arrays.asList(new SortedNumericDocValuesField("value_field", 2), new SortedNumericDocValuesField("weight_field", 1))
                 );
@@ -385,7 +385,7 @@ public class WeightedAvgAggregatorTests extends AggregatorTestCase {
         WeightedAvgAggregationBuilder aggregationBuilder = new WeightedAvgAggregationBuilder("_name").value(valueConfig)
             .weight(weightConfig);
 
-        testCase(new MatchAllDocsQuery(), aggregationBuilder, iw -> {
+        testCase(MatchAllDocsQuery.INSTANCE, aggregationBuilder, iw -> {
             iw.addDocument(
                 Arrays.asList(
                     new SortedNumericDocValuesField("value_field", 2),
@@ -422,7 +422,7 @@ public class WeightedAvgAggregatorTests extends AggregatorTestCase {
 
         AggregationExecutionException e = expectThrows(
             AggregationExecutionException.class,
-            () -> testCase(new MatchAllDocsQuery(), aggregationBuilder, iw -> {
+            () -> testCase(MatchAllDocsQuery.INSTANCE, aggregationBuilder, iw -> {
                 iw.addDocument(
                     Arrays.asList(
                         new SortedNumericDocValuesField("value_field", 2),
@@ -461,7 +461,7 @@ public class WeightedAvgAggregatorTests extends AggregatorTestCase {
         WeightedAvgAggregationBuilder aggregationBuilder = new WeightedAvgAggregationBuilder("_name").value(valueConfig)
             .weight(weightConfig)
             .format("0.00%");
-        testCase(new MatchAllDocsQuery(), aggregationBuilder, iw -> {
+        testCase(MatchAllDocsQuery.INSTANCE, aggregationBuilder, iw -> {
             iw.addDocument(
                 Arrays.asList(new SortedNumericDocValuesField("value_field", 7), new SortedNumericDocValuesField("weight_field", 1))
             );
@@ -514,7 +514,7 @@ public class WeightedAvgAggregatorTests extends AggregatorTestCase {
         MultiValuesSourceFieldConfig weightConfig = new MultiValuesSourceFieldConfig.Builder().setFieldName("weight_field").build();
         WeightedAvgAggregationBuilder aggregationBuilder = new WeightedAvgAggregationBuilder("_name").value(valueConfig)
             .weight(weightConfig);
-        testCase(new MatchAllDocsQuery(), aggregationBuilder, iw -> {
+        testCase(MatchAllDocsQuery.INSTANCE, aggregationBuilder, iw -> {
             for (double value : values) {
                 iw.addDocument(
                     Arrays.asList(

@@ -34,7 +34,7 @@ public class MultiSearchStatsIT extends OpenSearchIntegTestCase {
         refresh();
 
         int failureCount = randomIntBetween(0, 50);
-        int successCount = randomIntBetween(0, 50);
+        int successCount = randomIntBetween(failureCount == 0 ? 1 : 0, 50);
 
         MultiSearchRequestBuilder multiSearchRequestBuilder = client().prepareMultiSearch();
 

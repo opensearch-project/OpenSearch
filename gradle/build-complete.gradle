@@ -9,6 +9,7 @@
  * GitHub history for details.
  */
 
+import groovy.ant.AntBuilder
 import java.nio.file.Files
 
 String buildNumber = System.getenv('BUILD_NUMBER')
@@ -22,6 +23,7 @@ if (buildNumber) {
     }
 
     try {
+      AntBuilder ant = new AntBuilder()
       ant.tar(destfile: uploadFile, compression: "bzip2", longfile: "gnu") {
         fileset(dir: projectDir) {
           Set<File> fileSet = fileTree(projectDir) {

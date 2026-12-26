@@ -842,8 +842,70 @@ public abstract class StreamOutput extends OutputStream {
             return;
         }
         final Class<?> type = getGenericType(value);
+        // Fast path for common types: skips the Class-keyed getWriter lookup and writes the same bytes as WRITERS.
+        if (WriteableRegistry.isGenericFastPathOverridden() == false) {
+            if (type == String.class) {
+                writeByte((byte) 0);
+                writeString((String) value);
+                return;
+            } else if (type == BytesRef.class) {
+                writeByte((byte) 21);
+                writeBytesRef((BytesRef) value);
+                return;
+            } else if (writeGenericValueFastPath(type, value)) {
+                return;
+            }
+        }
         final Writer<Object> writer = getWriter(type);
         writer.write(this, value);
+    }
+
+    static final Set<Class<?>> GENERIC_FAST_PATH_TYPES = Set.of(
+        String.class,
+        BytesRef.class,
+        List.class,
+        Integer.class,
+        Long.class,
+        Float.class,
+        Double.class,
+        Boolean.class,
+        Byte.class,
+        Short.class
+    );
+
+    private boolean writeGenericValueFastPath(final Class<?> type, final Object value) throws IOException {
+        if (type == List.class) {
+            writeByte((byte) 7);
+            final List<?> list = (List<?>) value;
+            writeVInt(list.size());
+            for (Object item : list) {
+                writeGenericValue(item);
+            }
+        } else if (type == Integer.class) {
+            writeByte((byte) 1);
+            writeInt((Integer) value);
+        } else if (type == Long.class) {
+            writeByte((byte) 2);
+            writeLong((Long) value);
+        } else if (type == Float.class) {
+            writeByte((byte) 3);
+            writeFloat((Float) value);
+        } else if (type == Double.class) {
+            writeByte((byte) 4);
+            writeDouble((Double) value);
+        } else if (type == Boolean.class) {
+            writeByte((byte) 5);
+            writeBoolean((Boolean) value);
+        } else if (type == Byte.class) {
+            writeByte((byte) 11);
+            writeByte((Byte) value);
+        } else if (type == Short.class) {
+            writeByte((byte) 16);
+            writeShort((Short) value);
+        } else {
+            return false;
+        }
+        return true;
     }
 
     public static void checkWriteable(@Nullable Object value) throws IllegalArgumentException {

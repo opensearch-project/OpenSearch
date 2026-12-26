@@ -12,11 +12,14 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.ResourceNotFoundException;
 import org.opensearch.action.search.SearchExecutionGate;
+import org.opensearch.action.search.SearchScrollAction;
 import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterStateListener;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.metadata.WorkloadGroup;
+import org.opensearch.cluster.metadata.WorkloadGroupMetadata;
 import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.annotation.InternalApi;
 import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.lifecycle.AbstractLifecycleComponent;
 import org.opensearch.common.settings.Settings;
@@ -39,6 +42,7 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
@@ -73,13 +77,16 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
     private final Set<WorkloadGroup> deletedWorkloadGroups;
     private final NodeDuressTrackers nodeDuressTrackers;
     private final WorkloadGroupsStateAccessor workloadGroupsStateAccessor;
-    // Node-local in-flight counters per throttle bucket.
-    private final WorkloadGroupThrottleTracker throttleTracker = new WorkloadGroupThrottleTracker();
     private volatile WorkloadGroupSharedThrottleService sharedThrottleService;
     // Whether any workload group in the applied cluster state configures throttling; see isThrottlingActive.
     private volatile boolean throttlingConfigured;
+    // Each workload group's queue.size_per_bucket in the applied cluster state, with the queue settings it was read from. Read
+    // when the cluster state changes rather than on every admission (see queueSizePerBucket(WorkloadGroup)).
+    private volatile Map<String, QueueSize> queueSizePerBucketByGroup;
     // Whether the applied cluster state has any workload group; see isResourceLimitCheckActive.
     private volatile boolean hasWorkloadGroups;
+    // Node-local permits per throttle bucket and the queues of searches a node limit denied.
+    private final WorkloadGroupNodeThrottleService nodeThrottleService;
 
     public WorkloadGroupService(
         WorkloadGroupTaskCancellationService taskCancellationService,
@@ -127,6 +134,30 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         Set<WorkloadGroup> activeWorkloadGroups,
         Set<WorkloadGroup> deletedWorkloadGroups
     ) {
+        this(
+            taskCancellationService,
+            clusterService,
+            threadPool,
+            workloadManagementSettings,
+            nodeDuressTrackers,
+            workloadGroupsStateAccessor,
+            activeWorkloadGroups,
+            deletedWorkloadGroups,
+            new WorkloadGroupQueueService(threadPool, workloadGroupsStateAccessor)
+        );
+    }
+
+    WorkloadGroupService(
+        WorkloadGroupTaskCancellationService taskCancellationService,
+        ClusterService clusterService,
+        ThreadPool threadPool,
+        WorkloadManagementSettings workloadManagementSettings,
+        NodeDuressTrackers nodeDuressTrackers,
+        WorkloadGroupsStateAccessor workloadGroupsStateAccessor,
+        Set<WorkloadGroup> activeWorkloadGroups,
+        Set<WorkloadGroup> deletedWorkloadGroups,
+        WorkloadGroupQueueService queueService
+    ) {
         this.taskCancellationService = taskCancellationService;
         this.clusterService = clusterService;
         this.threadPool = threadPool;
@@ -134,9 +165,11 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         this.nodeDuressTrackers = nodeDuressTrackers;
         this.activeWorkloadGroups = activeWorkloadGroups;
         this.throttlingConfigured = anyGroupConfiguresThrottling(activeWorkloadGroups);
+        this.queueSizePerBucketByGroup = queueSizesByGroup(activeWorkloadGroups);
         this.hasWorkloadGroups = activeWorkloadGroups.isEmpty() == false;
         this.deletedWorkloadGroups = deletedWorkloadGroups;
         this.workloadGroupsStateAccessor = workloadGroupsStateAccessor;
+        this.nodeThrottleService = new WorkloadGroupNodeThrottleService(threadPool, queueService, this::getWorkloadGroupById);
         activeWorkloadGroups.forEach(workloadGroup -> this.workloadGroupsStateAccessor.addNewWorkloadGroup(workloadGroup.get_id()));
         this.workloadGroupsStateAccessor.addNewWorkloadGroup(WorkloadGroupTask.DEFAULT_WORKLOAD_GROUP_ID_SUPPLIER.get());
         this.clusterService.addListener(this);
@@ -146,11 +179,18 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
      * run at regular interval
      */
     void doRun() {
-        if (workloadManagementSettings.getWlmMode() == WlmMode.DISABLED) {
-            return;
+        final WlmMode wlmMode = workloadManagementSettings.getWlmMode();
+        if (wlmMode != WlmMode.ENABLED) {
+            nodeThrottleService.releaseQueuedRequestsWhileNotEnabled();
+            if (wlmMode == WlmMode.DISABLED) {
+                return;
+            }
         }
         taskCancellationService.cancelTasks(nodeDuressTrackers::isNodeInDuress, activeWorkloadGroups, deletedWorkloadGroups);
         taskCancellationService.pruneDeletedWorkloadGroups(deletedWorkloadGroups);
+        // Queue backstop. Fills slots a node_limit increase added, recovers a missed hand-off, and releases the buckets the
+        // live config no longer queues in.
+        nodeThrottleService.sweep();
     }
 
     /**
@@ -179,6 +219,10 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
 
     @Override
     public void clusterChanged(ClusterChangedEvent event) {
+        // Everything below derives from workload group metadata, so skip the cluster state changes that leave it alone.
+        if (event.changedCustomMetadataSet().contains(WorkloadGroupMetadata.TYPE) == false) {
+            return;
+        }
         // Retrieve the current and previous cluster states
         Metadata previousMetadata = event.previousState().metadata();
         Metadata currentMetadata = event.state().metadata();
@@ -186,6 +230,7 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         // Extract the workload groups from both the current and previous cluster states
         Map<String, WorkloadGroup> previousWorkloadGroups = previousMetadata.workloadGroups();
         Map<String, WorkloadGroup> currentWorkloadGroups = currentMetadata.workloadGroups();
+        Set<String> changedGroupIds = new HashSet<>();
 
         // Detect new workload groups added in the current cluster state
         for (String workloadGroupName : currentWorkloadGroups.keySet()) {
@@ -206,10 +251,15 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
                 this.deletedWorkloadGroups.add(deletedWorkloadGroup);
                 workloadGroupsStateAccessor.removeWorkloadGroup(deletedWorkloadGroup.get_id());
             }
+            if (Objects.equals(previousWorkloadGroups.get(workloadGroupName), currentWorkloadGroups.get(workloadGroupName)) == false) {
+                changedGroupIds.add(workloadGroupName);
+            }
         }
         this.activeWorkloadGroups = new HashSet<>(currentMetadata.workloadGroups().values());
         this.throttlingConfigured = anyGroupConfiguresThrottling(currentWorkloadGroups.values());
+        this.queueSizePerBucketByGroup = queueSizesByGroup(currentWorkloadGroups.values());
         this.hasWorkloadGroups = activeWorkloadGroups.isEmpty() == false;
+        nodeThrottleService.sweepGroupsAsync(changedGroupIds);
     }
 
     private static boolean anyGroupConfiguresThrottling(Iterable<WorkloadGroup> workloadGroups) {
@@ -272,7 +322,8 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
                 boolean shouldInclude = workloadGroupIds.contains("_all") || workloadGroupIds.contains(workloadGroupId);
                 if (shouldInclude) {
                     if (requestedBreached == null || requestedBreached == resourceLimitBreached(workloadGroupId, currentState)) {
-                        statsHolderMap.put(workloadGroupId, WorkloadGroupStatsHolder.from(currentState));
+                        long queueCurrent = nodeThrottleService.waitingDepth(workloadGroupId);
+                        statsHolderMap.put(workloadGroupId, WorkloadGroupStatsHolder.from(currentState, queueCurrent));
                     }
                 }
             });
@@ -374,17 +425,36 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
     }
 
     /**
+     * Whether the search task {@code taskId}, coordinated by this node, is parked in workload group
+     * {@code workloadGroupId}'s request queue waiting for a throttle permit. A point-in-time answer that a racing admission
+     * or cancellation can change at once. For monitoring callers such as Query Insights live queries.
+     *
+     * @param workloadGroupId the task's workload group id
+     * @param taskId the coordinator-local search task id
+     * @return {@code true} if the task is queued, {@code false} otherwise
+     */
+    @InternalApi
+    public boolean isQueued(String workloadGroupId, long taskId) {
+        return workloadGroupId != null && nodeThrottleService.isQueued(workloadGroupId, taskId);
+    }
+
+    /**
      * Admits a search against the node-local allowance ({@code node_limit}), then the shared allowance
      * ({@code shared_limit}, a cluster-wide overflow pool on top of every node's local allowance) if the local bucket is
      * full. While no node can own a shared bucket ({@link WorkloadGroupSharedThrottleService#hasEligibleOwner}),
-     * {@code shared_limit} is treated as unset. Only shared admission can complete asynchronously. A counted parent exempts
-     * nested searches at both tiers.
-     * MONITOR records would-be throttling without rejecting; SOFT and ENFORCED reject at the effective limit. Search actions
-     * reach this through {@link ThrottleAdmissionPolicy}; {@link SearchExecutionGate#execute} releases the permit.
+     * {@code shared_limit} is treated as unset. Only shared admission and a queued request complete asynchronously. A
+     * counted parent exempts nested searches at both tiers.
+     * MONITOR records would-be throttling without rejecting; SOFT and ENFORCED reject at the effective limit. A request
+     * denied by {@code node_limit} with no {@code shared_limit} to try waits for a node permit instead, if the group's
+     * {@code queue.size_per_bucket} allows it (see {@link #parkOrRejectNodeTierBreach}). While its bucket has waiting
+     * requests, a request first gives any free node permits to them, oldest first, so after a {@code node_limit} increase a
+     * new request waits behind them. Search actions reach this through {@link ThrottleAdmissionPolicy};
+     * {@link SearchExecutionGate#execute} releases the permit.
      *
      * @param task the search task to mark as counted when admitted against a throttle
      * @param parentAlreadyCounted supplies whether this task inherits an existing throttle charge
-     * @param listener receives a permit to release on completion, {@code null} when no permit is needed, or a 429
+     * @param listener receives a permit to release on completion, {@code null} when no permit is needed, a 429, or a
+     *                 {@link org.opensearch.core.tasks.TaskCancelledException} if the task is cancelled while queued
      */
     public void acquireThrottlePermit(WorkloadGroupTask task, BooleanSupplier parentAlreadyCounted, ActionListener<Releasable> listener) {
         final ThrottlePlan plan;
@@ -414,9 +484,10 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         }
 
         if (plan.nodeLimit() > 0) {
+            final String groupId = plan.workloadGroup().get_id();
             final Releasable localPermit;
             try {
-                localPermit = throttleTracker.tryAcquire(plan.bucketKey(), plan.nodeLimit());
+                localPermit = nodeThrottleService.tryAcquire(groupId, plan.bucketKey(), plan.nodeLimit());
             } catch (Exception e) {
                 logger.debug(
                     () -> "Skipping node-level throttle for workload group [" + task.getWorkloadGroupId() + "] due to an error",
@@ -433,13 +504,15 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         }
 
         if (plan.sharedLimit() < 1) {
-            deliverThrottleBreach(plan, false, task, listener);
+            // No shared tier to try (or a shared_limit no node can own) and the local allowance is exhausted. Park the
+            // request until a node permit frees, if the group queues and has room, else reject (or observe, in MONITOR).
+            parkOrRejectNodeTierBreach(plan, task, listener);
             return;
         }
         WorkloadGroupSharedThrottleService sharedService = sharedThrottleService;
         if (sharedService == null) {
             // Defensive (only test-built instances lack it): fail closed like any unanswerable shared acquire.
-            deliverThrottleBreach(plan, true, task, listener);
+            deliverThrottleBreach(plan, true, false, task, listener);
             return;
         }
         final boolean monitor = plan.workloadGroup().getResiliencyMode() == MutableWorkloadGroupFragment.ResiliencyMode.MONITOR;
@@ -449,7 +522,7 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
             listener.onResponse(permit);
         }, e -> {
             if (WorkloadGroupSharedThrottleService.isDenial(e)) {
-                deliverThrottleBreach(plan, false, task, listener);
+                deliverThrottleBreach(plan, false, false, task, listener);
             } else if (e instanceof OpenSearchRejectedExecutionException && monitor == false) {
                 // The search pool rejected the hand-off (permit already released): a real 429, not a throttle breach.
                 listener.onFailure(e);
@@ -458,7 +531,7 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
                 if (WorkloadGroupSharedThrottleService.isUnavailable(e) == false) {
                     logger.debug(() -> "Shared throttle for workload group [" + task.getWorkloadGroupId() + "] failed", e);
                 }
-                deliverThrottleBreach(plan, true, task, listener);
+                deliverThrottleBreach(plan, true, false, task, listener);
             }
         }));
     }
@@ -466,11 +539,12 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
     private void deliverThrottleBreach(
         ThrottlePlan plan,
         boolean sharedUnavailable,
+        boolean queueFull,
         WorkloadGroupTask task,
         ActionListener<Releasable> listener
     ) {
         try {
-            onThrottleBreach(plan, sharedUnavailable, task);
+            onThrottleBreach(plan, sharedUnavailable, queueFull, task);
         } catch (OpenSearchRejectedExecutionException e) {
             listener.onFailure(e);
             return;
@@ -478,7 +552,26 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         listener.onResponse(null);
     }
 
-    private void onThrottleBreach(ThrottlePlan plan, boolean sharedUnavailable, WorkloadGroupTask task) {
+    // Parks a node-tier breach if the group queues and has room, else delivers the breach (the queue-full wording if the
+    // group queues but had no room). MONITOR never parks.
+    private void parkOrRejectNodeTierBreach(ThrottlePlan plan, WorkloadGroupTask task, ActionListener<Releasable> listener) {
+        final String groupId = plan.workloadGroup().get_id();
+        // A scroll page is not queued. It is not cancelled when its client disconnects, so a page that waited past the client's
+        // timeout would still run later and consume the page the client retries for.
+        if (plan.queueSizePerBucket() <= 0
+            || plan.workloadGroup().getResiliencyMode() == MutableWorkloadGroupFragment.ResiliencyMode.MONITOR
+            || SearchScrollAction.NAME.equals(task.getAction())) {
+            deliverThrottleBreach(plan, false, false, task, listener);
+            return;
+        }
+        if (nodeThrottleService.park(groupId, plan.bucketKey(), task, plan.queueSizePerBucket(), listener) == false) {
+            // Queueing is enabled (checked above), so a refusal means the bucket or group queue is full.
+            deliverThrottleBreach(plan, false, true, task, listener);
+        }
+    }
+
+    // queueFull: the group queues, but its queue had no room for this request (never true in MONITOR, which never parks).
+    private void onThrottleBreach(ThrottlePlan plan, boolean sharedUnavailable, boolean queueFull, WorkloadGroupTask task) {
         if (plan.workloadGroup().getResiliencyMode() == MutableWorkloadGroupFragment.ResiliencyMode.MONITOR) {
             if (logger.isDebugEnabled()) {
                 logger.debug("Request would be throttled (monitor mode, not rejected): {}.", throttleDescription(plan, sharedUnavailable));
@@ -488,7 +581,10 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
             return;
         }
         recordThrottleStat(plan.workloadGroup().get_id(), false);
-        throw new OpenSearchRejectedExecutionException("Request throttled: " + throttleDescription(plan, sharedUnavailable) + ".");
+        final String queueSuffix = queueFull ? ", and its request queue is full" : "";
+        throw new OpenSearchRejectedExecutionException(
+            "Request throttled: " + throttleDescription(plan, sharedUnavailable) + queueSuffix + "."
+        );
     }
 
     private static String throttleDescription(ThrottlePlan plan, boolean sharedUnavailable) {
@@ -548,10 +644,51 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
             return null;
         }
         String bucketKey = workloadGroupId + BUCKET_KEY_DELIMITER + by + BUCKET_KEY_DELIMITER + byValue;
-        return new ThrottlePlan(workloadGroup, bucketKey, by, byValue, nodeLimit, sharedLimit);
+        int queueSizePerBucket = queueSizePerBucket(workloadGroup);
+        return new ThrottlePlan(workloadGroup, bucketKey, by, byValue, nodeLimit, sharedLimit, queueSizePerBucket);
     }
 
-    private record ThrottlePlan(WorkloadGroup workloadGroup, String bucketKey, String by, String byValue, int nodeLimit, int sharedLimit) {
+    // The cached size if it was read from the same queue settings as this group's, else this group's own size. The cache is
+    // written by the listener, so for a moment after a change it can still hold the old settings, and a plan must not pair
+    // the new config with the old size. Settings equality, not identity, keeps the cache valid when a full cluster state
+    // re-creates an unchanged group.
+    private int queueSizePerBucket(WorkloadGroup workloadGroup) {
+        final Settings queue = workloadGroup.getMutableWorkloadGroupFragment().getQueue();
+        final QueueSize cached = queueSizePerBucketByGroup.get(workloadGroup.get_id());
+        if (cached != null && Objects.equals(cached.queue(), queue)) {
+            return cached.sizePerBucket();
+        }
+        return queueSizePerBucket(queue);
+    }
+
+    private static Map<String, QueueSize> queueSizesByGroup(Iterable<WorkloadGroup> workloadGroups) {
+        Map<String, QueueSize> sizes = new HashMap<>();
+        for (WorkloadGroup workloadGroup : workloadGroups) {
+            final Settings queue = workloadGroup.getMutableWorkloadGroupFragment().getQueue();
+            sizes.put(workloadGroup.get_id(), new QueueSize(queue, queueSizePerBucket(queue)));
+        }
+        return sizes;
+    }
+
+    private record QueueSize(Settings queue, int sizePerBucket) {
+    }
+
+    // queue.size_per_bucket, or 0 (queueing disabled, reject immediately) when unset or unreadable. A config this node
+    // considers invalid was accepted leniently on deserialization, and it must disable queueing, not throttling.
+    private static int queueSizePerBucket(Settings queue) {
+        if (queue == null || queue.isEmpty()) {
+            return 0;
+        }
+        try {
+            WorkloadGroupQueueSettings.validate(queue);
+            return WorkloadGroupQueueSettings.SIZE_PER_BUCKET.get(queue);
+        } catch (IllegalArgumentException e) {
+            return 0;
+        }
+    }
+
+    private record ThrottlePlan(WorkloadGroup workloadGroup, String bucketKey, String by, String byValue, int nodeLimit, int sharedLimit,
+        int queueSizePerBucket) {
     }
 
     /**

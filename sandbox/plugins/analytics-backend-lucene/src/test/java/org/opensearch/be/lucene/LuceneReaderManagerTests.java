@@ -586,7 +586,7 @@ public class LuceneReaderManagerTests extends OpenSearchTestCase {
         CatalogSnapshot snap1 = stubSnapshot(1);
         rm.afterRefresh(true, snap1);
         LuceneReader lr1 = rm.getReader(snap1);
-        assertEquals(0, new IndexSearcher(lr1.directoryReader()).count(new MatchAllDocsQuery()));
+        assertEquals(0, new IndexSearcher(lr1.directoryReader()).count(MatchAllDocsQuery.INSTANCE));
         assertTrue(lr1.generationToSegmentName().isEmpty());
 
         // Add doc1 in generation 10, refresh.
@@ -594,18 +594,18 @@ public class LuceneReaderManagerTests extends OpenSearchTestCase {
         CatalogSnapshot snap2 = stubSnapshot(2, List.of(10L));
         rm.afterRefresh(true, snap2);
         LuceneReader lr2 = rm.getReader(snap2);
-        assertEquals(1, new IndexSearcher(lr2.directoryReader()).count(new MatchAllDocsQuery()));
+        assertEquals(1, new IndexSearcher(lr2.directoryReader()).count(MatchAllDocsQuery.INSTANCE));
         assertNotNull(lr2.generationToSegmentName().get(10L));
 
         // Old snapshot still sees 0 docs
-        assertEquals(0, new IndexSearcher(lr1.directoryReader()).count(new MatchAllDocsQuery()));
+        assertEquals(0, new IndexSearcher(lr1.directoryReader()).count(MatchAllDocsQuery.INSTANCE));
 
         // Add doc2 in generation 20.
         addDoc("doc2", 20L);
         CatalogSnapshot snap3 = stubSnapshot(3, List.of(10L, 20L));
         rm.afterRefresh(true, snap3);
         LuceneReader lr3 = rm.getReader(snap3);
-        assertEquals(2, new IndexSearcher(lr3.directoryReader()).count(new MatchAllDocsQuery()));
+        assertEquals(2, new IndexSearcher(lr3.directoryReader()).count(MatchAllDocsQuery.INSTANCE));
         assertEquals(2, lr3.generationToSegmentName().size());
 
         assertNotSame(lr1, lr2);

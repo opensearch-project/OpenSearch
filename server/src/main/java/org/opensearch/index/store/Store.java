@@ -47,6 +47,7 @@ import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.SegmentCommitInfo;
+import org.apache.lucene.index.SegmentInfo;
 import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.BufferedChecksum;
@@ -118,6 +119,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -1248,16 +1250,24 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
 
         private final long numDocs;
 
+        /**
+         * Commit-mutable files added by {@link SegmentCommitInfo} and grouped with the immutable {@link SegmentInfo} files.
+         * These file roles are source-side recovery metadata only: the target needs file identity, not the source's file roles.
+         */
+        private final Set<String> commitMutableFiles;
+
         public MetadataSnapshot(Map<String, StoreFileMetadata> metadata, Map<String, String> commitUserData, long numDocs) {
             this.metadata = metadata;
             this.commitUserData = commitUserData;
             this.numDocs = numDocs;
+            this.commitMutableFiles = Collections.emptySet();
         }
 
         MetadataSnapshot() {
             metadata = emptyMap();
             commitUserData = emptyMap();
             numDocs = 0;
+            commitMutableFiles = Collections.emptySet();
         }
 
         MetadataSnapshot(IndexCommit commit, Directory directory, Logger logger) throws IOException {
@@ -1265,17 +1275,22 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
         }
 
         MetadataSnapshot(SegmentInfos segmentInfos, Directory directory, Logger logger) throws IOException {
-            this(loadMetadata(segmentInfos, directory, logger));
+            this(loadMetadata(segmentInfos, directory, logger), getCommitMutableFiles(segmentInfos));
         }
 
         MetadataSnapshot(CatalogSnapshot catalogSnapshot, Directory directory, Logger logger) throws IOException {
-            this(loadMetadata(catalogSnapshot, directory, logger, false));
+            this(loadMetadata(catalogSnapshot, directory, logger, false), getCommitMutableFiles(catalogSnapshot));
         }
 
         private MetadataSnapshot(LoadedMetadata loadedMetadata) {
+            this(loadedMetadata, Collections.emptySet());
+        }
+
+        private MetadataSnapshot(LoadedMetadata loadedMetadata, Set<String> commitMutableFiles) {
             metadata = loadedMetadata.fileMetadata;
             commitUserData = loadedMetadata.userData;
             numDocs = loadedMetadata.numDocs;
+            this.commitMutableFiles = commitMutableFiles;
             assert metadata.isEmpty() || numSegmentFiles() == 1 : "numSegmentFiles: " + numSegmentFiles();
         }
 
@@ -1298,6 +1313,10 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
             this.metadata = unmodifiableMap(metadata);
             this.commitUserData = unmodifiableMap(commitUserData);
             this.numDocs = in.readLong();
+            // File roles are deliberately source-local and are not part of the wire format. Peer recovery builds its
+            // role-aware source snapshot from the local Lucene commit and uses the streamed snapshot as the target.
+            // Any caller that does use a streamed snapshot as the source keeps the conservative whole-group behavior.
+            this.commitMutableFiles = Collections.emptySet();
             assert metadata.isEmpty() || numSegmentFiles() == 1 : "numSegmentFiles: " + numSegmentFiles();
         }
 
@@ -1589,6 +1608,29 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
         private static final String LIV_FILE_EXTENSION = "liv"; // lucene 5 delete file
         private static final String SEGMENT_INFO_EXTENSION = "si";
 
+        private static Set<String> getCommitMutableFiles(CatalogSnapshot catalogSnapshot) throws IOException {
+            if (catalogSnapshot instanceof SegmentInfosCatalogSnapshot segmentInfosCatalogSnapshot) {
+                return getCommitMutableFiles(segmentInfosCatalogSnapshot.getSegmentInfos());
+            }
+            return Collections.emptySet();
+        }
+
+        private static Set<String> getCommitMutableFiles(SegmentInfos segmentInfos) throws IOException {
+            final Set<String> commitMutableFiles = new HashSet<>();
+            for (SegmentCommitInfo segmentCommitInfo : segmentInfos) {
+                final Set<String> immutableFiles = segmentCommitInfo.info.files();
+                for (String file : segmentCommitInfo.files()) {
+                    final String extension = IndexFileNames.getExtension(file);
+                    if (immutableFiles.contains(file) == false
+                        && DEL_FILE_EXTENSION.equals(extension) == false
+                        && LIV_FILE_EXTENSION.equals(extension) == false) {
+                        commitMutableFiles.add(file);
+                    }
+                }
+            }
+            return Collections.unmodifiableSet(commitMutableFiles);
+        }
+
         /**
          * Helper method used to group store files according to segment and commit.
          *
@@ -1603,7 +1645,8 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
                 if (IndexFileNames.SEGMENTS.equals(segmentId)
                     || DEL_FILE_EXTENSION.equals(extension)
                     || LIV_FILE_EXTENSION.equals(extension)) {
-                    // only treat del files as per-commit files fnm files are generational but only for upgradable DV
+                    // Keep the commit point and hard-delete generations together. Other files retain their segment grouping;
+                    // recoveryDiff uses their Lucene file roles to distinguish immutable files from update generations.
                     perCommitStoreFiles.add(meta);
                 } else {
                     perSegment.computeIfAbsent(segmentId, k -> new ArrayList<>()).add(meta);
@@ -1620,9 +1663,10 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
          * <li>different: they exist in both snapshots but their they are not identical</li>
          * <li>missing: files that exist in the source but not in the target</li>
          * </ul>
-         * This method groups file into per-segment files and per-commit files. A file is treated as
-         * identical if and on if all files in it's group are identical. On a per-segment level files for a segment are treated
-         * as identical iff:
+         * This method groups files into per-segment files and per-commit files. Immutable files in a segment are treated as
+         * identical if and only if all immutable files in that segment are identical. Files added by {@link SegmentCommitInfo},
+         * such as field-info and doc-values update generations, are compared independently and do not invalidate otherwise identical
+         * immutable files. On a per-segment level immutable files for a segment are treated as identical iff:
          * <ul>
          * <li>all files in this segment have the same checksum</li>
          * <li>all files in this segment have the same length</li>
@@ -1630,11 +1674,11 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
          * The metadata transfers the {@code .si} file content as it's hash</li>
          * </ul>
          * <p>
-         * The {@code .si} file contains a lot of diagnostics including a timestamp etc. in the future there might be
-         * unique segment identifiers in there hardening this method further.
+         * The {@code .si} file contains the unique segment id, which Lucene also writes into the header of every file of the
+         * segment.
          * <p>
-         * The per-commit files handles very similar. A commit is composed of the {@code segments_N} files as well as generational files
-         * like deletes ({@code _x_y.del}) or field-info ({@code _x_y.fnm}) files. On a per-commit level files for a commit are treated
+         * The per-commit files are handled very similarly. A commit is composed of the {@code segments_N} files and hard-delete
+         * generations ({@code _x_y.del} or {@code _x_y.liv}). On a per-commit level files for a commit are treated
          * as identical iff:
          * <ul>
          * <li>all files belonging to this commit have the same checksum</li>
@@ -1649,27 +1693,30 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
             final List<StoreFileMetadata> identical = new ArrayList<>();
             final List<StoreFileMetadata> different = new ArrayList<>();
             final List<StoreFileMetadata> missing = new ArrayList<>();
-            final ArrayList<StoreFileMetadata> identicalFiles = new ArrayList<>();
+            final ArrayList<StoreFileMetadata> groupIdenticalFiles = new ArrayList<>();
             for (List<StoreFileMetadata> segmentFiles : getGroupedFilesIterable()) {
-                identicalFiles.clear();
-                boolean consistent = true;
+                groupIdenticalFiles.clear();
+                boolean recoverWholeGroup = false;
                 for (StoreFileMetadata meta : segmentFiles) {
-                    StoreFileMetadata storeFileMetadata = recoveryTargetSnapshot.get(meta.name());
-                    if (storeFileMetadata == null) {
-                        consistent = false;
+                    final StoreFileMetadata targetFile = recoveryTargetSnapshot.get(meta.name());
+                    if (targetFile != null && targetFile.isSame(meta)) {
+                        groupIdenticalFiles.add(meta);
+                        continue;
+                    }
+
+                    if (targetFile == null) {
                         missing.add(meta);
-                    } else if (storeFileMetadata.isSame(meta) == false) {
-                        consistent = false;
-                        different.add(meta);
                     } else {
-                        identicalFiles.add(meta);
+                        different.add(meta);
+                    }
+                    if (commitMutableFiles.contains(meta.name()) == false) {
+                        recoverWholeGroup = true;
                     }
                 }
-                if (consistent) {
-                    identical.addAll(identicalFiles);
+                if (recoverWholeGroup) {
+                    different.addAll(groupIdenticalFiles);
                 } else {
-                    // make sure all files are added - this can happen if only the deletes are different
-                    different.addAll(identicalFiles);
+                    identical.addAll(groupIdenticalFiles);
                 }
             }
             RecoveryDiff recoveryDiff = new RecoveryDiff(

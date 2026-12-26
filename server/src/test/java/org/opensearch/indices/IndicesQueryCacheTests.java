@@ -523,7 +523,7 @@ public class IndicesQueryCacheTests extends OpenSearchTestCase {
             .build();
         IndicesQueryCache cache = new IndicesQueryCache(settings);
         s.setQueryCache(cache);
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
         final DummyWeight weight = new DummyWeight(s.createWeight(s.rewrite(query), ScoreMode.COMPLETE_NO_SCORES, 1f));
         final Weight cached = cache.doCache(weight, s.getQueryCachingPolicy());
         assertNotSame(weight, cached);
@@ -548,7 +548,7 @@ public class IndicesQueryCacheTests extends OpenSearchTestCase {
         IndexSearcher s = new IndexSearcher(r);
         IndicesQueryCache cache = new IndicesQueryCache(Settings.EMPTY);
         s.setQueryCache(cache);
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
         final DummyWeight weight = new DummyWeight(s.createWeight(s.rewrite(query), ScoreMode.COMPLETE_NO_SCORES, 1f));
         final Weight cached = cache.doCache(weight, s.getQueryCachingPolicy());
         assertFalse(weight.countCalled);

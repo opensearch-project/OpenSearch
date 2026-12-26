@@ -170,6 +170,22 @@ public class GeoBoundingBoxTests extends OpenSearchTestCase {
         }
     }
 
+    public void testCellOverlapsBounds() {
+        Rectangle bounds = new Rectangle(-10, 10, 10, -10);
+        assertTrue(GeoBoundingBox.cellOverlapsBounds(new Rectangle(5, 15, 5, 0), bounds));
+        assertFalse(GeoBoundingBox.cellOverlapsBounds(new Rectangle(20, 30, 5, 0), bounds));
+        assertFalse(GeoBoundingBox.cellOverlapsBounds(new Rectangle(10, 20, 5, 0), bounds));
+        assertFalse(GeoBoundingBox.cellOverlapsBounds(new Rectangle(0, 5, 20, 10), bounds));
+
+        Rectangle crossing = new Rectangle(170, -170, 10, -10);
+        assertTrue(GeoBoundingBox.cellOverlapsBounds(new Rectangle(175, 180, 5, 0), crossing));
+        assertTrue(GeoBoundingBox.cellOverlapsBounds(new Rectangle(-180, -175, 5, 0), crossing));
+        assertFalse(GeoBoundingBox.cellOverlapsBounds(new Rectangle(0, 5, 5, 0), crossing));
+        assertFalse(GeoBoundingBox.cellOverlapsBounds(new Rectangle(165, 170, 5, 0), crossing));
+        assertFalse(GeoBoundingBox.cellOverlapsBounds(new Rectangle(-170, -165, 5, 0), crossing));
+        assertFalse(GeoBoundingBox.cellOverlapsBounds(new Rectangle(175, 180, 20, 15), crossing));
+    }
+
     private void assertBBox(GeoBoundingBox expected, XContentBuilder builder) throws IOException {
         try (XContentParser parser = createParser(builder)) {
             parser.nextToken();

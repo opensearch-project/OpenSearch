@@ -181,6 +181,7 @@ import org.opensearch.index.remote.RemoteStoreStatsTrackerFactory;
 import org.opensearch.index.remote.RemoteStoreUtils;
 import org.opensearch.index.search.stats.SearchStats;
 import org.opensearch.index.search.stats.ShardSearchStats;
+import org.opensearch.index.security.ReadAccessPolicyProvider;
 import org.opensearch.index.seqno.ReplicationTracker;
 import org.opensearch.index.seqno.RetentionLease;
 import org.opensearch.index.seqno.RetentionLeaseStats;
@@ -438,6 +439,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
     private static final long REPLICA_SYNC_POLL_INTERVAL_MS = 500;
 
     private final DataFormatRegistry dataFormatRegistry;
+    private final ReadAccessPolicyProvider readAccessPolicyProvider;
 
     private final Map<String, FormatChecksumStrategy> checksumStrategies;
 
@@ -482,7 +484,8 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         @Nullable final MergedSegmentPublisher mergedSegmentPublisher,
         @Nullable final ReferencedSegmentsPublisher referencedSegmentsPublisher,
         final Map<String, FormatChecksumStrategy> checksumStrategies,
-        @Nullable final DataFormatRegistry dataFormatRegistry
+        @Nullable final DataFormatRegistry dataFormatRegistry,
+        final ReadAccessPolicyProvider readAccessPolicyProvider
     ) throws IOException {
         super(shardRouting.shardId(), indexSettings);
         assert shardRouting.initializing();
@@ -609,6 +612,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             }
         }
         this.dataFormatRegistry = dataFormatRegistry;
+        this.readAccessPolicyProvider = Objects.requireNonNull(readAccessPolicyProvider, "readAccessPolicyProvider must not be null");
         this.checksumStrategies = checksumStrategies;
     }
 
@@ -1137,15 +1141,26 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             indexShardOperationPermits.blockOperations(30, TimeUnit.MINUTES, () -> {
                 forceRefreshes.close();
 
-                boolean syncTranslog = (isRemoteTranslogEnabled() || this.isMigratingToRemote())
-                    && (Durability.ASYNC == indexSettings.getTranslogDurability() || indexSettings.isPluggableDataFormatEnabled());
-                // Force a final, blocking translog upload to remote for ALL remote-backed indexes before draining
-                // uploads below. This must run for REQUEST durability too, not just ASYNC: with REQUEST the freshest
-                // acked ops may still be in the buffered upload path and not yet on remote. If we drained without
-                // this sync, the pending upload would hit the drained syncPermit, no-op (TLOG-SKIP), and those acked
-                // ops would never reach remote, silently lost on handoff since the target recovers from remote.
+                // Upload all pending translog operations and pause further syncs atomically before handing the primary to the target.
+                // Under REQUEST durability an acknowledged operation may still be pending in the local writer. Releasing the sync permit
+                // between the final upload and the drain would allow a background upload to enter that window, so relocation owns the
+                // permit continuously across both steps.
+                boolean syncTranslog = isRemoteTranslogEnabled()
+                    || this.isMigratingToRemote()
+                    || indexSettings.isPluggableDataFormatEnabled();
                 if (syncTranslog) {
-                    maybeSync();
+                    try {
+                        releasablesOnHandoffFailures.add(getIndexer().translogManager().syncAndDrainForRelocation());
+                    } catch (IOException e) {
+                        throw new IllegalStateException("failed to sync translog before relocation hand-off", e);
+                    }
+                    // The upload above may have advanced this shard's persisted local checkpoint; the replication tracker
+                    // only learns it from the write path. Refresh it, as the primary context handed to the target is built
+                    // from it and the target verifies its own checkpoint against it.
+                    updateLocalCheckpointForShard(shardRouting.allocationId().getId(), getLocalCheckpoint());
+                } else {
+                    // Non-remote translogs retain the existing drain behavior.
+                    releasablesOnHandoffFailures.add(getIndexer().translogManager().drainSync());
                 }
 
                 // Ensures all in-flight remote store refreshes drain, before we perform the performSegRep.
@@ -1154,9 +1169,6 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                         releasablesOnHandoffFailures.add(releasableListener.drainRefreshes());
                     }
                 }
-
-                // Ensure all in-flight remote store translog upload drains, before we perform the performSegRep.
-                releasablesOnHandoffFailures.add(getIndexer().translogManager().drainSync());
 
                 // no shard operation permits are being held here, move state from started to relocated
                 assert indexShardOperationPermits.getActiveOperationsCount() == OPERATIONS_BLOCKED
@@ -1322,16 +1334,6 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             }
         } catch (Exception e) {
             handoffFailure.addSuppressed(e);
-        }
-    }
-
-    private void maybeSync() {
-        try {
-            if (isSyncNeeded()) {
-                sync();
-            }
-        } catch (IOException e) {
-            logger.warn("failed to sync translog", e);
         }
     }
 

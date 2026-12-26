@@ -20,8 +20,10 @@ import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.document.SortedSetDocValuesField;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
@@ -140,10 +142,16 @@ public class KeywordTermsAggregatorTests extends AggregatorTestCase {
         supportedDimensions.put(new NumericDimension(SIZE), SIZE_FIELD_NAME);
         supportedDimensions.put(new OrdinalDimension(CLIENTIP), CLIENTIP_FIELD_NAME);
 
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
         QueryBuilder queryBuilder = null;
         TermsAggregationBuilder termsAggregationBuilder = terms("terms_agg").field(CLIENTIP);
         testCase(indexSearcher, query, queryBuilder, termsAggregationBuilder, starTree, supportedDimensions);
+
+        for (long queryValue = 0; queryValue < 10; queryValue++) {
+            query = SortedNumericDocValuesField.newSlowExactQuery(STATUS, queryValue);
+            queryBuilder = new TermQueryBuilder(STATUS, queryValue);
+            testCase(indexSearcher, query, queryBuilder, termsAggregationBuilder, starTree, supportedDimensions);
+        }
 
         ValuesSourceAggregationBuilder[] aggBuilders = {
             sum("_sum").field(SIZE),
@@ -153,7 +161,7 @@ public class KeywordTermsAggregatorTests extends AggregatorTestCase {
             avg("_avg").field(SIZE) };
 
         for (ValuesSourceAggregationBuilder aggregationBuilder : aggBuilders) {
-            query = new MatchAllDocsQuery();
+            query = MatchAllDocsQuery.INSTANCE;
             queryBuilder = null;
             termsAggregationBuilder = terms("terms_agg").field(CLIENTIP).subAggregation(aggregationBuilder);
             testCase(indexSearcher, query, queryBuilder, termsAggregationBuilder, starTree, supportedDimensions);
@@ -177,6 +185,47 @@ public class KeywordTermsAggregatorTests extends AggregatorTestCase {
         }
         ir.close();
         directory.close();
+    }
+
+    public void testStarTreeKeywordTermsWithMissingFieldSegment() throws IOException {
+        IndexWriterConfig config = newIndexWriterConfig(null);
+        config.setCodec(getCodec());
+        config.setMergePolicy(NoMergePolicy.INSTANCE);
+        config.setMaxBufferedDocs(100);
+        try (Directory directory = newDirectory(); IndexWriter writer = new IndexWriter(directory, config)) {
+            // Keep one populated segment and one whose documents all lack the keyword field.
+            for (boolean withKeyword : List.of(true, false)) {
+                for (int i = 0; i < 4; i++) {
+                    Document doc = new Document();
+                    doc.add(new SortedNumericDocValuesField(STATUS, 1));
+                    doc.add(new SortedNumericDocValuesField(SIZE, NumericUtils.doubleToSortableLong(1.5)));
+                    if (withKeyword) {
+                        doc.add(new SortedSetDocValuesField(CLIENTIP, new BytesRef("a")));
+                        doc.add(new StringField(CLIENTIP, "a", Field.Store.NO));
+                    }
+                    writer.addDocument(doc);
+                }
+                writer.commit();
+            }
+            try (DirectoryReader reader = DirectoryReader.open(directory)) {
+                assertEquals(2, reader.leaves().size());
+                assertNull(reader.leaves().get(1).reader().terms(CLIENTIP));
+                SegmentReader segment = Lucene.segmentReader(reader.leaves().get(0).reader());
+                CompositeIndexFieldInfo starTree = ((CompositeIndexReader) segment.getDocValuesReader()).getCompositeIndexFields().get(0);
+                LinkedHashMap<Dimension, MappedFieldType> supportedDimensions = new LinkedHashMap<>();
+                supportedDimensions.put(new NumericDimension(STATUS), STATUS_FIELD_TYPE);
+                supportedDimensions.put(new NumericDimension(SIZE), SIZE_FIELD_NAME);
+                supportedDimensions.put(new OrdinalDimension(CLIENTIP), CLIENTIP_FIELD_NAME);
+                testCase(
+                    newSearcher(wrapInMockESDirectoryReader(reader), false, false),
+                    MatchAllDocsQuery.INSTANCE,
+                    null,
+                    terms("terms_agg").field(CLIENTIP),
+                    starTree,
+                    supportedDimensions
+                );
+            }
+        }
     }
 
     private void testCase(

@@ -42,14 +42,21 @@ public class Netty4CompositeHttpServerTransport extends AbstractLifecycleCompone
     @Override
     public HttpStats stats() {
         long serverOpen = 0L, totalOpen = 0L;
+        int[] eventLoopPendingTasks = null;
 
         for (AbstractHttpServerTransport transport : transports) {
             final HttpStats stats = transport.stats();
             serverOpen += stats.getServerOpen();
             totalOpen += stats.getTotalOpen();
+            if (eventLoopPendingTasks == null) {
+                eventLoopPendingTasks = stats.getEventLoopPendingTasks();
+            }
         }
-
-        return new HttpStats.Builder().serverOpen(serverOpen).totalOpen(totalOpen).build();
+        HttpStats.Builder builder = new HttpStats.Builder().serverOpen(serverOpen).totalOpen(totalOpen);
+        if (eventLoopPendingTasks != null) {
+            builder.eventLoopPendingTasks(eventLoopPendingTasks);
+        }
+        return builder.build();
     }
 
     @Override

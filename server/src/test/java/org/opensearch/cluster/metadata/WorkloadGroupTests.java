@@ -23,6 +23,7 @@ import org.opensearch.test.VersionUtils;
 import org.opensearch.wlm.MutableWorkloadGroupFragment;
 import org.opensearch.wlm.MutableWorkloadGroupFragment.ResiliencyMode;
 import org.opensearch.wlm.ResourceType;
+import org.opensearch.wlm.WorkloadGroupQueueSettings;
 import org.opensearch.wlm.WorkloadGroupThrottleSettings;
 import org.joda.time.Instant;
 
@@ -44,16 +45,24 @@ public class WorkloadGroupTests extends AbstractSerializingTestCase<WorkloadGrou
         resourceLimit.put(ResourceType.MEMORY, randomDoubleBetween(0.0, 0.80, false));
         // Either disabled, or a positive node_limit with an optional by (absent = group scope).
         Settings.Builder throttling = Settings.builder();
+        boolean throttlingConfigured = false;
         if (randomBoolean()) {
+            throttlingConfigured = true;
             if (randomBoolean()) {
                 throttling.put("by", randomFrom("username", "role"));
             }
             throttling.put("node_limit", randomIntBetween(1, 100));
         }
+        // Pair queue settings with a throttle so the random factory generates active queueing configurations. Dedicated
+        // tests below cover the also-valid queue-without-throttle case, where the queue is inert.
+        Settings.Builder queue = Settings.builder();
+        if (throttlingConfigured && randomBoolean()) {
+            queue.put("size_per_bucket", randomIntBetween(1, WorkloadGroupQueueSettings.MAX_SIZE_PER_BUCKET));
+        }
         return new WorkloadGroup(
             name,
             _id,
-            new MutableWorkloadGroupFragment(randomMode(), resourceLimit, Settings.EMPTY, throttling.build()),
+            new MutableWorkloadGroupFragment(randomMode(), resourceLimit, Settings.EMPTY, throttling.build(), queue.build()),
             Instant.now().getMillis()
         );
     }
@@ -763,6 +772,16 @@ public class WorkloadGroupTests extends AbstractSerializingTestCase<WorkloadGrou
         assertEquals(ResiliencyMode.SOFT, updated.getResiliencyMode());
     }
 
+    // No field is an array. One used to be skipped, so "queue": [] parsed as if the queue were absent.
+    public void testFromXContentRejectsArrayFields() throws IOException {
+        for (String field : List.of("queue", "throttling", "settings", "resource_limits")) {
+            String json = "{\"name\":\"test\",\"" + field + "\":[]}";
+            XContentParser parser = createParser(JsonXContent.jsonXContent, json);
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> WorkloadGroup.Builder.fromXContent(parser));
+            assertEquals(field + " is not a valid array in WorkloadGroup", e.getMessage());
+        }
+    }
+
     public void testUpdateWithEmptyThrottlingDisables() throws IOException {
         String json = "{\"resource_limits\":{\"memory\":0.5},\"throttling\":{}}";
         XContentParser parser = createParser(JsonXContent.jsonXContent, json);
@@ -1002,5 +1021,270 @@ public class WorkloadGroupTests extends AbstractSerializingTestCase<WorkloadGrou
         MutableWorkloadGroupFragment fragment = builder.getMutableWorkloadGroupFragment();
         // Settings should be empty (cleared)
         assertTrue(fragment.getSettings().isEmpty());
+    }
+
+    public void testUpdateCanClearThrottlingWhileKeepingTheQueue() {
+        // Validation runs against the merged config, so an update that clears throttling.* must not be forced to clear
+        // queue.* too. Re-enabling the throttle later should not require retyping the queue sizing.
+        WorkloadGroup throttledWithQueue = new WorkloadGroup(
+            "test",
+            "test_id",
+            new MutableWorkloadGroupFragment(
+                ResiliencyMode.ENFORCED,
+                Map.of(ResourceType.MEMORY, 0.5),
+                Settings.EMPTY,
+                Settings.builder().put("by", "username").put("node_limit", 5).build(),
+                Settings.builder().put("size_per_bucket", 100).build()
+            ),
+            System.currentTimeMillis()
+        );
+        MutableWorkloadGroupFragment clearThrottling = new MutableWorkloadGroupFragment();
+        clearThrottling.parseField(parserFor("{\"throttling\":{\"by\":null,\"node_limit\":null}}", "throttling"), "throttling");
+        WorkloadGroup updated = WorkloadGroup.updateExistingWorkloadGroup(throttledWithQueue, clearThrottling);
+        assertTrue("throttling must be cleared", updated.getMutableWorkloadGroupFragment().getThrottling().isEmpty());
+        assertEquals(
+            "an update that does not mention the queue keeps it",
+            100,
+            WorkloadGroupQueueSettings.SIZE_PER_BUCKET.get(updated.getMutableWorkloadGroupFragment().getQueue()).intValue()
+        );
+    }
+
+    public void testUpdateMergesAndClearsQueue() {
+        WorkloadGroup existing = new WorkloadGroup(
+            "test",
+            "test_id",
+            new MutableWorkloadGroupFragment(
+                ResiliencyMode.ENFORCED,
+                Map.of(ResourceType.MEMORY, 0.5),
+                Settings.EMPTY,
+                Settings.builder().put("node_limit", 5).build(),
+                Settings.builder().put("size_per_bucket", 100).build()
+            ),
+            System.currentTimeMillis()
+        );
+        MutableWorkloadGroupFragment resize = new MutableWorkloadGroupFragment();
+        resize.parseField(parserFor("{\"queue\":{\"size_per_bucket\":7}}", "queue"), "queue");
+        WorkloadGroup resized = WorkloadGroup.updateExistingWorkloadGroup(existing, resize);
+        assertEquals(7, WorkloadGroupQueueSettings.SIZE_PER_BUCKET.get(resized.getMutableWorkloadGroupFragment().getQueue()).intValue());
+
+        MutableWorkloadGroupFragment clear = new MutableWorkloadGroupFragment();
+        clear.parseField(parserFor("{\"queue\":null}", "queue"), "queue");
+        WorkloadGroup cleared = WorkloadGroup.updateExistingWorkloadGroup(resized, clear);
+        assertTrue("queue: null clears the queue", cleared.getMutableWorkloadGroupFragment().getQueue().isEmpty());
+    }
+
+    public void testUpdateRejectsInvalidQueueValue() {
+        MutableWorkloadGroupFragment invalid = new MutableWorkloadGroupFragment();
+        invalid.parseField(parserFor("{\"queue\":{\"size_per_bucket\":-1}}", "queue"), "queue");
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> WorkloadGroup.updateExistingWorkloadGroup(throttledGroup(), invalid)
+        );
+        assertEquals("Invalid value '-1' for queue.size_per_bucket: queue.size_per_bucket must be non-negative but was -1", e.getMessage());
+    }
+
+    public void testQueueWithoutThrottleLimitSurvivesWireRoundTrip() throws IOException {
+        // A queue without a throttle is inert, not invalid.
+        WorkloadGroup group = new WorkloadGroup(
+            "test",
+            "test_id",
+            new MutableWorkloadGroupFragment(
+                ResiliencyMode.ENFORCED,
+                Map.of(ResourceType.MEMORY, 0.5),
+                Settings.EMPTY,
+                Settings.EMPTY,
+                Settings.builder().put("size_per_bucket", 100).build()
+            ),
+            System.currentTimeMillis()
+        );
+        BytesStreamOutput out = new BytesStreamOutput();
+        group.writeTo(out);
+        assertEquals(group, new WorkloadGroup(out.bytes().streamInput()));
+    }
+
+    public void testUpdateFromPreQueueingPeerPreservesQueue() throws IOException {
+        // A peer that predates queueing (3.10) writes no queue bag; decoding that as empty would clear the group's queue
+        // on update.
+        MutableWorkloadGroupFragment update = new MutableWorkloadGroupFragment(
+            ResiliencyMode.SOFT,
+            Map.of(),
+            Settings.EMPTY,
+            Settings.EMPTY
+        );
+        MutableWorkloadGroupFragment asSeenByCurrentNode = copyWriteable(
+            update,
+            new NamedWriteableRegistry(Collections.emptyList()),
+            MutableWorkloadGroupFragment::new,
+            VersionUtils.getPreviousVersion(WorkloadGroupQueueSettings.MIN_SUPPORTED_VERSION)
+        );
+        assertNull("absent on the wire decodes to null (keep existing), not EMPTY", asSeenByCurrentNode.getQueue());
+
+        WorkloadGroup existing = new WorkloadGroup(
+            "test",
+            "test_id",
+            new MutableWorkloadGroupFragment(
+                ResiliencyMode.ENFORCED,
+                Map.of(ResourceType.MEMORY, 0.5),
+                Settings.EMPTY,
+                Settings.builder().put("node_limit", 5).build(),
+                Settings.builder().put("size_per_bucket", 100).build()
+            ),
+            System.currentTimeMillis()
+        );
+        WorkloadGroup updated = WorkloadGroup.updateExistingWorkloadGroup(existing, asSeenByCurrentNode);
+        assertEquals(100, WorkloadGroupQueueSettings.SIZE_PER_BUCKET.get(updated.getMutableWorkloadGroupFragment().getQueue()).intValue());
+    }
+
+    public void testQueueIsCarriedToCurrentPeerOnly() throws IOException {
+        MutableWorkloadGroupFragment withQueue = new MutableWorkloadGroupFragment(
+            ResiliencyMode.ENFORCED,
+            Map.of(ResourceType.MEMORY, 0.5),
+            Settings.EMPTY,
+            Settings.builder().put("node_limit", 7).build(),
+            Settings.builder().put("size_per_bucket", 3).build()
+        );
+        MutableWorkloadGroupFragment asSeenByOldPeer = copyWriteable(
+            withQueue,
+            new NamedWriteableRegistry(Collections.emptyList()),
+            MutableWorkloadGroupFragment::new,
+            VersionUtils.getPreviousVersion(WorkloadGroupQueueSettings.MIN_SUPPORTED_VERSION)
+        );
+        assertNull("a pre-queueing peer must not receive a queue bag at all", asSeenByOldPeer.getQueue());
+        assertEquals("a pre-queueing peer still receives throttling", withQueue.getThrottling(), asSeenByOldPeer.getThrottling());
+        MutableWorkloadGroupFragment asSeenByCurrentPeer = copyWriteable(
+            withQueue,
+            new NamedWriteableRegistry(Collections.emptyList()),
+            MutableWorkloadGroupFragment::new,
+            WorkloadGroupQueueSettings.MIN_SUPPORTED_VERSION
+        );
+        assertEquals(withQueue, asSeenByCurrentPeer);
+    }
+
+    public void testGatewayReadAcceptsInvalidQueueConfigLeniently() throws IOException {
+        // As for throttling, the gateway read must not throw on a queue config this node considers invalid, while the
+        // create/update path stays strict.
+        String json = "{\"_id\":\"test_id\",\"name\":\"test\",\"resiliency_mode\":\"enforced\","
+            + "\"resource_limits\":{\"cpu\":0.3},\"throttling\":{\"node_limit\":5},"
+            + "\"queue\":{\"size_per_bucket\":5,\"timeout\":\"30s\"},\"updated_at\":1720047207}";
+        WorkloadGroup lenient = WorkloadGroup.fromXContent(createParser(JsonXContent.jsonXContent, json));
+        assertEquals("5", lenient.getMutableWorkloadGroupFragment().getQueue().get("size_per_bucket"));
+        assertEquals("30s", lenient.getMutableWorkloadGroupFragment().getQueue().get("timeout"));
+        WorkloadGroup.Builder strict = WorkloadGroup.Builder.fromXContent(createParser(JsonXContent.jsonXContent, json));
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, strict::build);
+        assertEquals("Unknown queue setting: timeout", e.getMessage());
+    }
+
+    public void testToXContentKeepsUnparseableThrottleLimitVerbatim() throws IOException {
+        // A limit this node can't parse is accepted leniently on the gateway/wire read; toXContent (also the gateway write)
+        // must not throw.
+        String json = "{\"_id\":\"test_id\",\"name\":\"test\",\"resiliency_mode\":\"enforced\","
+            + "\"resource_limits\":{\"cpu\":0.3},\"throttling\":{\"node_limit\":\"auto\",\"shared_limit\":2147483648},"
+            + "\"updated_at\":1720047207}";
+        WorkloadGroup lenient = WorkloadGroup.fromXContent(createParser(JsonXContent.jsonXContent, json));
+        XContentBuilder builder = JsonXContent.contentBuilder();
+        lenient.toXContent(builder, ToXContent.EMPTY_PARAMS);
+        String out = builder.toString();
+        assertTrue(out, out.contains("\"node_limit\":\"auto\""));
+        assertTrue(out, out.contains("\"shared_limit\":\"2147483648\""));
+        WorkloadGroup reread = WorkloadGroup.fromXContent(createParser(JsonXContent.jsonXContent, out));
+        assertEquals(lenient.getMutableWorkloadGroupFragment().getThrottling(), reread.getMutableWorkloadGroupFragment().getThrottling());
+    }
+
+    public void testToXContentRoundTripsLenientlyAcceptedNonIntegerValues() throws IOException {
+        // A value this node can't parse is accepted with a warning on the gateway read, and writing the group back must not throw.
+        String json = "{\"_id\":\"test_id\",\"name\":\"test\",\"resiliency_mode\":\"enforced\","
+            + "\"resource_limits\":{\"cpu\":0.3},\"throttling\":{\"node_limit\":\"5%\"},"
+            + "\"queue\":{\"size_per_bucket\":\"5%\"},\"updated_at\":1720047207}";
+        WorkloadGroup lenient = WorkloadGroup.fromXContent(createParser(JsonXContent.jsonXContent, json));
+        XContentBuilder builder = JsonXContent.contentBuilder();
+        lenient.toXContent(builder, ToXContent.EMPTY_PARAMS);
+        assertEquals(lenient, WorkloadGroup.fromXContent(createParser(JsonXContent.jsonXContent, builder.toString())));
+    }
+
+    public void testToXContentEmitsQueue() throws IOException {
+        long currentTimeInMillis = Instant.now().getMillis();
+        String workloadGroupId = UUIDs.randomBase64UUID();
+        WorkloadGroup workloadGroup = new WorkloadGroup(
+            "TestWorkloadGroup",
+            workloadGroupId,
+            new MutableWorkloadGroupFragment(
+                ResiliencyMode.ENFORCED,
+                Map.of(ResourceType.CPU, 0.30),
+                Settings.EMPTY,
+                Settings.builder().put("by", "username").put("node_limit", 10).build(),
+                Settings.builder().put("size_per_bucket", 200).build()
+            ),
+            currentTimeInMillis
+        );
+        XContentBuilder builder = JsonXContent.contentBuilder();
+        workloadGroup.toXContent(builder, ToXContent.EMPTY_PARAMS);
+        String expected = String.format(
+            Locale.ROOT,
+            "{\"_id\":\"%s\",\"name\":\"TestWorkloadGroup\",\"resiliency_mode\":\"enforced\","
+                + "\"resource_limits\":{\"cpu\":0.3},"
+                + "\"settings\":{},"
+                + "\"throttling\":{\"by\":\"username\",\"node_limit\":10},"
+                + "\"queue\":{\"size_per_bucket\":200},"
+                + "\"updated_at\":%d}",
+            workloadGroupId,
+            currentTimeInMillis
+        );
+        assertEquals(expected, builder.toString());
+    }
+
+    public void testToXContentOmitsUnsetQueue() throws IOException {
+        XContentBuilder builder = JsonXContent.contentBuilder();
+        throttledGroup().toXContent(builder, ToXContent.EMPTY_PARAMS);
+        assertFalse(builder.toString().contains("queue"));
+    }
+
+    public void testQueueNullFromXContentClearsQueue() throws IOException {
+        String json = "{\"_id\":\"test_id\",\"name\":\"test\",\"resiliency_mode\":\"enforced\","
+            + "\"resource_limits\":{\"memory\":0.5},"
+            + "\"queue\":null,"
+            + "\"updated_at\":1720047207}";
+        XContentParser parser = createParser(JsonXContent.jsonXContent, json);
+        WorkloadGroup.Builder builder = WorkloadGroup.Builder.fromXContent(parser);
+        MutableWorkloadGroupFragment fragment = builder.getMutableWorkloadGroupFragment();
+        assertTrue(fragment.getQueue().isEmpty());
+    }
+
+    public void testStoredQueueDropsNullValues() throws IOException {
+        // A null value only means "clear this key" during an update merge, so a stored queue never keeps one: on create,
+        // the bag is left empty and is not emitted at all.
+        WorkloadGroup created = parseCreate(
+            "{\"resiliency_mode\":\"enforced\",\"resource_limits\":{\"memory\":0.5},\"throttling\":{\"node_limit\":5},"
+                + "\"queue\":{\"size_per_bucket\":null}}"
+        );
+        assertTrue(created.getMutableWorkloadGroupFragment().getQueue().isEmpty());
+        XContentBuilder createdXContent = JsonXContent.contentBuilder();
+        created.toXContent(createdXContent, ToXContent.EMPTY_PARAMS);
+        assertFalse(createdXContent.toString(), createdXContent.toString().contains("queue"));
+
+        // The gateway read drops it too, and keeps every other key, including one this version does not know.
+        String json = "{\"_id\":\"test_id\",\"name\":\"test\",\"resiliency_mode\":\"enforced\","
+            + "\"resource_limits\":{\"memory\":0.5},\"throttling\":{\"node_limit\":5},"
+            + "\"queue\":{\"size_per_bucket\":null,\"timeout\":\"30s\"},\"updated_at\":1720047207}";
+        WorkloadGroup read = WorkloadGroup.fromXContent(createParser(JsonXContent.jsonXContent, json));
+        Settings queue = read.getMutableWorkloadGroupFragment().getQueue();
+        assertFalse(queue.keySet().contains("size_per_bucket"));
+        assertEquals("30s", queue.get("timeout"));
+        XContentBuilder readXContent = JsonXContent.contentBuilder();
+        read.toXContent(readXContent, ToXContent.EMPTY_PARAMS);
+        assertTrue(readXContent.toString(), readXContent.toString().contains("\"queue\":{\"timeout\":\"30s\"}"));
+    }
+
+    // A parser positioned on the value of the top-level field {@code field} in {@code json}.
+    private XContentParser parserFor(String json, String field) {
+        try {
+            XContentParser parser = createParser(JsonXContent.jsonXContent, json);
+            parser.nextToken(); // START_OBJECT
+            parser.nextToken(); // FIELD_NAME
+            assertEquals(field, parser.currentName());
+            parser.nextToken(); // the value
+            return parser;
+        } catch (IOException e) {
+            throw new AssertionError(e);
+        }
     }
 }

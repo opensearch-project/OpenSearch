@@ -55,6 +55,7 @@ import org.apache.lucene.tests.analysis.MockSynonymAnalyzer;
 import org.apache.lucene.tests.util.TestUtil;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.core.common.ParsingException;
 import org.opensearch.index.search.SimpleQueryStringQueryParser;
 import org.opensearch.test.AbstractQueryTestCase;
 
@@ -428,6 +429,19 @@ public class SimpleQueryStringBuilderTests extends AbstractQueryTestCase<SimpleQ
         assertEquals(json, false, parsed.fuzzyTranspositions());
     }
 
+    public void testNullFieldInFieldsArray() {
+        String json = """
+            {
+              "simple_query_string" : {
+                "query" : "test",
+                "fields" : [ "field1", null, "field2" ]
+              }
+            }""";
+
+        ParsingException e = expectThrows(ParsingException.class, () -> parseQuery(json));
+        assertEquals("[simple_query_string] field name in [fields] cannot be null", e.getMessage());
+    }
+
     public void testMinimumShouldMatch() throws IOException {
         QueryShardContext shardContext = createShardContext();
         int numberOfTerms = randomIntBetween(1, 4);
@@ -797,11 +811,11 @@ public class SimpleQueryStringBuilderTests extends AbstractQueryTestCase<SimpleQ
             .field(KEYWORD_FIELD_NAME)
             .analyzer("stop")
             .toQuery(createShardContext());
-        assertEquals(new MatchNoDocsQuery(), query);
+        assertEquals(MatchNoDocsQuery.INSTANCE, query);
 
         query = new BoolQueryBuilder().should(new SimpleQueryStringBuilder("the").field(TEXT_FIELD_NAME).analyzer("stop"))
             .toQuery(createShardContext());
-        expected = new BooleanQuery.Builder().add(new MatchNoDocsQuery(), BooleanClause.Occur.SHOULD).build();
+        expected = new BooleanQuery.Builder().add(MatchNoDocsQuery.INSTANCE, BooleanClause.Occur.SHOULD).build();
         assertEquals(expected, query);
 
         query = new BoolQueryBuilder().should(
@@ -842,9 +856,9 @@ public class SimpleQueryStringBuilderTests extends AbstractQueryTestCase<SimpleQ
             .field("another_unmapped")
             .defaultOperator(Operator.AND)
             .toQuery(createShardContext());
-        expected = new BooleanQuery.Builder().add(new MatchNoDocsQuery(), BooleanClause.Occur.MUST)
-            .add(new MatchNoDocsQuery(), BooleanClause.Occur.MUST)
-            .add(new MatchNoDocsQuery(), BooleanClause.Occur.MUST)
+        expected = new BooleanQuery.Builder().add(MatchNoDocsQuery.INSTANCE, BooleanClause.Occur.MUST)
+            .add(MatchNoDocsQuery.INSTANCE, BooleanClause.Occur.MUST)
+            .add(MatchNoDocsQuery.INSTANCE, BooleanClause.Occur.MUST)
             .build();
         assertEquals(expected, query);
     }

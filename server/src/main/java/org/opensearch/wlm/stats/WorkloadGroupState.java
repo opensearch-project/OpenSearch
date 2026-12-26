@@ -13,6 +13,7 @@ import org.opensearch.wlm.ResourceType;
 
 import java.util.EnumMap;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 /**
  * This class will keep the point in time view of the workload group stats
@@ -39,9 +40,10 @@ public class WorkloadGroupState {
     public final CounterMetric totalCancellations = new CounterMetric();
 
     /**
-     * This will track the cumulative requests throttled in the workload group since the OpenSearch start time: rejected because
-     * they exceeded the group's {@code node_limit} and/or {@code shared_limit}, or because the shared limit could not be checked
-     * (cluster-wide throttle unavailable)
+     * This will track the cumulative requests throttled in the workload group since the OpenSearch start time. A request is
+     * counted when it is rejected because it exceeded the group's {@code node_limit} and/or {@code shared_limit}, or because
+     * the shared limit could not be checked (cluster-wide throttle unavailable). A request that waits in the queue instead is
+     * not counted.
      */
     public final CounterMetric totalThrottled = new CounterMetric();
 
@@ -49,9 +51,22 @@ public class WorkloadGroupState {
      * This will track the cumulative requests that would have been throttled in MONITOR mode but were admitted anyway, in the
      * workload group since the OpenSearch start time, for the same causes as {@link #totalThrottled} ({@code node_limit},
      * {@code shared_limit}, or the shared tier being unavailable). It gives operators a signal to size those limits before
-     * switching a group to an enforcing mode; unlike {@link #totalThrottled}, no request was actually rejected.
+     * switching a group to an enforcing mode. Unlike {@link #totalThrottled}, no request was actually rejected. MONITOR never
+     * queues, so this also counts breaches an enforcing group would have queued.
      */
     public final CounterMetric totalWouldThrottle = new CounterMetric();
+
+    /** Requests rejected because the group's request queue was full (also counted in {@link #totalThrottled}). */
+    public final CounterMetric queueRejections = new CounterMetric();
+
+    /** Requests that left the request queue, admitted or cancelled. */
+    public final CounterMetric queueCompletions = new CounterMetric();
+
+    /**
+     * Total time requests spent waiting in the request queue, in nanos. Summed in nanos and converted to millis only when
+     * read, so each request's sub-millisecond remainder is not dropped.
+     */
+    public final CounterMetric queueWaitTimeNanos = new CounterMetric();
 
     /**
      * This is used to store the resource type state both for CPU and MEMORY
@@ -109,6 +124,30 @@ public class WorkloadGroupState {
      */
     public long getTotalWouldThrottle() {
         return totalWouldThrottle.count();
+    }
+
+    /**
+     *
+     * @return requests rejected because the workload group's request queue was full
+     */
+    public long getQueueRejections() {
+        return queueRejections.count();
+    }
+
+    /**
+     *
+     * @return requests that left the request queue, admitted or cancelled
+     */
+    public long getQueueCompletions() {
+        return queueCompletions.count();
+    }
+
+    /**
+     *
+     * @return total time requests spent waiting in the request queue, in millis
+     */
+    public long getQueueWaitTimeMillis() {
+        return TimeUnit.NANOSECONDS.toMillis(queueWaitTimeNanos.count());
     }
 
     /**

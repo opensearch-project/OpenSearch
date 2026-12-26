@@ -1059,7 +1059,7 @@ public class DataFormatAwareReadOnlyEngineTests extends OpenSearchTestCase {
             assertThat(reader.getRefCount(), greaterThan(0));
             assertEquals(storeRefsBefore + 1, store.refCount());
             try (Engine.Searcher searcher = supplier.acquireSearcher("next_page")) {
-                searcher.search(new MatchAllDocsQuery(), 1);
+                searcher.search(MatchAllDocsQuery.INSTANCE, 1);
             }
         } finally {
             supplier.close();

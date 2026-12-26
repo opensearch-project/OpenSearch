@@ -337,16 +337,16 @@ public class BooleanFieldMapper extends ParametrizedFieldMapper {
 
             if (lowerTerm == upperTerm) {
                 if (!includeLower || !includeUpper) {
-                    return new MatchNoDocsQuery();
+                    return MatchNoDocsQuery.INSTANCE;
                 }
                 return termQuery(lowerTerm.equals(Values.TRUE), context);
             }
 
             if (lowerTerm.equals(Values.TRUE)) {
-                return new MatchNoDocsQuery();
+                return MatchNoDocsQuery.INSTANCE;
             }
             if (!includeLower && !includeUpper) {
-                return new MatchNoDocsQuery();
+                return MatchNoDocsQuery.INSTANCE;
             } else if (!includeLower) {
                 return termQuery(true, context);
             } else if (!includeUpper) {

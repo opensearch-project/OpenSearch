@@ -10,8 +10,10 @@ package org.opensearch.index.store;
 
 import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
 
+import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.FSDirectory;
+import org.apache.lucene.store.FilterDirectory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
@@ -139,6 +141,44 @@ public class CompositeDirectoryTests extends BaseRemoteSegmentStoreDirectoryTest
         // Below list contains a non-existent file, hence will throw an error
         Collection<String> names1 = List.of("_0.cfe", "_0.cfs", "_0.si", "_1.cfe", "_2.cfe", "segments_1", "non_existent_file");
         assertThrows(NoSuchFileException.class, () -> compositeDirectory.sync(names1));
+        assertEquals(0, (int) fileCache.getRef(getFilePath("_2.cfe")));
+    }
+
+    public void testSyncKeepsLocalFileUntilSyncCompletes() throws IOException {
+        addFilesToDirectory(new String[] { NEW_FILE });
+        FilterDirectory local = new FilterDirectory(localDirectory) {
+            @Override
+            public void sync(Collection<String> names) throws IOException {
+                // Complete the upload and attempt eviction after sync has selected the local file.
+                assertTrue(names.contains(NEW_FILE));
+                compositeDirectory.afterSyncToRemote(NEW_FILE);
+                fileCache.prune();
+                super.sync(names);
+            }
+        };
+        try (CompositeDirectory directory = new CompositeDirectory(local, remoteSegmentStoreDirectory, fileCache, threadPool)) {
+            directory.sync(List.of(NEW_FILE));
+            assertTrue(existsInLocalDirectory(NEW_FILE));
+            fileCache.prune();
+            assertFalse(existsInLocalDirectory(NEW_FILE));
+        }
+    }
+
+    public void testSyncDoesNotSkipUncachedLocalFileWithUploadedName() throws IOException {
+        try (IndexOutput output = localDirectory.createOutput(NEW_FILE, IOContext.DEFAULT)) {
+            CodecUtil.writeFooter(output);
+        }
+        remoteSegmentStoreDirectory.copyFrom(localDirectory, NEW_FILE, NEW_FILE, IOContext.DEFAULT);
+        FilterDirectory local = new FilterDirectory(localDirectory) {
+            @Override
+            public void sync(Collection<String> names) throws IOException {
+                assertTrue(names.contains(NEW_FILE));
+                super.sync(names);
+            }
+        };
+        try (CompositeDirectory directory = new CompositeDirectory(local, remoteSegmentStoreDirectory, fileCache, threadPool)) {
+            directory.sync(List.of(NEW_FILE));
+        }
     }
 
     public void testRename() throws IOException {
@@ -194,6 +234,24 @@ public class CompositeDirectoryTests extends BaseRemoteSegmentStoreDirectoryTest
         assertFalse(existsInLocalDirectory(FILE_PRESENT_LOCALLY));
         // Asserting file is not present in FileCache
         assertNull(fileCache.get(getFilePath(FILE_PRESENT_LOCALLY)));
+    }
+
+    public void testAfterSyncToRemoteEvictsFileWhenOverCapacity() throws IOException {
+        try (IndexOutput output = compositeDirectory.createOutput(NEW_FILE, IOContext.DEFAULT)) {
+            byte[] content = new byte[FILE_CACHE_CAPACITY + 1];
+            output.writeBytes(content, content.length);
+            CodecUtil.writeFooter(output);
+        }
+        assertTrue(existsInLocalDirectory(NEW_FILE));
+
+        remoteSegmentStoreDirectory.copyFrom(compositeDirectory, NEW_FILE, NEW_FILE, IOContext.DEFAULT);
+        compositeDirectory.afterSyncToRemote(NEW_FILE);
+        assertFalse(existsInLocalDirectory(NEW_FILE));
+        assertNull(fileCache.getRef(getFilePath(NEW_FILE)));
+
+        // The upload has completed, but the next remote metadata file has not been published yet.
+        assertFalse(existsInRemoteDirectory(NEW_FILE));
+        compositeDirectory.sync(List.of(NEW_FILE));
     }
 
     public void testOpenInputWithClosedCachedInput() throws Exception {

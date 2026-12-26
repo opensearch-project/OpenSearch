@@ -422,7 +422,7 @@ public class ResolvedIndices extends OptionallyResolvedIndices {
             public static Concrete of(Index... concreteIndices) {
                 return new Concrete(
                     Set.of(concreteIndices),
-                    Stream.of(concreteIndices).map(Index::getName).collect(Collectors.toSet()),
+                    Stream.of(concreteIndices).map(Index::getName).collect(Collectors.toUnmodifiableSet()),
                     null,
                     Map.of(),
                     List.of()

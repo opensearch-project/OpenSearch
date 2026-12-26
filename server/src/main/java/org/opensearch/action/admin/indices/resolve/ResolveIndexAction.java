@@ -170,6 +170,11 @@ public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> 
         public boolean includeDataStreams() {
             return true;
         }
+
+        @Override
+        public boolean supportsRemoteIndices() {
+            return true;
+        }
     }
 
     /**

@@ -73,6 +73,25 @@
   - match: { _source.attachment.language: "en" }
 
 ---
+"Test resource_name is resolved per document":
+  - do:
+      ingest.simulate:
+        body:
+          pipeline:
+            processors:
+              - attachment:
+                  field: data
+                  resource_name: filename
+                  properties: [content, content_type]
+          docs:
+            - _source: { data: "Y2l0eSxjb3VudApQdW5lLDIKRGVsaGksNAo=", filename: "counts.csv" }
+            - _source: { data: "Y2l0eSxjb3VudApQdW5lLDIKRGVsaGksNAo=" }
+  - match: { docs.0.doc._source.attachment.content_type: "/^text/csv(;.*)?$/" }
+  - match: { docs.1.doc._source.attachment.content_type: "/^text/plain(;.*)?$/" }
+  - match: { docs.0.doc._source.attachment.content: "city,count\nPune,2\nDelhi,4" }
+  - match: { docs.1.doc._source.attachment.content: "city,count\nPune,2\nDelhi,4" }
+
+---
 "Test indexed chars are configurable":
   - do:
       ingest.put_pipeline:

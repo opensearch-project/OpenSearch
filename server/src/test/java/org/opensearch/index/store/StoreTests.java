@@ -31,14 +31,21 @@
 
 package org.opensearch.index.store;
 
+import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.codecs.CodecUtil;
+import org.apache.lucene.codecs.FilterCodec;
+import org.apache.lucene.codecs.StoredFieldsFormat;
+import org.apache.lucene.codecs.StoredFieldsReader;
+import org.apache.lucene.codecs.StoredFieldsWriter;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
+import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.document.SortedDocValuesField;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.document.TextField;
 import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.FieldInfos;
 import org.apache.lucene.index.IndexCommit;
 import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.index.IndexFormatTooNewException;
@@ -49,6 +56,7 @@ import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.KeepOnlyLastCommitDeletionPolicy;
 import org.apache.lucene.index.NoDeletionPolicy;
 import org.apache.lucene.index.NoMergePolicy;
+import org.apache.lucene.index.SegmentInfo;
 import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.index.SnapshotDeletionPolicy;
 import org.apache.lucene.index.Term;
@@ -113,7 +121,9 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 import static java.util.Collections.unmodifiableMap;
 import static org.opensearch.index.seqno.SequenceNumbers.LOCAL_CHECKPOINT_KEY;
@@ -124,9 +134,11 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
@@ -684,6 +696,306 @@ public class StoreTests extends OpenSearchTestCase {
 
         deleteContent(store.directory());
         IOUtils.close(store);
+    }
+
+    public void testRecoveryDiffReusesUnchangedFilesAfterSoftUpdatesAndDeletes() throws Exception {
+        final ShardId shardId = new ShardId("index", "_na_", 0);
+        try (
+            Store store = new Store(shardId, INDEX_SETTINGS, newDirectory(), new DummyShardLock(shardId));
+            IndexWriter writer = new IndexWriter(
+                store.directory(),
+                new IndexWriterConfig(new MockAnalyzer(random())).setMergePolicy(NoMergePolicy.INSTANCE)
+                    .setIndexDeletionPolicy(NoDeletionPolicy.INSTANCE)
+                    .setSoftDeletesField(Lucene.SOFT_DELETES_FIELD)
+                    .setUseCompoundFile(false)
+            )
+        ) {
+            final int segmentCount = 5;
+            final int documentsPerSegment = 100;
+            for (int segment = 0; segment < segmentCount; segment++) {
+                for (int document = 0; document < documentsPerSegment; document++) {
+                    writer.addDocument(document(segment * documentsPerSegment + document));
+                }
+                writer.flush();
+            }
+            writer.commit();
+            final IndexCommit replicaCommit = DirectoryReader.listCommits(store.directory()).get(0);
+
+            for (int segment = 0; segment < segmentCount; segment++) {
+                final int id = segment * documentsPerSegment;
+                if (segment % 2 == 0) {
+                    writer.softUpdateDocument(
+                        new Term("id", Integer.toString(id)),
+                        document(id),
+                        new NumericDocValuesField(Lucene.SOFT_DELETES_FIELD, 1)
+                    );
+                } else {
+                    writer.updateNumericDocValue(new Term("id", Integer.toString(id)), Lucene.SOFT_DELETES_FIELD, 1);
+                }
+            }
+            writer.commit();
+
+            final List<IndexCommit> commits = DirectoryReader.listCommits(store.directory());
+            final Store.MetadataSnapshot replica = store.getMetadata(replicaCommit);
+            final Store.MetadataSnapshot primary = store.getMetadata(commits.get(commits.size() - 1));
+            final Store.RecoveryDiff recoveryDiff = primary.recoveryDiff(replica);
+
+            final long expectedRecoveredBytes = primary.asMap()
+                .values()
+                .stream()
+                .filter(file -> replica.get(file.name()) == null || replica.get(file.name()).isSame(file) == false)
+                .mapToLong(StoreFileMetadata::length)
+                .sum();
+            final long actualRecoveredBytes = recoveryDiff.different.stream().mapToLong(StoreFileMetadata::length).sum()
+                + recoveryDiff.missing.stream().mapToLong(StoreFileMetadata::length).sum();
+
+            assertThat("the fixture must contain reusable files", expectedRecoveredBytes, lessThan(primarySizeInBytes(primary)));
+            assertThat("only missing or changed files should be recovered", actualRecoveredBytes, equalTo(expectedRecoveredBytes));
+
+            final ByteArrayOutputStream outputBuffer = new ByteArrayOutputStream();
+            final OutputStreamStreamOutput output = new OutputStreamStreamOutput(outputBuffer);
+            primary.writeTo(output);
+            final InputStreamStreamInput input = new InputStreamStreamInput(new ByteArrayInputStream(outputBuffer.toByteArray()));
+            final Store.MetadataSnapshot streamedPrimary = new Store.MetadataSnapshot(input);
+            final Store.RecoveryDiff conservativeDiff = streamedPrimary.recoveryDiff(replica);
+            final long conservativeRecoveredBytes = conservativeDiff.different.stream().mapToLong(StoreFileMetadata::length).sum()
+                + conservativeDiff.missing.stream().mapToLong(StoreFileMetadata::length).sum();
+            assertThat(
+                "a streamed source without semantic file roles must remain conservative",
+                conservativeRecoveredBytes,
+                greaterThan(actualRecoveredBytes)
+            );
+        }
+    }
+
+    public void testRecoveryDiffRecoversWholeSegmentWhenImmutableFileDiffers() throws Exception {
+        final ShardId shardId = new ShardId("index", "_na_", 0);
+        try (
+            Store store = new Store(shardId, INDEX_SETTINGS, newDirectory(), new DummyShardLock(shardId));
+            IndexWriter writer = new IndexWriter(
+                store.directory(),
+                new IndexWriterConfig(new MockAnalyzer(random())).setMergePolicy(NoMergePolicy.INSTANCE)
+                    .setIndexDeletionPolicy(NoDeletionPolicy.INSTANCE)
+                    .setSoftDeletesField(Lucene.SOFT_DELETES_FIELD)
+                    .setUseCompoundFile(false)
+            )
+        ) {
+            for (int id = 0; id < 100; id++) {
+                writer.addDocument(document(id));
+            }
+            writer.commit();
+            final IndexCommit replicaCommit = DirectoryReader.listCommits(store.directory()).get(0);
+
+            writer.softUpdateDocument(new Term("id", "0"), document(0), new NumericDocValuesField(Lucene.SOFT_DELETES_FIELD, 1));
+            writer.commit();
+
+            final Store.MetadataSnapshot replica = store.getMetadata(replicaCommit);
+            final Store.MetadataSnapshot primary = store.getMetadata();
+            final StoreFileMetadata segmentInfo = primary.asMap()
+                .values()
+                .stream()
+                .filter(file -> file.name().endsWith(".si"))
+                .filter(file -> replica.get(file.name()) != null && replica.get(file.name()).isSame(file))
+                .findFirst()
+                .orElseThrow();
+            final String segmentName = IndexFileNames.parseSegmentName(segmentInfo.name());
+            final Set<String> expectedSegmentFiles = primary.asMap()
+                .keySet()
+                .stream()
+                .filter(file -> IndexFileNames.parseSegmentName(file).equals(segmentName))
+                .collect(Collectors.toSet());
+            final Store.RecoveryDiff updateOnlyDiff = primary.recoveryDiff(replica);
+            assertTrue(updateOnlyDiff.identical.stream().anyMatch(file -> file.name().equals(segmentInfo.name())));
+            assertTrue(
+                "the fixture must contain a commit-mutable update file",
+                updateOnlyDiff.missing.stream().anyMatch(file -> IndexFileNames.parseSegmentName(file.name()).equals(segmentName))
+            );
+
+            final Map<String, StoreFileMetadata> targetFiles = new HashMap<>(replica.asMap());
+            targetFiles.put(
+                segmentInfo.name(),
+                new StoreFileMetadata(
+                    segmentInfo.name(),
+                    segmentInfo.length(),
+                    segmentInfo.checksum() + "-different",
+                    segmentInfo.writtenBy(),
+                    segmentInfo.hash()
+                )
+            );
+            final Store.MetadataSnapshot target = new Store.MetadataSnapshot(targetFiles, Collections.emptyMap(), replica.getNumDocs());
+            final Store.RecoveryDiff recoveryDiff = primary.recoveryDiff(target);
+            final Set<String> recoveredSegmentFiles = new HashSet<>();
+            recoveryDiff.different.stream().map(StoreFileMetadata::name).forEach(recoveredSegmentFiles::add);
+            recoveryDiff.missing.stream().map(StoreFileMetadata::name).forEach(recoveredSegmentFiles::add);
+            recoveredSegmentFiles.retainAll(expectedSegmentFiles);
+
+            assertThat("an immutable mismatch must recover the whole segment", recoveredSegmentFiles, equalTo(expectedSegmentFiles));
+            assertTrue(
+                "no file in an inconsistent segment may be reused",
+                recoveryDiff.identical.stream().noneMatch(file -> expectedSegmentFiles.contains(file.name()))
+            );
+        }
+    }
+
+    public void testRecoveryDiffRecoversChangedUpdateFileAlone() throws Exception {
+        final ShardId shardId = new ShardId("index", "_na_", 0);
+        try (
+            Store store = new Store(shardId, INDEX_SETTINGS, newDirectory(), new DummyShardLock(shardId));
+            IndexWriter writer = newSoftDeletesWriter(store, TestUtil.getDefaultCodec())
+        ) {
+            final IndexCommit replicaCommit = commitThenSoftUpdate(store, writer);
+            final Store.MetadataSnapshot replica = store.getMetadata(replicaCommit);
+            final Store.MetadataSnapshot primary = store.getMetadata();
+            final StoreFileMetadata updateFile = primary.asMap()
+                .values()
+                .stream()
+                .filter(file -> IndexFileNames.parseSegmentName(file.name()).equals("_0") && replica.get(file.name()) == null)
+                .findFirst()
+                .orElseThrow();
+
+            // the target has every file of the source, but its copy of one update generation has other content
+            final Store.RecoveryDiff recoveryDiff = primary.recoveryDiff(withDifferentChecksum(primary, updateFile.name()));
+
+            assertThat(recoveryDiff.different, equalTo(List.of(updateFile)));
+            assertThat(recoveryDiff.missing, empty());
+            assertThat(recoveryDiff.identical.size(), equalTo(primary.size() - 1));
+        }
+    }
+
+    public void testRecoveryDiffKeepsFileWithGenerationLikeNameInItsSegment() throws Exception {
+        // the name a plugin gives a native index file of the field "my_vector": <segment>_<engine version>_<field><extension>
+        final String engineFile = "_0_165_my_vector.faiss";
+        final ShardId shardId = new ShardId("index", "_na_", 0);
+        try (
+            Store store = new Store(shardId, INDEX_SETTINGS, newDirectory(), new DummyShardLock(shardId));
+            IndexWriter writer = newSoftDeletesWriter(store, codecWritingSegmentFile("_165_my_vector.faiss"))
+        ) {
+            final IndexCommit replicaCommit = commitThenSoftUpdate(store, writer);
+            final Store.MetadataSnapshot replica = store.getMetadata(replicaCommit);
+            final Store.MetadataSnapshot primary = store.getMetadata();
+            final Set<String> segmentFiles = primary.asMap()
+                .keySet()
+                .stream()
+                .filter(file -> IndexFileNames.parseSegmentName(file).equals("_0"))
+                .collect(Collectors.toSet());
+
+            // the name reads as an update generation, but Lucene lists the file among the immutable files of the segment
+            assertThat(IndexFileNames.parseGeneration(engineFile), greaterThan(0L));
+            assertThat(segmentFiles, hasItem(engineFile));
+
+            // unchanged on the target: reused, and only the new update generations of the segment are recovered
+            Store.RecoveryDiff recoveryDiff = primary.recoveryDiff(replica);
+            assertTrue(recoveryDiff.identical.contains(primary.get(engineFile)));
+            assertThat(recoveryDiff.different, empty());
+
+            // other content on the target: the whole segment is recovered, as for any other immutable file
+            recoveryDiff = primary.recoveryDiff(withDifferentChecksum(replica, engineFile));
+            final Set<String> recovered = new HashSet<>();
+            recoveryDiff.different.stream().map(StoreFileMetadata::name).forEach(recovered::add);
+            recoveryDiff.missing.stream().map(StoreFileMetadata::name).forEach(recovered::add);
+            recovered.retainAll(segmentFiles);
+            assertThat(recovered, equalTo(segmentFiles));
+        }
+    }
+
+    public void testRecoveryDiffWithoutFileRolesRemainsConservative() {
+        final StoreFileMetadata segmentInfo = new StoreFileMetadata("_0.si", 1, "same", MIN_SUPPORTED_LUCENE_VERSION);
+        final StoreFileMetadata ambiguousName = new StoreFileMetadata("_0_a.bin", 1, "new", MIN_SUPPORTED_LUCENE_VERSION);
+        final Store.MetadataSnapshot source = new Store.MetadataSnapshot(
+            Map.of(segmentInfo.name(), segmentInfo, ambiguousName.name(), ambiguousName),
+            Collections.emptyMap(),
+            0
+        );
+        final Store.MetadataSnapshot target = new Store.MetadataSnapshot(
+            Map.of(segmentInfo.name(), segmentInfo),
+            Collections.emptyMap(),
+            0
+        );
+
+        final Store.RecoveryDiff recoveryDiff = source.recoveryDiff(target);
+
+        assertThat(recoveryDiff.identical, empty());
+        assertThat(
+            recoveryDiff.different.stream().map(StoreFileMetadata::name).collect(Collectors.toSet()),
+            equalTo(Set.of(segmentInfo.name()))
+        );
+        assertThat(
+            recoveryDiff.missing.stream().map(StoreFileMetadata::name).collect(Collectors.toSet()),
+            equalTo(Set.of(ambiguousName.name()))
+        );
+    }
+
+    private IndexWriter newSoftDeletesWriter(Store store, Codec codec) throws IOException {
+        return new IndexWriter(
+            store.directory(),
+            new IndexWriterConfig(new MockAnalyzer(random())).setCodec(codec)
+                .setMergePolicy(NoMergePolicy.INSTANCE)
+                .setIndexDeletionPolicy(NoDeletionPolicy.INSTANCE)
+                .setSoftDeletesField(Lucene.SOFT_DELETES_FIELD)
+                .setUseCompoundFile(false)
+        );
+    }
+
+    /**
+     * Commits segment {@code _0}, then soft-updates one of its documents and commits again, which adds update generations
+     * to the segment. Returns the first commit, the state of a replica that has not seen the update.
+     */
+    private static IndexCommit commitThenSoftUpdate(Store store, IndexWriter writer) throws IOException {
+        for (int id = 0; id < 100; id++) {
+            writer.addDocument(document(id));
+        }
+        writer.commit();
+        final IndexCommit firstCommit = DirectoryReader.listCommits(store.directory()).get(0);
+        writer.softUpdateDocument(new Term("id", "0"), document(0), new NumericDocValuesField(Lucene.SOFT_DELETES_FIELD, 1));
+        writer.commit();
+        return firstCommit;
+    }
+
+    private static Store.MetadataSnapshot withDifferentChecksum(Store.MetadataSnapshot snapshot, String fileName) {
+        final Map<String, StoreFileMetadata> files = new HashMap<>(snapshot.asMap());
+        final StoreFileMetadata file = files.get(fileName);
+        files.put(fileName, new StoreFileMetadata(fileName, file.length(), file.checksum() + "-different", file.writtenBy(), file.hash()));
+        return new Store.MetadataSnapshot(files, Collections.emptyMap(), snapshot.getNumDocs());
+    }
+
+    /**
+     * A codec that writes one more file for every segment, named with the given suffix after the segment name. The file is
+     * written while the segment is flushed, so Lucene lists it among the files of the segment, as it does for the files that
+     * the codec of a plugin writes.
+     */
+    private static Codec codecWritingSegmentFile(String suffix) {
+        final Codec delegate = TestUtil.getDefaultCodec();
+        return new FilterCodec(delegate.getName(), delegate) {
+            @Override
+            public StoredFieldsFormat storedFieldsFormat() {
+                return new StoredFieldsFormat() {
+                    @Override
+                    public StoredFieldsReader fieldsReader(Directory directory, SegmentInfo si, FieldInfos fn, IOContext context)
+                        throws IOException {
+                        return delegate.storedFieldsFormat().fieldsReader(directory, si, fn, context);
+                    }
+
+                    @Override
+                    public StoredFieldsWriter fieldsWriter(Directory directory, SegmentInfo si, IOContext context) throws IOException {
+                        try (IndexOutput output = directory.createOutput(si.name + suffix, context)) {
+                            CodecUtil.writeIndexHeader(output, "test", 0, si.getId(), "");
+                            CodecUtil.writeFooter(output);
+                        }
+                        return delegate.storedFieldsFormat().fieldsWriter(directory, si, context);
+                    }
+                };
+            }
+        };
+    }
+
+    private static long primarySizeInBytes(Store.MetadataSnapshot primary) {
+        return primary.asMap().values().stream().mapToLong(StoreFileMetadata::length).sum();
+    }
+
+    private static Document document(int id) {
+        final Document document = new Document();
+        document.add(new StringField("id", Integer.toString(id), Field.Store.NO));
+        return document;
     }
 
     public void testCleanupFromSnapshot() throws IOException {

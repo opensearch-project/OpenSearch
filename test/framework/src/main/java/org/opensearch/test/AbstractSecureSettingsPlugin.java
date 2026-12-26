@@ -33,8 +33,6 @@ import java.util.Optional;
 
 import io.netty.pkitesting.CertificateBuilder.Algorithm;
 
-import static org.opensearch.test.KeyStoreUtils.KEYSTORE_PASSWORD;
-
 public abstract class AbstractSecureSettingsPlugin extends Plugin {
     private final Collection<String> cipherSuites;
     private final TrustManagerFactory trustManagerFactory;
@@ -47,8 +45,7 @@ public abstract class AbstractSecureSettingsPlugin extends Plugin {
     @Override
     public Optional<SecureSettingsFactory> getSecureSettingFactory(Settings settings) {
         try {
-            final KeyManagerFactory keyManagerFactory = KeyManagerFactory.getInstance("PKIX");
-            keyManagerFactory.init(KeyStoreUtils.createServerKeyStore(Algorithm.ecp384), KEYSTORE_PASSWORD);
+            final KeyManagerFactory keyManagerFactory = KeyStoreUtils.createServerKeyManagerFactory(Algorithm.ecp384);
 
             return Optional.of(new SecureSettingsFactory() {
                 @Override

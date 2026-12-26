@@ -78,7 +78,7 @@ public class GeoBoundsGeoShapeAggregatorTests extends AggregatorTestCase {
             final MappedFieldType fieldType = new GeoShapeFieldMapper.GeoShapeFieldType(FIELD_NAME);
             try (IndexReader reader = w.getReader()) {
                 IndexSearcher searcher = new IndexSearcher(reader);
-                InternalGeoBounds bounds = searchAndReduce(searcher, new MatchAllDocsQuery(), aggBuilder, fieldType);
+                InternalGeoBounds bounds = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, aggBuilder, fieldType);
                 assertTrue(Double.isInfinite(bounds.top));
                 assertTrue(Double.isInfinite(bounds.bottom));
                 assertTrue(Double.isInfinite(bounds.posLeft));
@@ -114,7 +114,7 @@ public class GeoBoundsGeoShapeAggregatorTests extends AggregatorTestCase {
             final MappedFieldType fieldType = new GeoShapeFieldMapper.GeoShapeFieldType(FIELD_NAME);
             try (IndexReader reader = w.getReader()) {
                 final IndexSearcher searcher = new IndexSearcher(reader);
-                final InternalGeoBounds actualBounds = searchAndReduce(searcher, new MatchAllDocsQuery(), aggBuilder, fieldType);
+                final InternalGeoBounds actualBounds = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, aggBuilder, fieldType);
                 final GeoBoundingBox expectedGeoBounds = getExpectedGeoBounds(X, Y);
                 MatcherAssert.assertThat(
                     actualBounds.bottomRight().getLat(),

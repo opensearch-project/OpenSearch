@@ -86,7 +86,7 @@ public class AggregatorCancellationTests extends AggregatorTestCase {
                     OpenSearchRejectedExecutionException.class,
                     () -> searchAndReduce(
                         searcher,
-                        new MatchAllDocsQuery(),
+                        MatchAllDocsQuery.INSTANCE,
                         aggBuilder,
                         keywordField("category"),
                         keywordField("subcategory"),

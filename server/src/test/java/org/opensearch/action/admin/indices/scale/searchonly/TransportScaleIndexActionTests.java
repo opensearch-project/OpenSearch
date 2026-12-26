@@ -54,6 +54,7 @@ import org.opensearch.transport.TransportService;
 import org.junit.After;
 import org.junit.Before;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
@@ -741,13 +742,37 @@ public class TransportScaleIndexActionTests extends OpenSearchTestCase {
         // Test execution with missing index
         initialState = ClusterState.builder(new ClusterName("test")).metadata(Metadata.builder().build()).build();
 
-        ClusterState resultState = task.execute(initialState);
-        assertEquals(initialState, resultState);
+        ClusterState stateWithoutIndex = initialState;
+        expectThrows(IllegalArgumentException.class, () -> task.execute(stateWithoutIndex));
 
         // Test onFailure
         Exception testException = new Exception("Test failure");
         task.onFailure("test", testException);
         verify(listener).onFailure(testException);
+    }
+
+    public void testRejectedScaleDownFailsTheTask() {
+        String indexName = "test_index";
+        List<ClusterState> rejectedStates = List.of(
+            createClusterStateWithoutIndex(indexName),
+            createClusterStateWithSearchOnlyEnabled(indexName),
+            createClusterStateWithoutSearchOnly(indexName) // remote store is not enabled
+        );
+
+        for (ClusterState state : rejectedStates) {
+            List<Object> completions = new ArrayList<>();
+            TransportScaleIndexAction.AddBlockClusterStateUpdateTask task = action.new AddBlockClusterStateUpdateTask(
+                indexName, new HashMap<>(), ActionListener.wrap(completions::add, completions::add)
+            );
+
+            // The cluster manager service leaves the cluster state unchanged when execute() throws
+            Exception rejection = expectThrows(Exception.class, () -> task.execute(state));
+            assertTrue("Validation must not notify the listener itself", completions.isEmpty());
+
+            // ... and then fails the task, which is what fails the listener
+            task.onFailure("test", rejection);
+            assertEquals("The listener must be failed exactly once, with the rejection", List.of(rejection), completions);
+        }
     }
 
     public void testFinalizeScaleDownTaskFailure() {

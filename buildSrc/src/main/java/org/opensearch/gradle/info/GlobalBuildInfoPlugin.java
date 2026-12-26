@@ -128,10 +128,10 @@ public class GlobalBuildInfoPlugin implements Plugin<Project> {
             params.setGitOrigin(gitInfo.getOrigin());
             params.setBuildDate(Util.getBuildDate(ZonedDateTime.now(ZoneOffset.UTC)));
             params.setTestSeed(getTestSeed());
-            params.setIsCi(System.getenv("JENKINS_URL") != null);
+            params.setIsCi(System.getenv("JENKINS_URL") != null || Boolean.parseBoolean(System.getenv("GITHUB_ACTIONS")));
             params.setIsInternal(isInternal);
             params.setDefaultParallel(findDefaultParallel(project));
-            params.setInFipsJvm(FipsBuildParams.isInFipsMode());
+            params.setInFipsJvm(FipsBuildParams.isFipsBuild());
             params.setIsSnapshotBuild(Util.getBooleanProperty("build.snapshot", true));
             params.setBuildUnreleasedFromSource(Util.getBooleanProperty("bwc.buildUnreleasedFromSource", true));
             if (isInternal) {

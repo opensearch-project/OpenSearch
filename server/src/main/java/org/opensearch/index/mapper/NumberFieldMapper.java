@@ -1203,7 +1203,7 @@ public class NumberFieldMapper extends ParametrizedFieldMapper {
                     boolean lowerTermHasDecimalPart = hasDecimalPart(lowerTerm);
                     if ((lowerTermHasDecimalPart == false && includeLower == false) || (lowerTermHasDecimalPart && signum(lowerTerm) > 0)) {
                         if (l == Integer.MAX_VALUE) {
-                            return new MatchNoDocsQuery();
+                            return MatchNoDocsQuery.INSTANCE;
                         }
                         ++l;
                     }
@@ -1213,7 +1213,7 @@ public class NumberFieldMapper extends ParametrizedFieldMapper {
                     boolean upperTermHasDecimalPart = hasDecimalPart(upperTerm);
                     if ((upperTermHasDecimalPart == false && includeUpper == false) || (upperTermHasDecimalPart && signum(upperTerm) < 0)) {
                         if (u == Integer.MIN_VALUE) {
-                            return new MatchNoDocsQuery();
+                            return MatchNoDocsQuery.INSTANCE;
                         }
                         --u;
                     }
@@ -1858,7 +1858,7 @@ public class NumberFieldMapper extends ParametrizedFieldMapper {
                 boolean lowerTermHasDecimalPart = hasDecimalPart(lowerTerm);
                 if ((lowerTermHasDecimalPart == false && includeLower == false) || (lowerTermHasDecimalPart && signum(lowerTerm) > 0)) {
                     if (l == Long.MAX_VALUE) {
-                        return new MatchNoDocsQuery();
+                        return MatchNoDocsQuery.INSTANCE;
                     }
                     ++l;
                 }
@@ -1868,7 +1868,7 @@ public class NumberFieldMapper extends ParametrizedFieldMapper {
                 boolean upperTermHasDecimalPart = hasDecimalPart(upperTerm);
                 if ((upperTermHasDecimalPart == false && includeUpper == false) || (upperTermHasDecimalPart && signum(upperTerm) < 0)) {
                     if (u == Long.MIN_VALUE) {
-                        return new MatchNoDocsQuery();
+                        return MatchNoDocsQuery.INSTANCE;
                     }
                     --u;
                 }
@@ -1899,7 +1899,7 @@ public class NumberFieldMapper extends ParametrizedFieldMapper {
                 boolean lowerTermHasDecimalPart = hasDecimalPart(lowerTerm);
                 if ((lowerTermHasDecimalPart == false && includeLower == false) || (lowerTermHasDecimalPart && signum(lowerTerm) > 0)) {
                     if (l.compareTo(Numbers.MAX_UNSIGNED_LONG_VALUE) == 0) {
-                        return new MatchNoDocsQuery();
+                        return MatchNoDocsQuery.INSTANCE;
                     }
                     l = l.add(BigInteger.ONE);
                 }
@@ -1909,13 +1909,13 @@ public class NumberFieldMapper extends ParametrizedFieldMapper {
                 boolean upperTermHasDecimalPart = hasDecimalPart(upperTerm);
                 if ((upperTermHasDecimalPart == false && includeUpper == false) || (upperTermHasDecimalPart && signum(upperTerm) < 0)) {
                     if (u.compareTo(Numbers.MAX_UNSIGNED_LONG_VALUE) == 0) {
-                        return new MatchNoDocsQuery();
+                        return MatchNoDocsQuery.INSTANCE;
                     }
                     u = u.subtract(BigInteger.ONE);
                 }
             }
             if (l.compareTo(u) > 0) {
-                return new MatchNoDocsQuery();
+                return MatchNoDocsQuery.INSTANCE;
             }
             return builder.apply(l, u);
         }

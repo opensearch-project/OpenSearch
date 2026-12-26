@@ -122,19 +122,19 @@ public class NestedHelperTests extends OpenSearchSingleNodeTestCase {
     }
 
     public void testMatchAll() {
-        assertTrue(new NestedHelper(mapperService).mightMatchNestedDocs(new MatchAllDocsQuery()));
-        assertTrue(new NestedHelper(mapperService).mightMatchNonNestedDocs(new MatchAllDocsQuery(), "nested1"));
-        assertTrue(new NestedHelper(mapperService).mightMatchNonNestedDocs(new MatchAllDocsQuery(), "nested2"));
-        assertTrue(new NestedHelper(mapperService).mightMatchNonNestedDocs(new MatchAllDocsQuery(), "nested3"));
-        assertTrue(new NestedHelper(mapperService).mightMatchNonNestedDocs(new MatchAllDocsQuery(), "nested_missing"));
+        assertTrue(new NestedHelper(mapperService).mightMatchNestedDocs(MatchAllDocsQuery.INSTANCE));
+        assertTrue(new NestedHelper(mapperService).mightMatchNonNestedDocs(MatchAllDocsQuery.INSTANCE, "nested1"));
+        assertTrue(new NestedHelper(mapperService).mightMatchNonNestedDocs(MatchAllDocsQuery.INSTANCE, "nested2"));
+        assertTrue(new NestedHelper(mapperService).mightMatchNonNestedDocs(MatchAllDocsQuery.INSTANCE, "nested3"));
+        assertTrue(new NestedHelper(mapperService).mightMatchNonNestedDocs(MatchAllDocsQuery.INSTANCE, "nested_missing"));
     }
 
     public void testMatchNo() {
-        assertFalse(new NestedHelper(mapperService).mightMatchNestedDocs(new MatchNoDocsQuery()));
-        assertFalse(new NestedHelper(mapperService).mightMatchNonNestedDocs(new MatchNoDocsQuery(), "nested1"));
-        assertFalse(new NestedHelper(mapperService).mightMatchNonNestedDocs(new MatchNoDocsQuery(), "nested2"));
-        assertFalse(new NestedHelper(mapperService).mightMatchNonNestedDocs(new MatchNoDocsQuery(), "nested3"));
-        assertFalse(new NestedHelper(mapperService).mightMatchNonNestedDocs(new MatchNoDocsQuery(), "nested_missing"));
+        assertFalse(new NestedHelper(mapperService).mightMatchNestedDocs(MatchNoDocsQuery.INSTANCE));
+        assertFalse(new NestedHelper(mapperService).mightMatchNonNestedDocs(MatchNoDocsQuery.INSTANCE, "nested1"));
+        assertFalse(new NestedHelper(mapperService).mightMatchNonNestedDocs(MatchNoDocsQuery.INSTANCE, "nested2"));
+        assertFalse(new NestedHelper(mapperService).mightMatchNonNestedDocs(MatchNoDocsQuery.INSTANCE, "nested3"));
+        assertFalse(new NestedHelper(mapperService).mightMatchNonNestedDocs(MatchNoDocsQuery.INSTANCE, "nested_missing"));
     }
 
     public void testTermsQuery() {
@@ -254,25 +254,25 @@ public class NestedHelperTests extends OpenSearchSingleNodeTestCase {
         assertTrue(new NestedHelper(mapperService).mightMatchNonNestedDocs(bq, "nested3"));
 
         bq = new BooleanQuery.Builder().add(new TermQuery(new Term("foo", "bar")), Occur.SHOULD)
-            .add(new MatchAllDocsQuery(), Occur.SHOULD)
+            .add(MatchAllDocsQuery.INSTANCE, Occur.SHOULD)
             .build();
         assertTrue(new NestedHelper(mapperService).mightMatchNestedDocs(bq));
         assertTrue(new NestedHelper(mapperService).mightMatchNonNestedDocs(bq, "nested1"));
 
         bq = new BooleanQuery.Builder().add(new TermQuery(new Term("nested1.foo", "bar")), Occur.SHOULD)
-            .add(new MatchAllDocsQuery(), Occur.SHOULD)
+            .add(MatchAllDocsQuery.INSTANCE, Occur.SHOULD)
             .build();
         assertTrue(new NestedHelper(mapperService).mightMatchNestedDocs(bq));
         assertTrue(new NestedHelper(mapperService).mightMatchNonNestedDocs(bq, "nested1"));
 
         bq = new BooleanQuery.Builder().add(new TermQuery(new Term("nested2.foo", "bar")), Occur.SHOULD)
-            .add(new MatchAllDocsQuery(), Occur.SHOULD)
+            .add(MatchAllDocsQuery.INSTANCE, Occur.SHOULD)
             .build();
         assertTrue(new NestedHelper(mapperService).mightMatchNestedDocs(bq));
         assertTrue(new NestedHelper(mapperService).mightMatchNonNestedDocs(bq, "nested2"));
 
         bq = new BooleanQuery.Builder().add(new TermQuery(new Term("nested3.foo", "bar")), Occur.SHOULD)
-            .add(new MatchAllDocsQuery(), Occur.SHOULD)
+            .add(MatchAllDocsQuery.INSTANCE, Occur.SHOULD)
             .build();
         assertTrue(new NestedHelper(mapperService).mightMatchNestedDocs(bq));
         assertTrue(new NestedHelper(mapperService).mightMatchNonNestedDocs(bq, "nested3"));
@@ -284,42 +284,50 @@ public class NestedHelperTests extends OpenSearchSingleNodeTestCase {
 
     public void testConjunction() {
         BooleanQuery bq = new BooleanQuery.Builder().add(new TermQuery(new Term("foo", "bar")), requiredOccur())
-            .add(new MatchAllDocsQuery(), requiredOccur())
+            .add(MatchAllDocsQuery.INSTANCE, requiredOccur())
             .build();
         assertFalse(new NestedHelper(mapperService).mightMatchNestedDocs(bq));
         assertTrue(new NestedHelper(mapperService).mightMatchNonNestedDocs(bq, "nested1"));
 
         bq = new BooleanQuery.Builder().add(new TermQuery(new Term("nested1.foo", "bar")), requiredOccur())
-            .add(new MatchAllDocsQuery(), requiredOccur())
+            .add(MatchAllDocsQuery.INSTANCE, requiredOccur())
             .build();
         assertTrue(new NestedHelper(mapperService).mightMatchNestedDocs(bq));
         assertFalse(new NestedHelper(mapperService).mightMatchNonNestedDocs(bq, "nested1"));
 
         bq = new BooleanQuery.Builder().add(new TermQuery(new Term("nested2.foo", "bar")), requiredOccur())
-            .add(new MatchAllDocsQuery(), requiredOccur())
+            .add(MatchAllDocsQuery.INSTANCE, requiredOccur())
             .build();
         assertTrue(new NestedHelper(mapperService).mightMatchNestedDocs(bq));
         assertTrue(new NestedHelper(mapperService).mightMatchNonNestedDocs(bq, "nested2"));
 
         bq = new BooleanQuery.Builder().add(new TermQuery(new Term("nested3.foo", "bar")), requiredOccur())
-            .add(new MatchAllDocsQuery(), requiredOccur())
+            .add(MatchAllDocsQuery.INSTANCE, requiredOccur())
             .build();
         assertTrue(new NestedHelper(mapperService).mightMatchNestedDocs(bq));
         assertTrue(new NestedHelper(mapperService).mightMatchNonNestedDocs(bq, "nested3"));
 
-        bq = new BooleanQuery.Builder().add(new MatchAllDocsQuery(), requiredOccur()).add(new MatchAllDocsQuery(), requiredOccur()).build();
+        bq = new BooleanQuery.Builder().add(MatchAllDocsQuery.INSTANCE, requiredOccur())
+            .add(MatchAllDocsQuery.INSTANCE, requiredOccur())
+            .build();
         assertTrue(new NestedHelper(mapperService).mightMatchNestedDocs(bq));
         assertTrue(new NestedHelper(mapperService).mightMatchNonNestedDocs(bq, "nested1"));
 
-        bq = new BooleanQuery.Builder().add(new MatchAllDocsQuery(), requiredOccur()).add(new MatchAllDocsQuery(), requiredOccur()).build();
+        bq = new BooleanQuery.Builder().add(MatchAllDocsQuery.INSTANCE, requiredOccur())
+            .add(MatchAllDocsQuery.INSTANCE, requiredOccur())
+            .build();
         assertTrue(new NestedHelper(mapperService).mightMatchNestedDocs(bq));
         assertTrue(new NestedHelper(mapperService).mightMatchNonNestedDocs(bq, "nested1"));
 
-        bq = new BooleanQuery.Builder().add(new MatchAllDocsQuery(), requiredOccur()).add(new MatchAllDocsQuery(), requiredOccur()).build();
+        bq = new BooleanQuery.Builder().add(MatchAllDocsQuery.INSTANCE, requiredOccur())
+            .add(MatchAllDocsQuery.INSTANCE, requiredOccur())
+            .build();
         assertTrue(new NestedHelper(mapperService).mightMatchNestedDocs(bq));
         assertTrue(new NestedHelper(mapperService).mightMatchNonNestedDocs(bq, "nested2"));
 
-        bq = new BooleanQuery.Builder().add(new MatchAllDocsQuery(), requiredOccur()).add(new MatchAllDocsQuery(), requiredOccur()).build();
+        bq = new BooleanQuery.Builder().add(MatchAllDocsQuery.INSTANCE, requiredOccur())
+            .add(MatchAllDocsQuery.INSTANCE, requiredOccur())
+            .build();
         assertTrue(new NestedHelper(mapperService).mightMatchNestedDocs(bq));
         assertTrue(new NestedHelper(mapperService).mightMatchNonNestedDocs(bq, "nested3"));
     }

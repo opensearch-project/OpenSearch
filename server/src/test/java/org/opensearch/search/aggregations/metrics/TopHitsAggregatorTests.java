@@ -90,7 +90,7 @@ public class TopHitsAggregatorTests extends AggregatorTestCase {
     public void testTopLevel() throws Exception {
         Aggregation result;
         if (randomBoolean()) {
-            result = testCase(new MatchAllDocsQuery(), topHits("_name").sort("string", SortOrder.DESC));
+            result = testCase(MatchAllDocsQuery.INSTANCE, topHits("_name").sort("string", SortOrder.DESC));
         } else {
             Query query = new QueryParser("string", new KeywordAnalyzer()).parse("d^1000 c^100 b^10 a^1");
             result = testCase(query, topHits("_name"));
@@ -104,7 +104,7 @@ public class TopHitsAggregatorTests extends AggregatorTestCase {
     }
 
     public void testNoResults() throws Exception {
-        TopHits result = (TopHits) testCase(new MatchNoDocsQuery(), topHits("_name").sort("string", SortOrder.DESC));
+        TopHits result = (TopHits) testCase(MatchNoDocsQuery.INSTANCE, topHits("_name").sort("string", SortOrder.DESC));
         SearchHits searchHits = ((TopHits) result).getHits();
         assertEquals(0L, searchHits.getTotalHits().value());
         assertFalse(AggregationInspectionHelper.hasValue(((InternalTopHits) result)));
@@ -118,7 +118,7 @@ public class TopHitsAggregatorTests extends AggregatorTestCase {
         Aggregation result;
         if (randomBoolean()) {
             result = testCase(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 terms("term").field("string").subAggregation(topHits("top").sort("string", SortOrder.DESC))
             );
         } else {
@@ -232,7 +232,7 @@ public class TopHitsAggregatorTests extends AggregatorTestCase {
 
     public void testSortByScore() throws Exception {
         // just check that it does not fail with exceptions
-        testCase(new MatchAllDocsQuery(), topHits("_name").sort("_score", SortOrder.DESC));
-        testCase(new MatchAllDocsQuery(), topHits("_name").sort("_score"));
+        testCase(MatchAllDocsQuery.INSTANCE, topHits("_name").sort("_score", SortOrder.DESC));
+        testCase(MatchAllDocsQuery.INSTANCE, topHits("_name").sort("_score"));
     }
 }

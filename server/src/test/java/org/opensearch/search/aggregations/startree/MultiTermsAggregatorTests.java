@@ -128,7 +128,7 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
         // Test Case 1: Simple 2-term aggregation
         testCase(
             indexSearcher,
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             null,
             new MultiTermsAggregationBuilder("_name").terms(getSourceConfig(KEYWORD_FIELD, INT_FIELD)),
             starTree,
@@ -138,7 +138,7 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
         // Test Case 2: 3-term aggregation
         testCase(
             indexSearcher,
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             null,
             new MultiTermsAggregationBuilder("_name").terms(getSourceConfig(KEYWORD_FIELD, INT_FIELD, FLOAT_FIELD)),
             starTree,
@@ -158,7 +158,7 @@ public class MultiTermsAggregatorTests extends AggregatorTestCase {
         // Test Case 4: Aggregation with a sub-aggregation
         testCase(
             indexSearcher,
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             null,
             new MultiTermsAggregationBuilder("_name").terms(getSourceConfig(KEYWORD_FIELD, FLOAT_FIELD))
                 .subAggregation(max("max_metric").field(METRIC_FIELD)),

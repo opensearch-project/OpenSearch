@@ -107,7 +107,7 @@ public class LuceneQueryConversionUtilsTests extends OpenSearchTestCase {
     /** No FieldExistsQuery anywhere → same instance returned (no needless rebuild). */
     public void testUnaffectedQueryReturnedAsSameInstance() {
         Query in = new BooleanQuery.Builder().add(new TermQuery(new Term("f", "v")), BooleanClause.Occur.MUST)
-            .add(new MatchAllDocsQuery(), BooleanClause.Occur.FILTER)
+            .add(MatchAllDocsQuery.INSTANCE, BooleanClause.Occur.FILTER)
             .build();
         assertSame(in, LuceneQueryConversionUtils.rewriteFieldExistsForSecondary(in));
     }

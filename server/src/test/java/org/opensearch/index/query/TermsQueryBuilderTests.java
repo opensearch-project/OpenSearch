@@ -184,7 +184,7 @@ public class TermsQueryBuilderTests extends AbstractQueryTestCase<TermsQueryBuil
                     terms.stream().filter(Objects::nonNull).map(Object::toString).map(BytesRef::new).collect(Collectors.toList())
                 );
             } else {
-                expected = new MatchNoDocsQuery();
+                expected = MatchNoDocsQuery.INSTANCE;
             }
             assertEquals(expected, query);
         }

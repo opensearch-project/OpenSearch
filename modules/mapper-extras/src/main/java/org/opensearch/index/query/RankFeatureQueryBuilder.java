@@ -413,7 +413,7 @@ public final class RankFeatureQueryBuilder extends AbstractQueryBuilder<RankFeat
                     return scoreFunction.toQuery(parentField, field.substring(lastDotIndex + 1), true);
                 }
             }
-            return new MatchNoDocsQuery(); // unmapped field
+            return MatchNoDocsQuery.INSTANCE; // unmapped field
         } else if (ft.unwrap() instanceof RankFeatureFieldType fft) {
             return scoreFunction.toQuery(RankFeatureMetaFieldMapper.NAME, field, fft.positiveScoreImpact());
         } else {

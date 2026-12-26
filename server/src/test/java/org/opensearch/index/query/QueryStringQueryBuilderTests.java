@@ -1139,16 +1139,16 @@ public class QueryStringQueryBuilderTests extends AbstractQueryTestCase<QueryStr
         }
         QueryShardContext contextNoType = createShardContextWithNoType();
         query = queryBuilder.toQuery(contextNoType);
-        assertThat(query, equalTo(new MatchNoDocsQuery()));
+        assertThat(query, equalTo(MatchNoDocsQuery.INSTANCE));
 
         queryBuilder = new QueryStringQueryBuilder("*:*");
         query = queryBuilder.toQuery(context);
-        Query expected = new MatchAllDocsQuery();
+        Query expected = MatchAllDocsQuery.INSTANCE;
         assertThat(query, equalTo(expected));
 
         queryBuilder = new QueryStringQueryBuilder("*");
         query = queryBuilder.toQuery(context);
-        expected = new MatchAllDocsQuery();
+        expected = MatchAllDocsQuery.INSTANCE;
         assertThat(query, equalTo(expected));
     }
 
@@ -1274,18 +1274,18 @@ public class QueryStringQueryBuilderTests extends AbstractQueryTestCase<QueryStr
     public void testUnmappedFieldRewriteToMatchNoDocs() throws IOException {
         // Default unmapped field
         Query query = new QueryStringQueryBuilder("hello").field("unmapped_field").lenient(true).toQuery(createShardContext());
-        assertEquals(new MatchNoDocsQuery(), query);
+        assertEquals(MatchNoDocsQuery.INSTANCE, query);
 
         // Unmapped prefix field
         query = new QueryStringQueryBuilder("unmapped_field:hello").lenient(true).toQuery(createShardContext());
-        assertEquals(new MatchNoDocsQuery(), query);
+        assertEquals(MatchNoDocsQuery.INSTANCE, query);
 
         // Unmapped fields
         query = new QueryStringQueryBuilder("hello").lenient(true)
             .field("unmapped_field")
             .field("another_field")
             .toQuery(createShardContext());
-        assertEquals(new MatchNoDocsQuery(), query);
+        assertEquals(MatchNoDocsQuery.INSTANCE, query);
 
         // Multi block
         query = new QueryStringQueryBuilder("first unmapped:second").field(TEXT_FIELD_NAME)
@@ -1294,7 +1294,7 @@ public class QueryStringQueryBuilderTests extends AbstractQueryTestCase<QueryStr
             .defaultOperator(Operator.AND)
             .toQuery(createShardContext());
         BooleanQuery expected = new BooleanQuery.Builder().add(new TermQuery(new Term(TEXT_FIELD_NAME, "first")), BooleanClause.Occur.MUST)
-            .add(new MatchNoDocsQuery(), BooleanClause.Occur.MUST)
+            .add(MatchNoDocsQuery.INSTANCE, BooleanClause.Occur.MUST)
             .build();
         assertEquals(expected, query);
 
@@ -1302,8 +1302,8 @@ public class QueryStringQueryBuilderTests extends AbstractQueryTestCase<QueryStr
             .field("another_unmapped")
             .defaultOperator(Operator.AND)
             .toQuery(createShardContext());
-        expected = new BooleanQuery.Builder().add(new MatchNoDocsQuery(), BooleanClause.Occur.MUST)
-            .add(new MatchNoDocsQuery(), BooleanClause.Occur.MUST)
+        expected = new BooleanQuery.Builder().add(MatchNoDocsQuery.INSTANCE, BooleanClause.Occur.MUST)
+            .add(MatchNoDocsQuery.INSTANCE, BooleanClause.Occur.MUST)
             .build();
         assertEquals(expected, query);
 

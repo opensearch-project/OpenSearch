@@ -80,9 +80,9 @@ public class KeywordTermsAggregatorTests extends AggregatorTestCase {
 
     private static final Consumer<InternalMappedTerms> VERIFY_MATCH_NO_DOCS = agg -> { assertEquals(0, agg.getBuckets().size()); };
 
-    private static final Query MATCH_ALL_DOCS_QUERY = new MatchAllDocsQuery();
+    private static final Query MATCH_ALL_DOCS_QUERY = MatchAllDocsQuery.INSTANCE;
 
-    private static final Query MATCH_NO_DOCS_QUERY = new MatchNoDocsQuery();
+    private static final Query MATCH_NO_DOCS_QUERY = MatchNoDocsQuery.INSTANCE;
 
     public void testMatchNoDocs() throws IOException {
         testSearchCase(

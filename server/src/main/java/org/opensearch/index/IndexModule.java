@@ -81,6 +81,7 @@ import org.opensearch.index.engine.exec.DataFormatAwareEngineFactory;
 import org.opensearch.index.engine.exec.EngineBackedIndexerFactory;
 import org.opensearch.index.engine.exec.IndexerFactory;
 import org.opensearch.index.mapper.MapperService;
+import org.opensearch.index.security.ReadAccessPolicyProvider;
 import org.opensearch.index.shard.IndexEventListener;
 import org.opensearch.index.shard.IndexShard;
 import org.opensearch.index.shard.IndexingOperationListener;
@@ -294,6 +295,7 @@ public final class IndexModule {
     private final Map<String, IndexStorePlugin.RecoveryStateFactory> recoveryStateFactories;
     private final Map<String, IndexStorePlugin.StoreFactory> storeFactories;
     private final NodeCacheService nodeCacheService;
+    private final ReadAccessPolicyProvider readAccessPolicyProvider;
     private final CompositeIndexSettings compositeIndexSettings;
 
     /**
@@ -319,7 +321,8 @@ public final class IndexModule {
         final Map<String, IndexStorePlugin.StoreFactory> storeFactories,
         final NodeCacheService nodeCacheService,
         final CompositeIndexSettings compositeIndexSettings,
-        final Map<String, DataFormatAwareStoreDirectoryFactory> dataFormatAwareStoreDirectoryFactories
+        final Map<String, DataFormatAwareStoreDirectoryFactory> dataFormatAwareStoreDirectoryFactories,
+        final ReadAccessPolicyProvider readAccessPolicyProvider
     ) {
         this.indexSettings = indexSettings;
         this.analysisRegistry = analysisRegistry;
@@ -336,6 +339,7 @@ public final class IndexModule {
         this.storeFactories = storeFactories;
         this.nodeCacheService = nodeCacheService;
         this.compositeIndexSettings = compositeIndexSettings;
+        this.readAccessPolicyProvider = Objects.requireNonNull(readAccessPolicyProvider, "readAccessPolicyProvider must not be null");
     }
 
     @InternalApi
@@ -362,7 +366,8 @@ public final class IndexModule {
             Collections.emptyMap(),
             null,
             null,
-            Collections.emptyMap()
+            Collections.emptyMap(),
+            ReadAccessPolicyProvider.unrestricted()
         );
     }
 
@@ -1172,7 +1177,8 @@ public final class IndexModule {
                 clusterMergeSchedulerConfig,
                 dataFormatRegistry,
                 dataFormatAwareStoreDirectoryFactory,
-                nodeCacheService
+                nodeCacheService,
+                readAccessPolicyProvider
             );
             success = true;
             return indexService;

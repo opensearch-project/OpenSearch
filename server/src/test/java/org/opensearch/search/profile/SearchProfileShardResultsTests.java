@@ -32,10 +32,13 @@
 
 package org.opensearch.search.profile;
 
+import org.opensearch.Version;
+import org.opensearch.common.io.stream.BytesStreamOutput;
 import org.opensearch.common.xcontent.XContentFactory;
 import org.opensearch.common.xcontent.XContentType;
 import org.opensearch.common.xcontent.json.JsonXContent;
 import org.opensearch.core.common.bytes.BytesReference;
+import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.xcontent.ToXContent;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.core.xcontent.XContentParser;
@@ -80,9 +83,18 @@ public class SearchProfileShardResultsTests extends OpenSearchTestCase {
             }
             FetchProfileShardResult fetchProfileShardResult = new FetchProfileShardResult(fetchResults);
             NetworkTime networkTime = new NetworkTime(inboundTime, outboundTime);
+            long queryQueueWaitNanos = randomBoolean() ? -1L : randomNonNegativeLong();
+            long fetchQueueWaitNanos = randomBoolean() ? -1L : randomNonNegativeLong();
             searchProfileResults.put(
                 randomAlphaOfLengthBetween(5, 10),
-                new ProfileShardResult(queryProfileResults, aggProfileShardResult, fetchProfileShardResult, networkTime)
+                new ProfileShardResult(
+                    queryProfileResults,
+                    aggProfileShardResult,
+                    fetchProfileShardResult,
+                    networkTime,
+                    queryQueueWaitNanos,
+                    fetchQueueWaitNanos
+                )
             );
         }
         return new SearchProfileShardResults(searchProfileResults);
@@ -164,6 +176,63 @@ public class SearchProfileShardResultsTests extends OpenSearchTestCase {
         ProfileShardResult shardResult = parsed.getShardResults().get("shard1");
         assertNotNull(shardResult);
         assertTrue(shardResult.getFetchProfileResult().getFetchProfileResults().isEmpty());
+        // a response from a node that does not report queue wait parses as unknown rather than zero
+        assertEquals(-1L, shardResult.getQueryQueueWaitNanos());
+        assertEquals(-1L, shardResult.getFetchQueueWaitNanos());
+    }
+
+    public void testQueueWaitSurvivesXContentRoundTrip() throws IOException {
+        SearchProfileShardResults results = new SearchProfileShardResults(Map.of("shard1", profileShardResult(123456789L, 987654321L)));
+
+        XContentType xContentType = randomFrom(XContentType.values());
+        BytesReference bytes = toShuffledXContent(results, xContentType, ToXContent.EMPTY_PARAMS, randomBoolean());
+
+        SearchProfileShardResults parsed;
+        try (XContentParser parser = createParser(xContentType.xContent(), bytes)) {
+            ensureExpectedToken(XContentParser.Token.START_OBJECT, parser.nextToken(), parser);
+            ensureFieldName(parser, parser.nextToken(), SearchProfileShardResults.PROFILE_FIELD);
+            ensureExpectedToken(XContentParser.Token.START_OBJECT, parser.nextToken(), parser);
+            parsed = SearchProfileShardResults.fromXContent(parser);
+        }
+
+        assertEquals(123456789L, parsed.getShardResults().get("shard1").getQueryQueueWaitNanos());
+        assertEquals(987654321L, parsed.getShardResults().get("shard1").getFetchQueueWaitNanos());
+    }
+
+    public void testQueueWaitSurvivesWireRoundTrip() throws IOException {
+        ProfileShardResult copied = copyWithVersion(profileShardResult(500L, 700L), Version.CURRENT);
+        assertEquals(500L, copied.getQueryQueueWaitNanos());
+        assertEquals(700L, copied.getFetchQueueWaitNanos());
+    }
+
+    public void testQueueWaitIsOmittedForPreviousVersions() throws IOException {
+        for (Version version : List.of(Version.V_3_10_1, Version.V_3_10_0, Version.V_3_9_0)) {
+            ProfileShardResult copy = copyWithVersion(profileShardResult(500L, 700L), version);
+            assertEquals(-1L, copy.getQueryQueueWaitNanos());
+            assertEquals(-1L, copy.getFetchQueueWaitNanos());
+        }
+    }
+
+    private static ProfileShardResult profileShardResult(long queryQueueWaitNanos, long fetchQueueWaitNanos) {
+        return new ProfileShardResult(
+            new ArrayList<>(),
+            new AggregationProfileShardResult(new ArrayList<>()),
+            new FetchProfileShardResult(new ArrayList<>()),
+            new NetworkTime(0, 0),
+            queryQueueWaitNanos,
+            fetchQueueWaitNanos
+        );
+    }
+
+    private static ProfileShardResult copyWithVersion(ProfileShardResult original, Version version) throws IOException {
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            out.setVersion(version);
+            original.writeTo(out);
+            try (StreamInput in = out.bytes().streamInput()) {
+                in.setVersion(version);
+                return new ProfileShardResult(in);
+            }
+        }
     }
 
 }

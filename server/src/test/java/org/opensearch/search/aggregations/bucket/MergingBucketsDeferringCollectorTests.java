@@ -126,7 +126,7 @@ public class MergingBucketsDeferringCollectorTests extends AggregatorTestCase {
             try (IndexReader indexReader = DirectoryReader.open(directory)) {
                 IndexSearcher indexSearcher = new IndexSearcher(indexReader);
 
-                Query query = new MatchAllDocsQuery();
+                Query query = MatchAllDocsQuery.INSTANCE;
                 SearchContext searchContext = createSearchContext(indexSearcher, createIndexSettings(), query, null);
                 when(searchContext.query()).thenReturn(query);
                 MergingBucketsDeferringCollector deferringCollector = new MergingBucketsDeferringCollector(searchContext, false);

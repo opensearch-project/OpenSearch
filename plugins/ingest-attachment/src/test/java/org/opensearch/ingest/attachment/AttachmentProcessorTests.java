@@ -34,6 +34,7 @@ package org.opensearch.ingest.attachment;
 
 import org.apache.commons.io.IOUtils;
 import org.opensearch.OpenSearchParseException;
+import org.opensearch.ingest.ConfigurationUtils;
 import org.opensearch.ingest.IngestDocument;
 import org.opensearch.ingest.Processor;
 import org.opensearch.ingest.RandomDocumentPicks;
@@ -41,12 +42,14 @@ import org.opensearch.test.OpenSearchTestCase;
 import org.junit.Before;
 
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -75,6 +78,7 @@ public class AttachmentProcessorTests extends OpenSearchTestCase {
             EnumSet.allOf(AttachmentProcessor.Property.class),
             10000,
             false,
+            null,
             null
         );
     }
@@ -87,6 +91,60 @@ public class AttachmentProcessorTests extends OpenSearchTestCase {
         assertThat(attachmentData.get("content"), is("\"God Save the Queen\" (alternatively \"God Save the King\""));
         assertThat(attachmentData.get("content_type").toString(), containsString("text/plain"));
         assertThat(attachmentData.get("content_length"), is(notNullValue()));
+    }
+
+    public void testResourceNameForContentDetection() throws Exception {
+        Processor attachment = processorWithResourceName();
+        String fragment = "Welcome <b>reader</b>!";
+        byte[] data = fragment.getBytes(StandardCharsets.UTF_8);
+        IngestDocument document = RandomDocumentPicks.randomIngestDocument(
+            random(),
+            Map.of("data", data, "file", Map.of("name", "message.html"))
+        );
+        attachment.execute(document);
+        assertThat(document.getFieldValue("attachment.content_type", String.class), containsString("text/html"));
+        assertThat(document.getFieldValue("attachment.content", String.class), is("Welcome reader!"));
+
+        List<Map<String, Object>> unnamedFiles = List.of(Map.of(), Collections.singletonMap("name", null), Map.of("name", ""));
+        for (Map<String, Object> file : unnamedFiles) {
+            IngestDocument unnamed = RandomDocumentPicks.randomIngestDocument(random(), Map.of("data", data, "file", file));
+            attachment.execute(unnamed);
+            assertThat(unnamed.getFieldValue("attachment.content_type", String.class), containsString("text/plain"));
+            assertThat(unnamed.getFieldValue("attachment.content", String.class), is(fragment));
+        }
+    }
+
+    public void testResourceNameIsOptIn() throws Exception {
+        Map<String, Object> config = new HashMap<>();
+        config.put("field", "data");
+        Processor attachment = new AttachmentProcessor.Factory().create(null, null, null, config);
+        String fragment = "Welcome <b>reader</b>!";
+        Map<String, Object> source = Map.of("data", fragment.getBytes(StandardCharsets.UTF_8), "filename", "message.html");
+        IngestDocument document = RandomDocumentPicks.randomIngestDocument(random(), source);
+        attachment.execute(document);
+        assertThat(document.getFieldValue("attachment.content_type", String.class), containsString("text/plain"));
+        assertThat(document.getFieldValue("attachment.content", String.class), is(fragment));
+    }
+
+    public void testResourceNameMustBeString() throws Exception {
+        Processor attachment = processorWithResourceName();
+        Map<String, Object> source = Map.of("data", new byte[] { 1 }, "file", Map.of("name", 42));
+        IngestDocument document = RandomDocumentPicks.randomIngestDocument(random(), source);
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> attachment.execute(document));
+        assertThat(e.getMessage(), containsString("field [file.name]"));
+    }
+
+    private static Processor processorWithResourceName() throws Exception {
+        Map<String, Object> config = new HashMap<>();
+        config.put("field", "data");
+        config.put("resource_name", "file.name");
+        config.put("properties", List.of("content_type", "content"));
+        return ConfigurationUtils.readProcessor(
+            Map.of(AttachmentProcessor.TYPE, new AttachmentProcessor.Factory()),
+            null,
+            AttachmentProcessor.TYPE,
+            config
+        );
     }
 
     public void testHtmlDocumentWithRandomFields() throws Exception {
@@ -117,6 +175,7 @@ public class AttachmentProcessorTests extends OpenSearchTestCase {
             selectedProperties,
             10000,
             false,
+            null,
             null
         );
 
@@ -285,7 +344,7 @@ public class AttachmentProcessorTests extends OpenSearchTestCase {
             Collections.singletonMap("source_field", null)
         );
         IngestDocument ingestDocument = new IngestDocument(originalIngestDocument);
-        Processor processor = new AttachmentProcessor(randomAlphaOfLength(10), null, "source_field", "randomTarget", null, 10, true, null);
+        var processor = new AttachmentProcessor(randomAlphaOfLength(10), null, "source_field", "randomTarget", null, 10, true, null, null);
         processor.execute(ingestDocument);
         assertIngestDocument(originalIngestDocument, ingestDocument);
     }
@@ -293,7 +352,7 @@ public class AttachmentProcessorTests extends OpenSearchTestCase {
     public void testNonExistentWithIgnoreMissing() throws Exception {
         IngestDocument originalIngestDocument = RandomDocumentPicks.randomIngestDocument(random(), Collections.emptyMap());
         IngestDocument ingestDocument = new IngestDocument(originalIngestDocument);
-        Processor processor = new AttachmentProcessor(randomAlphaOfLength(10), null, "source_field", "randomTarget", null, 10, true, null);
+        var processor = new AttachmentProcessor(randomAlphaOfLength(10), null, "source_field", "randomTarget", null, 10, true, null, null);
         processor.execute(ingestDocument);
         assertIngestDocument(originalIngestDocument, ingestDocument);
     }
@@ -304,7 +363,7 @@ public class AttachmentProcessorTests extends OpenSearchTestCase {
             Collections.singletonMap("source_field", null)
         );
         IngestDocument ingestDocument = new IngestDocument(originalIngestDocument);
-        Processor processor = new AttachmentProcessor(randomAlphaOfLength(10), null, "source_field", "randomTarget", null, 10, false, null);
+        var processor = new AttachmentProcessor(randomAlphaOfLength(10), null, "source_field", "randomTarget", null, 10, false, null, null);
         Exception exception = expectThrows(Exception.class, () -> processor.execute(ingestDocument));
         assertThat(exception.getMessage(), equalTo("field [source_field] is null, cannot parse."));
     }
@@ -312,7 +371,7 @@ public class AttachmentProcessorTests extends OpenSearchTestCase {
     public void testNonExistentWithoutIgnoreMissing() throws Exception {
         IngestDocument originalIngestDocument = RandomDocumentPicks.randomIngestDocument(random(), Collections.emptyMap());
         IngestDocument ingestDocument = new IngestDocument(originalIngestDocument);
-        Processor processor = new AttachmentProcessor(randomAlphaOfLength(10), null, "source_field", "randomTarget", null, 10, false, null);
+        var processor = new AttachmentProcessor(randomAlphaOfLength(10), null, "source_field", "randomTarget", null, 10, false, null, null);
         Exception exception = expectThrows(Exception.class, () -> processor.execute(ingestDocument));
         assertThat(exception.getMessage(), equalTo("field [source_field] not present as part of path [source_field]"));
     }
@@ -344,6 +403,7 @@ public class AttachmentProcessorTests extends OpenSearchTestCase {
             EnumSet.allOf(AttachmentProcessor.Property.class),
             19,
             false,
+            null,
             null
         );
 
@@ -363,7 +423,8 @@ public class AttachmentProcessorTests extends OpenSearchTestCase {
             EnumSet.allOf(AttachmentProcessor.Property.class),
             19,
             false,
-            "max_length"
+            "max_length",
+            null
         );
 
         attachmentData = parseDocument("text-in-english.txt", processor);

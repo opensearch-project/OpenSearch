@@ -137,7 +137,7 @@ final class LuceneFilterDelegationHandle implements FilterDelegationHandle {
         // Deleted-doc filtering: always register the reserved match-all query (even when
         // `expressions` is empty) so its collector can emit the segment's live docs. A single map
         // entry; no Weight is created unless the id is actually used.
-        queries.put(LIVE_DOCS_MATCH_ALL_ANNOTATION_ID, new MatchAllDocsQuery());
+        queries.put(LIVE_DOCS_MATCH_ALL_ANNOTATION_ID, MatchAllDocsQuery.INSTANCE);
         return queries;
     }
 

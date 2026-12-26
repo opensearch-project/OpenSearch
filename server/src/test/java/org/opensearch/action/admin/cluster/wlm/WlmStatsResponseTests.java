@@ -74,31 +74,35 @@ public class WlmStatsResponseTests extends OpenSearchTestCase {
     public void testToString() {
         WlmStatsResponse workloadGroupStatsResponse = new WlmStatsResponse(clusterName, wlmStatsList, failedNodeExceptionList);
         String responseString = workloadGroupStatsResponse.toString();
-        assertEquals(
-            "{\n"
-                + "  \"node-1\" : {\n"
-                + "    \"workload_groups\" : {\n"
-                + "      \"safjgagnaeekg-3r3fads\" : {\n"
-                + "        \"total_completions\" : 0,\n"
-                + "        \"total_rejections\" : 0,\n"
-                + "        \"total_cancellations\" : 0,\n"
-                + "        \"total_throttled\" : 0,\n"
-                + "        \"total_would_throttle\" : 0,\n"
-                + "        \"cpu\" : {\n"
-                + "          \"current_usage\" : 0.0,\n"
-                + "          \"cancellations\" : 0,\n"
-                + "          \"rejections\" : 0\n"
-                + "        },\n"
-                + "        \"memory\" : {\n"
-                + "          \"current_usage\" : 0.0,\n"
-                + "          \"cancellations\" : 0,\n"
-                + "          \"rejections\" : 0\n"
-                + "        }\n"
-                + "      }\n"
-                + "    }\n"
-                + "  }\n"
-                + "}",
-            responseString
-        );
+        assertEquals("""
+            {
+              "node-1" : {
+                "workload_groups" : {
+                  "safjgagnaeekg-3r3fads" : {
+                    "total_completions" : 0,
+                    "total_rejections" : 0,
+                    "total_cancellations" : 0,
+                    "total_throttled" : 0,
+                    "total_would_throttle" : 0,
+                    "queue" : {
+                      "current" : 0,
+                      "rejections" : 0,
+                      "completions" : 0,
+                      "wait_time_in_millis" : 0
+                    },
+                    "cpu" : {
+                      "current_usage" : 0.0,
+                      "cancellations" : 0,
+                      "rejections" : 0
+                    },
+                    "memory" : {
+                      "current_usage" : 0.0,
+                      "cancellations" : 0,
+                      "rejections" : 0
+                    }
+                  }
+                }
+              }
+            }""", responseString);
     }
 }

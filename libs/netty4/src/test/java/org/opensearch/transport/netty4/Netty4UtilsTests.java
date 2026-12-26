@@ -37,6 +37,7 @@ import org.opensearch.common.bytes.AbstractBytesReferenceTestCase;
 import org.opensearch.common.io.stream.ReleasableBytesStreamOutput;
 import org.opensearch.common.util.BigArrays;
 import org.opensearch.common.util.PageCacheRecycler;
+import org.opensearch.common.util.concurrent.OpenSearchExecutors;
 import org.opensearch.core.common.breaker.CircuitBreaker;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.common.bytes.BytesReference;
@@ -44,10 +45,21 @@ import org.opensearch.core.indices.breaker.NoneCircuitBreakerService;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.CompositeByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.EventLoopGroup;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
+import io.netty.channel.nio.NioIoHandler;
+import io.netty.util.concurrent.EventExecutor;
+
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class Netty4UtilsTests extends OpenSearchTestCase {
 
@@ -89,6 +101,126 @@ public class Netty4UtilsTests extends OpenSearchTestCase {
             assertTrue(buffer instanceof CompositeByteBuf);
         }
         assertArrayEquals(BytesReference.toBytes(ref), BytesReference.toBytes(bytesReference));
+    }
+
+    public void testCollectPendingTasksReportsBusiestWorkerFirst() throws Exception {
+        withBlockedWorkers(2, (group, executors) -> {
+            queueTasks(executors.get(0), 1);
+            queueTasks(executors.get(1), 4);
+
+            assertArrayEquals(new int[] { 4, 1 }, Netty4Utils.collectPendingTasks(group));
+        });
+    }
+
+    public void testCollectPendingTasksReportsOnlyTheThreeBusiestWorkers() throws Exception {
+        withBlockedWorkers(4, (group, executors) -> {
+            // worker i has i + 1 queued tasks, so the least busy worker (1 task) is dropped
+            for (int i = 0; i < executors.size(); i++) {
+                queueTasks(executors.get(i), i + 1);
+            }
+
+            assertArrayEquals(new int[] { 4, 3, 2 }, Netty4Utils.collectPendingTasks(group));
+        });
+    }
+
+    public void testCollectPendingTasksOmitsIdleWorkers() throws Exception {
+        withBlockedWorkers(3, (group, executors) -> {
+            queueTasks(executors.get(1), 2);
+
+            assertArrayEquals(new int[] { 2 }, Netty4Utils.collectPendingTasks(group));
+        });
+    }
+
+    public void testCollectPendingTasksDoesNotCountTheRunningTask() throws Exception {
+        // every worker is busy running a task, but nothing is waiting behind it
+        withBlockedWorkers(2, (group, executors) -> assertArrayEquals(new int[0], Netty4Utils.collectPendingTasks(group)));
+    }
+
+    public void testCollectPendingTasksOnIdleGroup() {
+        EventLoopGroup group = newEventLoopGroup(3);
+        try {
+            assertArrayEquals(new int[0], Netty4Utils.collectPendingTasks(group));
+        } finally {
+            shutdown(group);
+        }
+    }
+
+    public void testCollectPendingTasksReturnsNullWithoutGroup() {
+        assertNull(Netty4Utils.collectPendingTasks(null));
+    }
+
+    public void testCollectPendingTasksReturnsNullForShutDownGroup() {
+        EventLoopGroup group = newEventLoopGroup(1);
+        shutdown(group);
+
+        assertNull(Netty4Utils.collectPendingTasks(group));
+    }
+
+    public void testCollectPendingTasksReturnsNullWhenIterationFails() {
+        // the group can shut down between the isShuttingDown() check and the iteration
+        EventLoopGroup group = mock(EventLoopGroup.class);
+        when(group.isShuttingDown()).thenReturn(false);
+        when(group.iterator()).thenThrow(new IllegalStateException("group is shut down"));
+
+        assertNull(Netty4Utils.collectPendingTasks(group));
+    }
+
+    @FunctionalInterface
+    private interface BlockedWorkersTest {
+        void run(EventLoopGroup group, List<EventExecutor> executors) throws Exception;
+    }
+
+    /**
+     * Runs the test against a group in which every worker is busy running a task until the test finishes, so the tasks the test queues
+     * stay pending.
+     */
+    private static void withBlockedWorkers(int workers, BlockedWorkersTest test) throws Exception {
+        EventLoopGroup group = newEventLoopGroup(workers);
+        CountDownLatch started = new CountDownLatch(workers);
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            List<EventExecutor> executors = new ArrayList<>();
+            group.iterator().forEachRemaining(executors::add);
+            assertEquals(workers, executors.size());
+            for (EventExecutor executor : executors) {
+                executor.execute(() -> {
+                    started.countDown();
+                    awaitUninterruptibly(release);
+                });
+            }
+            assertTrue(started.await(10, TimeUnit.SECONDS));
+
+            test.run(group, executors);
+        } finally {
+            release.countDown();
+            shutdown(group);
+        }
+    }
+
+    private static void queueTasks(EventExecutor executor, int tasks) {
+        for (int i = 0; i < tasks; i++) {
+            executor.execute(() -> {});
+        }
+    }
+
+    private static EventLoopGroup newEventLoopGroup(int workers) {
+        return new MultiThreadIoEventLoopGroup(
+            workers,
+            OpenSearchExecutors.daemonThreadFactory("netty4_utils_test"),
+            NioIoHandler.newFactory()
+        );
+    }
+
+    private static void shutdown(EventLoopGroup group) {
+        group.shutdownGracefully(0, 5, TimeUnit.SECONDS).awaitUninterruptibly();
+    }
+
+    private static void awaitUninterruptibly(CountDownLatch latch) {
+        try {
+            latch.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private BytesReference getRandomizedBytesReference(int length) throws IOException {

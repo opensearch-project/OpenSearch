@@ -356,7 +356,7 @@ public class FunctionScoreQueryBuilder extends AbstractQueryBuilder<FunctionScor
         final QueryBuilder builder = this.query;
         Query query = builder.toQuery(context);
         if (query == null) {
-            query = new MatchAllDocsQuery();
+            query = MatchAllDocsQuery.INSTANCE;
         }
 
         CombineFunction boostMode = this.boostMode == null ? DEFAULT_BOOST_MODE : this.boostMode;

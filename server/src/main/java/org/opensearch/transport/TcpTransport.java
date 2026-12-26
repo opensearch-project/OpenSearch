@@ -970,13 +970,25 @@ public abstract class TcpTransport extends AbstractLifecycleComponent implements
         final long messagesSent = statsTracker.getMessagesSent();
         final long messagesReceived = statsTracker.getMessagesReceived();
         final long bytesRead = statsTracker.getBytesRead();
-        return new TransportStats.Builder().serverOpen(acceptedChannels.size())
+        TransportStats.Builder builder = new TransportStats.Builder().serverOpen(acceptedChannels.size())
             .totalOutboundConnections(outboundConnectionCount.get())
             .rxCount(messagesReceived)
             .rxSize(bytesRead)
             .txCount(messagesSent)
-            .txSize(bytesWritten)
-            .build();
+            .txSize(bytesWritten);
+        int[] eventLoopPendingTasks = eventLoopPendingTasks();
+        if (eventLoopPendingTasks != null) {
+            builder.eventLoopPendingTasks(eventLoopPendingTasks);
+        }
+        return builder.build();
+    }
+
+    /**
+     * Pending task counts of the (up to 3) busiest Netty event-loop workers of this transport. Transports that do not use
+     * Netty event loops return {@code null}.
+     */
+    protected int[] eventLoopPendingTasks() {
+        return null;
     }
 
     /**

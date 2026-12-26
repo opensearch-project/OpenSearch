@@ -31,65 +31,65 @@ public class ConstantKeywordFieldTypeTests extends FieldTypeTestCase {
     );
 
     public void testTermQuery() {
-        assertEquals(new MatchAllDocsQuery(), ft.termQuery("default", createContext()));
-        assertEquals(new MatchNoDocsQuery(), ft.termQuery("not_default", createContext()));
+        assertEquals(MatchAllDocsQuery.INSTANCE, ft.termQuery("default", createContext()));
+        assertEquals(MatchNoDocsQuery.INSTANCE, ft.termQuery("not_default", createContext()));
     }
 
     public void testTermsQuery() {
-        assertEquals(new MatchAllDocsQuery(), ft.termsQuery(Arrays.asList("default", "not_default"), createContext()));
-        assertEquals(new MatchNoDocsQuery(), ft.termsQuery(Arrays.asList("no_default", "not_default"), createContext()));
-        assertEquals(new MatchNoDocsQuery(), ft.termsQuery(List.of(), createContext()));
+        assertEquals(MatchAllDocsQuery.INSTANCE, ft.termsQuery(Arrays.asList("default", "not_default"), createContext()));
+        assertEquals(MatchNoDocsQuery.INSTANCE, ft.termsQuery(Arrays.asList("no_default", "not_default"), createContext()));
+        assertEquals(MatchNoDocsQuery.INSTANCE, ft.termsQuery(List.of(), createContext()));
     }
 
     public void testInsensitiveTermQuery() {
-        assertEquals(new MatchAllDocsQuery(), ft.termQueryCaseInsensitive("defaUlt", createContext()));
-        assertEquals(new MatchNoDocsQuery(), ft.termQueryCaseInsensitive("not_defaUlt", createContext()));
+        assertEquals(MatchAllDocsQuery.INSTANCE, ft.termQueryCaseInsensitive("defaUlt", createContext()));
+        assertEquals(MatchNoDocsQuery.INSTANCE, ft.termQueryCaseInsensitive("not_defaUlt", createContext()));
     }
 
     public void testPrefixQuery() {
-        assertEquals(new MatchAllDocsQuery(), ft.prefixQuery("defau", null, createContext()));
-        assertEquals(new MatchNoDocsQuery(), ft.prefixQuery("not_default", null, createContext()));
+        assertEquals(MatchAllDocsQuery.INSTANCE, ft.prefixQuery("defau", null, createContext()));
+        assertEquals(MatchNoDocsQuery.INSTANCE, ft.prefixQuery("not_default", null, createContext()));
     }
 
     public void testWildcardQuery() {
-        assertEquals(new MatchAllDocsQuery(), ft.wildcardQuery("defa*lt", null, createContext()));
-        assertEquals(new MatchNoDocsQuery(), ft.wildcardQuery("no_defa*lt", null, createContext()));
-        assertEquals(new MatchAllDocsQuery(), ft.wildcardQuery("defa*", null, createContext()));
-        assertEquals(new MatchAllDocsQuery(), ft.wildcardQuery("*ult", null, createContext()));
+        assertEquals(MatchAllDocsQuery.INSTANCE, ft.wildcardQuery("defa*lt", null, createContext()));
+        assertEquals(MatchNoDocsQuery.INSTANCE, ft.wildcardQuery("no_defa*lt", null, createContext()));
+        assertEquals(MatchAllDocsQuery.INSTANCE, ft.wildcardQuery("defa*", null, createContext()));
+        assertEquals(MatchAllDocsQuery.INSTANCE, ft.wildcardQuery("*ult", null, createContext()));
 
     }
 
     public void testExistsQuery() {
-        assertEquals(new MatchAllDocsQuery(), ft.existsQuery(createContext()));
+        assertEquals(MatchAllDocsQuery.INSTANCE, ft.existsQuery(createContext()));
     }
 
     public void testRangeQuery() {
         Query actual = ft.rangeQuery("default", null, true, false, null, null, null, MOCK_QSC);
-        assertEquals(new MatchAllDocsQuery(), actual);
+        assertEquals(MatchAllDocsQuery.INSTANCE, actual);
 
         actual = ft.rangeQuery("default", null, false, false, null, null, null, MOCK_QSC);
-        assertEquals(new MatchNoDocsQuery(), actual);
+        assertEquals(MatchNoDocsQuery.INSTANCE, actual);
 
         actual = ft.rangeQuery(null, "default", true, true, null, null, null, MOCK_QSC);
-        assertEquals(new MatchAllDocsQuery(), actual);
+        assertEquals(MatchAllDocsQuery.INSTANCE, actual);
 
         actual = ft.rangeQuery(null, "default", false, false, null, null, null, MOCK_QSC);
-        assertEquals(new MatchNoDocsQuery(), actual);
+        assertEquals(MatchNoDocsQuery.INSTANCE, actual);
 
         actual = ft.rangeQuery("default", "default", false, true, null, null, null, MOCK_QSC);
-        assertEquals(new MatchNoDocsQuery(), actual);
+        assertEquals(MatchNoDocsQuery.INSTANCE, actual);
 
         actual = ft.rangeQuery("default", "default", true, false, null, null, null, MOCK_QSC);
-        assertEquals(new MatchNoDocsQuery(), actual);
+        assertEquals(MatchNoDocsQuery.INSTANCE, actual);
 
         actual = ft.rangeQuery(null, null, false, false, null, null, null, MOCK_QSC);
-        assertEquals(new MatchAllDocsQuery(), actual);
+        assertEquals(MatchAllDocsQuery.INSTANCE, actual);
 
         actual = ft.rangeQuery("default", "default", true, true, null, null, null, MOCK_QSC);
-        assertEquals(new MatchAllDocsQuery(), actual);
+        assertEquals(MatchAllDocsQuery.INSTANCE, actual);
 
         actual = ft.rangeQuery("defaul", "default1", true, true, null, null, null, MOCK_QSC);
-        assertEquals(new MatchAllDocsQuery(), actual);
+        assertEquals(MatchAllDocsQuery.INSTANCE, actual);
     }
 
     public void testRegexpQuery() {
@@ -99,20 +99,20 @@ public class ConstantKeywordFieldTypeTests extends FieldTypeTestCase {
         );
         // test .*
         Query query = ft.regexpQuery("d.*", 0, 0, 10, MultiTermQuery.CONSTANT_SCORE_BLENDED_REWRITE, MOCK_QSC);
-        assertEquals(new MatchAllDocsQuery(), query);
+        assertEquals(MatchAllDocsQuery.INSTANCE, query);
         // test \d and ?
         query = ft.regexpQuery("d\\defau[a-z]?t", 0, 0, 10, MultiTermQuery.CONSTANT_SCORE_BLENDED_REWRITE, MOCK_QSC);
-        assertEquals(new MatchAllDocsQuery(), query);
+        assertEquals(MatchAllDocsQuery.INSTANCE, query);
 
         // test \d and ?
         query = ft.regexpQuery("d\\defa[a-z]?t", 0, 0, 10, MultiTermQuery.CONSTANT_SCORE_BLENDED_REWRITE, MOCK_QSC);
-        assertEquals(new MatchNoDocsQuery(), query);
+        assertEquals(MatchNoDocsQuery.INSTANCE, query);
         // \w{m,n}
         query = ft.regexpQuery("d3efa[a-z]{3,3}", 0, 0, 10, MultiTermQuery.CONSTANT_SCORE_BLENDED_REWRITE, MOCK_QSC);
-        assertEquals(new MatchAllDocsQuery(), query);
+        assertEquals(MatchAllDocsQuery.INSTANCE, query);
         // \w{m,n}
         query = ft.regexpQuery("d3efa[a-z]{4,4}", 0, 0, 10, MultiTermQuery.CONSTANT_SCORE_BLENDED_REWRITE, MOCK_QSC);
-        assertEquals(new MatchNoDocsQuery(), query);
+        assertEquals(MatchNoDocsQuery.INSTANCE, query);
     }
 
     private QueryShardContext createContext() {

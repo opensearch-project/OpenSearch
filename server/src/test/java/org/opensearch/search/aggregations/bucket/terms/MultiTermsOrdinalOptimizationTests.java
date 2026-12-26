@@ -102,7 +102,7 @@ public class MultiTermsOrdinalOptimizationTests extends AggregatorTestCase {
                     asList(kwConfig(KW_FIELD_1), kwConfig(KW_FIELD_2))
                 ).size(numDistinctValues * numDistinctValues + 10);
 
-                InternalMultiTerms result = searchAndReduce(searcher, new MatchAllDocsQuery(), builder, allFieldTypes());
+                InternalMultiTerms result = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, builder, allFieldTypes());
 
                 // Verify every bucket matches expected counts
                 Map<String, Long> actualCounts = new HashMap<>();
@@ -158,7 +158,7 @@ public class MultiTermsOrdinalOptimizationTests extends AggregatorTestCase {
                     asList(kwConfig(KW_FIELD_1), kwConfig(KW_FIELD_2), kwConfig(KW_FIELD_3))
                 ).size(numDistinctValues * numDistinctValues * numDistinctValues + 10);
 
-                InternalMultiTerms result = searchAndReduce(searcher, new MatchAllDocsQuery(), builder, allFieldTypes());
+                InternalMultiTerms result = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, builder, allFieldTypes());
 
                 Map<String, Long> actualCounts = new HashMap<>();
                 for (InternalMultiTerms.Bucket bucket : result.getBuckets()) {
@@ -210,7 +210,7 @@ public class MultiTermsOrdinalOptimizationTests extends AggregatorTestCase {
                     asList(kwConfig(KW_FIELD_1), intConfig())
                 ).size(numDistinctKw * 5 + 10);
 
-                InternalMultiTerms result = searchAndReduce(searcher, new MatchAllDocsQuery(), builder, allFieldTypes());
+                InternalMultiTerms result = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, builder, allFieldTypes());
 
                 Map<String, Long> actualCounts = new HashMap<>();
                 for (InternalMultiTerms.Bucket bucket : result.getBuckets()) {
@@ -266,7 +266,7 @@ public class MultiTermsOrdinalOptimizationTests extends AggregatorTestCase {
                 MultiTermsAggregationBuilder builder = new MultiTermsAggregationBuilder("test_agg").terms(
                     asList(kwConfig(KW_FIELD_1), kwConfig(KW_FIELD_2))
                 ).size(100);
-                InternalMultiTerms result = searchAndReduce(searcher, new MatchAllDocsQuery(), builder, allFieldTypes());
+                InternalMultiTerms result = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, builder, allFieldTypes());
                 ordinalBuckets = bucketsToSortedStrings(result);
             }
         }
@@ -288,7 +288,7 @@ public class MultiTermsOrdinalOptimizationTests extends AggregatorTestCase {
                 MultiTermsAggregationBuilder builder = new MultiTermsAggregationBuilder("test_agg").terms(
                     asList(kwConfig(KW_FIELD_1), intConfig())
                 ).size(100);
-                InternalMultiTerms result = searchAndReduce(searcher, new MatchAllDocsQuery(), builder, allFieldTypes());
+                InternalMultiTerms result = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, builder, allFieldTypes());
                 // Convert int keys to the kw2 equivalent for comparison
                 fallbackBuckets = new ArrayList<>();
                 Map<Long, String> intToKw2 = new HashMap<>();
@@ -343,7 +343,7 @@ public class MultiTermsOrdinalOptimizationTests extends AggregatorTestCase {
                     asList(kwConfig(KW_FIELD_1), kwConfig(KW_FIELD_2))
                 ).size(expectedCounts.size() + 10);
 
-                InternalMultiTerms result = searchAndReduce(searcher, new MatchAllDocsQuery(), builder, allFieldTypes());
+                InternalMultiTerms result = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, builder, allFieldTypes());
 
                 Map<String, Long> actualCounts = new HashMap<>();
                 for (InternalMultiTerms.Bucket bucket : result.getBuckets()) {
@@ -398,7 +398,7 @@ public class MultiTermsOrdinalOptimizationTests extends AggregatorTestCase {
                     asList(kwConfig(KW_FIELD_1), kwConfig(KW_FIELD_2))
                 ).size(100);
 
-                InternalMultiTerms result = searchAndReduce(searcher, new MatchAllDocsQuery(), builder, allFieldTypes());
+                InternalMultiTerms result = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, builder, allFieldTypes());
 
                 Map<String, Long> actualCounts = new HashMap<>();
                 for (InternalMultiTerms.Bucket bucket : result.getBuckets()) {
@@ -444,7 +444,7 @@ public class MultiTermsOrdinalOptimizationTests extends AggregatorTestCase {
                     ((PackedOrdinalBucketOrds) strategy).isSingleLongPath()
                 );
 
-                InternalMultiTerms result = searchAndReduce(searcher, new MatchAllDocsQuery(), builder, allFieldTypes());
+                InternalMultiTerms result = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, builder, allFieldTypes());
                 // Verify the ordinal path produced correct results (1 bucket with count 1)
                 assertEquals(1, result.getBuckets().size());
                 InternalMultiTerms.Bucket bucket = result.getBuckets().get(0);
@@ -482,7 +482,7 @@ public class MultiTermsOrdinalOptimizationTests extends AggregatorTestCase {
                     ((PackedOrdinalBucketOrds) strategy).isSingleLongPath()
                 );
 
-                InternalMultiTerms result = searchAndReduce(searcher, new MatchAllDocsQuery(), builder, allFieldTypes());
+                InternalMultiTerms result = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, builder, allFieldTypes());
                 assertEquals(1, result.getBuckets().size());
                 InternalMultiTerms.Bucket bucket = result.getBuckets().get(0);
                 assertEquals("a", bucket.getKey().get(0));
@@ -517,7 +517,7 @@ public class MultiTermsOrdinalOptimizationTests extends AggregatorTestCase {
                     ((MultiTermsAggregator) createAggregator(builder, searcher, allFieldTypes())).getOrdinalBucketOrds()
                 );
 
-                InternalMultiTerms result = searchAndReduce(searcher, new MatchAllDocsQuery(), builder, allFieldTypes());
+                InternalMultiTerms result = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, builder, allFieldTypes());
                 assertEquals(1, result.getBuckets().size());
                 InternalMultiTerms.Bucket bucket = result.getBuckets().get(0);
                 assertEquals("a", bucket.getKey().get(0));
@@ -560,7 +560,7 @@ public class MultiTermsOrdinalOptimizationTests extends AggregatorTestCase {
                     ((MultiTermsAggregator) createAggregator(builder, searcher, allFieldTypes())).getOrdinalBucketOrds()
                 );
 
-                InternalMultiTerms result = searchAndReduce(searcher, new MatchAllDocsQuery(), builder, allFieldTypes());
+                InternalMultiTerms result = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, builder, allFieldTypes());
                 Map<String, Long> actualCounts = new HashMap<>();
                 for (InternalMultiTerms.Bucket bucket : result.getBuckets()) {
                     actualCounts.put(bucket.getKey().get(0) + "|" + bucket.getKey().get(1), bucket.getDocCount());
@@ -679,7 +679,7 @@ public class MultiTermsOrdinalOptimizationTests extends AggregatorTestCase {
 
                 org.opensearch.search.aggregations.bucket.terms.Terms outerResult = searchAndReduce(
                     searcher,
-                    new MatchAllDocsQuery(),
+                    MatchAllDocsQuery.INSTANCE,
                     outer,
                     fieldTypes
                 );
@@ -745,7 +745,7 @@ public class MultiTermsOrdinalOptimizationTests extends AggregatorTestCase {
                     asList(kwConfig(KW_FIELD_1), kwConfig(KW_FIELD_2))
                 ).size(10);
 
-                InternalMultiTerms result = searchAndReduce(searcher, new MatchAllDocsQuery(), builder, allFieldTypes());
+                InternalMultiTerms result = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, builder, allFieldTypes());
 
                 // Only the complete doc should produce a bucket
                 assertEquals("Only 1 bucket for the complete doc", 1, result.getBuckets().size());

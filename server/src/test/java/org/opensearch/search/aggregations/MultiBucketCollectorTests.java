@@ -192,7 +192,7 @@ public class MultiBucketCollectorTests extends OpenSearchTestCase {
                 expectedCounts.put(collector, expectedCount);
                 collectors.add(new TerminateAfterBucketCollector(collector, terminateAfter));
             }
-            searcher.search(new MatchAllDocsQuery(), MultiBucketCollector.wrap(collectors));
+            searcher.search(MatchAllDocsQuery.INSTANCE, MultiBucketCollector.wrap(collectors));
             for (Map.Entry<TotalHitCountBucketCollector, Integer> expectedCount : expectedCounts.entrySet()) {
                 assertEquals(expectedCount.getValue().intValue(), expectedCount.getKey().getTotalHits());
             }

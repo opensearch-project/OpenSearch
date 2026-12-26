@@ -131,7 +131,7 @@ public class NumericTermsAggregatorTests extends AggregatorTestCase {
         supportedDimensions.put(new NumericDimension(STATUS), STATUS_FIELD_TYPE);
         supportedDimensions.put(new NumericDimension(SIZE), SIZE_FIELD_NAME);
 
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
         QueryBuilder queryBuilder = null;
         TermsAggregationBuilder termsAggregationBuilder = terms("terms_agg").field(STATUS);
         testCase(indexSearcher, query, queryBuilder, termsAggregationBuilder, starTree, supportedDimensions);
@@ -144,7 +144,7 @@ public class NumericTermsAggregatorTests extends AggregatorTestCase {
             avg("_avg").field(SIZE) };
 
         for (ValuesSourceAggregationBuilder aggregationBuilder : aggBuilders) {
-            query = new MatchAllDocsQuery();
+            query = MatchAllDocsQuery.INSTANCE;
             queryBuilder = null;
             termsAggregationBuilder = terms("terms_agg").field(STATUS).subAggregation(aggregationBuilder);
             testCase(indexSearcher, query, queryBuilder, termsAggregationBuilder, starTree, supportedDimensions);
@@ -176,7 +176,7 @@ public class NumericTermsAggregatorTests extends AggregatorTestCase {
             avg("_avg").field(STATUS) };
 
         for (ValuesSourceAggregationBuilder aggregationBuilder : aggBuilders) {
-            query = new MatchAllDocsQuery();
+            query = MatchAllDocsQuery.INSTANCE;
             queryBuilder = null;
 
             termsAggregationBuilder = terms("terms_agg").field(SIZE).subAggregation(aggregationBuilder);

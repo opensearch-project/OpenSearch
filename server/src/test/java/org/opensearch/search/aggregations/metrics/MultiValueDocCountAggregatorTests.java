@@ -137,7 +137,7 @@ public class MultiValueDocCountAggregatorTests extends AggregatorTestCase {
     }
 
     public void testKeywordsField() throws IOException {
-        testAggregation(new MatchAllDocsQuery(), ValueType.STRING, iw -> {
+        testAggregation(MatchAllDocsQuery.INSTANCE, ValueType.STRING, iw -> {
             Document document1 = new Document();
             document1.add(new SortedSetDocValuesField(FIELD_NAME, new BytesRef("Electronics")));
             document1.add(new SortedSetDocValuesField(FIELD_NAME, new BytesRef("Computers")));
@@ -163,7 +163,7 @@ public class MultiValueDocCountAggregatorTests extends AggregatorTestCase {
     }
 
     public void testDoubleField() throws IOException {
-        testAggregation(new MatchAllDocsQuery(), ValueType.DOUBLE, iw -> {
+        testAggregation(MatchAllDocsQuery.INSTANCE, ValueType.DOUBLE, iw -> {
             Document doc1 = new Document();
             doc1.add(new SortedNumericDocValuesField(FIELD_NAME, NumericUtils.doubleToSortableLong(23D)));
             iw.addDocument(doc1);
@@ -179,7 +179,7 @@ public class MultiValueDocCountAggregatorTests extends AggregatorTestCase {
     }
 
     public void testKeywordField() throws IOException {
-        testAggregation(new MatchAllDocsQuery(), ValueType.STRING, iw -> {
+        testAggregation(MatchAllDocsQuery.INSTANCE, ValueType.STRING, iw -> {
             // document1 has single value.
             Document doc1 = new Document();
             doc1.add(new SortedSetDocValuesField(FIELD_NAME, new BytesRef("single1-1")));
@@ -204,7 +204,7 @@ public class MultiValueDocCountAggregatorTests extends AggregatorTestCase {
 
     public void testNoDocs() throws IOException {
         for (ValueType valueType : ValueType.values()) {
-            testAggregation(new MatchAllDocsQuery(), valueType, iw -> {
+            testAggregation(MatchAllDocsQuery.INSTANCE, valueType, iw -> {
 
             }, count -> {
                 assertEquals(0L, count.getValue());
@@ -262,7 +262,7 @@ public class MultiValueDocCountAggregatorTests extends AggregatorTestCase {
         MultiValueDocCountAggregationBuilder aggregationBuilder = new MultiValueDocCountAggregationBuilder("name").field("number")
             .missing(List.of("unmapped1", "unmapped2"));
 
-        testAggregation(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregation(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             for (int i = 0; i < 3; i++) {
                 Document document = new Document();
                 document.add(new SortedNumericDocValuesField("unrelatedField", 7));
@@ -280,7 +280,7 @@ public class MultiValueDocCountAggregatorTests extends AggregatorTestCase {
         MultiValueDocCountAggregationBuilder aggregationBuilder = new MultiValueDocCountAggregationBuilder("name").field("number")
             .missing(1234);
 
-        testAggregation(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregation(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             for (int i = 0; i < 3; i++) {
                 Document document = new Document();
                 document.add(new SortedNumericDocValuesField("unrelatedField", 7));
@@ -298,7 +298,7 @@ public class MultiValueDocCountAggregatorTests extends AggregatorTestCase {
         MultiValueDocCountAggregationBuilder aggregationBuilder = new MultiValueDocCountAggregationBuilder("name").field("number")
             .missing(new GeoPoint(42.39561, -71.13051));
 
-        testAggregation(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregation(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new NumericDocValuesField("unrelatedField", 7)));
             iw.addDocument(singleton(new NumericDocValuesField("unrelatedField", 8)));
             iw.addDocument(singleton(new NumericDocValuesField("unrelatedField", 9)));
@@ -318,7 +318,7 @@ public class MultiValueDocCountAggregatorTests extends AggregatorTestCase {
         Set<RangeFieldMapper.Range> multiRecord = new HashSet<>(2);
         multiRecord.add(range1);
         multiRecord.add(range2);
-        testAggregation(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregation(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             iw.addDocument(singleton(new BinaryDocValuesField(fieldName, rangeType.encodeRanges(singleton(range1)))));
             iw.addDocument(singleton(new BinaryDocValuesField(fieldName, rangeType.encodeRanges(singleton(range1)))));
             iw.addDocument(singleton(new BinaryDocValuesField(fieldName, rangeType.encodeRanges(singleton(range2)))));
@@ -331,7 +331,7 @@ public class MultiValueDocCountAggregatorTests extends AggregatorTestCase {
     }
 
     public void testNoMultiValuesDocs() throws IOException {
-        testAggregation(new MatchAllDocsQuery(), ValueType.STRING, iw -> {
+        testAggregation(MatchAllDocsQuery.INSTANCE, ValueType.STRING, iw -> {
             for (int i = 0; i < 10; i++) {
                 Document document = new Document();
                 document.add(new SortedSetDocValuesField(FIELD_NAME, new BytesRef("stringValue" + i)));
@@ -341,7 +341,7 @@ public class MultiValueDocCountAggregatorTests extends AggregatorTestCase {
     }
 
     public void testNoMatchingField() throws IOException {
-        testAggregation(new MatchAllDocsQuery(), ValueType.LONG, iw -> {
+        testAggregation(MatchAllDocsQuery.INSTANCE, ValueType.LONG, iw -> {
             Document document = new Document();
             document.add(new SortedNumericDocValuesField("wrong_number", 7));
             document.add(new SortedNumericDocValuesField("wrong_number", 10));
@@ -358,7 +358,7 @@ public class MultiValueDocCountAggregatorTests extends AggregatorTestCase {
 
         MappedFieldType fieldType = createMappedFieldType(FIELD_NAME, ValueType.NUMERIC);
 
-        testAggregation(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregation(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             for (int i = 0; i < 3; i++) {
                 Document document1 = new Document();
                 document1.add(new SortedNumericDocValuesField(FIELD_NAME, i * 10 + i));
@@ -378,7 +378,7 @@ public class MultiValueDocCountAggregatorTests extends AggregatorTestCase {
 
         MappedFieldType mappedFieldType = createMappedFieldType(FIELD_NAME, ValueType.STRING);
 
-        testAggregation(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregation(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             for (int i = 0; i < 3; i++) {
                 Document document1 = new Document();
                 document1.add(new SortedSetDocValuesField(FIELD_NAME, new BytesRef("1" + i)));
@@ -399,7 +399,7 @@ public class MultiValueDocCountAggregatorTests extends AggregatorTestCase {
 
         MappedFieldType fieldType = createMappedFieldType(FIELD_NAME, ValueType.STRING);
 
-        testAggregation(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregation(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             Document document = new Document();
             // Note: unlike numerics, lucene de-dupes strings so we increment here
             document.add(new SortedSetDocValuesField(FIELD_NAME, new BytesRef("1")));
@@ -430,7 +430,7 @@ public class MultiValueDocCountAggregatorTests extends AggregatorTestCase {
 
         MappedFieldType fieldType = createMappedFieldType(FIELD_NAME, ValueType.STRING);
 
-        testAggregation(aggregationBuilder, new MatchAllDocsQuery(), iw -> {
+        testAggregation(aggregationBuilder, MatchAllDocsQuery.INSTANCE, iw -> {
             Document document = new Document();
             // Note: unlike numerics, lucene de-dupes strings so we increment here
             document.add(new SortedSetDocValuesField(FIELD_NAME, new BytesRef("1")));
@@ -457,7 +457,7 @@ public class MultiValueDocCountAggregatorTests extends AggregatorTestCase {
     public void testNumericSingletonSegmentSkipsCollection() throws IOException {
         MappedFieldType fieldType = new NumberFieldMapper.NumberFieldType(FIELD_NAME, NumberFieldMapper.NumberType.LONG);
         MultiValueDocCountAggregationBuilder aggregationBuilder = new MultiValueDocCountAggregationBuilder("_mvdc").field(FIELD_NAME);
-        InternalValueCount internalValueCount = testAggregation(new MatchAllDocsQuery(), aggregationBuilder, iw -> {
+        InternalValueCount internalValueCount = testAggregation(MatchAllDocsQuery.INSTANCE, aggregationBuilder, iw -> {
             iw.addDocument(List.of(new NumericDocValuesField(FIELD_NAME, 10)));
             iw.addDocument(List.of(new NumericDocValuesField(FIELD_NAME, 20)));
             iw.addDocument(List.of(new NumericDocValuesField(FIELD_NAME, 30)));
@@ -469,7 +469,7 @@ public class MultiValueDocCountAggregatorTests extends AggregatorTestCase {
     public void testNumericSingletonSegmentCollection() throws IOException {
         MappedFieldType fieldType = new NumberFieldMapper.NumberFieldType(FIELD_NAME, NumberFieldMapper.NumberType.LONG);
         MultiValueDocCountAggregationBuilder aggregationBuilder = new MultiValueDocCountAggregationBuilder("_mvdc").field(FIELD_NAME);
-        InternalValueCount internalValueCount = testAggregation(new MatchAllDocsQuery(), aggregationBuilder, iw -> {
+        InternalValueCount internalValueCount = testAggregation(MatchAllDocsQuery.INSTANCE, aggregationBuilder, iw -> {
             for (int i = 0; i < 3; i++) {
                 Document document = new Document();
                 document.add(new SortedNumericDocValuesField(FIELD_NAME, NumericUtils.doubleToSortableLong(23D + i)));
@@ -486,7 +486,7 @@ public class MultiValueDocCountAggregatorTests extends AggregatorTestCase {
         final String geoPointField = "geoPoint";
         MultiValueDocCountAggregationBuilder aggregationBuilder = new MultiValueDocCountAggregationBuilder("name").field(geoPointField);
         MappedFieldType mappedFieldType = createMappedFieldType(geoPointField, ValueType.GEOPOINT);
-        InternalValueCount internalValueCount = testAggregation(new MatchAllDocsQuery(), aggregationBuilder, iw -> {
+        InternalValueCount internalValueCount = testAggregation(MatchAllDocsQuery.INSTANCE, aggregationBuilder, iw -> {
             for (int i = 0; i < 9; i++) {
                 Document document = new Document();
                 document.add(new LatLonDocValuesField(geoPointField, 10 + i, 20 + i));
@@ -503,7 +503,7 @@ public class MultiValueDocCountAggregatorTests extends AggregatorTestCase {
         MultiValueDocCountAggregationBuilder aggregationBuilder = new MultiValueDocCountAggregationBuilder("name").field(field);
         MappedFieldType mappedFieldType = createMappedFieldType(field, ValueType.STRING);
 
-        InternalValueCount internalValueCount = testAggregation(new MatchAllDocsQuery(), aggregationBuilder, iw -> {
+        InternalValueCount internalValueCount = testAggregation(MatchAllDocsQuery.INSTANCE, aggregationBuilder, iw -> {
             Document document = new Document();
             document.add(new SortedSetDocValuesField(field, new BytesRef("1")));
             document.add(new SortedSetDocValuesField(field, new BytesRef("2")));
@@ -523,12 +523,32 @@ public class MultiValueDocCountAggregatorTests extends AggregatorTestCase {
         assertTrue(AggregationInspectionHelper.hasValue(internalValueCount));
     }
 
+    public void testKeywordFieldWithDocumentWithoutValues() throws IOException {
+        // A document without values in the same segment as a multi-valued document must be
+        // skipped, not fail the aggregation: docValueCount() is only legal after advanceExact.
+        testAggregation(new MatchAllDocsQuery(), ValueType.STRING, iw -> {
+            Document document1 = new Document();
+            document1.add(new SortedSetDocValuesField(FIELD_NAME, new BytesRef("a")));
+            document1.add(new SortedSetDocValuesField(FIELD_NAME, new BytesRef("b")));
+            iw.addDocument(document1);
+
+            iw.addDocument(new Document());
+
+            Document document3 = new Document();
+            document3.add(new SortedSetDocValuesField(FIELD_NAME, new BytesRef("c")));
+            iw.addDocument(document3);
+        }, count -> {
+            assertEquals(1L, count.getValue());
+            assertTrue(AggregationInspectionHelper.hasValue(count));
+        });
+    }
+
     public void testEmptyValues() throws IOException {
         final String field = "keywords";
         MultiValueDocCountAggregationBuilder aggregationBuilder = new MultiValueDocCountAggregationBuilder("name").field(field);
         MappedFieldType mappedFieldType = createMappedFieldType(field, ValueType.STRING);
 
-        InternalValueCount internalValueCount = testAggregation(new MatchAllDocsQuery(), aggregationBuilder, iw -> {
+        InternalValueCount internalValueCount = testAggregation(MatchAllDocsQuery.INSTANCE, aggregationBuilder, iw -> {
             Document document = new Document();
             iw.addDocument(document);
         }, 0, mappedFieldType);

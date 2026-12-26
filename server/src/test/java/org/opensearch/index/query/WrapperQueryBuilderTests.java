@@ -196,7 +196,7 @@ public class WrapperQueryBuilderTests extends AbstractQueryTestCase<WrapperQuery
             MemoryIndex idx = new MemoryIndex();
             return idx.createSearcher().rewrite(query);
         }
-        return new MatchAllDocsQuery(); // null == *:*
+        return MatchAllDocsQuery.INSTANCE; // null == *:*
     }
 
 }

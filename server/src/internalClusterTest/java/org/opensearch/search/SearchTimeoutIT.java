@@ -114,6 +114,22 @@ public class SearchTimeoutIT extends ParameterizedStaticSettingsOpenSearchIntegT
         assertEquals(numDocs, searchResponse.getHits().getTotalHits().value());
     }
 
+    public void testNegativeTimeoutIsNoTimeout() throws Exception {
+        final int numDocs = 2;
+        for (int i = 0; i < numDocs; i++) {
+            client().prepareIndex("test").setId(Integer.toString(i)).setSource("field", "value").setRefreshPolicy(IMMEDIATE).get();
+        }
+        indexRandomForConcurrentSearch("test");
+        SearchResponse searchResponse = client().prepareSearch("test")
+            .setTimeout(randomFrom(TimeValue.timeValueSeconds(-1), TimeValue.timeValueMinutes(-1)))
+            .setQuery(scriptQuery(new Script(ScriptType.INLINE, "mockscript", SCRIPT_NAME, Collections.emptyMap())))
+            .setAllowPartialSearchResults(false)
+            .get();
+        assertFalse(searchResponse.isTimedOut());
+        assertEquals(0, searchResponse.getFailedShards());
+        assertEquals(numDocs, searchResponse.getHits().getTotalHits().value());
+    }
+
     public void testPartialResultsIntolerantTimeout() throws Exception {
         client().prepareIndex("test").setId("1").setSource("field", "value").setRefreshPolicy(IMMEDIATE).get();
         indexRandomForConcurrentSearch("test");

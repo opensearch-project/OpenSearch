@@ -581,7 +581,12 @@ public class FactoryStreamingCostEstimationTests extends AggregatorTestCase {
                     TermsAggregationBuilder termsBuilder = new TermsAggregationBuilder("terms").field("category").size(10);
 
                     // Create context with MatchAllDocsQuery - should fall back due to term frequency optimization
-                    FactoryAndContext result = createAggregatorFactoryWithQuery(termsBuilder, searcher, new MatchAllDocsQuery(), fieldType);
+                    FactoryAndContext result = createAggregatorFactoryWithQuery(
+                        termsBuilder,
+                        searcher,
+                        MatchAllDocsQuery.INSTANCE,
+                        fieldType
+                    );
                     StreamingCostMetrics metrics = ((StreamingCostEstimable) result.factory).estimateStreamingCost(result.searchContext);
 
                     assertFalse("Match-all with clean segments should NOT be streamable", metrics.streamable());
@@ -627,7 +632,12 @@ public class FactoryStreamingCostEstimationTests extends AggregatorTestCase {
                     TermsAggregationBuilder termsBuilder = new TermsAggregationBuilder("terms").field("category").size(10);
 
                     // Match-all but with deleted docs - should be streamable
-                    FactoryAndContext result = createAggregatorFactoryWithQuery(termsBuilder, searcher, new MatchAllDocsQuery(), fieldType);
+                    FactoryAndContext result = createAggregatorFactoryWithQuery(
+                        termsBuilder,
+                        searcher,
+                        MatchAllDocsQuery.INSTANCE,
+                        fieldType
+                    );
                     StreamingCostMetrics metrics = ((StreamingCostEstimable) result.factory).estimateStreamingCost(result.searchContext);
 
                     // With deletions in all segments, cleanRatio will be 0, so streaming is preferred
@@ -689,7 +699,12 @@ public class FactoryStreamingCostEstimationTests extends AggregatorTestCase {
                     TermsAggregationBuilder termsBuilder = new TermsAggregationBuilder("terms").field("category").size(10);
 
                     // Match-all with clean segments but high cardinality - should be streamable
-                    FactoryAndContext result = createAggregatorFactoryWithQuery(termsBuilder, searcher, new MatchAllDocsQuery(), fieldType);
+                    FactoryAndContext result = createAggregatorFactoryWithQuery(
+                        termsBuilder,
+                        searcher,
+                        MatchAllDocsQuery.INSTANCE,
+                        fieldType
+                    );
                     StreamingCostMetrics metrics = ((StreamingCostEstimable) result.factory).estimateStreamingCost(result.searchContext);
 
                     assertTrue("Match-all with high cardinality should be streamable", metrics.streamable());
@@ -721,7 +736,7 @@ public class FactoryStreamingCostEstimationTests extends AggregatorTestCase {
     ) throws IOException {
         // Use a BooleanQuery wrapper to avoid being detected as match-all
         // This simulates a filtered query scenario
-        Query nonMatchAllQuery = new BooleanQuery.Builder().add(new MatchAllDocsQuery(), BooleanClause.Occur.MUST).build();
+        Query nonMatchAllQuery = new BooleanQuery.Builder().add(MatchAllDocsQuery.INSTANCE, BooleanClause.Occur.MUST).build();
         SearchContext searchContext = createSearchContext(
             searcher,
             createIndexSettings(),

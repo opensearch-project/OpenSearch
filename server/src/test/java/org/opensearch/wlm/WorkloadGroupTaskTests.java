@@ -8,14 +8,22 @@
 
 package org.opensearch.wlm;
 
+import org.opensearch.common.collect.Tuple;
+import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.TestThreadPool;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.util.Collections;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.opensearch.wlm.WorkloadGroupTask.DEFAULT_WORKLOAD_GROUP_ID_SUPPLIER;
 import static org.opensearch.wlm.WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class WorkloadGroupTaskTests extends OpenSearchTestCase {
     private ThreadPool threadPool;
@@ -40,6 +48,35 @@ public class WorkloadGroupTaskTests extends OpenSearchTestCase {
 
         sut.setWorkloadGroupId(threadPool.getThreadContext());
         assertEquals("akfanglkaglknag2332", sut.getWorkloadGroupId());
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testWorkloadGroupIsNotSetBeforeItsIdIsAssigned() throws Exception {
+        final String workloadGroupId = "workload_group_id";
+        final CountDownLatch headerLookupStarted = new CountDownLatch(1);
+        final CountDownLatch headerLookupReleased = new CountDownLatch(1);
+        final Map<String, String> requestHeaders = mock(Map.class);
+        when(requestHeaders.isEmpty()).thenReturn(false);
+        when(requestHeaders.get(WORKLOAD_GROUP_ID_HEADER)).thenAnswer(invocation -> {
+            headerLookupStarted.countDown();
+            headerLookupReleased.await();
+            return workloadGroupId;
+        });
+        final ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        final Thread writer = new Thread(() -> {
+            threadContext.setHeaders(new Tuple<>(requestHeaders, Collections.emptyMap()));
+            sut.setWorkloadGroupId(threadContext);
+        });
+        writer.start();
+        try {
+            assertTrue("the writer never looked up the header", headerLookupStarted.await(10, TimeUnit.SECONDS));
+            assertFalse("the task is marked as set before its workload group id is assigned", sut.isWorkloadGroupSet());
+        } finally {
+            headerLookupReleased.countDown();
+            writer.join();
+        }
+        assertTrue(sut.isWorkloadGroupSet());
+        assertEquals(workloadGroupId, sut.getWorkloadGroupId());
     }
 
     public void testThrottlePrincipalIsPerTaskAndNotAHeader() {

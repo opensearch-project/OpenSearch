@@ -40,6 +40,7 @@ import org.opensearch.common.Priority;
 import org.opensearch.common.collect.Tuple;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.concurrent.PrioritizedOpenSearchThreadPoolExecutor;
+import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.junit.Before;
 
 import java.util.ArrayList;
@@ -47,6 +48,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -75,7 +77,11 @@ public class TaskBatcherTests extends TaskExecutorTests {
     static class TestTaskBatcher extends TaskBatcher {
 
         TestTaskBatcher(Logger logger, PrioritizedOpenSearchThreadPoolExecutor threadExecutor) {
-            super(logger, threadExecutor, getMockListener());
+            this(logger, threadExecutor, getMockListener());
+        }
+
+        TestTaskBatcher(Logger logger, PrioritizedOpenSearchThreadPoolExecutor threadExecutor, TaskBatcherListener listener) {
+            super(logger, threadExecutor, listener);
         }
 
         @Override
@@ -514,6 +520,64 @@ public class TaskBatcherTests extends TaskExecutorTests {
         submitTask("first time", task1, ClusterStateTaskConfig.build(Priority.NORMAL), executor, listener);
 
         latch.await(); // wait till all tasks are not completed.
+    }
+
+    public void testRejectedSubmissionIsCleanedUp() {
+        final List<TaskBatcher.BatchedTask> failedSubmissions = new ArrayList<>();
+        final TestTaskBatcher recordingBatcher = new TestTaskBatcher(logger, threadExecutor, new TaskBatcherListener() {
+            @Override
+            public void onBeginSubmit(List<? extends TaskBatcher.BatchedTask> tasks) {}
+
+            @Override
+            public void onSubmitFailure(List<? extends TaskBatcher.BatchedTask> tasks) {
+                failedSubmissions.addAll(tasks);
+            }
+
+            @Override
+            public void onBeginProcessing(List<? extends TaskBatcher.BatchedTask> tasks) {}
+
+            @Override
+            public void onTimeout(List<? extends TaskBatcher.BatchedTask> tasks) {}
+        });
+        threadExecutor.shutdown();
+
+        final TestExecutor<SimpleTask> executor = tasks -> {};
+        final TestListener listener = (source, e) -> { throw new AssertionError(e); };
+        final List<TestTaskBatcher.UpdateTask> tasks = List.of(
+            recordingBatcher.new UpdateTask(Priority.NORMAL, "rejected", new SimpleTask(1), listener, executor),
+            recordingBatcher.new UpdateTask(Priority.NORMAL, "rejected", new SimpleTask(2), listener, executor)
+        );
+        expectThrows(OpenSearchRejectedExecutionException.class, () -> recordingBatcher.submitTasks(tasks, null));
+        assertFalse(recordingBatcher.tasksPerBatchingKey.isEmpty());
+
+        assertThat(recordingBatcher.removeRejected(tasks), equalTo(new ArrayList<TaskBatcher.BatchedTask>(tasks)));
+        assertThat(failedSubmissions, equalTo(new ArrayList<TaskBatcher.BatchedTask>(tasks)));
+        assertThat(recordingBatcher.tasksPerBatchingKey.keySet(), empty());
+        assertThat(recordingBatcher.taskIdentityPerBatchingKey.keySet(), empty());
+
+        // already removed, so nothing more to report or fail
+        assertThat(recordingBatcher.removeRejected(tasks), empty());
+        assertThat(failedSubmissions.size(), equalTo(2));
+    }
+
+    public void testRemoveRejectedSkipsTasksClaimedElsewhere() {
+        final TestExecutor<SimpleTask> executor = tasks -> {};
+        final TestListener listener = (source, e) -> { throw new AssertionError(e); };
+        try (BlockingTask blockingTask = new BlockingTask(Priority.IMMEDIATE)) {
+            submitTask("blocking", blockingTask);
+            final TestTaskBatcher.UpdateTask claimed = taskBatcher.new UpdateTask(
+                Priority.NORMAL, "claimed", new SimpleTask(1), listener, executor
+            );
+            final TestTaskBatcher.UpdateTask unclaimed = taskBatcher.new UpdateTask(
+                Priority.NORMAL, "unclaimed", new SimpleTask(2), listener, executor
+            );
+            taskBatcher.submitTasks(List.of(claimed, unclaimed), null);
+            // another thread running a batch with the same key would have claimed this one already
+            claimed.processed.set(true);
+
+            assertThat(taskBatcher.removeRejected(List.of(claimed, unclaimed)), equalTo(List.of(unclaimed)));
+            assertThat(taskBatcher.tasksPerBatchingKey.get(executor), equalTo(new LinkedHashSet<>(List.of(claimed))));
+        }
     }
 
     protected static TaskBatcherListener getMockListener() {

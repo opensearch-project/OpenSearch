@@ -111,7 +111,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
 
     public void testMatchNoDocsDeprecatedInterval() throws IOException {
         testSearchCase(
-            new MatchNoDocsQuery(),
+            MatchNoDocsQuery.INSTANCE,
             DATASET,
             aggregation -> aggregation.dateHistogramInterval(DateHistogramInterval.YEAR).field(AGGREGABLE_DATE),
             histogram -> {
@@ -125,14 +125,14 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
 
     public void testMatchNoDocs() throws IOException {
         testSearchCase(
-            new MatchNoDocsQuery(),
+            MatchNoDocsQuery.INSTANCE,
             DATASET,
             aggregation -> aggregation.calendarInterval(DateHistogramInterval.YEAR).field(AGGREGABLE_DATE),
             histogram -> assertEquals(0, histogram.getBuckets().size()),
             false
         );
         testSearchCase(
-            new MatchNoDocsQuery(),
+            MatchNoDocsQuery.INSTANCE,
             DATASET,
             aggregation -> aggregation.fixedInterval(new DateHistogramInterval("365d")).field(AGGREGABLE_DATE),
             histogram -> assertEquals(0, histogram.getBuckets().size()),
@@ -141,7 +141,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
     }
 
     public void testMatchAllDocsDeprecatedInterval() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
 
         testSearchCase(
             query,
@@ -167,7 +167,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
     }
 
     public void testMatchAllDocs() throws IOException {
-        Query query = new MatchAllDocsQuery();
+        Query query = MatchAllDocsQuery.INSTANCE;
 
         List<String> foo = new ArrayList<>();
         for (int i = 0; i < 1000; i++) {
@@ -456,7 +456,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
     }
 
     public void testNoDocsDeprecatedInterval() throws IOException {
-        Query query = new MatchNoDocsQuery();
+        Query query = MatchNoDocsQuery.INSTANCE;
         List<String> dates = Collections.emptyList();
         Consumer<DateHistogramAggregationBuilder> aggregation = agg -> agg.dateHistogramInterval(DateHistogramInterval.YEAR)
             .field(AGGREGABLE_DATE);
@@ -473,7 +473,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
     }
 
     public void testNoDocs() throws IOException {
-        Query query = new MatchNoDocsQuery();
+        Query query = MatchNoDocsQuery.INSTANCE;
         List<String> dates = Collections.emptyList();
         Consumer<DateHistogramAggregationBuilder> aggregation = agg -> agg.calendarInterval(DateHistogramInterval.YEAR)
             .field(AGGREGABLE_DATE);
@@ -487,7 +487,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
 
     public void testAggregateWrongFieldDeprecated() throws IOException {
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             DATASET,
             aggregation -> aggregation.dateHistogramInterval(DateHistogramInterval.YEAR).field("wrong_field"),
             histogram -> {
@@ -501,14 +501,14 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
 
     public void testAggregateWrongField() throws IOException {
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             DATASET,
             aggregation -> aggregation.calendarInterval(DateHistogramInterval.YEAR).field("wrong_field"),
             histogram -> assertEquals(0, histogram.getBuckets().size()),
             false
         );
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             DATASET,
             aggregation -> aggregation.fixedInterval(new DateHistogramInterval("365d")).field("wrong_field"),
             histogram -> assertEquals(0, histogram.getBuckets().size()),
@@ -569,7 +569,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
 
     public void testIntervalMonthDeprecated() throws IOException {
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             Arrays.asList("2017-01-01", "2017-02-02", "2017-02-03", "2017-03-04", "2017-03-05", "2017-03-06"),
             aggregation -> aggregation.dateHistogramInterval(DateHistogramInterval.MONTH).field(AGGREGABLE_DATE),
             histogram -> {
@@ -595,7 +595,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
 
     public void testIntervalMonth() throws IOException {
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             Arrays.asList("2017-01-01", "2017-02-02", "2017-02-03", "2017-03-04", "2017-03-05", "2017-03-06"),
             aggregation -> aggregation.calendarInterval(DateHistogramInterval.MONTH).field(AGGREGABLE_DATE),
             histogram -> {
@@ -620,7 +620,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
 
     public void testIntervalDayDeprecated() throws IOException {
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             Arrays.asList("2017-02-01", "2017-02-02", "2017-02-02", "2017-02-03", "2017-02-03", "2017-02-03", "2017-02-05"),
             aggregation -> aggregation.dateHistogramInterval(DateHistogramInterval.DAY).field(AGGREGABLE_DATE).minDocCount(1L),
             histogram -> {
@@ -650,7 +650,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
 
     public void testIntervalDay() throws IOException {
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             Arrays.asList("2017-02-01", "2017-02-02", "2017-02-02", "2017-02-03", "2017-02-03", "2017-02-03", "2017-02-05"),
             aggregation -> aggregation.calendarInterval(DateHistogramInterval.DAY).field(AGGREGABLE_DATE).minDocCount(1L),
             histogram -> {
@@ -676,7 +676,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
             false
         );
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             Arrays.asList("2017-02-01", "2017-02-02", "2017-02-02", "2017-02-03", "2017-02-03", "2017-02-03", "2017-02-05"),
             aggregation -> aggregation.fixedInterval(new DateHistogramInterval("24h")).field(AGGREGABLE_DATE).minDocCount(1L),
             histogram -> {
@@ -705,7 +705,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
 
     public void testIntervalHourDeprecated() throws IOException {
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             Arrays.asList(
                 "2017-02-01T09:02:00.000Z",
                 "2017-02-01T09:35:00.000Z",
@@ -754,7 +754,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
 
     public void testIntervalHour() throws IOException {
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             Arrays.asList(
                 "2017-02-01T09:02:00.000Z",
                 "2017-02-01T09:35:00.000Z",
@@ -799,7 +799,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
             false
         );
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             Arrays.asList(
                 "2017-02-01T09:02:00.000Z",
                 "2017-02-01T09:35:00.000Z",
@@ -847,7 +847,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
 
     public void testIntervalMinuteDeprecated() throws IOException {
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             Arrays.asList(
                 "2017-02-01T09:02:35.000Z",
                 "2017-02-01T09:02:59.000Z",
@@ -879,7 +879,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
 
     public void testIntervalMinute() throws IOException {
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             Arrays.asList(
                 "2017-02-01T09:02:35.000Z",
                 "2017-02-01T09:02:59.000Z",
@@ -907,7 +907,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
             false
         );
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             Arrays.asList(
                 "2017-02-01T09:02:35.000Z",
                 "2017-02-01T09:02:59.000Z",
@@ -938,7 +938,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
 
     public void testIntervalSecondDeprecated() throws IOException {
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             Arrays.asList(
                 "2017-02-01T00:00:05.015Z",
                 "2017-02-01T00:00:11.299Z",
@@ -971,7 +971,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
 
     public void testIntervalSecond() throws IOException {
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             Arrays.asList(
                 "2017-02-01T00:00:05.015Z",
                 "2017-02-01T00:00:11.299Z",
@@ -1000,7 +1000,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
             false
         );
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             Arrays.asList(
                 "2017-02-01T00:00:05.015Z",
                 "2017-02-01T00:00:11.299Z",
@@ -1032,7 +1032,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
 
     public void testNanosIntervalSecond() throws IOException {
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             Arrays.asList(
                 "2017-02-01T00:00:05.015298384Z",
                 "2017-02-01T00:00:11.299954583Z",
@@ -1061,7 +1061,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
             true
         );
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             Arrays.asList(
                 "2017-02-01T00:00:05.015298384Z",
                 "2017-02-01T00:00:11.299954583Z",
@@ -1206,7 +1206,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
             () -> testSearchCase(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 Arrays.asList("2017-02-01", "2017-02-02", "2017-02-02", "2017-02-03", "2017-02-03", "2017-02-03", "2017-02-05"),
                 aggregation -> aggregation.fixedInterval(DateHistogramInterval.WEEK).field(AGGREGABLE_DATE),
                 histogram -> {},
@@ -1226,7 +1226,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
             () -> testSearchCase(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 Arrays.asList("2017-02-01", "2017-02-02", "2017-02-02", "2017-02-03", "2017-02-03", "2017-02-03", "2017-02-05"),
                 aggregation -> aggregation.calendarInterval(new DateHistogramInterval("5d")).field(AGGREGABLE_DATE),
                 histogram -> {},
@@ -1240,7 +1240,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
             () -> testSearchCase(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 Arrays.asList("2017-02-01", "2017-02-02", "2017-02-02", "2017-02-03", "2017-02-03", "2017-02-03", "2017-02-05"),
                 aggregation -> aggregation.calendarInterval(DateHistogramInterval.DAY)
                     .fixedInterval(new DateHistogramInterval("2d"))
@@ -1256,7 +1256,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
             () -> testSearchCase(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 Arrays.asList("2017-02-01", "2017-02-02", "2017-02-02", "2017-02-03", "2017-02-03", "2017-02-03", "2017-02-05"),
                 aggregation -> aggregation.fixedInterval(new DateHistogramInterval("2d"))
                     .calendarInterval(DateHistogramInterval.DAY)
@@ -1272,7 +1272,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
             () -> testSearchCase(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 Arrays.asList("2017-02-01", "2017-02-02", "2017-02-02", "2017-02-03", "2017-02-03", "2017-02-03", "2017-02-05"),
                 aggregation -> aggregation.fixedInterval(new DateHistogramInterval("2d"))
                     .dateHistogramInterval(DateHistogramInterval.DAY)
@@ -1286,7 +1286,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         e = expectThrows(
             IllegalArgumentException.class,
             () -> testSearchCase(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 Arrays.asList("2017-02-01", "2017-02-02", "2017-02-02", "2017-02-03", "2017-02-03", "2017-02-03", "2017-02-05"),
                 aggregation -> aggregation.calendarInterval(DateHistogramInterval.DAY)
                     .dateHistogramInterval(DateHistogramInterval.DAY)
@@ -1300,7 +1300,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         e = expectThrows(
             IllegalArgumentException.class,
             () -> testSearchCase(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 Arrays.asList("2017-02-01", "2017-02-02", "2017-02-02", "2017-02-03", "2017-02-03", "2017-02-03", "2017-02-05"),
                 aggregation -> aggregation.fixedInterval(new DateHistogramInterval("2d")).interval(1000).field(AGGREGABLE_DATE),
                 histogram -> {},
@@ -1312,7 +1312,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         e = expectThrows(
             IllegalArgumentException.class,
             () -> testSearchCase(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 Arrays.asList("2017-02-01", "2017-02-02", "2017-02-02", "2017-02-03", "2017-02-03", "2017-02-03", "2017-02-05"),
                 aggregation -> aggregation.calendarInterval(DateHistogramInterval.DAY).interval(1000).field(AGGREGABLE_DATE),
                 histogram -> {},
@@ -1326,7 +1326,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
             () -> testSearchCase(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 Arrays.asList("2017-02-01", "2017-02-02", "2017-02-02", "2017-02-03", "2017-02-03", "2017-02-03", "2017-02-05"),
                 aggregation -> aggregation.dateHistogramInterval(DateHistogramInterval.DAY)
                     .fixedInterval(new DateHistogramInterval("2d"))
@@ -1340,7 +1340,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         e = expectThrows(
             IllegalArgumentException.class,
             () -> testSearchCase(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 Arrays.asList("2017-02-01", "2017-02-02", "2017-02-02", "2017-02-03", "2017-02-03", "2017-02-03", "2017-02-05"),
                 aggregation -> aggregation.dateHistogramInterval(DateHistogramInterval.DAY)
                     .calendarInterval(DateHistogramInterval.DAY)
@@ -1354,7 +1354,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         e = expectThrows(
             IllegalArgumentException.class,
             () -> testSearchCase(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 Arrays.asList("2017-02-01", "2017-02-02", "2017-02-02", "2017-02-03", "2017-02-03", "2017-02-03", "2017-02-05"),
                 aggregation -> aggregation.interval(1000).fixedInterval(new DateHistogramInterval("2d")).field(AGGREGABLE_DATE),
                 histogram -> {},
@@ -1366,7 +1366,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         e = expectThrows(
             IllegalArgumentException.class,
             () -> testSearchCase(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 Arrays.asList("2017-02-01", "2017-02-02", "2017-02-02", "2017-02-03", "2017-02-03", "2017-02-03", "2017-02-05"),
                 aggregation -> aggregation.interval(1000).calendarInterval(DateHistogramInterval.DAY).field(AGGREGABLE_DATE),
                 histogram -> {},
@@ -1382,7 +1382,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         IllegalArgumentException ex = expectThrows(
             IllegalArgumentException.class,
             () -> testSearchCase(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 Arrays.asList("2017-02-01", "2017-02-02", "2017-02-02", "2017-02-03", "2017-02-03", "2017-02-03", "2017-02-05"),
                 aggregation -> aggregation.calendarInterval(DateHistogramInterval.DAY)
                     .hardBounds(new LongBounds("2010-01-01", "2020-01-01"))
@@ -1404,7 +1404,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
 
     public void testHardBoundsNotOverlapping() throws IOException {
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             Arrays.asList("2017-02-01", "2017-02-02", "2017-02-02", "2017-02-03", "2017-02-03", "2017-02-03", "2017-02-05"),
             aggregation -> aggregation.calendarInterval(DateHistogramInterval.DAY)
                 .hardBounds(new LongBounds("2018-01-01", "2020-01-01"))
@@ -1417,7 +1417,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         );
 
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             Arrays.asList("2017-02-01", "2017-02-02", "2017-02-02", "2017-02-03", "2017-02-03", "2017-02-03", "2017-02-05"),
             aggregation -> aggregation.calendarInterval(DateHistogramInterval.DAY)
                 .hardBounds(new LongBounds("2016-01-01", "2017-01-01"))
@@ -1430,7 +1430,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         );
 
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             Arrays.asList("2017-02-01", "2017-02-02", "2017-02-02", "2017-02-03", "2017-02-03", "2017-02-03", "2017-02-05"),
             aggregation -> aggregation.calendarInterval(DateHistogramInterval.DAY)
                 .hardBounds(new LongBounds("2016-01-01", "2017-02-03"))
@@ -1451,7 +1451,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         );
 
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             Arrays.asList("2017-02-01", "2017-02-02", "2017-02-02", "2017-02-03", "2017-02-03", "2017-02-03", "2017-02-05"),
             aggregation -> aggregation.calendarInterval(DateHistogramInterval.DAY)
                 .hardBounds(new LongBounds("2017-02-03", "2020-01-01"))
@@ -1556,7 +1556,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
 
     public void testDocCountField() throws IOException {
         testSearchCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             Arrays.asList("2017-02-01", "2017-02-02", "2017-02-02"),
             aggregation -> aggregation.calendarInterval(DateHistogramInterval.DAY).field(AGGREGABLE_DATE),
             histogram -> {
@@ -1581,7 +1581,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
             () -> testSearchCase(
-                new MatchAllDocsQuery(),
+                MatchAllDocsQuery.INSTANCE,
                 Collections.emptyList(),
                 aggregation -> aggregation.dateHistogramInterval(new DateHistogramInterval("foobar")).field(AGGREGABLE_DATE),
                 histogram -> {},
@@ -1782,7 +1782,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
         dataset.put("2017-02-01T16:59:00.000Z", randomIntBetween(100, 2000));
 
         testFilterRewriteCase(
-            new MatchAllDocsQuery(),
+            MatchAllDocsQuery.INSTANCE,
             dataset,
             aggregation -> aggregation.fixedInterval(new DateHistogramInterval("60m")).field(AGGREGABLE_DATE).minDocCount(1L),
             histogram -> {
@@ -2027,7 +2027,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
                             .minDocCount(0)
                             .extendedBounds(new LongBounds("2020-02-01", "2020-02-03"))
                     );
-                InternalHistogram outer = searchAndReduce(searcher, new MatchAllDocsQuery(), builder, dft, nft);
+                InternalHistogram outer = searchAndReduce(searcher, MatchAllDocsQuery.INSTANCE, builder, dft, nft);
                 List<InternalHistogram.Bucket> buckets = outer.getBuckets();
                 assertEquals(3, buckets.size());
                 assertEquals(0, buckets.get(1).getDocCount());
@@ -2055,7 +2055,7 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
                 AggregatorFactories factories = AggregatorFactories.builder()
                     .addAggregator(builder)
                     .build(
-                        createSearchContext(searcher, createIndexSettings(), new MatchAllDocsQuery(), null, dft, nft)
+                        createSearchContext(searcher, createIndexSettings(), MatchAllDocsQuery.INSTANCE, null, dft, nft)
                             .getQueryShardContext(),
                         null
                     );

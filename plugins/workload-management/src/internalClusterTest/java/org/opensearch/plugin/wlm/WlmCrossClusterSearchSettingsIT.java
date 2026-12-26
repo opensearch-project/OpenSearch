@@ -25,7 +25,7 @@ import org.opensearch.core.action.ActionResponse;
 import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.core.tasks.TaskId;
 import org.opensearch.index.query.QueryBuilder;
-import org.opensearch.plugin.wlm.WlmNodeThrottlingIT.ScriptedBlockPlugin;
+import org.opensearch.plugin.wlm.WlmThrottlingIntegTestCase.ScriptedBlockPlugin;
 import org.opensearch.plugins.ActionPlugin;
 import org.opensearch.plugins.Plugin;
 import org.opensearch.plugins.PluginsService;

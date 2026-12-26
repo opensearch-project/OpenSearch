@@ -42,8 +42,10 @@ import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.routing.RecoverySource;
 import org.opensearch.cluster.routing.ShardRoutingHelper;
+import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.Randomness;
 import org.opensearch.common.UUIDs;
+import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.io.IOUtils;
 import org.opensearch.core.action.ActionListener;
@@ -61,6 +63,8 @@ import org.opensearch.index.shard.IndexShardTestUtils;
 import org.opensearch.index.store.Store;
 import org.opensearch.index.store.StoreFileMetadata;
 import org.opensearch.index.translog.Translog;
+import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.transport.TransportService;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -71,6 +75,7 @@ import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
 import java.util.stream.Collectors;
 import java.util.stream.LongStream;
 
@@ -78,6 +83,8 @@ import static org.opensearch.index.seqno.SequenceNumbers.UNASSIGNED_SEQ_NO;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class PeerRecoveryTargetServiceTests extends IndexShardTestCase {
 
@@ -408,6 +415,36 @@ public class PeerRecoveryTargetServiceTests extends IndexShardTestCase {
         assertThat(request.startingSeqNo(), equalTo(UNASSIGNED_SEQ_NO));
         assertThat(request.metadataSnapshot(), sameInstance(Store.MetadataSnapshot.EMPTY));
         recoveryTarget.decRef();
+        closeShards(shard);
+    }
+
+    public void testAfterIndexShardClosedCancelsRecoveryStartedWhileClosing() throws Exception {
+        final DiscoveryNode node = new DiscoveryNode("foo", buildNewFakeTransportAddress(), Version.CURRENT);
+        final IndexShard shard = newShard(false);
+        shard.markAsRecovering("for testing", new RecoveryState(shard.routingEntry(), node, node));
+        shard.prepareForIndexRecovery();
+        // an executor that never runs the recovery, so it stays registered
+        final ThreadPool idle = mock(ThreadPool.class);
+        when(idle.generic()).thenReturn(mock(ExecutorService.class));
+        final PeerRecoveryTargetService service = new PeerRecoveryTargetService(
+            idle,
+            mock(TransportService.class),
+            new RecoverySettings(Settings.EMPTY, new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)),
+            mock(ClusterService.class)
+        );
+        final Settings indexSettings = shard.indexSettings().getSettings();
+        service.beforeIndexShardClosed(shard.shardId(), shard, indexSettings);
+        // a recovery registers after the cancel above and before the shard is closed
+        service.startRecovery(shard, node, mock(RecoveryListener.class));
+        assertEquals(1, shard.recoveryStats().currentAsTarget());
+
+        // a shard creation under the same id that failed before it built a shard closes nothing
+        service.afterIndexShardClosed(shard.shardId(), null, indexSettings);
+        assertEquals(1, shard.recoveryStats().currentAsTarget());
+
+        service.afterIndexShardClosed(shard.shardId(), shard, indexSettings);
+
+        assertEquals(0, shard.recoveryStats().currentAsTarget());
         closeShards(shard);
     }
 }
