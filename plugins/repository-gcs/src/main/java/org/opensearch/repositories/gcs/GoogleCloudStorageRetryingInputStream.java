@@ -32,8 +32,8 @@
 package org.opensearch.repositories.gcs;
 
 import com.google.api.client.http.HttpResponse;
+import com.google.api.gax.retrying.ResultRetryAlgorithm;
 import com.google.api.services.storage.Storage.Objects.Get;
-import com.google.cloud.BaseService;
 import com.google.cloud.RetryHelper;
 import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.Storage;
@@ -66,6 +66,8 @@ class GoogleCloudStorageRetryingInputStream extends InputStream {
     private static final Logger logger = LogManager.getLogger(GoogleCloudStorageRetryingInputStream.class);
 
     static final int MAX_SUPPRESSED_EXCEPTIONS = 10;
+
+    private static final ResultRetryAlgorithm<?> RETRY_ALGORITHM = new GoogleShouldRetryStorageStrategy().getIdempotentHandler();
 
     private final Storage client;
     private final com.google.api.services.storage.Storage storage;
@@ -143,7 +145,7 @@ class GoogleCloudStorageRetryingInputStream extends InputStream {
                     } catch (IOException e) {
                         throw StorageException.translate(e);
                     }
-                }, client.getOptions().getRetrySettings(), BaseService.EXCEPTION_HANDLER, client.getOptions().getClock());
+                }, client.getOptions().getRetrySettings(), RETRY_ALGORITHM, client.getOptions().getClock());
             } catch (RetryHelper.RetryHelperException e) {
                 throw StorageException.translateAndThrow(e);
             }
@@ -211,6 +213,9 @@ class GoogleCloudStorageRetryingInputStream extends InputStream {
         while (true) {
             try {
                 final int result = currentStream.read();
+                if (result == -1) {
+                    return -1;
+                }
                 currentOffset += 1;
                 return result;
             } catch (IOException e) {
@@ -268,7 +273,10 @@ class GoogleCloudStorageRetryingInputStream extends InputStream {
 
     @Override
     public void close() throws IOException {
-        currentStream.close();
+        // Apache HttpCore 5's ChunkedInputStream.close() and ContentLengthInputStream.close()
+        // try to drain unread bytes and throw if the stream already timed out, closed prematurely,
+        // or was only partially read from a stalled/incomplete response.
+        IOUtils.closeWhileHandlingException(currentStream);
         closed = true;
     }
 
