@@ -36,6 +36,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.ActionRequestValidationException;
+import org.opensearch.common.Nullable;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.lease.Releasables;
@@ -116,11 +117,8 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
 
                 @Override
                 public void onResponse(Response response) {
-                    boolean fire = taskEventsFired.compareAndSet(false, true);
                     try {
-                        if (fire) {
-                            Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, TaskOutcome.SUCCESS));
-                        }
+                        unregisterOnce(taskEventsFired, unregisterChildNode, task, null);
                     } finally {
                         listener.onResponse(response);
                     }
@@ -128,11 +126,8 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
 
                 @Override
                 public void onFailure(Exception e) {
-                    boolean fire = taskEventsFired.compareAndSet(false, true);
                     try {
-                        if (fire) {
-                            Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, TaskOutcome.failure(e)));
-                        }
+                        unregisterOnce(taskEventsFired, unregisterChildNode, task, e);
                     } finally {
                         listener.onFailure(e);
                     }
@@ -165,11 +160,8 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
 
                 @Override
                 public void onResponse(Response response) {
-                    boolean fire = taskEventsFired.compareAndSet(false, true);
                     try {
-                        if (fire) {
-                            Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, TaskOutcome.SUCCESS));
-                        }
+                        unregisterOnce(taskEventsFired, unregisterChildNode, task, null);
                     } finally {
                         listener.onResponse(task, response);
                     }
@@ -177,11 +169,8 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
 
                 @Override
                 public void onFailure(Exception e) {
-                    boolean fire = taskEventsFired.compareAndSet(false, true);
                     try {
-                        if (fire) {
-                            Releasables.close(unregisterChildNode, () -> taskManager.unregister(task, TaskOutcome.failure(e)));
-                        }
+                        unregisterOnce(taskEventsFired, unregisterChildNode, task, e);
                     } finally {
                         listener.onFailure(task, e);
                     }
@@ -191,6 +180,15 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
             storedContext.close();
         }
         return task;
+    }
+
+    private void unregisterOnce(AtomicBoolean taskEventsFired, Releasable unregisterChildNode, Task task, @Nullable Exception failure) {
+        if (taskEventsFired.compareAndSet(false, true)) {
+            Releasables.close(
+                unregisterChildNode,
+                () -> taskManager.unregister(task, failure == null ? TaskOutcome.SUCCESS : TaskOutcome.failure(failure))
+            );
+        }
     }
 
     /**
