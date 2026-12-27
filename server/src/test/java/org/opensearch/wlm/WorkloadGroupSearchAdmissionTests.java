@@ -360,6 +360,91 @@ public class WorkloadGroupSearchAdmissionTests extends OpenSearchTestCase {
         assertTrue(parentAlreadyCounted.get().getAsBoolean());
     }
 
+    public void testNullParentIdUsesTheLocalRewriteParent() {
+        final WorkloadGroupTask child = searchTask(null);
+        child.setThrottleBucket("wg-1:group:group");
+        admit(child, new SearchRequest());
+        assertFalse(parentAlreadyCounted.get().getAsBoolean());
+
+        final WorkloadGroupTask parent = searchTask(TaskId.EMPTY_TASK_ID);
+        parent.setThrottleBucket("wg-1:group:group");
+        parent.setThrottleCounted(true);
+        when(workloadGroupService.getRewriteParentTaskId()).thenReturn(new TaskId("local", PARENT_ID));
+        when(taskManager.getTask(PARENT_ID)).thenReturn(parent);
+        assertTrue(parentAlreadyCounted.get().getAsBoolean());
+    }
+
+    public void testSeparateRewriteClientOnlyInheritsInTheSameThrottleScope() {
+        final WorkloadGroupTask parent = searchTask(TaskId.EMPTY_TASK_ID);
+        parent.setThrottlePrincipal("username|alice");
+        when(workloadGroupService.getRewriteParentTaskId()).thenReturn(new TaskId("local", PARENT_ID));
+        when(taskManager.getTask(PARENT_ID)).thenReturn(parent);
+
+        final WorkloadGroupTask child = searchTask(TaskId.EMPTY_TASK_ID);
+        child.setThrottleBucket("wg-1:group:group");
+        child.setThrottlePrincipal("username|alice");
+        admit(child, new SearchRequest());
+        assertFalse("an uncounted rewrite parent has no permit to share", parentAlreadyCounted.get().getAsBoolean());
+
+        parent.setThrottleBucket("wg-1:group:group");
+        parent.setThrottleCounted(true);
+        assertTrue(parentAlreadyCounted.get().getAsBoolean());
+
+        child.setThrottlePrincipal("username|bob");
+        assertTrue("a different principal in the same group bucket can share its permit", parentAlreadyCounted.get().getAsBoolean());
+
+        child.setThrottlePrincipal("username|alice");
+        final ThreadContext context = new ThreadContext(Settings.EMPTY);
+        context.putHeader(WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER, "another-group");
+        child.setWorkloadGroupId(context);
+        child.setThrottleBucket("another-group:group:group");
+        assertFalse("a different workload group must acquire its own permit", parentAlreadyCounted.get().getAsBoolean());
+
+        final WorkloadGroupTask explicitlyParented = searchTask(new TaskId("remote", PARENT_ID));
+        explicitlyParented.setThrottleBucket("wg-1:group:group");
+        explicitlyParented.setThrottlePrincipal("username|alice");
+        admit(explicitlyParented, new SearchRequest());
+        assertFalse("a rewrite parent must not replace an explicit parent", parentAlreadyCounted.get().getAsBoolean());
+
+        parent.cancel("test");
+        final WorkloadGroupTask unparented = searchTask(TaskId.EMPTY_TASK_ID);
+        unparented.setThrottleBucket("wg-1:group:group");
+        unparented.setThrottlePrincipal("username|alice");
+        admit(unparented, new SearchRequest());
+        assertFalse("a cancelled rewrite parent cannot share its permit", parentAlreadyCounted.get().getAsBoolean());
+    }
+
+    public void testRewriteChargeRequiresAnUnbrokenLocalTaskChain() {
+        final TaskId rewriteId = new TaskId("local", PARENT_ID);
+        final TaskId intermediateId = new TaskId("local", PARENT_ID + 1);
+        final WorkloadGroupTask parent = searchTask(TaskId.EMPTY_TASK_ID);
+        parent.setThrottleBucket("wg-1:group:group");
+        parent.setThrottleCounted(true);
+        when(workloadGroupService.getRewriteParentTaskId()).thenReturn(rewriteId);
+        when(taskManager.getTask(PARENT_ID)).thenReturn(parent);
+
+        final WorkloadGroupTask child = searchTask(intermediateId);
+        child.setThrottleBucket(parent.getThrottleBucket());
+        admit(child, new SearchRequest());
+        assertFalse("a missing intermediate task cannot link the searches", parentAlreadyCounted.get().getAsBoolean());
+
+        final Task intermediate = new Task(intermediateId.getId(), "transport", "test:plugin", "", rewriteId, Map.of());
+        when(taskManager.getTask(intermediateId.getId())).thenReturn(intermediate);
+        assertTrue("a live plugin task links the child to the counted rewrite", parentAlreadyCounted.get().getAsBoolean());
+        child.setThrottleBucket(null);
+        assertFalse("the child needs a resolved bucket to inherit", parentAlreadyCounted.get().getAsBoolean());
+    }
+
+    public void testClosingAnInheritedChargeClearsTheCountedFlag() {
+        final WorkloadGroupTask nested = searchTask(TaskId.EMPTY_TASK_ID);
+        final AtomicReference<Releasable> permit = admit(nested, new SearchRequest());
+        nested.setThrottleCounted(true);
+        serviceListener.get().onResponse(null);
+        assertTrue(nested.isThrottleCounted());
+        permit.get().close();
+        assertFalse(nested.isThrottleCounted());
+    }
+
     public void testSearchInheritsNothingFromAMissingOrRemoteParent() {
         SearchTask parent = searchTask(TaskId.EMPTY_TASK_ID);
         parent.setThrottleCounted(true);

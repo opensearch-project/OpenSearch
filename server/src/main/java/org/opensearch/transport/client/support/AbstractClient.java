@@ -441,6 +441,8 @@ import org.opensearch.transport.client.OpenSearchClient;
 
 import java.util.Map;
 
+import static org.opensearch.tasks.TaskThreadContextStatePropagator.REWRITE_PARENT_TASK;
+
 /**
  * Base client used to create concrete client implementations
  *
@@ -2191,10 +2193,14 @@ public abstract class AbstractClient implements Client {
                 Request request,
                 ActionListener<Response> listener
             ) {
-                ThreadContext threadContext = threadPool().getThreadContext();
+                final ThreadContext threadContext = threadPool().getThreadContext();
+                final Object rewriteParent = threadContext.getTransient(REWRITE_PARENT_TASK);
                 try (
                     ThreadContext.StoredContext ctx = ThreadContextAccess.doPrivileged(() -> threadContext.stashAndMergeHeaders(headers))
                 ) {
+                    if (rewriteParent != null) {
+                        threadContext.putTransient(REWRITE_PARENT_TASK, rewriteParent);
+                    }
                     super.doExecute(action, request, listener);
                 }
             }

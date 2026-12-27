@@ -595,7 +595,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             ActionListener<SearchResponse> listener;
             final Task parentTask;
             try {
-                parentTask = extractParentTask(originalSearchRequest);
+                parentTask = task == null ? extractParentTask(originalSearchRequest) : taskManager.getLocalTask(task.getParentTaskId());
                 searchRequest = searchPipelineService.resolvePipeline(originalSearchRequest, parentTask, indexNameExpressionResolver);
                 // Wraps the response processors, so the request ends before they run.
                 listener = endRequestOnCompletion(searchRequest.transformResponseListener(updatedListener), searchRequestContext);

@@ -94,7 +94,7 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
          * task. That just seems like too many objects. Thus the two versions of
          * this method.
          */
-        final Releasable unregisterChildNode = registerChildNode(request.getParentTask());
+        final Releasable unregisterChildNode = registerChildNode(taskManager.resolveParentTaskId(request));
         final Task task;
 
         try {
@@ -137,7 +137,7 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
      * {@link TaskListener} which listens for the completion of the action.
      */
     public final Task execute(Request request, TaskListener<Response> listener) {
-        final Releasable unregisterChildNode = registerChildNode(request.getParentTask());
+        final Releasable unregisterChildNode = registerChildNode(taskManager.resolveParentTaskId(request));
         final Task task;
         try {
             task = taskManager.register("transport", actionName, request);

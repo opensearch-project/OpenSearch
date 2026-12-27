@@ -110,8 +110,15 @@ public class BaseQueryRewriteContext implements QueryRewriteContext {
             return;
         }
 
-        CountDown countDown = new CountDown(asyncActions.size());
-        ActionListener<?> internalListener = new ActionListener() {
+        final List<BiConsumer<Client, ActionListener<?>>> actions = new ArrayList<>(asyncActions);
+        asyncActions.clear();
+        executeAsyncActions(actions, listener);
+    }
+
+    /** Dispatches one rewrite round, reporting its first failure immediately by default. */
+    protected void executeAsyncActions(List<BiConsumer<Client, ActionListener<?>>> actions, ActionListener listener) {
+        final CountDown countDown = new CountDown(actions.size());
+        final ActionListener<?> internalListener = new ActionListener() {
             @Override
             public void onResponse(Object o) {
                 if (countDown.countDown()) {
@@ -126,10 +133,7 @@ public class BaseQueryRewriteContext implements QueryRewriteContext {
                 }
             }
         };
-        // make a copy to prevent concurrent modification exception
-        List<BiConsumer<Client, ActionListener<?>>> biConsumers = new ArrayList<>(asyncActions);
-        asyncActions.clear();
-        for (BiConsumer<Client, ActionListener<?>> action : biConsumers) {
+        for (final BiConsumer<Client, ActionListener<?>> action : actions) {
             action.accept(client, internalListener);
         }
     }

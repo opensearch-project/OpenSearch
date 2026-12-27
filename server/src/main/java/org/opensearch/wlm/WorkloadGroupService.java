@@ -19,12 +19,15 @@ import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.metadata.WorkloadGroup;
 import org.opensearch.cluster.metadata.WorkloadGroupMetadata;
 import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.Nullable;
 import org.opensearch.common.annotation.InternalApi;
 import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.lifecycle.AbstractLifecycleComponent;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
+import org.opensearch.core.tasks.TaskId;
+import org.opensearch.index.query.ParentTaskQueryRewriteContext;
 import org.opensearch.monitor.jvm.JvmStats;
 import org.opensearch.monitor.process.ProcessProbe;
 import org.opensearch.search.backpressure.trackers.NodeDuressTrackers;
@@ -438,6 +441,11 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         return workloadGroupId != null && nodeThrottleService.isQueued(workloadGroupId, taskId);
     }
 
+    @Nullable
+    TaskId getRewriteParentTaskId() {
+        return ParentTaskQueryRewriteContext.getRewriteParentTaskId(threadPool.getThreadContext());
+    }
+
     /**
      * Admits a search against the node-local allowance ({@code node_limit}), then the shared allowance
      * ({@code shared_limit}, a cluster-wide overflow pool on top of every node's local allowance) if the local bucket is
@@ -469,6 +477,7 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
             listener.onResponse(null);
             return;
         }
+        task.setThrottleBucket(plan.bucketKey());
         final boolean inherited;
         try {
             inherited = parentAlreadyCounted.getAsBoolean();
@@ -483,6 +492,18 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
             return;
         }
 
+        acquireFromThrottleTiers(plan, task, ActionListener.map(listener, permit -> {
+            if (permit == null || task.isThrottleCounted() == false) {
+                return permit;
+            }
+            return () -> {
+                task.setThrottleCounted(false);
+                permit.close();
+            };
+        }));
+    }
+
+    private void acquireFromThrottleTiers(ThrottlePlan plan, WorkloadGroupTask task, ActionListener<Releasable> listener) {
         if (plan.nodeLimit() > 0) {
             final String groupId = plan.workloadGroup().get_id();
             final Releasable localPermit;

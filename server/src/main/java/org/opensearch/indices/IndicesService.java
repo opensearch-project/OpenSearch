@@ -138,6 +138,7 @@ import org.opensearch.index.mapper.IdFieldMapper;
 import org.opensearch.index.mapper.MapperService;
 import org.opensearch.index.merge.MergeStats;
 import org.opensearch.index.query.BaseQueryRewriteContext;
+import org.opensearch.index.query.ParentTaskQueryRewriteContext;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryRewriteContext;
 import org.opensearch.index.recovery.RecoveryStats;
@@ -193,7 +194,6 @@ import org.opensearch.storage.prefetch.TieredStoragePrefetchSettings;
 import org.opensearch.storage.slowlogs.TieredStorageSearchSlowLog;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.client.Client;
-import org.opensearch.transport.client.ParentTaskAssigningClient;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -2384,13 +2384,11 @@ public class IndicesService extends AbstractLifecycleComponent
      * without a parent those look like fresh top-level requests to anything that tracks the task tree.
      */
     public QueryRewriteContext getRewriteContext(LongSupplier nowInMillis, TaskId parentTaskId) {
-        return new BaseQueryRewriteContext(
-            xContentRegistry,
-            namedWriteableRegistry,
-            parentTaskId != null && parentTaskId.isSet() ? new ParentTaskAssigningClient(client, parentTaskId) : client,
-            nowInMillis,
-            false
-        );
+        if (parentTaskId == null || parentTaskId.isSet() == false) {
+            return getRewriteContext(nowInMillis);
+        }
+
+        return new ParentTaskQueryRewriteContext(xContentRegistry, namedWriteableRegistry, client, nowInMillis, parentTaskId);
     }
 
     /**
