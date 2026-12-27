@@ -276,7 +276,12 @@ public class PeerRecoveryTargetService implements IndexEventListener {
                         && indexShard.indexSettings().isAssignedOnRemoteNode();
                     final boolean hasNoTranslog = indexShard.indexSettings().isRemoteSnapshot();
                     final boolean verifyTranslog = (skipLocalTranslogRecovery || hasNoTranslog || hasRemoteSegmentStore) == false;
-                    final long startingSeqNo = indexShard.recoverLocallyAndFetchStartSeqNo(skipLocalTranslogRecovery == false);
+                    // Replaying the local translog is progress. A retried attempt replays nothing, as the first replay ends with a
+                    // commit at the global checkpoint, so this cannot keep a recovery that is retried without progress alive.
+                    final long startingSeqNo = indexShard.recoverLocallyAndFetchStartSeqNo(
+                        skipLocalTranslogRecovery == false,
+                        recoveryTarget::setLastAccessTime
+                    );
                     assert startingSeqNo == UNASSIGNED_SEQ_NO || recoveryTarget.state().getStage() == RecoveryState.Stage.TRANSLOG
                         : "unexpected recovery stage [" + recoveryTarget.state().getStage() + "] starting seqno [ " + startingSeqNo + "]";
                     startRequest = getStartRecoveryRequest(

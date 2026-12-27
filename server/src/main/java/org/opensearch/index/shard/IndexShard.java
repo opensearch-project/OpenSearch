@@ -3199,10 +3199,11 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
     /**
      * A best effort to bring up this shard to the global checkpoint using the local translog before performing a peer recovery.
      *
+     * @param onOperationRecovered called after each operation replayed from the local translog
      * @return a sequence number that an operation-based peer recovery can start with.
      * This is the first operation after the local checkpoint of the safe commit if exists.
      */
-    private long recoverLocallyUpToGlobalCheckpoint() {
+    private long recoverLocallyUpToGlobalCheckpoint(Runnable onOperationRecovered) {
         validateLocalRecoveryState();
         final Optional<SequenceNumbers.CommitInfo> safeCommit;
         final long globalCheckpoint;
@@ -3251,7 +3252,10 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                         getIndexer(),
                         snapshot,
                         Engine.Operation.Origin.LOCAL_TRANSLOG_RECOVERY,
-                        recoveryState.getTranslog()::incrementRecoveredOperations
+                        () -> {
+                            recoveryState.getTranslog().incrementRecoveredOperations();
+                            onOperationRecovered.run();
+                        }
                     );
                     recoveryState.getTranslog().totalLocal(recoveredOps); // adjust the total local to reflect the actual count
                     return recoveredOps;
@@ -3287,8 +3291,16 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
     }
 
     public long recoverLocallyAndFetchStartSeqNo(boolean localTranslog) {
+        return recoverLocallyAndFetchStartSeqNo(localTranslog, () -> {});
+    }
+
+    /**
+     * Same as {@link #recoverLocallyAndFetchStartSeqNo(boolean)}, and calls {@code onOperationRecovered} after each operation
+     * replayed from the local translog, so that a caller can report the replay as progress.
+     */
+    public long recoverLocallyAndFetchStartSeqNo(boolean localTranslog, Runnable onOperationRecovered) {
         if (localTranslog) {
-            return recoverLocallyUpToGlobalCheckpoint();
+            return recoverLocallyUpToGlobalCheckpoint(onOperationRecovered);
         } else {
             return recoverLocallyUptoLastCommit();
         }
