@@ -53,6 +53,14 @@ abstract class GeoShapeCellValues extends AbstractSortingNumericDocValues {
      */
     abstract void relateShape(final GeoShapeDocValue geoShapeDocValue);
 
+    final void setCells(List<Long> cells) {
+        resize(cells.size());
+        int index = 0;
+        for (long cell : cells) {
+            values[index++] = cell;
+        }
+    }
+
     /**
      * Provides the {@link GeoShapeCellValues} for the input bounding box.
      * @opensearch.internal
@@ -79,20 +87,14 @@ abstract class GeoShapeCellValues extends AbstractSortingNumericDocValues {
         @Override
         void relateShape(final GeoShapeDocValue geoShapeDocValue) {
             if (geoShapeDocValue.isIntersectingRectangle(geoBoundingBox)) {
-                // now we know the shape is in the bounding rectangle, we need add them in longValues
-                // generate all grid that this shape intersects
-                final List<Long> encodedValues = encoder.encode(geoShapeDocValue, precision);
-                resize(encodedValues.size());
-                for (int i = 0; i < encodedValues.size(); i++) {
-                    values[i] = encodedValues.get(i);
-                }
+                // Generate cells that intersect the shape and overlap the bounds.
+                setCells(encoder.encode(geoShapeDocValue, precision, geoBoundingBox));
             } else {
                 // As the shape is not intersecting with GeoBounding box, we need to reset the GeoShapeCellValues
                 // calling this function resets the CellValues for the current shape.
                 resize(0);
             }
         }
-
     }
 
     /**
@@ -117,11 +119,7 @@ abstract class GeoShapeCellValues extends AbstractSortingNumericDocValues {
          */
         @Override
         void relateShape(final GeoShapeDocValue geoShapeDocValue) {
-            final List<Long> encodedValues = encoder.encode(geoShapeDocValue, precision);
-            resize(encodedValues.size());
-            for (int i = 0; i < encodedValues.size(); i++) {
-                values[i] = encodedValues.get(i);
-            }
+            setCells(encoder.encode(geoShapeDocValue, precision, null));
         }
     }
 }

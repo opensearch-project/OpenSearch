@@ -56,7 +56,6 @@ import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.lucene.queries.SearchAfterSortedDocQuery;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchContextSourcePrinter;
-import org.opensearch.search.SearchService;
 import org.opensearch.search.aggregations.AggregationProcessor;
 import org.opensearch.search.aggregations.DefaultAggregationProcessor;
 import org.opensearch.search.aggregations.GlobalAggCollectorManager;
@@ -260,9 +259,8 @@ public class QueryPhase {
                 hasFilterCollector = true;
             }
 
-            boolean timeoutSet = scrollContext == null
-                && searchContext.timeout() != null
-                && searchContext.timeout().equals(SearchService.NO_TIMEOUT) == false;
+            // A negative timeout (-1 in any unit) means no timeout, as for cancel_after_time_interval.
+            boolean timeoutSet = scrollContext == null && searchContext.timeout() != null && searchContext.timeout().nanos() >= 0;
 
             final Runnable timeoutRunnable;
             if (timeoutSet) {

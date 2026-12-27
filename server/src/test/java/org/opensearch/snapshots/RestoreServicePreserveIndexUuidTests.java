@@ -9,6 +9,13 @@
 package org.opensearch.snapshots;
 
 import org.opensearch.action.admin.cluster.snapshots.restore.RestoreSnapshotResponse;
+import org.opensearch.action.support.PlainActionFuture;
+import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.ClusterStateUpdateTask;
+import org.opensearch.cluster.metadata.IndexGraveyard;
+import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.metadata.Metadata;
+import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.node.remotestore.RemoteStoreNodeService;
 import org.opensearch.repositories.fs.FsRepository;
@@ -29,6 +36,7 @@ public class RestoreServicePreserveIndexUuidTests extends OpenSearchSingleNodeTe
     public void testRestoreWithPreserveIndexUuidKeepsSnapshotUuid() {
         final String originalUuid = createIndexAndSnapshot();
         assertAcked(client().admin().indices().prepareDelete(INDEX));
+        clearIndexGraveyard();
 
         final RestoreSnapshotResponse response = client().admin()
             .cluster()
@@ -39,6 +47,26 @@ public class RestoreServicePreserveIndexUuidTests extends OpenSearchSingleNodeTe
             .get();
         assertThat(response.getRestoreInfo().failedShards(), equalTo(0));
         assertThat(getIndexUuid(INDEX), equalTo(originalUuid));
+    }
+
+    public void testRestoreWithPreserveIndexUuidGeneratesNewHistoryUuid() {
+        final String originalUuid = createIndexAndSnapshot();
+        final String originalHistoryUuid = getIndexHistoryUuid(INDEX);
+        assertAcked(client().admin().indices().prepareDelete(INDEX));
+        clearIndexGraveyard();
+
+        final RestoreSnapshotResponse response = client().admin()
+            .cluster()
+            .prepareRestoreSnapshot(REPO, SNAPSHOT)
+            .setIndices(INDEX)
+            .setPreserveIndexUuid(true)
+            .setWaitForCompletion(true)
+            .get();
+        assertThat(response.getRestoreInfo().failedShards(), equalTo(0));
+        assertThat(getIndexUuid(INDEX), equalTo(originalUuid));
+        final String restoredHistoryUuid = getIndexHistoryUuid(INDEX);
+        assertNotNull(restoredHistoryUuid);
+        assertThat(restoredHistoryUuid, not(equalTo(originalHistoryUuid)));
     }
 
     public void testRestoreWithoutPreserveIndexUuidGeneratesNewUuid() {
@@ -53,6 +81,26 @@ public class RestoreServicePreserveIndexUuidTests extends OpenSearchSingleNodeTe
             .get();
         assertThat(response.getRestoreInfo().failedShards(), equalTo(0));
         assertThat(getIndexUuid(INDEX), not(equalTo(originalUuid)));
+    }
+
+    public void testRestoreWithPreserveIndexUuidRejectsUuidInIndexGraveyard() {
+        final String originalUuid = createIndexAndSnapshot();
+        assertAcked(client().admin().indices().prepareDelete(INDEX));
+
+        // the delete leaves a tombstone with the snapshot's index uuid
+        final SnapshotRestoreException e = expectThrows(
+            SnapshotRestoreException.class,
+            () -> client().admin()
+                .cluster()
+                .prepareRestoreSnapshot(REPO, SNAPSHOT)
+                .setIndices(INDEX)
+                .setPreserveIndexUuid(true)
+                .setWaitForCompletion(true)
+                .get()
+        );
+        assertThat(e.getMessage(), containsString("index graveyard"));
+        assertThat(e.getMessage(), containsString(originalUuid));
+        assertFalse(client().admin().indices().prepareExists(INDEX).get().isExists());
     }
 
     public void testRestoreWithPreserveIndexUuidRejectsDuplicateUuid() {
@@ -131,6 +179,42 @@ public class RestoreServicePreserveIndexUuidTests extends OpenSearchSingleNodeTe
         );
         client().admin().cluster().prepareCreateSnapshot(REPO, SNAPSHOT).setIndices(INDEX).setWaitForCompletion(true).get();
         return uuid;
+    }
+
+    private void clearIndexGraveyard() {
+        final ClusterService clusterService = getInstanceFromNode(ClusterService.class);
+        final PlainActionFuture<Void> future = new PlainActionFuture<>();
+        clusterService.submitStateUpdateTask("clear-index-graveyard", new ClusterStateUpdateTask() {
+            @Override
+            public ClusterState execute(ClusterState currentState) {
+                return ClusterState.builder(currentState)
+                    .metadata(Metadata.builder(currentState.metadata()).indexGraveyard(IndexGraveyard.builder().build()))
+                    .build();
+            }
+
+            @Override
+            public void onFailure(String source, Exception e) {
+                future.onFailure(e);
+            }
+
+            @Override
+            public void clusterStateProcessed(String source, ClusterState oldState, ClusterState newState) {
+                future.onResponse(null);
+            }
+        });
+        future.actionGet();
+    }
+
+    private String getIndexHistoryUuid(String index) {
+        return client().admin()
+            .cluster()
+            .prepareState()
+            .get()
+            .getState()
+            .metadata()
+            .index(index)
+            .getSettings()
+            .get(IndexMetadata.SETTING_HISTORY_UUID);
     }
 
     private String getIndexUuid(String index) {

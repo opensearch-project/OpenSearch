@@ -464,6 +464,89 @@ public class ScriptScoreQueryTests extends OpenSearchTestCase {
         assertFalse("BulkScoringLeafFactory.bulkScorer() should not be called when sub-query bulk scorer is null", bulkScorerCalled[0]);
     }
 
+    public void testExplainWhenSubQueryHasNoScorer() throws IOException {
+        Script script = new Script("script using explain");
+        // explain() has to return before it creates the score script for a segment where the sub-query has no scorer.
+        ScoreScript.LeafFactory factory = new ScoreScript.LeafFactory() {
+            @Override
+            public boolean needs_score() {
+                return true;
+            }
+
+            @Override
+            public ScoreScript newInstance(LeafReaderContext ctx) {
+                throw new AssertionError("the score script must not be created when the sub-query produces no scorer");
+            }
+        };
+
+        ScriptScoreQuery query = new ScriptScoreQuery(
+            new MatchingExplanationNullScorerQuery(),
+            script,
+            factory,
+            null,
+            "index",
+            0,
+            Version.CURRENT
+        );
+        Weight weight = query.createWeight(searcher, ScoreMode.COMPLETE, 1.0f);
+        Explanation explanation = weight.explain(leafReaderContext, 0);
+
+        assertNotNull(explanation);
+        assertFalse(explanation.isMatch());
+        assertThat(explanation.getDescription(), containsString("sub-query produced no scorer for this segment"));
+        assertThat(explanation.getDetails(), arrayWithSize(1));
+        assertThat(explanation.getDetails()[0].getDescription(), equalTo("matches"));
+    }
+
+    /**
+     * A query whose weight explains every document as a match but never produces a scorer. That disagreement between
+     * explain() and the scorer is what used to make {@link ScriptScoreQuery} throw a NullPointerException while
+     * explaining a document.
+     */
+    private static class MatchingExplanationNullScorerQuery extends Query {
+
+        @Override
+        public String toString(String field) {
+            return getClass().getSimpleName();
+        }
+
+        @Override
+        public void visit(QueryVisitor visitor) {
+            visitor.visitLeaf(this);
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            return this == obj;
+        }
+
+        @Override
+        public int hashCode() {
+            return 0;
+        }
+
+        @Override
+        public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) {
+            return new Weight(this) {
+
+                @Override
+                public Explanation explain(LeafReaderContext context, int doc) {
+                    return Explanation.match(1.0f, "matches");
+                }
+
+                @Override
+                public ScorerSupplier scorerSupplier(LeafReaderContext context) {
+                    return null;
+                }
+
+                @Override
+                public boolean isCacheable(LeafReaderContext ctx) {
+                    return true;
+                }
+            };
+        }
+    }
+
     private static class NullBulkScorerQuery extends Query {
 
         @Override

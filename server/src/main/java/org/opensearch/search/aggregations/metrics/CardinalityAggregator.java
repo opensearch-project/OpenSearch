@@ -308,6 +308,11 @@ public class CardinalityAggregator extends NumericMetricsAggregator.SingleValue 
             ordinalsCollectorsUsed++;
             return new OrdinalsCollector(counts, ordinalValues, context.bigArrays(), Long.MAX_VALUE, false, this::checkCancelled);
         }
+        // Both ordinal collectors require int-sized ordinals, so bypass them before constructing the hybrid collector.
+        if (ordinalValues.getValueCount() > Integer.MAX_VALUE) {
+            stringHashingCollectorsUsed++;
+            return new DirectCollector(counts, MurmurHash3Values.hash(source.bytesValues(ctx)));
+        }
         final CardinalityAggregationContext cardinalityContext = context.cardinalityAggregationContext();
         if (cardinalityContext.isHybridCollectorEnabled()) {
             // BitArray per bucket while that is affordable, then roaring bitmaps that only pay for the ordinals they hold,
