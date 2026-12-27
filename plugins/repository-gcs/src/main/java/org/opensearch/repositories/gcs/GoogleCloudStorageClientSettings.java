@@ -42,7 +42,6 @@ import org.apache.hc.client5.http.auth.UsernamePasswordCredentials;
 import org.apache.hc.client5.http.config.ConnectionConfig;
 import org.apache.hc.client5.http.impl.auth.BasicCredentialsProvider;
 import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager;
-import org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder;
 import org.apache.hc.client5.http.ssl.ClientTlsStrategyBuilder;
 import org.apache.hc.core5.http.HttpHost;
 import org.apache.hc.core5.http.io.SocketConfig;
@@ -56,6 +55,9 @@ import org.opensearch.common.settings.SettingsException;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.common.settings.SecureString;
+import org.opensearch.repositories.gcs.ProxySettings.Auth.None;
+import org.opensearch.repositories.gcs.ProxySettings.Auth.PrivateToken;
+import org.opensearch.repositories.gcs.ProxySettings.Auth.UserPassword;
 import org.opensearch.secure_sm.AccessController;
 
 import java.io.IOException;
@@ -218,6 +220,13 @@ public record GoogleCloudStorageClientSettings(ServiceAccountCredentials credent
         key -> SecureSetting.secureString(key, null)
     );
 
+    /** The username of a proxy to connect */
+    static final Setting.AffixSetting<InputStream> PROXY_PRIVATE_TOKEN_SETTING = Setting.affixKeySetting(
+        PREFIX,
+        "proxy.private_token",
+        key -> SecureSetting.secureFile(key, null)
+    );
+
     /** The path to the truststore file for SSL/TLS connections */
     static final Setting.AffixSetting<String> TRUSTSTORE_PATH_SETTING = Setting.affixKeySetting(
         PREFIX,
@@ -269,12 +278,22 @@ public record GoogleCloudStorageClientSettings(ServiceAccountCredentials credent
         final int proxyPort = getConfigValue(settings, clientName, PROXY_PORT_SETTING);
         try (
             final SecureString proxyUserName = getConfigValue(settings, clientName, PROXY_USERNAME_SETTING);
-            final SecureString proxyPassword = getConfigValue(settings, clientName, PROXY_PASSWORD_SETTING)
+            final SecureString proxyPassword = getConfigValue(settings, clientName, PROXY_PASSWORD_SETTING);
+            final InputStream proxyPrivateToken = getConfigValue(settings, clientName, PROXY_PRIVATE_TOKEN_SETTING);
         ) {
             if (proxyType == Proxy.Type.DIRECT
-                && (proxyPort != 0 || Strings.hasText(proxyHost) || Strings.hasText(proxyUserName) || Strings.hasText(proxyPassword))) {
+                && (proxyPort != 0
+                    || Strings.hasText(proxyHost)
+                    || Strings.hasText(proxyUserName)
+                    || Strings.hasText(proxyPassword)
+                    || proxyPrivateToken != null)) {
                 throw new SettingsException(
-                    "Google Cloud Storage proxy port or host or username or password have been set but proxy type is not defined."
+                    "Google Cloud Storage proxy port or "
+                        + "host or "
+                        + "username or "
+                        + "password or "
+                        + "private token have been set "
+                        + "but proxy type is not defined."
                 );
             }
             if (proxyType != Proxy.Type.DIRECT && (proxyPort == 0 || Strings.isEmpty(proxyHost))) {
@@ -289,10 +308,32 @@ public record GoogleCloudStorageClientSettings(ServiceAccountCredentials credent
                 final var password = (proxyPassword != null)
                     ? Arrays.copyOf(proxyPassword.getChars(), proxyPassword.length())
                     : new char[0];
-                return new ProxySettings(proxyType, proxyHostAddress, proxyUserName.toString(), password);
+                if (Strings.hasText(proxyUserName) && password.length > 0 && proxyPrivateToken != null) {
+                    throw new SettingsException(
+                        "Google Cloud Storage proxy username and password and private token have been set. "
+                            + "Only one of them should be set."
+                    );
+                }
+
+                if (proxyPrivateToken != null && proxyType != Proxy.Type.SOCKS) {
+                    throw new SettingsException(
+                        "Google Cloud Storage proxy private token has been set but proxy type is not SOCKS. "
+                            + "Private token authentication is only supported for SOCKS proxies."
+                    );
+                }
+
+                if (Strings.hasText(proxyUserName) && password.length > 0) {
+                    return new ProxySettings(proxyType, proxyHostAddress, new UserPassword(proxyUserName.toString(), password));
+                } else if (proxyPrivateToken != null) {
+                    return new ProxySettings(proxyType, proxyHostAddress, new PrivateToken(proxyPrivateToken.readAllBytes()));
+                } else {
+                    return new ProxySettings(proxyType, proxyHostAddress, new None());
+                }
             } catch (final UnknownHostException e) {
                 throw new SettingsException("Google Cloud Storage proxy host is unknown.", e);
             }
+        } catch (IOException ioe) {
+            throw new SettingsException("Wrong proxy settings for " + clientName, ioe);
         }
     }
 
@@ -331,30 +372,29 @@ public record GoogleCloudStorageClientSettings(ServiceAccountCredentials credent
     private static HttpTransport createHttpTransport(final Settings settings, final String clientName) {
         return AccessController.doPrivilegedChecked(() -> {
             final var proxySettings = validateAndCreateProxySettings(settings, clientName);
-            final var connectionManager = createClientConnectionManager(settings, clientName);
+            final var connectionManager = createClientConnectionManager(settings, clientName, proxySettings);
             final var httpClientBuilder = Apache5HttpTransport.newDefaultHttpClientBuilder();
-            if (proxySettings != ProxySettings.NO_PROXY_SETTINGS) {
-                if (proxySettings.type() == Proxy.Type.HTTP) {
-                    final var proxyHost = new HttpHost(proxySettings.host(), proxySettings.port());
-                    httpClientBuilder.setProxy(proxyHost);
-                    if (proxySettings.authenticated()) {
-                        final var credentialsProvider = new BasicCredentialsProvider();
-                        credentialsProvider.setCredentials(
-                            new AuthScope(proxyHost),
-                            new UsernamePasswordCredentials(proxySettings.username(), proxySettings.password())
-                        );
-                        httpClientBuilder.setDefaultCredentialsProvider(credentialsProvider);
-                    }
+            if (proxySettings.type() == Proxy.Type.HTTP) {
+                final var proxyHost = new HttpHost(proxySettings.host(), proxySettings.port());
+                httpClientBuilder.setProxy(proxyHost);
+                if (proxySettings.auth() instanceof UserPassword(String username, char[] password)) {
+                    final var credentialsProvider = new BasicCredentialsProvider();
+                    credentialsProvider.setCredentials(new AuthScope(proxyHost), new UsernamePasswordCredentials(username, password));
+                    httpClientBuilder.setDefaultCredentialsProvider(credentialsProvider);
                 }
             }
             return new Apache5HttpTransport(httpClientBuilder.setConnectionManager(connectionManager).build());
         });
     }
 
-    static PoolingHttpClientConnectionManager createClientConnectionManager(final Settings settings, final String clientName) {
+    static PoolingHttpClientConnectionManager createClientConnectionManager(
+        final Settings settings,
+        final String clientName,
+        final ProxySettings proxySettings
+    ) {
         try {
             final var truststoreSettings = validateAndCreateTruststoreSettings(settings, clientName);
-            final var connectionManagerBuilder = PoolingHttpClientConnectionManagerBuilder.create()
+            final var connectionManagerBuilder = new PoolingHttpClientConnectionManagerBuilderExtended().setProxySettings(proxySettings)
                 .setMaxConnTotal(getConfigValue(settings, clientName, MAX_CONNECTION_TOTAL_SETTING))
                 .setMaxConnPerRoute(getConfigValue(settings, clientName, MAX_CONNECTION_PER_ROUTE_SETTING))
                 .setDefaultConnectionConfig(createConnectionConfig(settings, clientName))
@@ -378,10 +418,8 @@ public record GoogleCloudStorageClientSettings(ServiceAccountCredentials credent
                 );
             }
             return connectionManagerBuilder.build();
-        } catch (GeneralSecurityException e) {
-            throw new UncheckedIOException(new IOException("Failed to configure HTTP transport security", e));
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
+        } catch (GeneralSecurityException | IOException e) {
+            throw new SettingsException("Failed to configure HTTP transport", e);
         }
     }
 

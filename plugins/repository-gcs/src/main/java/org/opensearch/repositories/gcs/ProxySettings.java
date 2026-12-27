@@ -9,14 +9,36 @@
 package org.opensearch.repositories.gcs;
 
 import org.opensearch.cli.SuppressForbidden;
-import org.opensearch.core.common.Strings;
 
 import java.net.InetSocketAddress;
 import java.net.Proxy;
 
-public record ProxySettings(Proxy.Type type, InetSocketAddress socketAddress, String username, char[] password) {
+public record ProxySettings(Proxy.Type type, InetSocketAddress socketAddress, Auth auth) {
 
-    public static final ProxySettings NO_PROXY_SETTINGS = new ProxySettings(Proxy.Type.DIRECT, null, null, null);
+    public sealed interface Auth {
+        record None() implements Auth {
+        }
+
+        record UserPassword(String username, char[] password) implements Auth {
+            @Override
+            public String toString() {
+                return "UserPassword[username="
+                    + (username != null && !username.isEmpty() ? "****" : null)
+                    + ", password="
+                    + (password != null && password.length > 0 ? "****" : null)
+                    + "]";
+            }
+        }
+
+        record PrivateToken(byte[] token) implements Auth {
+            @Override
+            public String toString() {
+                return "PrivateToken[token=" + (token != null && token.length > 0 ? "****" : null) + "]";
+            }
+        }
+    }
+
+    public static final ProxySettings NO_PROXY_SETTINGS = new ProxySettings(Proxy.Type.DIRECT, null, new Auth.None());
 
     @SuppressForbidden(reason = "the method is using to set up proxy host, it can be resolved and not resolved")
     public String host() {
@@ -27,27 +49,28 @@ public record ProxySettings(Proxy.Type type, InetSocketAddress socketAddress, St
         return socketAddress.getPort();
     }
 
-    public boolean authenticated() {
-        return Strings.isNullOrEmpty(username) == false && hasPassword();
-    }
-
-    private boolean hasPassword() {
-        return password != null && password.length != 0;
-    }
-
     @Override
     public String toString() {
+        String authStr = switch (auth) {
+            case null -> "null";
+            case Auth.None() -> "None";
+            case Auth.UserPassword(var username, var password) -> "UserPassword[username="
+                + (username != null && !username.isEmpty() ? "****" : null)
+                + ", password="
+                + (password != null && password.length > 0 ? "****" : null)
+                + "]";
+            case Auth.PrivateToken(var token) -> "PrivateToken[token=" + (token != null && token.length > 0 ? "****" : null) + "]";
+        };
+
         return "ProxySettings["
             + "type="
             + type
             + ", host="
-            + host()
+            + (socketAddress != null ? host() : null)
             + ", port="
-            + socketAddress.getPort()
-            + ", username="
-            + (Strings.hasText(username) ? "****" : null)
-            + ", password="
-            + (hasPassword() ? "****" : null)
+            + (socketAddress != null ? port() : null)
+            + ", auth="
+            + authStr
             + "]";
     }
 }
