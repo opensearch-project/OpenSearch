@@ -63,4 +63,43 @@ public class SystemIngestPipelineCacheTests extends OpenSearchTestCase {
         // The cache should not exceed 100 entries
         assertEquals(100, cache.size());
     }
+
+    public void testWithoutPipelineIsBoundToIndexMetadataVersion() {
+        assertFalse(cache.isKnownWithoutPipeline("index", 1));
+
+        cache.cacheWithoutPipeline("index", 1);
+        assertTrue(cache.isKnownWithoutPipeline("index", 1));
+        assertFalse(cache.isKnownWithoutPipeline("index", 2));
+        assertFalse(cache.isKnownWithoutPipeline("other_index", 1));
+
+        cache.cacheWithoutPipeline("index", 2);
+        assertTrue(cache.isKnownWithoutPipeline("index", 2));
+        assertFalse(cache.isKnownWithoutPipeline("index", 1));
+    }
+
+    public void testInvalidateWithoutPipeline() {
+        cache.cacheWithoutPipeline("index", 1);
+        cache.cacheWithoutPipeline("other_index", 1);
+        cache.invalidateCacheForIndex("index");
+
+        assertFalse(cache.isKnownWithoutPipeline("index", 1));
+        assertTrue(cache.isKnownWithoutPipeline("other_index", 1));
+    }
+
+    public void testWithoutPipelineDoesNotCompeteWithCachedPipelines() {
+        for (int i = 0; i < 100; i++) {
+            cache.cachePipeline("index_" + i, dummyPipeline, 10);
+        }
+        for (int i = 0; i < 500; i++) {
+            cache.cacheWithoutPipeline("index_without_pipeline_" + i, 1);
+        }
+
+        assertEquals(100, cache.size());
+        for (int i = 0; i < 100; i++) {
+            assertNotNull(cache.getSystemIngestPipeline("index_" + i));
+        }
+        for (int i = 0; i < 500; i++) {
+            assertTrue(cache.isKnownWithoutPipeline("index_without_pipeline_" + i, 1));
+        }
+    }
 }
