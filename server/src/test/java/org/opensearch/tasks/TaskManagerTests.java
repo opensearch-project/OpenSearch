@@ -344,10 +344,19 @@ public class TaskManagerTests extends OpenSearchTestCase {
                 throw new RuntimeException("listener boom");
             }
         });
+        final AtomicBoolean nextCalled = new AtomicBoolean();
+        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+            @Override
+            public void onTaskResponseDelivered(Task task) {
+                nextCalled.set(true);
+            }
+        });
         final Task task = taskManager.register("transport", "test", new CancellableRequest("1"));
         taskManager.unregister(task, TaskOutcome.SUCCESS);
         // Must not propagate: the delegate listener has already returned.
         taskManager.onTaskResponseDelivered(task);
+
+        assertTrue("a later listener is still notified", nextCalled.get());
     }
 
     public void testCompletionListenerExceptionDoesNotSkipUnregistration() {

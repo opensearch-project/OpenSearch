@@ -30,6 +30,7 @@ import static org.opensearch.common.util.FeatureFlags.STREAM_TRANSPORT;
  */
 public class TaskEventListenerRegistrationTests extends OpenSearchSingleNodeTestCase {
 
+    private static final Map<Long, AtomicInteger> COMPLETED = new ConcurrentHashMap<>();
     private static final Map<Long, AtomicInteger> DELIVERED = new ConcurrentHashMap<>();
 
     @Override
@@ -48,6 +49,13 @@ public class TaskEventListenerRegistrationTests extends OpenSearchSingleNodeTest
         public List<TaskManager.TaskEventListeners> getTaskEventListeners() {
             return List.of(new TaskManager.TaskEventListeners() {
                 @Override
+                public void onTaskCompleted(Task task, TaskOutcome outcome) {
+                    if (outcome != null && ClusterHealthAction.NAME.equals(task.getAction())) {
+                        COMPLETED.computeIfAbsent(task.getId(), id -> new AtomicInteger()).incrementAndGet();
+                    }
+                }
+
+                @Override
                 public void onTaskResponseDelivered(Task task) {
                     if (ClusterHealthAction.NAME.equals(task.getAction())) {
                         DELIVERED.computeIfAbsent(task.getId(), id -> new AtomicInteger()).incrementAndGet();
@@ -63,9 +71,12 @@ public class TaskEventListenerRegistrationTests extends OpenSearchSingleNodeTest
         assertNotNull(streamTransportService);
         assertSame(getInstanceFromNode(TransportService.class).getTaskManager(), streamTransportService.getTaskManager());
 
+        COMPLETED.clear();
         DELIVERED.clear();
         client().admin().cluster().prepareHealth().get();
 
+        assertEquals(1, COMPLETED.size());
+        assertEquals(1, COMPLETED.values().iterator().next().get());
         assertEquals(1, DELIVERED.size());
         assertEquals(1, DELIVERED.values().iterator().next().get());
     }

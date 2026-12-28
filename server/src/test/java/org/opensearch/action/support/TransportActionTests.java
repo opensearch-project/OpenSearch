@@ -111,7 +111,7 @@ public class TransportActionTests extends OpenSearchTestCase {
         assertTrue("success outcome is carried to completion", outcome.get().isSuccess());
     }
 
-    public void testResponseDeliveredCarriesFailureOutcome() {
+    public void testResponseDeliveredFiresOnceOnFailureOutcome() {
         TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
         AtomicReference<TaskOutcome> outcome = new AtomicReference<>();
         AtomicInteger delivered = new AtomicInteger();
