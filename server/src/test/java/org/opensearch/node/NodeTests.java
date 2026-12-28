@@ -425,6 +425,24 @@ public class NodeTests extends OpenSearchTestCase {
         }
     }
 
+    public void testExpandFileCacheOnRunningWarmNode() throws Exception {
+        Settings settings = Settings.builder()
+            .put(addRoles(baseSettings().build(), Set.of(DiscoveryNodeRole.WARM_ROLE)))
+            .put(Node.NODE_SEARCH_CACHE_SIZE_SETTING.getKey(), "1mb")
+            .build();
+        try (MockNode node = new MockNode(settings, basePlugins())) {
+            var cache = node.fileCache();
+            var clusterSettings = node.injector().getInstance(ClusterService.class).getClusterSettings();
+            assertTrue(clusterSettings.isDynamicSetting(Node.NODE_SEARCH_CACHE_SIZE_SETTING.getKey()));
+            clusterSettings.applySettings(Settings.builder().put(Node.NODE_SEARCH_CACHE_SIZE_SETTING.getKey(), "4mb").build());
+            assertSame(cache, node.fileCache());
+            assertEquals(ByteSizeUnit.MB.toBytes(4), cache.capacity());
+            assertEquals(cache.capacity(), node.getNodeEnvironment().fileCacheNodePath().fileCacheReservedSize.getBytes());
+            clusterSettings.applySettings(Settings.EMPTY);
+            assertEquals(ByteSizeUnit.MB.toBytes(4), cache.capacity());
+        }
+    }
+
     public void testTieredStorageWiringWithFeatureFlag() throws Exception {
         Settings warmRoleSettings = addRoles(
             baseSettings().put(FeatureFlags.WRITABLE_WARM_INDEX_EXPERIMENTAL_FLAG, true)

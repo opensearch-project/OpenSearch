@@ -60,6 +60,7 @@ public class NodeCacheService implements Closeable, BlockCacheRegistry {
 
     /** LRU cache for Lucene index files. Always present on warm nodes. */
     private final FileCache fileCache;
+    private final long reservedBlockCacheBytes;
 
     /**
      * Pre-computed virtual bytes that all registered block-cache plugins can serve.
@@ -76,8 +77,13 @@ public class NodeCacheService implements Closeable, BlockCacheRegistry {
 
     /** Package-private for testing — use {@link #create} in production. */
     NodeCacheService(FileCache fileCache, long virtualBlockCacheBytes) {
+        this(fileCache, virtualBlockCacheBytes, 0L);
+    }
+
+    private NodeCacheService(FileCache fileCache, long virtualBlockCacheBytes, long reservedBlockCacheBytes) {
         this.fileCache = fileCache;
         this.virtualBlockCacheBytes = virtualBlockCacheBytes;
+        this.reservedBlockCacheBytes = reservedBlockCacheBytes;
     }
 
     /** Package-private constructor for testing — creates an orchestrator with no block-cache budget. */
@@ -130,7 +136,27 @@ public class NodeCacheService implements Closeable, BlockCacheRegistry {
         // Pre-compute virtual capacity: each plugin's reserved bytes × its amplification ratio.
         long virtualBytes = computeVirtualBlockCacheBytes(providers, settings, totalBudgetBytes);
 
-        return new NodeCacheService(fileCache, virtualBytes);
+        return new NodeCacheService(fileCache, virtualBytes, blockCacheBytes);
+    }
+
+    /** Apply online growth to the file cache while retaining the block-cache reservations made at startup. */
+    public synchronized void expandFileCache(String cacheSize, NodeEnvironment.NodePath cachePath) {
+        final long diskBytes;
+        try {
+            diskBytes = FsProbe.getTotalSize(cachePath);
+        } catch (IOException e) {
+            logger.warn("Unable to expand the file cache because its disk size could not be read", e);
+            return;
+        }
+        long budget = calculateFileCacheSize(cacheSize, diskBytes);
+        if (diskBytes <= 0 || budget > diskBytes) {
+            logger.warn("Skipping file cache expansion: requested [{}] bytes on a disk of [{}] bytes", budget, diskBytes);
+            return;
+        }
+        if (budget > reservedBlockCacheBytes
+            && fileCache.increaseCapacity(budget - reservedBlockCacheBytes, diskBytes - reservedBlockCacheBytes)) {
+            cachePath.fileCacheReservedSize = new ByteSizeValue(fileCache.capacity(), ByteSizeUnit.BYTES);
+        }
     }
 
     /**

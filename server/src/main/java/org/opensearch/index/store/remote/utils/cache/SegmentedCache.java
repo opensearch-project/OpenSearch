@@ -19,6 +19,7 @@ import org.opensearch.index.store.remote.utils.cache.stats.RefCountedCacheStats;
 
 import java.util.Objects;
 import java.util.function.BiFunction;
+import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
 /**
@@ -38,9 +39,7 @@ public class SegmentedCache<K, V> implements RefCountedCache<K, V> {
         return 1 << (Integer.SIZE - Integer.numberOfLeadingZeros(x - 1));
     }
 
-    private final long capacity;
-
-    private final long perSegmentCapacity;
+    private volatile long perSegmentCapacity;
     /**
      * The array of bins. Size is always a power of two.
      */
@@ -57,12 +56,12 @@ public class SegmentedCache<K, V> implements RefCountedCache<K, V> {
         final int segments = ceilingNextPowerOfTwo(builder.concurrencyLevel);
         this.segmentMask = segments - 1;
         this.table = newSegmentArray(segments);
-        this.perSegmentCapacity = (builder.capacity + (segments - 1)) / segments;
+        this.perSegmentCapacity = Math.ceilDiv(builder.capacity, segments);
         this.weigher = builder.weigher;
+        LongSupplier segmentCapacity = () -> perSegmentCapacity;
         for (int i = 0; i < table.length; i++) {
-            table[i] = new LRUCache<>(perSegmentCapacity, builder.listener, builder.weigher);
+            table[i] = new LRUCache<>(segmentCapacity, builder.listener, builder.weigher);
         }
-        this.capacity = perSegmentCapacity * segments;
     }
 
     @SuppressWarnings("unchecked")
@@ -80,7 +79,17 @@ public class SegmentedCache<K, V> implements RefCountedCache<K, V> {
     }
 
     public long capacity() {
-        return capacity;
+        return perSegmentCapacity * table.length;
+    }
+
+    /** Grow all segments together without rounding their combined capacity above the available budget. */
+    public synchronized boolean increaseCapacity(long requested, long available) {
+        long newPerSegmentCapacity = Math.min(Math.ceilDiv(requested, table.length), available / table.length);
+        if (newPerSegmentCapacity <= perSegmentCapacity) {
+            return false;
+        }
+        perSegmentCapacity = newPerSegmentCapacity;
+        return true;
     }
 
     @Override
