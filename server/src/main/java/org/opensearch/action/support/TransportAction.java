@@ -117,8 +117,9 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
 
                 @Override
                 public void onResponse(Response response) {
+                    boolean fire = true;
                     try {
-                        unregisterOnce(taskEventsFired, unregisterChildNode, task, null);
+                        fire = unregisterOnce(taskEventsFired, unregisterChildNode, task, null);
                     } finally {
                         try {
                             listener.onResponse(response);
@@ -132,8 +133,9 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
 
                 @Override
                 public void onFailure(Exception e) {
+                    boolean fire = true;
                     try {
-                        unregisterOnce(taskEventsFired, unregisterChildNode, task, e);
+                        fire = unregisterOnce(taskEventsFired, unregisterChildNode, task, e);
                     } finally {
                         try {
                             listener.onFailure(e);
@@ -172,8 +174,9 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
 
                 @Override
                 public void onResponse(Response response) {
+                    boolean fire = true;
                     try {
-                        unregisterOnce(taskEventsFired, unregisterChildNode, task, null);
+                        fire = unregisterOnce(taskEventsFired, unregisterChildNode, task, null);
                     } finally {
                         try {
                             listener.onResponse(task, response);
@@ -187,8 +190,9 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
 
                 @Override
                 public void onFailure(Exception e) {
+                    boolean fire = true;
                     try {
-                        unregisterOnce(taskEventsFired, unregisterChildNode, task, e);
+                        fire = unregisterOnce(taskEventsFired, unregisterChildNode, task, e);
                     } finally {
                         try {
                             listener.onFailure(task, e);
@@ -206,13 +210,16 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
         return task;
     }
 
-    private void unregisterOnce(AtomicBoolean taskEventsFired, Releasable unregisterChildNode, Task task, @Nullable Exception failure) {
-        if (taskEventsFired.compareAndSet(false, true)) {
-            Releasables.close(
-                unregisterChildNode,
-                () -> taskManager.unregister(task, failure == null ? TaskOutcome.SUCCESS : TaskOutcome.failure(failure))
-            );
+    // Returns whether this call won the guard; only a winning call can throw, so callers start from true.
+    private boolean unregisterOnce(AtomicBoolean taskEventsFired, Releasable unregisterChildNode, Task task, @Nullable Exception failure) {
+        if (taskEventsFired.compareAndSet(false, true) == false) {
+            return false;
         }
+        Releasables.close(
+            unregisterChildNode,
+            () -> taskManager.unregister(task, failure == null ? TaskOutcome.SUCCESS : TaskOutcome.failure(failure))
+        );
+        return true;
     }
 
     /**

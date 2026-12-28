@@ -289,4 +289,35 @@ public class TransportActionTests extends OpenSearchTestCase {
         assertNull(failure.get());
         assertTrue(taskManager.getTasks().isEmpty());
     }
+
+    public void testResponseDeliveredFiresOnceWhenUnregisterThrows() {
+        TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet()) {
+            @Override
+            public Task unregister(Task task, TaskOutcome outcome) {
+                super.unregister(task, outcome);
+                throw new RuntimeException("unregister boom");
+            }
+        };
+        AtomicInteger delivered = new AtomicInteger();
+        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+            @Override
+            public void onTaskResponseDelivered(Task task) {
+                delivered.incrementAndGet();
+            }
+        });
+        AtomicInteger responses = new AtomicInteger();
+
+        action(taskManager, false).execute(new TestRequest(), new ActionListener<>() {
+            @Override
+            public void onResponse(TestResponse response) {
+                responses.incrementAndGet();
+            }
+
+            @Override
+            public void onFailure(Exception e) {}
+        });
+
+        assertEquals(1, responses.get());
+        assertEquals("onTaskResponseDelivered fires once", 1, delivered.get());
+    }
 }
