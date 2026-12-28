@@ -137,6 +137,15 @@ public class ClusterStateUpdatersTests extends OpenSearchTestCase {
         assertThat(newSetting.get(metadataSettings.apply(state.metadata())), equalTo("new." + oldSetting.get(settings)));
     }
 
+    /** A copy of the given index metadata whose primaries have all started once, so a remote store restore targets them. */
+    private static IndexMetadata withStartedPrimaries(final IndexMetadata indexMetadata) {
+        final IndexMetadata.Builder builder = IndexMetadata.builder(indexMetadata);
+        for (int shardNumber = 0; shardNumber < indexMetadata.getNumberOfShards(); shardNumber++) {
+            builder.putInSyncAllocationIds(shardNumber, Set.of("allocation-" + shardNumber));
+        }
+        return builder.build();
+    }
+
     private IndexMetadata createIndexMetadata(final String name, final Settings settings) {
         return IndexMetadata.builder(name)
             .settings(
@@ -337,7 +346,7 @@ public class ClusterStateUpdatersTests extends OpenSearchTestCase {
             }
             IndexRoutingTable.Builder remoteBuilderWithRemoteRecovery = new IndexRoutingTable.Builder(remoteMetadata.getIndex())
                 .initializeAsRemoteStoreRestore(
-                    remoteMetadata,
+                    withStartedPrimaries(remoteMetadata),
                     new RecoverySource.RemoteStoreRecoverySource(
                         UUIDs.randomBase64UUID(),
                         remoteMetadata.getCreationVersion(),
@@ -532,7 +541,7 @@ public class ClusterStateUpdatersTests extends OpenSearchTestCase {
         }
         IndexRoutingTable.Builder routingTableAfterRestore = new IndexRoutingTable.Builder(remoteMetadata.getIndex())
             .initializeAsRemoteStoreRestore(
-                remoteMetadata,
+                withStartedPrimaries(remoteMetadata),
                 new RecoverySource.RemoteStoreRecoverySource(
                     UUIDs.randomBase64UUID(),
                     remoteMetadata.getCreationVersion(),
@@ -610,7 +619,7 @@ public class ClusterStateUpdatersTests extends OpenSearchTestCase {
         }
         IndexRoutingTable.Builder routingTableAfterRestore = new IndexRoutingTable.Builder(remoteMetadata.getIndex())
             .initializeAsRemoteStoreRestore(
-                remoteMetadata,
+                withStartedPrimaries(remoteMetadata),
                 new RecoverySource.RemoteStoreRecoverySource(
                     UUIDs.randomBase64UUID(),
                     remoteMetadata.getCreationVersion(),

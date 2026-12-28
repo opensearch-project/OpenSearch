@@ -607,11 +607,134 @@ public class RoutingTableTests extends OpenSearchAllocationTestCase {
         return indexShardRoutingTableMap;
     }
 
+    /** Marks every primary as having started once, which is what makes it eligible for a remote store restore. */
+    private IndexMetadata.Builder withStartedPrimaries(IndexMetadata.Builder builder) {
+        for (int i = 0; i < this.numberOfShards; i++) {
+            builder.putInSyncAllocationIds(i, Set.of("allocation-" + i));
+        }
+        return builder;
+    }
+
+    public void testAddAsRemoteStoreRestoreKeepsRecoverySourceOfPrimaryThatNeverStarted() {
+        final boolean resizeTarget = randomBoolean();
+        final Settings.Builder settings = Settings.builder().put(DEFAULT_SETTINGS);
+        if (resizeTarget) {
+            settings.put(IndexMetadata.INDEX_RESIZE_SOURCE_NAME.getKey(), "source-index")
+                .put(IndexMetadata.INDEX_RESIZE_SOURCE_UUID.getKey(), "source-uuid");
+        }
+        // Set the settings first: settings() replaces them, so it would drop a shard count set before it.
+        final IndexMetadata.Builder indexMetadataBuilder = new IndexMetadata.Builder(TEST_INDEX_1).settings(settings)
+            .state(IndexMetadata.State.OPEN)
+            .numberOfShards(4)
+            .numberOfReplicas(0);
+        // Shard 0 started once and holds data in the remote store; shards 1-3 never started.
+        indexMetadataBuilder.putInSyncAllocationIds(0, Set.of("allocation-0"));
+        final IndexMetadata indexMetadata = indexMetadataBuilder.build();
+        final RecoverySource originalSource = resizeTarget
+            ? RecoverySource.LocalShardsRecoverySource.INSTANCE
+            : RecoverySource.EmptyStoreRecoverySource.INSTANCE;
+
+        final RemoteStoreRecoverySource remoteStoreRecoverySource = new RemoteStoreRecoverySource(
+            "restore_uuid",
+            Version.CURRENT,
+            new IndexId(TEST_INDEX_1, "1")
+        );
+        final RemoteStoreRecoverySource staleRemoteStoreRecoverySource = new RemoteStoreRecoverySource(
+            "earlier_restore_uuid",
+            Version.CURRENT,
+            new IndexId(TEST_INDEX_1, "1")
+        );
+
+        final Map<ShardId, IndexShardRoutingTable> indexShardRoutingTableMap = new HashMap<>();
+        for (int i = 0; i < indexMetadata.getNumberOfShards(); i++) {
+            final ShardId shardId = new ShardId(indexMetadata.getIndex(), i);
+            final IndexShardRoutingTable.Builder shardTable = new IndexShardRoutingTable.Builder(shardId);
+            // Each never-started primary must come out with the original source, whatever it starts with:
+            // shard 1 has its original source; shard 2 still has the REMOTE_STORE source an earlier restore gave it,
+            // which is what an index that already hit #16443 looks like; shard 3 is missing from the table.
+            final RecoverySource source;
+            switch (i) {
+                case 0:
+                    source = RecoverySource.ExistingStoreRecoverySource.INSTANCE;
+                    break;
+                case 1:
+                    source = originalSource;
+                    break;
+                case 2:
+                    source = staleRemoteStoreRecoverySource;
+                    break;
+                default:
+                    source = null;
+            }
+            if (source != null) {
+                shardTable.addShard(
+                    ShardRouting.newUnassigned(shardId, true, source, new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, null))
+                );
+            }
+            indexShardRoutingTableMap.put(shardId, shardTable.build());
+        }
+
+        final RoutingTable routingTable = new RoutingTable.Builder().addAsRemoteStoreRestore(
+            indexMetadata,
+            remoteStoreRecoverySource,
+            indexShardRoutingTableMap,
+            randomBoolean()
+        ).build();
+
+        assertEquals(remoteStoreRecoverySource, routingTable.index(TEST_INDEX_1).shard(0).primaryShard().recoverySource());
+        for (int i = 1; i < indexMetadata.getNumberOfShards(); i++) {
+            final ShardRouting primary = routingTable.index(TEST_INDEX_1).shard(i).primaryShard();
+            assertTrue(primary.unassigned());
+            assertEquals(originalSource, primary.recoverySource());
+        }
+    }
+
+    public void testAddAsRemoteStoreRestoreForcedGivesNeverStartedInitializingPrimaryAFreshEntry() {
+        final boolean resizeTarget = randomBoolean();
+        final Settings.Builder settings = Settings.builder().put(DEFAULT_SETTINGS);
+        if (resizeTarget) {
+            settings.put(IndexMetadata.INDEX_RESIZE_SOURCE_NAME.getKey(), "source-index")
+                .put(IndexMetadata.INDEX_RESIZE_SOURCE_UUID.getKey(), "source-uuid");
+        }
+        // No in-sync copy: the primary never started. It is already initializing as part of the closed index.
+        final IndexMetadata indexMetadata = new IndexMetadata.Builder(TEST_INDEX_1).settings(settings)
+            .state(IndexMetadata.State.CLOSE)
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .build();
+        final RecoverySource originalSource = resizeTarget
+            ? RecoverySource.LocalShardsRecoverySource.INSTANCE
+            : RecoverySource.EmptyStoreRecoverySource.INSTANCE;
+        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
+        final ShardRouting initializingPrimary = ShardRouting.newUnassigned(
+            shardId,
+            true,
+            originalSource,
+            new UnassignedInfo(UnassignedInfo.Reason.INDEX_CLOSED, null)
+        ).initialize("node1", null, -1);
+        final Map<ShardId, IndexShardRoutingTable> indexShardRoutingTableMap = Map.of(
+            shardId,
+            new IndexShardRoutingTable.Builder(shardId).addShard(initializingPrimary).build()
+        );
+
+        final RoutingTable routingTable = new RoutingTable.Builder().addAsRemoteStoreRestore(
+            indexMetadata,
+            new RemoteStoreRecoverySource("restore_uuid", Version.CURRENT, new IndexId(TEST_INDEX_1, "1")),
+            indexShardRoutingTableMap,
+            true
+        ).build();
+
+        final ShardRouting primary = routingTable.index(TEST_INDEX_1).shard(0).primaryShard();
+        assertTrue("the closed index's initializing entry must not be carried over", primary.unassigned());
+        assertNotEquals(initializingPrimary.allocationId(), primary.allocationId());
+        assertEquals(originalSource, primary.recoverySource());
+    }
+
     public void testAddAsRemoteStoreRestoreAllUnassigned() {
         int numberOfReplicas = randomIntBetween(0, 5);
-        final IndexMetadata indexMetadata = createIndexMetadata(TEST_INDEX_1).state(IndexMetadata.State.OPEN)
-            .numberOfReplicas(numberOfReplicas)
-            .build();
+        final IndexMetadata indexMetadata = withStartedPrimaries(
+            createIndexMetadata(TEST_INDEX_1).state(IndexMetadata.State.OPEN).numberOfReplicas(numberOfReplicas)
+        ).build();
         final RemoteStoreRecoverySource remoteStoreRecoverySource = new RemoteStoreRecoverySource(
             "restore_uuid",
             Version.CURRENT,
@@ -631,9 +754,9 @@ public class RoutingTableTests extends OpenSearchAllocationTestCase {
 
     public void testAddAsRemoteStoreRestoreWithActiveShards() {
         int numberOfReplicas = randomIntBetween(0, 5);
-        final IndexMetadata indexMetadata = createIndexMetadata(TEST_INDEX_1).state(IndexMetadata.State.OPEN)
-            .numberOfReplicas(numberOfReplicas)
-            .build();
+        final IndexMetadata indexMetadata = withStartedPrimaries(
+            createIndexMetadata(TEST_INDEX_1).state(IndexMetadata.State.OPEN).numberOfReplicas(numberOfReplicas)
+        ).build();
         final RemoteStoreRecoverySource remoteStoreRecoverySource = new RemoteStoreRecoverySource(
             "restore_uuid",
             Version.CURRENT,
@@ -670,9 +793,9 @@ public class RoutingTableTests extends OpenSearchAllocationTestCase {
 
     public void testAddAsRemoteStoreRestoreShardMismatch() {
         int numberOfReplicas = randomIntBetween(0, 5);
-        final IndexMetadata indexMetadata = createIndexMetadata(TEST_INDEX_1).state(IndexMetadata.State.OPEN)
-            .numberOfReplicas(numberOfReplicas)
-            .build();
+        final IndexMetadata indexMetadata = withStartedPrimaries(
+            createIndexMetadata(TEST_INDEX_1).state(IndexMetadata.State.OPEN).numberOfReplicas(numberOfReplicas)
+        ).build();
         final RemoteStoreRecoverySource remoteStoreRecoverySource = new RemoteStoreRecoverySource(
             "restore_uuid",
             Version.CURRENT,
