@@ -92,6 +92,7 @@ public class ActionConcurrencyLimiterRegistry {
             Limit build(AliasConfig cfg) {
                 return Gradient2Limit.newBuilder()
                     .initialLimit(cfg.initialLimit)
+                    .minLimit(1)
                     .maxConcurrency(cfg.maxLimit)
                     .rttTolerance(cfg.gradient2RttTolerance)
                     .build();
