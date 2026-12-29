@@ -255,7 +255,7 @@ public class ThrottlingAllocationDecider extends AllocationDecider {
         RoutingNode candidateNode
     ) {
         // Allocating a shard to this node will increase the incoming recoveries
-        if (currentInRecoveries >= inRecoveriesLimit) {
+        if (currentInRecoveries >= inRecoveriesLimit && allocation.isSimulating() == false) {
             if (isInitialShardCopies) {
                 return allocation.decision(
                     THROTTLE,
@@ -291,6 +291,9 @@ public class ThrottlingAllocationDecider extends AllocationDecider {
             ShardRouting primaryShard = allocation.routingNodes().activePrimary(shardRouting.shardId());
             if (primaryShard == null) {
                 return allocation.decision(Decision.NO, NAME, "primary shard for this replica is not yet active");
+            }
+            if (allocation.isSimulating()) {
+                return allocation.decision(YES, NAME, "node recovery limits apply when executing the plan");
             }
             int primaryNodeOutRecoveries = primaryNodeOutRecoveriesFunc.apply(shardRouting, allocation);
             if (primaryNodeOutRecoveries >= outRecoveriesLimit) {
@@ -389,6 +392,9 @@ public class ThrottlingAllocationDecider extends AllocationDecider {
         } else {
             outgoingRecoveries = allocation.routingNodes().getOutgoingRecoveries(shardRouting.currentNodeId());
         }
+        if (allocation.isSimulating()) {
+            return allocation.decision(YES, NAME, "node recovery limits apply when executing the plan");
+        }
         if (outgoingRecoveries >= concurrentOutgoingRecoveries) {
             return allocation.decision(
                 THROTTLE,
@@ -412,6 +418,9 @@ public class ThrottlingAllocationDecider extends AllocationDecider {
 
     @Override
     public Decision canAllocateAnyShardToNode(RoutingNode node, RoutingAllocation allocation) {
+        if (allocation.isSimulating()) {
+            return allocation.decision(YES, NAME, "node recovery limits apply when executing the plan");
+        }
         int incomingRecoveries = allocation.routingNodes().getIncomingRecoveries(node.nodeId());
         if (incomingRecoveries >= concurrentIncomingRecoveries) {
             return allocation.decision(

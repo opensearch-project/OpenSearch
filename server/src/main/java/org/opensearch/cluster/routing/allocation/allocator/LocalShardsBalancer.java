@@ -27,6 +27,7 @@ import org.opensearch.cluster.routing.allocation.AllocationDecision;
 import org.opensearch.cluster.routing.allocation.MoveDecision;
 import org.opensearch.cluster.routing.allocation.NodeAllocationResult;
 import org.opensearch.cluster.routing.allocation.RoutingAllocation;
+import org.opensearch.cluster.routing.allocation.allocator.BalancedShardsAllocator.ModelNode;
 import org.opensearch.cluster.routing.allocation.decider.AllocationDeciders;
 import org.opensearch.cluster.routing.allocation.decider.Decision;
 import org.opensearch.cluster.routing.allocation.decider.DiskThresholdDecider;
@@ -36,6 +37,7 @@ import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.gateway.PriorityComparator;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -248,12 +250,89 @@ public class LocalShardsBalancer extends ShardsBalancer {
         return delta <= (threshold + 0.001f);
     }
 
-    /**
-     * Balances the nodes on the cluster model according to the weight function.
-     * The actual balancing is delegated to {@link #balanceByWeights()}
-     */
+    private enum BalanceMode {
+        CLASSIC,
+        PLANNING,
+        FALLBACK
+    }
+
     @Override
     void balance() {
+        if (canBalance()) {
+            balanceByWeights(buildWeightOrderedIndices(), BalanceMode.CLASSIC, null, null);
+        }
+    }
+
+    /** Run one planning pass. The planner completes the returned arrivals together before rebuilding the model. */
+    void simulate(List<ShardRouting> arrivals) {
+        assert allocation.isSimulating();
+        if (canBalance() == false) {
+            return;
+        }
+        // Start the weight sorts in a canonical order so ties are independent of routing table insertion order.
+        Arrays.sort(sorter.modelNodes, Comparator.comparing(ModelNode::getNodeId));
+        List<String> deferred = new ArrayList<>();
+        balanceByWeights(buildWeightOrderedIndices(), BalanceMode.PLANNING, deferred, arrivals);
+        if (deferred.isEmpty() == false && (timedOutFunc == null || timedOutFunc.get() == false)) {
+            balanceByWeights(deferred.toArray(new String[0]), BalanceMode.PLANNING, null, arrivals);
+        }
+    }
+
+    /** Apply only direct ownership changes that are still legal in this reroute. */
+    void reconcile(DesiredPlacement placement) {
+        assert allocation.isSimulating() == false;
+        if (canBalance() == false || allocation.deciders().canMoveAnyShard(allocation).type() != Decision.Type.YES) {
+            return;
+        }
+        if (placement.fallback()) {
+            balanceByWeights(buildWeightOrderedIndices(), BalanceMode.FALLBACK, null, null);
+            return;
+        }
+        List<DesiredPlacement.Target> targets = group == NodeGroup.SEARCH ? placement.search() : placement.data();
+        AllocationDeciders deciders = allocation.deciders();
+        boolean blocked = false;
+        for (DesiredPlacement.Target target : targets) {
+            if (timedOutFunc != null && timedOutFunc.get()) {
+                return;
+            }
+            ModelNode source = nodes.get(target.source());
+            ModelNode destination = nodes.get(target.destination());
+            if (source == null || destination == null || source == destination) {
+                continue;
+            }
+            ShardRouting shard = source.getRoutingNode().getByShardId(target.id());
+            if (target.matches(shard) == false
+                || source.containsShard(shard) == false
+                || RoutingPool.getShardPool(shard, allocation) != RoutingPool.LOCAL_ONLY) {
+                continue;
+            }
+            // Weight improvement is evaluated over the plan. An intermediate transfer can be neutral on its own.
+            if (destination.getRoutingNode().getByShardId(target.id()) != null
+                || deciders.canRebalance(shard, allocation).type() != Decision.Type.YES
+                || deciders.canAllocate(shard, destination.getRoutingNode(), allocation).type() != Decision.Type.YES
+                || (shard.primary() && canMovePrimary(source, destination, shard.getIndexName()) == false)) {
+                blocked = true;
+                continue;
+            }
+            relocateToTarget(shard, source, destination);
+            if (canStartAnotherTransfer() == false) {
+                return;
+            }
+        }
+        // Without a recovery callback a blocked plan can stall. Look for legal alternatives using only real transfers.
+        // Completed or stale targets in this group must not trigger new work while the other group is still converging.
+        if (blocked && routingNodes.getRelocatingShardCount() == 0) {
+            balanceByWeights(buildWeightOrderedIndices(), BalanceMode.FALLBACK, null, null);
+        }
+    }
+
+    // Only a successful move changes cluster-wide budgets. A shard-specific throttle need not block other candidates.
+    private boolean canStartAnotherTransfer() {
+        return allocation.deciders().canMoveAnyShard(allocation).type() == Decision.Type.YES
+            && allocation.deciders().canRebalance(allocation).type() == Decision.Type.YES;
+    }
+
+    private boolean canBalance() {
         if (logger.isTraceEnabled()) {
             logger.trace("Start balancing cluster");
         }
@@ -266,17 +345,17 @@ public class LocalShardsBalancer extends ShardsBalancer {
              * Therefore we only do a rebalance if we have fetched all information.
              */
             logger.debug("skipping rebalance due to in-flight shard/store fetches");
-            return;
+            return false;
         }
         if (allocation.deciders().canRebalance(allocation).type() != Decision.Type.YES) {
             logger.trace("skipping rebalance as it is disabled");
-            return;
+            return false;
         }
         if (nodes.size() < 2) { /* skip if we only have one node */
             logger.trace("skipping rebalance as single node only");
-            return;
+            return false;
         }
-        balanceByWeights();
+        return true;
     }
 
     /**
@@ -421,11 +500,16 @@ public class LocalShardsBalancer extends ShardsBalancer {
      * only, or in other words relocations that move the weight delta closer
      * to {@code 0.0}
      */
-    private void balanceByWeights() {
+    private void balanceByWeights(
+        String[] indices,
+        BalanceMode mode,
+        @Nullable List<String> deferred,
+        @Nullable List<ShardRouting> arrivals
+    ) {
         final AllocationDeciders deciders = allocation.deciders();
         final BalancedShardsAllocator.ModelNode[] modelNodes = sorter.modelNodes;
         final float[] weights = sorter.weights;
-        for (String index : buildWeightOrderedIndices()) {
+        for (String index : indices) {
             // Terminate if the time allocated to the balanced shards allocator has elapsed
             if (timedOutFunc != null && timedOutFunc.get()) {
                 logger.info(
@@ -524,7 +608,14 @@ public class LocalShardsBalancer extends ShardsBalancer {
                             maxNode.getNodeId(),
                             minNode.getNodeId()
                         );
-                    } else if (tryRelocateShard(minNode, maxNode, index)) {
+                    } else if (deferred != null && maxNode.numShards(index) <= minNode.numShards(index)) {
+                        // During planning, first give other indices a chance to fill this node without worsening index balance.
+                        deferred.add(index);
+                        break;
+                    } else if (tryRelocateShard(minNode, maxNode, index, mode, arrivals)) {
+                        if (mode == BalanceMode.FALLBACK && canStartAnotherTransfer() == false) {
+                            return;
+                        }
                         /*
                          * TODO we could be a bit smarter here, we don't need to fully sort necessarily
                          * we could just find the place to insert linearly but the win might be minor
@@ -581,10 +672,16 @@ public class LocalShardsBalancer extends ShardsBalancer {
                 localIndices.add(index);
             }
         }
+        if (allocation.isSimulating()) {
+            Collections.sort(localIndices);
+        }
         final String[] indices = localIndices.toArray(new String[0]);
 
         final float[] deltas = new float[indices.length];
         for (int i = 0; i < deltas.length; i++) {
+            if (allocation.isSimulating() && timedOutFunc != null && timedOutFunc.get()) {
+                return new String[0];
+            }
             final String index = indices[i];
             float minWeight = Float.POSITIVE_INFINITY;
             float maxWeight = Float.NEGATIVE_INFINITY;
@@ -1173,12 +1270,30 @@ public class LocalShardsBalancer extends ShardsBalancer {
     private static final Comparator<ShardRouting> BY_DESCENDING_SHARD_ID = Comparator.comparing(ShardRouting::shardId).reversed();
     private static final Comparator<ShardRouting> PRIMARY_FIRST = Comparator.comparing(ShardRouting::primary).reversed();
 
-    /**
-     * Tries to find a relocation from the max node to the minimal node for an arbitrary shard of the given index on the
-     * balance model. Iff this method returns a <code>true</code> the relocation has already been executed on the
-     * simulation model as well as on the cluster.
-     */
-    private boolean tryRelocateShard(BalancedShardsAllocator.ModelNode minNode, BalancedShardsAllocator.ModelNode maxNode, String idx) {
+    private boolean canMovePrimary(ModelNode source, ModelNode destination, String index) {
+        // Node-level primary rebalancing relaxes the per-index restriction to achieve global balance.
+        if (preferPrimaryRebalance) {
+            return source.numPrimaryShards() - destination.numPrimaryShards() >= 2;
+        }
+        return preferPrimaryBalance == false || source.numPrimaryShards(index) - destination.numPrimaryShards(index) >= 2;
+    }
+
+    private ShardRouting relocateToTarget(ShardRouting shard, ModelNode source, ModelNode destination) {
+        long size = allocation.clusterInfo().getShardSize(shard, ShardRouting.UNAVAILABLE_EXPECTED_SHARD_SIZE);
+        ShardRouting arrival = routingNodes.relocateShard(shard, destination.getNodeId(), size, allocation.changes()).v2();
+        source.removeShard(shard);
+        destination.addShard(arrival);
+        return arrival;
+    }
+
+    /** Returns true when a relocation was started on the supplied routing nodes, which are private during planning. */
+    private boolean tryRelocateShard(
+        ModelNode minNode,
+        ModelNode maxNode,
+        String idx,
+        BalanceMode mode,
+        @Nullable List<ShardRouting> arrivals
+    ) {
         final BalancedShardsAllocator.ModelIndex index = maxNode.getIndex(idx);
         if (index != null) {
             logger.trace("Try relocating shard of [{}] from [{}] to [{}]", idx, maxNode.getNodeId(), minNode.getNodeId());
@@ -1194,6 +1309,9 @@ public class LocalShardsBalancer extends ShardsBalancer {
             final Iterable<ShardRouting> shardRoutings = routingStream::iterator;
             final AllocationDeciders deciders = allocation.deciders();
             for (ShardRouting shard : shardRoutings) {
+                if (mode != BalanceMode.CLASSIC && timedOutFunc != null && timedOutFunc.get()) {
+                    return false;
+                }
                 final Decision rebalanceDecision = deciders.canRebalance(shard, allocation);
                 if (rebalanceDecision.type() == Decision.Type.NO) {
                     continue;
@@ -1202,18 +1320,19 @@ public class LocalShardsBalancer extends ShardsBalancer {
                 if (allocationDecision.type() == Decision.Type.NO) {
                     continue;
                 }
-                // This is a safety net which prevents un-necessary primary shard relocations from maxNode to minNode when
-                // doing such relocation wouldn't help in primary balance. The condition won't be applicable when we enable node level
-                // primary rebalance
-                if (preferPrimaryBalance == true
-                    && preferPrimaryRebalance == false
-                    && shard.primary()
-                    && maxNode.numPrimaryShards(shard.getIndexName()) - minNode.numPrimaryShards(shard.getIndexName()) < 2) {
+                if (shard.primary() && canMovePrimary(maxNode, minNode, idx) == false) {
                     continue;
                 }
-                // Relax the above condition to per node to allow rebalancing to attain global balance
-                if (preferPrimaryRebalance == true && shard.primary() && maxNode.numPrimaryShards() - minNode.numPrimaryShards() < 2) {
-                    continue;
+                if (mode != BalanceMode.CLASSIC) {
+                    // In planning and live fallback, a throttled shard remains available for another destination.
+                    if (allocationDecision.type() != Decision.Type.YES || rebalanceDecision.type() != Decision.Type.YES) {
+                        continue;
+                    }
+                    ShardRouting arrival = relocateToTarget(shard, maxNode, minNode);
+                    if (arrivals != null) {
+                        arrivals.add(arrival);
+                    }
+                    return true;
                 }
                 final Decision decision = new Decision.Multi().add(allocationDecision).add(rebalanceDecision);
                 maxNode.removeShard(shard);

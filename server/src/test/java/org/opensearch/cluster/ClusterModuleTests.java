@@ -42,6 +42,7 @@ import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.cluster.routing.allocation.ExistingShardsAllocator;
 import org.opensearch.cluster.routing.allocation.RoutingAllocation;
 import org.opensearch.cluster.routing.allocation.ShardAllocationDecision;
+import org.opensearch.cluster.routing.allocation.allocator.BalancedShardsAllocator;
 import org.opensearch.cluster.routing.allocation.allocator.ShardsAllocator;
 import org.opensearch.cluster.routing.allocation.decider.AllocationDecider;
 import org.opensearch.cluster.routing.allocation.decider.AwarenessAllocationDecider;
@@ -269,6 +270,20 @@ public class ClusterModuleTests extends ModuleTestCase {
         Settings settings = Settings.builder().put(ClusterModule.SHARDS_ALLOCATOR_TYPE_SETTING.getKey(), "custom").build();
         ClusterModule module = newClusterModuleWithShardsAllocator(settings, "custom", FakeShardsAllocator::new);
         assertEquals(FakeShardsAllocator.class, module.shardsAllocator.getClass());
+    }
+
+    public void testPluginAllocatorDoesNotInheritDesiredPlacement() {
+        Settings settings = Settings.builder()
+            .put(ClusterModule.SHARDS_ALLOCATOR_TYPE_SETTING.getKey(), "custom")
+            .put(BalancedShardsAllocator.DESIRED_PLACEMENT_ENABLED_SETTING.getKey(), true)
+            .build();
+        BalancedShardsAllocator custom = new BalancedShardsAllocator(settings) {
+            @Override
+            public void initializeDesiredPlacement() {
+                fail("A plugin allocator must control its own balancing");
+            }
+        };
+        assertSame(custom, newClusterModuleWithShardsAllocator(settings, "custom", () -> custom).shardsAllocator);
     }
 
     public void testRegisterShardsAllocatorAlreadyRegistered() {
