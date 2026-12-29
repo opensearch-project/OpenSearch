@@ -40,6 +40,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -462,7 +463,7 @@ public class RemoteClusterStateCleanupManager implements Closeable {
             cleanupMaxBatches
         );
 
-        threadpool.executor(ThreadPool.Names.REMOTE_PURGE).execute(() -> {
+        Runnable cleanup = () -> {
             try {
                 int batchesProcessed = 0;
 
@@ -511,7 +512,13 @@ public class RemoteClusterStateCleanupManager implements Closeable {
                 deleteStaleMetadataRunning.set(false);
                 logger.debug("Released cleanup lock for cluster [{}]", clusterName);
             }
-        });
+        };
+        try {
+            threadpool.executor(ThreadPool.Names.REMOTE_PURGE).execute(cleanup);
+        } catch (RejectedExecutionException e) {
+            deleteStaleMetadataRunning.set(false);
+            throw e;
+        }
     }
 
     /**
