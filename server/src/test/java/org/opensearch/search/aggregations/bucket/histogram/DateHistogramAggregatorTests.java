@@ -36,11 +36,15 @@ import org.apache.lucene.document.Document;
 import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.document.SortedNumericDocValuesField;
+import org.apache.lucene.document.StoredField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.NoMergePolicy;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
+import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
@@ -60,8 +64,10 @@ import org.opensearch.index.IndexSettings;
 import org.opensearch.index.fielddata.IndexNumericFieldData;
 import org.opensearch.index.mapper.DateFieldMapper;
 import org.opensearch.index.mapper.DocCountFieldMapper;
+import org.opensearch.index.mapper.IdFieldMapper;
 import org.opensearch.index.mapper.MappedFieldType;
 import org.opensearch.index.mapper.NumberFieldMapper;
+import org.opensearch.index.mapper.Uid;
 import org.opensearch.search.MultiValueMode;
 import org.opensearch.search.aggregations.AggregationBuilder;
 import org.opensearch.search.aggregations.AggregatorFactories;
@@ -71,9 +77,12 @@ import org.opensearch.search.aggregations.MultiBucketConsumerService;
 import org.opensearch.search.aggregations.bucket.terms.StringTerms;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.AvgAggregationBuilder;
+import org.opensearch.search.aggregations.metrics.InternalTopHits;
 import org.opensearch.search.aggregations.metrics.MaxAggregationBuilder;
+import org.opensearch.search.aggregations.metrics.TopHitsAggregationBuilder;
 import org.opensearch.search.aggregations.pipeline.PipelineAggregator;
 import org.opensearch.search.aggregations.support.AggregationInspectionHelper;
+import org.opensearch.search.internal.SearchContext;
 
 import java.io.IOException;
 import java.time.ZoneId;
@@ -89,6 +98,7 @@ import java.util.function.Consumer;
 import static java.util.stream.Collectors.toList;
 import static org.opensearch.test.InternalAggregationTestCase.DEFAULT_MAX_BUCKETS;
 import static org.hamcrest.Matchers.equalTo;
+import static org.mockito.Mockito.when;
 
 public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCase {
     /**
@@ -1908,6 +1918,96 @@ public class DateHistogramAggregatorTests extends DateHistogramAggregatorTestCas
                 verify.accept(histogram);
 
                 verifyCollectCount.accept(aggregator.getCollectCount().get());
+            }
+        }
+    }
+
+    public void testFilterRewriteWithRangeInBoolFilter() throws IOException {
+        // all docs are counted from the points index, a minimum score of 0 doesn't exclude any doc
+        for (Float minScore : Arrays.asList(null, 0f)) {
+            assertRangeInBoolFilter(minScore, null, true);
+        }
+    }
+
+    public void testFilterRewriteNotAppliedWithMinScore() throws IOException {
+        // docs must be collected, so that their score can be compared with the minimum score
+        assertRangeInBoolFilter(0.5f, null, false);
+    }
+
+    public void testFilterRewriteNotAppliedWhenSubAggNeedsScores() throws IOException {
+        final InternalDateHistogram histogram = assertRangeInBoolFilter(null, new TopHitsAggregationBuilder("top").size(1), false);
+        for (Histogram.Bucket bucket : histogram.getBuckets()) {
+            final InternalTopHits topHits = bucket.getAggregations().get("top");
+            assertEquals(bucket.getDocCount(), topHits.getHits().getTotalHits().value());
+            // a filter doesn't contribute to the score
+            assertEquals(0f, topHits.getHits().getMaxScore(), 0f);
+        }
+    }
+
+    private InternalDateHistogram assertRangeInBoolFilter(Float minScore, AggregationBuilder subAggregation, boolean expectOptimized)
+        throws IOException {
+        final DateFieldMapper.DateFieldType fieldType = aggregableDateFieldType(false, true);
+        final List<String> dates = List.of(
+            "2017-02-01T00:00:00.000Z",
+            "2017-02-02T00:00:00.000Z",
+            "2017-02-02T10:00:00.000Z",
+            "2017-02-03T10:00:00.000Z",
+            "2017-02-03T23:59:59.999Z",
+            "2017-02-04T00:00:00.000Z"
+        );
+        try (Directory directory = newDirectory()) {
+            try (RandomIndexWriter indexWriter = new RandomIndexWriter(random(), directory)) {
+                for (int i = 0; i < dates.size(); i++) {
+                    final long instant = asLong(dates.get(i), fieldType);
+                    final Document document = new Document();
+                    document.add(new StoredField(IdFieldMapper.NAME, Uid.encodeId(Integer.toString(i))));
+                    document.add(new SortedNumericDocValuesField(AGGREGABLE_DATE, instant));
+                    document.add(new LongPoint(AGGREGABLE_DATE, instant));
+                    indexWriter.addDocument(document);
+                }
+            }
+            try (IndexReader indexReader = DirectoryReader.open(directory)) {
+                final IndexSearcher indexSearcher = new IndexSearcher(indexReader);
+                final Query range = LongPoint.newRangeQuery(
+                    AGGREGABLE_DATE,
+                    asLong("2017-02-02T00:00:00.000Z", fieldType),
+                    asLong("2017-02-03T23:59:59.999Z", fieldType)
+                );
+                final Query query = indexSearcher.rewrite(new BooleanQuery.Builder().add(range, BooleanClause.Occur.FILTER).build());
+                assertTrue("unexpected query " + query, query instanceof BoostQuery);
+
+                final MultiBucketConsumerService.MultiBucketConsumer bucketConsumer = new MultiBucketConsumerService.MultiBucketConsumer(
+                    DEFAULT_MAX_BUCKETS,
+                    new NoneCircuitBreakerService().getBreaker(CircuitBreaker.REQUEST)
+                );
+                final SearchContext searchContext = createSearchContext(
+                    indexSearcher,
+                    createIndexSettings(),
+                    query,
+                    bucketConsumer,
+                    fieldType
+                );
+                when(searchContext.minimumScore()).thenReturn(minScore);
+
+                final DateHistogramAggregationBuilder builder = new DateHistogramAggregationBuilder("_name").field(AGGREGABLE_DATE)
+                    .calendarInterval(DateHistogramInterval.DAY);
+                if (subAggregation != null) {
+                    builder.subAggregation(subAggregation);
+                }
+                final DateHistogramAggregator aggregator = createAggregator(builder, searchContext);
+                aggregator.preCollection();
+                indexSearcher.search(query, aggregator);
+                aggregator.postCollection();
+
+                final Map<String, Object> debugInfo = new HashMap<>();
+                aggregator.collectDebugInfo(debugInfo::put);
+                assertEquals(debugInfo.toString(), expectOptimized, debugInfo.containsKey("optimized_segments"));
+                final InternalDateHistogram histogram = (InternalDateHistogram) aggregator.buildTopLevel();
+                assertEquals(
+                    List.of("2017-02-02T00:00:00.000Z=2", "2017-02-03T00:00:00.000Z=2"),
+                    histogram.getBuckets().stream().map(b -> b.getKeyAsString() + "=" + b.getDocCount()).collect(toList())
+                );
+                return histogram;
             }
         }
     }
