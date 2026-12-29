@@ -1,0 +1,155 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * The OpenSearch Contributors require contributions made to
+ * this file be licensed under the Apache-2.0 license or a
+ * compatible open source license.
+ */
+
+package org.opensearch.search;
+
+import org.apache.lucene.analysis.TokenStream;
+import org.apache.lucene.analysis.synonym.SynonymGraphFilter;
+import org.apache.lucene.analysis.synonym.SynonymMap;
+import org.apache.lucene.util.CharsRef;
+import org.opensearch.action.search.SearchResponse;
+import org.opensearch.action.search.SearchType;
+import org.opensearch.common.settings.Settings;
+import org.opensearch.index.analysis.TokenFilterFactory;
+import org.opensearch.index.query.QueryBuilder;
+import org.opensearch.index.query.QueryBuilders;
+import org.opensearch.indices.analysis.AnalysisModule.AnalysisProvider;
+import org.opensearch.plugins.AnalysisPlugin;
+import org.opensearch.plugins.Plugin;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+
+import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertHitCount;
+import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertNoFailures;
+
+/**
+ * Queries that score several terms together (synonyms, and phrases with alternatives at a position) must give the
+ * scores of a physically filtered index when some of those terms occur only in documents outside the declared subset.
+ */
+public class VisibleSubsetMultiTermStatisticsIT extends VisibleSubsetIntegTestCase {
+
+    @Override
+    protected Collection<Class<? extends Plugin>> nodePlugins() {
+        return List.of(CarSynonymsPlugin.class);
+    }
+
+    /** Provides a "cars" token filter that makes "car" and "auto" synonyms at the same position. */
+    public static class CarSynonymsPlugin extends Plugin implements AnalysisPlugin {
+        @Override
+        public Map<String, AnalysisProvider<TokenFilterFactory>> getTokenFilters() {
+            return Map.of("cars", (indexSettings, environment, name, settings) -> new TokenFilterFactory() {
+                @Override
+                public String name() {
+                    return name;
+                }
+
+                @Override
+                public TokenStream create(TokenStream tokenStream) {
+                    return new SynonymGraphFilter(tokenStream, CARS, true);
+                }
+            });
+        }
+    }
+
+    private static final SynonymMap CARS = carSynonyms();
+
+    private static SynonymMap carSynonyms() {
+        SynonymMap.Builder builder = new SynonymMap.Builder(true);
+        builder.add(new CharsRef("car"), new CharsRef("auto"), true);
+        builder.add(new CharsRef("auto"), new CharsRef("car"), true);
+        try {
+            return builder.build();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    @Override
+    public void setUp() throws Exception {
+        super.setUp();
+        createIndices(
+            Settings.builder()
+                .put("index.number_of_shards", 2)
+                .put("index.number_of_routing_shards", 2)
+                .put("index.analysis.analyzer.cars.tokenizer", "standard")
+                .putList("index.analysis.analyzer.cars.filter", "lowercase", "cars")
+                .build(),
+            "tenant",
+            "type=keyword",
+            "body",
+            "type=text,analyzer=standard,search_analyzer=cars"
+        );
+        // Visible documents use "car", and one uses "auto"; some also hold "blue".
+        indexVisible("1", "a", "red car fast");
+        indexVisible("2", "a", "red car blue car");
+        indexVisible("3", "b", "red car");
+        indexVisible("4", "b", "a blue car");
+        // "auto" is visible only on the first shard. Under dfs the aggregate has statistics for it, but the
+        // second shard holds it only outside the subset, so it must not count for that shard's documents.
+        indexVisible("5", "a", "red auto");
+        // Hidden documents hold "auto" and "bike" on both shards. "bike" is in no visible document, and "auto" is in a
+        // visible document only on the first shard.
+        for (String routing : List.of("a", "b")) {
+            index(null, routing, Map.of("tenant", "two", "body", "red auto bike"));
+            index(null, routing, Map.of("tenant", "two", "body", "auto red bike"));
+        }
+        refresh();
+    }
+
+    private void indexVisible(String id, String routing, String body) {
+        index(id, routing, Map.of("tenant", VISIBLE, "body", body));
+    }
+
+    public void testSynonymQueryWithAnAlternativeOnlyOutsideTheSubset() {
+        assertScoresMatchReference(QueryBuilders.matchQuery("body", "car"), 5);
+    }
+
+    public void testPhraseWithAnAlternativeOnlyOutsideTheSubset() {
+        assertScoresMatchReference(QueryBuilders.matchPhraseQuery("body", "red car"), 4);
+    }
+
+    public void testExplainStillDescribesTheIndexSimilarity() {
+        SearchResponse response = client().prepareSearch(DOCS)
+            .setQuery(scoped(QueryBuilders.matchPhraseQuery("body", "red car")))
+            .setExplain(true)
+            .get();
+        assertNoFailures(response);
+        assertHitCount(response, 4);
+        response.getHits().forEach(hit -> {
+            assertEquals(hit.getScore(), hit.getExplanation().getValue().floatValue(), 0.00001f);
+            assertTrue(hit.getExplanation().toString(), hit.getExplanation().toString().contains("idf"));
+        });
+    }
+
+    public void testPhraseWithSynonymsAndOtherTermsInsideTheSubset() {
+        assertScoresMatchReference(QueryBuilders.matchPhraseQuery("body", "blue car"), 2);
+    }
+
+    public void testPhraseWithATermOnlyOutsideTheSubsetMatchesNothing() {
+        for (SearchType type : List.of(SearchType.QUERY_THEN_FETCH, SearchType.DFS_QUERY_THEN_FETCH)) {
+            SearchResponse response = client().prepareSearch(DOCS)
+                .setSearchType(type)
+                .setQuery(scoped(QueryBuilders.matchPhraseQuery("body", "red bike")))
+                .get();
+            assertNoFailures(response);
+            assertHitCount(response, 0);
+        }
+    }
+
+    private void assertScoresMatchReference(QueryBuilder text, int expectedHits) {
+        for (SearchType type : List.of(SearchType.QUERY_THEN_FETCH, SearchType.DFS_QUERY_THEN_FETCH)) {
+            Map<String, Float> reference = scores(REFERENCE, type, text);
+            assertEquals(type + ": hits", expectedHits, reference.size());
+            assertSameScores(type.toString(), reference, scores(DOCS, type, scoped(text)));
+        }
+    }
+}

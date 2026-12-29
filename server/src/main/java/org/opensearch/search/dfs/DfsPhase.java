@@ -39,6 +39,7 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.TermStatistics;
 import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.index.query.ParsedQuery;
+import org.opensearch.search.internal.ContextIndexSearcher;
 import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.rescore.RescoreContext;
 
@@ -58,14 +59,19 @@ public class DfsPhase {
         try {
             Map<String, CollectionStatistics> fieldStatistics = new HashMap<>();
             Map<Term, TermStatistics> stats = new HashMap<>();
-            IndexSearcher searcher = new IndexSearcher(context.searcher().getIndexReader()) {
+            final ContextIndexSearcher contextSearcher = context.searcher();
+            final boolean filteredStatistics = contextSearcher.hasVisibleSubset();
+            IndexSearcher searcher = new IndexSearcher(contextSearcher.getIndexReader()) {
                 @Override
                 public TermStatistics termStatistics(Term term, int docFreq, long totalTermFreq) throws IOException {
                     if (context.isCancelled()) {
                         throw new TaskCancelledException("cancelled task with reason: " + context.getTask().getReasonCancelled());
                     }
-                    TermStatistics ts = super.termStatistics(term, docFreq, totalTermFreq);
-                    if (ts != null) {
+                    TermStatistics ts = filteredStatistics
+                        ? contextSearcher.termStatistics(term, docFreq, totalTermFreq)
+                        : super.termStatistics(term, docFreq, totalTermFreq);
+                    // A shard whose visible documents do not hold the term contributes nothing for it.
+                    if (ts != null && contextSearcher.isPlaceholder(ts) == false) {
                         stats.put(term, ts);
                     }
                     return ts;
@@ -76,9 +82,13 @@ public class DfsPhase {
                     if (context.isCancelled()) {
                         throw new TaskCancelledException("cancelled task with reason: " + context.getTask().getReasonCancelled());
                     }
-                    CollectionStatistics cs = super.collectionStatistics(field);
+                    CollectionStatistics cs = filteredStatistics
+                        ? contextSearcher.collectionStatistics(field)
+                        : super.collectionStatistics(field);
                     if (cs != null) {
                         fieldStatistics.put(field, cs);
+                    } else if (filteredStatistics && getIndexReader().maxDoc() > 0) {
+                        return ContextIndexSearcher.placeholder(field);
                     }
                     return cs;
                 }
@@ -91,6 +101,13 @@ public class DfsPhase {
                 }
             }
 
+            if (context.scoresWithoutStatistics()) {
+                // A no_stats alias, or a filtered_stats alias over its ceiling, scores without corpus statistics. Its whole-shard numbers
+                // must not reach the
+                // coordinator, where they would change the scores of shards that scope their statistics.
+                stats.clear();
+                fieldStatistics.clear();
+            }
             Term[] terms = stats.keySet().toArray(new Term[0]);
             TermStatistics[] termStatistics = new TermStatistics[terms.length];
             for (int i = 0; i < terms.length; i++) {
@@ -100,10 +117,9 @@ public class DfsPhase {
             context.dfsResult()
                 .termsStatistics(terms, termStatistics)
                 .fieldStatistics(fieldStatistics)
-                .maxDoc(context.searcher().getIndexReader().maxDoc());
+                .maxDoc(contextSearcher.statisticsMaxDoc());
         } catch (Exception e) {
             throw new DfsPhaseExecutionException(context.shardTarget(), "Exception during dfs phase", e);
         }
     }
-
 }

@@ -312,43 +312,28 @@ public class MetadataRolloverService {
         AliasMetadata aliasMetadata,
         String alias
     ) {
-        String filterAsString = aliasMetadata.getFilter() != null ? aliasMetadata.getFilter().string() : null;
-
         if (explicitWriteIndex) {
             return Collections.unmodifiableList(
                 Arrays.asList(
-                    AliasAction.Add.builder(newIndex, alias)
-                        .filter(filterAsString)
-                        .indexRouting(aliasMetadata.getIndexRouting())
-                        .searchRouting(aliasMetadata.getSearchRouting())
-                        .writeIndex(true)
-                        .isHidden(aliasMetadata.isHidden())
-                        .scoringMode(aliasMetadata.scoringMode())
-                        .build(),
-                    AliasAction.Add.builder(oldIndex, alias)
-                        .filter(filterAsString)
-                        .indexRouting(aliasMetadata.getIndexRouting())
-                        .searchRouting(aliasMetadata.getSearchRouting())
-                        .writeIndex(false)
-                        .isHidden(aliasMetadata.isHidden())
-                        .scoringMode(aliasMetadata.scoringMode())
-                        .build()
+                    aliasAddBuilder(newIndex, alias, aliasMetadata).writeIndex(true).build(),
+                    aliasAddBuilder(oldIndex, alias, aliasMetadata).writeIndex(false).build()
                 )
             );
         } else {
             return Collections.unmodifiableList(
-                Arrays.asList(
-                    AliasAction.Add.builder(newIndex, alias)
-                        .filter(filterAsString)
-                        .indexRouting(aliasMetadata.getIndexRouting())
-                        .searchRouting(aliasMetadata.getSearchRouting())
-                        .isHidden(aliasMetadata.isHidden())
-                        .scoringMode(aliasMetadata.scoringMode())
-                        .build(),
-                    new AliasAction.Remove(oldIndex, alias, null)
-                )
+                Arrays.asList(aliasAddBuilder(newIndex, alias, aliasMetadata).build(), new AliasAction.Remove(oldIndex, alias, null))
             );
         }
+    }
+
+    /** Starts an alias add operation that copies the filter, routing, hidden flag and scoring mode of {@code metadata}. */
+    private static AliasAction.Add.Builder aliasAddBuilder(String index, String alias, AliasMetadata metadata) {
+        return AliasAction.Add.builder(index, alias)
+            .filter(metadata.getFilter() != null ? metadata.getFilter().string() : null)
+            .indexRouting(metadata.getIndexRouting())
+            .searchRouting(metadata.getSearchRouting())
+            .isHidden(metadata.isHidden())
+            .scoringMode(metadata.scoringMode());
     }
 
     /**

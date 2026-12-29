@@ -38,6 +38,8 @@ import org.opensearch.cluster.metadata.Template;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.annotation.PublicApi;
+import org.opensearch.common.settings.Setting;
+import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.common.io.stream.StreamOutput;
@@ -61,19 +63,41 @@ import java.util.function.Supplier;
 public final class AliasFilter implements Writeable, Rewriteable<AliasFilter> {
 
     /**
+     * Optional ceiling on how many documents a {@code filtered_stats} alias computes statistics over. Above it, the
+     * request scores as {@code no_stats}: the same documents, a constant score, and no corpus statistics read.
+     * <p>
+     * Unlimited by default, and a negative value is also unlimited. A finite default would make a large view score
+     * without relevance ordering with no error, which is harder to notice than the cost it avoids.
+     */
+    public static final Setting<Long> FILTERED_STATS_MAX_VISIBLE_DOCS_SETTING = Setting.longSetting(
+        "index.filter_aware_alias.filtered_stats.max_visible_docs",
+        -1L,
+        -1L,
+        Setting.Property.IndexScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
      * Which corpus statistics a search through the alias scores with. The alias filter applies in every mode.
      * <p>
      * {@link #UNFILTERED_STATS} is the default: ordinary scoring, with statistics over every document in the shard,
      * including documents the alias excludes. A node that predates the field behaves this way.
      * <p>
      * {@link #NO_STATS} scores without corpus statistics: every hit takes a constant score.
+     * <p>
+     * {@link #FILTERED_STATS} scores with BM25 over collection and term statistics computed only over the documents
+     * the alias admits, so relevance ordering is kept. The shard declares the alias filter with
+     * {@link VisibleSubsetQueryBuilder}, which scopes the statistics. It requires the experimental feature flag
+     * {@link FeatureFlags#VISIBLE_SUBSET_STATISTICS}: without it, a request cannot set this mode, and an alias that holds
+     * it from a time the flag was enabled scores as {@link #NO_STATS}.
      *
      * @opensearch.experimental
      */
     @ExperimentalApi
     public enum ScoringMode implements Writeable {
         UNFILTERED_STATS("unfiltered_stats"),
-        NO_STATS("no_stats");
+        NO_STATS("no_stats"),
+        FILTERED_STATS("filtered_stats");
 
         private final String value;
 
@@ -101,7 +125,26 @@ public final class AliasFilter implements Writeable, Rewriteable<AliasFilter> {
                     return e;
                 }
             }
-            throw new IllegalArgumentException("unknown alias scoring mode [" + value + "], expected one of [unfiltered_stats, no_stats]");
+            throw new IllegalArgumentException(
+                "unknown alias scoring mode [" + value + "], expected one of [unfiltered_stats, no_stats, filtered_stats]"
+            );
+        }
+
+        /**
+         * Checks a scoring mode that a request sets on an alias. {@link #FILTERED_STATS} requires the experimental feature
+         * flag {@link FeatureFlags#VISIBLE_SUBSET_STATISTICS}.
+         *
+         * @param value the mode as the request gives it
+         * @throws IllegalArgumentException if the mode is unknown, or is filtered_stats while the flag is disabled
+         */
+        public static void ensureAvailable(String value) {
+            if (fromString(value) == FILTERED_STATS && FeatureFlags.isEnabled(FeatureFlags.VISIBLE_SUBSET_STATISTICS_SETTING) == false) {
+                throw new IllegalArgumentException(
+                    "alias scoring mode [filtered_stats] requires the experimental feature flag ["
+                        + FeatureFlags.VISIBLE_SUBSET_STATISTICS
+                        + "]"
+                );
+            }
         }
 
         // By name rather than ordinal, so a mode added later does not need a wire version of its own.

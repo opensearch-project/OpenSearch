@@ -34,6 +34,7 @@ package org.opensearch.search;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.BooleanClause.Occur;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BoostQuery;
@@ -41,8 +42,12 @@ import org.apache.lucene.search.Collector;
 import org.apache.lucene.search.CollectorManager;
 import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.FieldDoc;
+import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.ScoreMode;
+import org.apache.lucene.search.ScorerSupplier;
+import org.apache.lucene.search.Weight;
 import org.apache.lucene.search.similarities.BooleanSimilarity;
 import org.opensearch.Version;
 import org.opensearch.action.search.SearchShardTask;
@@ -213,6 +218,8 @@ final class DefaultSearchContext extends SearchContext {
     private Query query;
     private ParsedQuery postFilter;
     private Query aliasFilter;
+    /** Whether a {@code filtered_stats} alias admits more documents than its ceiling on this shard. */
+    private boolean filteredStatsOverCeiling;
     private int[] docIdsToLoad;
     private int docsIdsToLoadFrom;
     private int docsIdsToLoadSize;
@@ -444,7 +451,19 @@ final class DefaultSearchContext extends SearchContext {
         // initialize the filtering alias based on the provided filters
         try {
             final QueryBuilder queryBuilder = request.getAliasFilter().getQueryBuilder();
-            aliasFilter = queryBuilder == null ? null : queryBuilder.toQuery(queryShardContext);
+            if (queryBuilder == null) {
+                aliasFilter = null;
+            } else if (request.getAliasFilter().getScoringMode() == AliasFilter.ScoringMode.FILTERED_STATS) {
+                aliasFilter = queryBuilder.toQuery(queryShardContext);
+                filteredStatsOverCeiling = overFilteredStatsCeiling(aliasFilter);
+                // Within the ceiling, declare the alias filter as the population of this request's statistics. A filter
+                // that the request declared with VisibleSubsetQueryBuilder combines with it.
+                if (filteredStatsOverCeiling == false) {
+                    searcher.visibleSubsetAliasFilter(aliasFilter);
+                }
+            } else {
+                aliasFilter = queryBuilder.toQuery(queryShardContext);
+            }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -475,7 +494,7 @@ final class DefaultSearchContext extends SearchContext {
         }
 
         if (aliasFilter != null) {
-            if (request.getAliasFilter().getScoringMode() == AliasFilter.ScoringMode.NO_STATS) {
+            if (scoresWithoutStatistics()) {
                 // Filter before scoring and score every hit the same, so no corpus statistics are read and documents
                 // outside the alias cannot affect a score.
                 query = new ConstantScoreQuery(new BooleanQuery.Builder().add(query, Occur.MUST).add(aliasFilter, Occur.FILTER).build());
@@ -1126,6 +1145,50 @@ final class DefaultSearchContext extends SearchContext {
     @Override
     public SearchShardTask getTask() {
         return task;
+    }
+
+    @Override
+    public boolean scoresWithoutStatistics() {
+        if (aliasFilter == null) {
+            return false;
+        }
+        AliasFilter.ScoringMode mode = request.getAliasFilter().getScoringMode();
+        return mode == AliasFilter.ScoringMode.NO_STATS || (mode == AliasFilter.ScoringMode.FILTERED_STATS && filteredStatsOverCeiling);
+    }
+
+    /**
+     * Whether the alias filter admits more documents than the index's {@code filtered_stats} ceiling. The estimate is
+     * the filter's cost, an upper bound from postings metadata, so the check is cheap and runs before the statistics.
+     */
+    private boolean overFilteredStatsCeiling(Query filter) throws IOException {
+        long ceiling = indexService.getIndexSettings().getValue(AliasFilter.FILTERED_STATS_MAX_VISIBLE_DOCS_SETTING);
+        if (ceiling < 0) {
+            return false;
+        }
+        // A plain searcher, so the estimate is not part of the profile or of the request's statistics.
+        IndexSearcher plain = new IndexSearcher(searcher.getIndexReader());
+        plain.setQueryCache(null);
+        Weight weight = plain.createWeight(plain.rewrite(filter), ScoreMode.COMPLETE_NO_SCORES, 1f);
+        long estimate = 0;
+        for (LeafReaderContext leaf : searcher.getIndexReader().leaves()) {
+            ScorerSupplier supplier = weight.scorerSupplier(leaf);
+            if (supplier != null) {
+                estimate += supplier.cost();
+                if (estimate > ceiling) {
+                    // The request succeeds with the right documents, but without relevance ordering, and nothing in
+                    // the response says so, so an operator who set the ceiling must be able to see it apply.
+                    logger.warn(
+                        "filtered_stats scores with a constant score on this request: the alias filter matches about {} or more "
+                            + "documents, above the [{}] ceiling of {} on this index",
+                        estimate,
+                        AliasFilter.FILTERED_STATS_MAX_VISIBLE_DOCS_SETTING.getKey(),
+                        ceiling
+                    );
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     @Override
