@@ -54,6 +54,7 @@ import org.opensearch.core.common.settings.SecureString;
 import org.opensearch.secure_sm.AccessController;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.Authenticator;
 import java.net.PasswordAuthentication;
 import java.net.Proxy;
@@ -61,7 +62,6 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
-import java.util.Enumeration;
 import java.util.Map;
 
 import static java.util.Collections.emptyMap;
@@ -69,6 +69,13 @@ import static java.util.Collections.emptyMap;
 public class GoogleCloudStorageService {
 
     private static final Logger logger = LogManager.getLogger(GoogleCloudStorageService.class);
+
+    /**
+     * A BCFKS copy of the {@code google.p12} trust store of google-api-client, for FIPS mode: {@code google.p12} is protected with
+     * PBE algorithms that are not available in approved-only mode. {@code BundledGoogleTrustStoreTests} checks that both hold the
+     * same certificates.
+     */
+    static final String BUNDLED_GOOGLE_TRUST_STORE = "/google.bcfks";
 
     private volatile Map<String, GoogleCloudStorageClientSettings> clientSettings = emptyMap();
 
@@ -232,9 +239,8 @@ public class GoogleCloudStorageService {
             }
             logger.debug("Loaded custom truststore from path: {} with type: {}", truststorePath, truststoreType);
         } else if (FipsApprovedOnlyMode.isActive()) {
-            // FIPS mode is active: create FIPS-compliant (BCFKS) truststore with Google default certs
-            certTrustStore = createFipsCompliantGoogleTrustStore();
-            logger.debug("Using FIPS-compliant Google default certificate trust store");
+            certTrustStore = loadBundledGoogleTrustStore();
+            logger.debug("Using the bundled BCFKS copy of the Google default certificate trust store");
         } else {
             // requires java.lang.RuntimePermission "setFactory"
             // Pin the TLS trust certificates.
@@ -302,24 +308,15 @@ public class GoogleCloudStorageService {
         return Math.toIntExact(timeout.getMillis());
     }
 
-    private KeyStore createFipsCompliantGoogleTrustStore() throws GeneralSecurityException, IOException {
-        // Use BCFKS KeyStore type which is required for FIPS mode
-        KeyStore trustStore = KeyStore.getInstance("BCFKS", "BCFIPS");
-        // Initialize empty BCFKS trust store
-        trustStore.load(null, null);
-
-        // Load Google's built-in default trust store
-        KeyStore googleDefaultStore = GoogleUtils.getCertificateTrustStore();
-        Enumeration<String> aliases = googleDefaultStore.aliases();
-
-        // Copy all certificate entries into the FIPS-compliant BCFKS trust store
-        while (aliases.hasMoreElements()) {
-            String alias = aliases.nextElement();
-            if (googleDefaultStore.isCertificateEntry(alias)) {
-                trustStore.setCertificateEntry(alias, googleDefaultStore.getCertificate(alias));
+    static KeyStore loadBundledGoogleTrustStore() throws GeneralSecurityException, IOException {
+        final KeyStore trustStore = KeyStore.getInstance("BCFKS", "BCFIPS");
+        try (InputStream in = GoogleCloudStorageService.class.getResourceAsStream(BUNDLED_GOOGLE_TRUST_STORE)) {
+            if (in == null) {
+                throw new IllegalStateException("FIPS mode requires [" + BUNDLED_GOOGLE_TRUST_STORE + "] on the classpath.");
             }
+            // the well-known password of google.p12, kept for the copy
+            trustStore.load(in, "notasecret".toCharArray());
         }
-
         return trustStore;
     }
 }
