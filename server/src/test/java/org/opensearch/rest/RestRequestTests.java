@@ -67,8 +67,8 @@ public class RestRequestTests extends OpenSearchTestCase {
             .build();
         request.param("pretty");
         RestHandler.Route route = new RestHandler.Route(RestRequest.Method.PUT, "/detectors/{id}");
-        RestRequest routed = new RestRequest(request, route);
-        assertNull(request.matchedRoute());
+        request.setMatchedRoute(route);
+        RestRequest routed = new RestRequest(request);
         assertEquals(request.getRequestId(), routed.getRequestId());
         assertEquals("/detectors/a%2Fb", routed.rawPath());
         assertTrue(routed.unconsumedParams().isEmpty());
@@ -79,14 +79,15 @@ public class RestRequestTests extends OpenSearchTestCase {
         RestRequest original = new FakeRestRequest();
         original.params().put("id", "1");
         original.params().put("pretty", "true");
-        RestRequest routed = new RestRequest(original, new RestHandler.Route(RestRequest.Method.GET, "/{id}"));
+        RestRequest standalone = new RestRequest(original);
+        original.setMatchedRoute(new RestHandler.Route(RestRequest.Method.GET, "/{id}"));
+        RestRequest routed = new RestRequest(original);
         routed.param("id");
         assertEquals(List.of("pretty"), original.unconsumedParams());
         original.param("pretty");
         assertTrue(routed.unconsumedParams().isEmpty());
         routed.content();
         assertTrue(original.isContentConsumed());
-        RestRequest standalone = new RestRequest(original);
         assertFalse(standalone.isContentConsumed());
         assertTrue(standalone.consumedParams().isEmpty());
     }

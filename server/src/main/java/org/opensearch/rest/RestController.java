@@ -143,8 +143,7 @@ public class RestController implements HttpServerTransport.Dispatcher {
         this.client = client;
         this.circuitBreakerService = circuitBreakerService;
         registerHandlerNoWrap(
-            RestRequest.Method.GET,
-            "/favicon.ico",
+            new RestHandler.Route(RestRequest.Method.GET, "/favicon.ico"),
             (request, channel, clnt) -> channel.sendResponse(new BytesRestResponse(RestStatus.OK, "image/x-icon", FAVICON_RESPONSE))
         );
     }
@@ -232,25 +231,33 @@ public class RestController implements HttpServerTransport.Dispatcher {
     }
 
     /**
-     * Registers a REST handler to be executed when one of the provided methods and path match the request.
+     * Registers a handler by method and path template. Prefer {@link #registerHandler(RestHandler.Route, RestHandler)}
+     * when the route is available.
      *
      * @param path Path to handle (e.g., "/{index}/{type}/_bulk")
      * @param handler The handler to actually execute
      * @param method GET, POST, etc.
      */
     protected void registerHandler(RestRequest.Method method, String path, RestHandler handler) {
+        // Retain declared metadata for callers using the method/path overload. Ad hoc handlers may declare no routes.
+        for (RestHandler.Route route : handler.routes()) {
+            if (route.getMethod() == method && path.equals(route.getPath())) {
+                registerHandler(route, handler);
+                return;
+            }
+        }
         registerHandler(new RestHandler.Route(method, path), handler);
     }
 
-    void registerHandler(RestHandler.Route route, RestHandler handler) {
+    /**
+     * Registers the original route and wraps its handler. Override this method to intercept all declared routes,
+     * including deprecated routes and both paths of a replacement.
+     */
+    protected void registerHandler(RestHandler.Route route, RestHandler handler) {
         if (handler instanceof BaseRestHandler baseRestHandler) {
             usageService.addRestHandler(baseRestHandler);
         }
         registerHandlerNoWrap(route, handlerWrapper.apply(handler));
-    }
-
-    private void registerHandlerNoWrap(RestRequest.Method method, String path, RestHandler maybeWrappedHandler) {
-        registerHandlerNoWrap(new RestHandler.Route(method, path), maybeWrappedHandler);
     }
 
     private void registerHandlerNoWrap(RestHandler.Route route, RestHandler maybeWrappedHandler) {
@@ -332,8 +339,7 @@ public class RestController implements HttpServerTransport.Dispatcher {
         }
     }
 
-    private void dispatchRequest(RestRequest request, RestChannel channel, RestMethodHandlers.RegisteredRoute match) throws Exception {
-        RestHandler handler = match.handler();
+    private void dispatchRequest(RestRequest request, RestChannel channel, RestHandler handler) throws Exception {
         final int contentLength = request.content().length();
         final MediaType mediaType = request.getMediaType();
         if (contentLength > 0) {
@@ -395,8 +401,7 @@ public class RestController implements HttpServerTransport.Dispatcher {
                 client.threadPool().getThreadContext().putHeader(SYSTEM_INDEX_ACCESS_CONTROL_HEADER_KEY, Boolean.FALSE.toString());
             }
 
-            RestRequest routed = match.route().parameters().isEmpty() ? request : new RestRequest(request, match.route());
-            handler.handleRequest(routed, responseChannel, client);
+            handler.handleRequest(request, responseChannel, client);
         } catch (Exception e) {
             responseChannel.sendResponse(new BytesRestResponse(responseChannel, e));
         }
@@ -481,7 +486,8 @@ public class RestController implements HttpServerTransport.Dispatcher {
                         return;
                     }
                 } else {
-                    dispatchRequest(request, channel, match);
+                    request.setMatchedRoute(match.route());
+                    dispatchRequest(request, channel, match.handler());
                     return;
                 }
             }
