@@ -208,6 +208,16 @@ public class InternalRemoteRoutingTableService extends AbstractLifecycleComponen
     }
 
     @Override
+    public IndexRoutingTable getIndexRoutingTable(String clusterUUID, String uploadedFilename, Version version) {
+        RemoteIndexRoutingTable remoteIndexRoutingTable = new RemoteIndexRoutingTable(uploadedFilename, clusterUUID, compressor, version);
+        try {
+            return remoteIndexRoutingTableStore.read(remoteIndexRoutingTable);
+        } catch (IOException e) {
+            throw new RemoteStateTransferException("Failed to read index-routing from remote", e);
+        }
+    }
+
+    @Override
     public void getAsyncIndexRoutingTableDiffReadAction(
         String clusterUUID,
         String uploadedFilename,

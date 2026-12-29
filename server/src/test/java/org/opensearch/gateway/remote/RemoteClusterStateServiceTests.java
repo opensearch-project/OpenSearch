@@ -28,6 +28,7 @@ import org.opensearch.cluster.routing.RoutingTable;
 import org.opensearch.cluster.routing.StringKeyDiffProvider;
 import org.opensearch.cluster.routing.remote.InternalRemoteRoutingTableService;
 import org.opensearch.cluster.routing.remote.NoopRemoteRoutingTableService;
+import org.opensearch.cluster.routing.remote.RemoteRoutingTableService;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.CheckedRunnable;
 import org.opensearch.common.blobstore.AsyncMultiStreamBlobContainer;
@@ -45,6 +46,7 @@ import org.opensearch.common.network.NetworkModule;
 import org.opensearch.common.remote.AbstractClusterMetadataWriteableBlobEntity;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.common.bytes.BytesReference;
@@ -94,6 +96,11 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -152,7 +159,9 @@ import static org.opensearch.node.remotestore.RemoteStoreNodeAttribute.REMOTE_ST
 import static org.opensearch.node.remotestore.RemoteStoreNodeAttribute.REMOTE_STORE_ROUTING_TABLE_REPOSITORY_NAME_ATTRIBUTE_KEY;
 import static org.opensearch.node.remotestore.RemoteStoreNodeAttribute.isRemoteRoutingTableConfigured;
 import static org.hamcrest.Matchers.anEmptyMap;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
@@ -190,6 +199,7 @@ public class RemoteClusterStateServiceTests extends OpenSearchTestCase {
     private final ThreadPool threadPool = new TestThreadPool(getClass().getName());
 
     private static final String NODE_ID = "test-node";
+    private static final String TEST_CLUSTER_UUID_1 = "test-cluster-uuid";
     private static final String COORDINATION_METADATA_FILENAME = "coordination-metadata-file__1";
     private static final String PERSISTENT_SETTINGS_FILENAME = "persistent-settings-file__1";
     private static final String TRANSIENT_SETTINGS_FILENAME = "transient-settings-file__1";
@@ -868,6 +878,7 @@ public class RemoteClusterStateServiceTests extends OpenSearchTestCase {
         remoteClusterStateService.start();
         RemoteReadResult mockedResult = mock(RemoteReadResult.class);
         RemoteIndexMetadataManager mockedIndexManager = mock(RemoteIndexMetadataManager.class);
+        mockIndexMetadataRead(mockedIndexManager);
         RemoteGlobalMetadataManager mockedGlobalMetadataManager = mock(RemoteGlobalMetadataManager.class);
         RemoteClusterStateAttributesManager mockedClusterStateAttributeManager = mock(RemoteClusterStateAttributesManager.class);
         remoteClusterStateService.setRemoteIndexMetadataManager(mockedIndexManager);
@@ -922,6 +933,7 @@ public class RemoteClusterStateServiceTests extends OpenSearchTestCase {
         remoteClusterStateService.start();
         RemoteReadResult mockedResult = mock(RemoteReadResult.class);
         RemoteIndexMetadataManager mockedIndexManager = mock(RemoteIndexMetadataManager.class);
+        mockIndexMetadataRead(mockedIndexManager);
         RemoteGlobalMetadataManager mockedGlobalMetadataManager = mock(RemoteGlobalMetadataManager.class);
         RemoteClusterStateAttributesManager mockedClusterStateAttributeManager = mock(RemoteClusterStateAttributesManager.class);
         ArgumentCaptor<LatchedActionListener<RemoteReadResult>> listenerArgumentCaptor = ArgumentCaptor.forClass(
@@ -970,6 +982,246 @@ public class RemoteClusterStateServiceTests extends OpenSearchTestCase {
         assertEquals(0, remoteClusterStateService.getFullDownloadStats().getFailedCount());
     }
 
+    public void testGetClusterStateForManifestUsesFullDownloadReadTimeout() throws IOException {
+        clusterSettings.applySettings(
+            Settings.builder()
+                .put(RemoteClusterStateService.REMOTE_STATE_READ_TIMEOUT_SETTING.getKey(), "1ms")
+                .put(RemoteClusterStateService.REMOTE_STATE_FULL_DOWNLOAD_TIMEOUT_SETTING.getKey(), "2s")
+                .build()
+        );
+        final ClusterMetadataManifest manifest = ClusterMetadataManifest.builder()
+            .codecVersion(CODEC_V2)
+            .clusterUUID(TEST_CLUSTER_UUID_1)
+            .stateVersion(2L)
+            .stateUUID("state-uuid")
+            .metadataVersion(3L)
+            .routingTableVersion(4L)
+            .indices(emptyList())
+            .build();
+        final ClusterState expectedClusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .metadata(Metadata.builder().clusterUUID(TEST_CLUSTER_UUID_1).build())
+            .build();
+
+        remoteClusterStateService.start();
+        final RemoteClusterStateService service = spy(remoteClusterStateService);
+        doAnswer(invocation -> {
+            assertEquals(TimeValue.timeValueSeconds(2), service.getCurrentRemoteStateReadTimeout());
+            return expectedClusterState;
+        }).when(service)
+            .readClusterStateInParallel(
+                any(),
+                eq(manifest),
+                eq(manifest.getClusterUUID()),
+                eq(NODE_ID),
+                anyList(),
+                anyMap(),
+                anyBoolean(),
+                anyBoolean(),
+                anyBoolean(),
+                anyBoolean(),
+                anyBoolean(),
+                anyBoolean(),
+                anyList(),
+                anyBoolean(),
+                anyMap(),
+                anyBoolean(),
+                anyBoolean()
+            );
+
+        service.getClusterStateForManifest(ClusterName.DEFAULT.value(), manifest, NODE_ID, false);
+
+        assertEquals(TimeValue.timeValueMillis(1), service.getCurrentRemoteStateReadTimeout());
+    }
+
+    public void testFullDownloadsAreAdmissionControlled() throws Exception {
+        clusterSettings.applySettings(
+            Settings.builder().put(RemoteClusterStateService.REMOTE_STATE_FULL_DOWNLOAD_MAX_CONCURRENT_SETTING.getKey(), 1).build()
+        );
+        final UploadedIndexMetadata uploadedIndexMetadata = new UploadedIndexMetadata(
+            "test-index",
+            "test-index-uuid",
+            "test-index-file__1"
+        );
+        final ClusterMetadataManifest manifest = ClusterMetadataManifest.builder()
+            .clusterUUID(TEST_CLUSTER_UUID_1)
+            .stateVersion(2L)
+            .stateUUID("state-uuid")
+            .metadataVersion(3L)
+            .codecVersion(CODEC_V2)
+            .indices(List.of(uploadedIndexMetadata))
+            .build();
+        final CountDownLatch firstReadStarted = new CountDownLatch(1);
+        final CountDownLatch releaseFirstRead = new CountDownLatch(1);
+        final AtomicReference<Exception> firstDownloadFailure = new AtomicReference<>();
+        final RemoteIndexMetadataManager indexMetadataManager = mock(RemoteIndexMetadataManager.class);
+        when(indexMetadataManager.getIndexMetadata(any(), anyString())).thenAnswer(invocation -> {
+            firstReadStarted.countDown();
+            assertTrue(releaseFirstRead.await(5, TimeUnit.SECONDS));
+            final UploadedIndexMetadata reference = invocation.getArgument(0);
+            return buildIndexMetadata(reference.getIndexName(), reference.getIndexUUID());
+        });
+
+        remoteClusterStateService.start();
+        remoteClusterStateService.setRemoteIndexMetadataManager(indexMetadataManager);
+        final Thread firstDownload = new Thread(() -> {
+            try {
+                remoteClusterStateService.getClusterStateForManifest(ClusterName.DEFAULT.value(), manifest, NODE_ID, false);
+            } catch (Exception e) {
+                firstDownloadFailure.set(e);
+            }
+        });
+
+        try {
+            firstDownload.start();
+            assertTrue(firstReadStarted.await(5, TimeUnit.SECONDS));
+            final RemoteStateTransferException exception = expectThrows(
+                RemoteStateTransferException.class,
+                () -> remoteClusterStateService.getClusterStateForManifest(ClusterName.DEFAULT.value(), manifest, NODE_ID, false)
+            );
+            assertThat(exception.getMessage(), containsString("downloads are already in progress"));
+        } finally {
+            releaseFirstRead.countDown();
+            firstDownload.join(TimeUnit.SECONDS.toMillis(5));
+        }
+
+        assertFalse(firstDownload.isAlive());
+        assertNull(firstDownloadFailure.get());
+    }
+
+    public void testCancelledFullDownloadReleasesCallerAndAdmissionBeforeStaleWorkerCompletes() throws Exception {
+        clusterSettings.applySettings(
+            Settings.builder()
+                .put(RemoteClusterStateService.REMOTE_STATE_FULL_DOWNLOAD_MAX_CONCURRENT_SETTING.getKey(), 1)
+                .put(RemoteClusterStateService.REMOTE_STATE_FULL_READ_PARALLELISM_SETTING.getKey(), 1)
+                .put(RemoteClusterStateService.REMOTE_STATE_FULL_DOWNLOAD_TIMEOUT_SETTING.getKey(), "30s")
+                .build()
+        );
+        final UploadedIndexMetadata uploadedIndexMetadata = new UploadedIndexMetadata(
+            "test-index",
+            "test-index-uuid",
+            "test-index-file__1"
+        );
+        final ClusterMetadataManifest manifest = ClusterMetadataManifest.builder()
+            .clusterUUID(TEST_CLUSTER_UUID_1)
+            .stateVersion(2L)
+            .stateUUID("state-uuid")
+            .metadataVersion(3L)
+            .codecVersion(CODEC_V2)
+            .indices(List.of(uploadedIndexMetadata))
+            .build();
+        final CountDownLatch staleReadStarted = new CountDownLatch(1);
+        final CountDownLatch releaseStaleRead = new CountDownLatch(1);
+        final AtomicInteger readCount = new AtomicInteger();
+        final RemoteIndexMetadataManager indexMetadataManager = mock(RemoteIndexMetadataManager.class);
+        when(indexMetadataManager.getIndexMetadata(any(), anyString())).thenAnswer(invocation -> {
+            if (readCount.incrementAndGet() == 1) {
+                staleReadStarted.countDown();
+                while (releaseStaleRead.getCount() > 0) {
+                    try {
+                        releaseStaleRead.await();
+                    } catch (InterruptedException ignored) {
+                        // Model a backend read that has not observed cancellation yet.
+                    }
+                }
+            }
+            final UploadedIndexMetadata reference = invocation.getArgument(0);
+            return buildIndexMetadata(reference.getIndexName(), reference.getIndexUUID());
+        });
+
+        remoteClusterStateService.start();
+        remoteClusterStateService.setRemoteIndexMetadataManager(indexMetadataManager);
+        final RemoteClusterStateService.FullDownloadContext firstContext = remoteClusterStateService.newFullDownloadContext();
+        final AtomicReference<Exception> firstDownloadFailure = new AtomicReference<>();
+        final Thread firstDownload = new Thread(() -> {
+            try {
+                remoteClusterStateService.getClusterStateForManifest(ClusterName.DEFAULT.value(), manifest, NODE_ID, false, firstContext);
+            } catch (Exception e) {
+                firstDownloadFailure.set(e);
+            }
+        });
+
+        try {
+            firstDownload.start();
+            assertTrue(staleReadStarted.await(5, TimeUnit.SECONDS));
+            firstContext.cancel(new RemoteStateTransferException("superseded test download"));
+            firstDownload.join(TimeUnit.SECONDS.toMillis(5));
+            assertFalse("cancelled full download must release its caller", firstDownload.isAlive());
+            assertThat(firstDownloadFailure.get(), instanceOf(RemoteStateTransferException.class));
+
+            final ClusterState newerState = remoteClusterStateService.getClusterStateForManifest(
+                ClusterName.DEFAULT.value(),
+                manifest,
+                NODE_ID,
+                false
+            );
+            assertNotNull(newerState.metadata().index(uploadedIndexMetadata.getIndexName()));
+            assertEquals(2, readCount.get());
+            assertEquals("stale backend read must still be blocked when the newer download completes", 1L, releaseStaleRead.getCount());
+        } finally {
+            firstContext.finish();
+            releaseStaleRead.countDown();
+            firstDownload.join(TimeUnit.SECONDS.toMillis(5));
+        }
+    }
+
+    public void testFullDownloadExpiresWhileEveryDownloadWorkerIsOccupied() throws Exception {
+        int workers = threadPool.info(ThreadPool.Names.REMOTE_STATE_DOWNLOAD).getMax();
+        CountDownLatch entered = new CountDownLatch(workers);
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            for (int i = 0; i < workers; i++) {
+                threadPool.executor(ThreadPool.Names.REMOTE_STATE_DOWNLOAD).execute(() -> {
+                    entered.countDown();
+                    try {
+                        assertTrue(release.await(30, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        throw new AssertionError(e);
+                    }
+                });
+            }
+            assertTrue(entered.await(10, TimeUnit.SECONDS));
+            remoteClusterStateService.setRemoteStateFullDownloadTimeout(TimeValue.timeValueMillis(100));
+            var context = remoteClusterStateService.newFullDownloadContext();
+            try {
+                CountDownLatch cancelled = new CountDownLatch(1);
+                context.addCancellationListener(cancelled::countDown);
+                assertTrue(cancelled.await(10, TimeUnit.SECONDS));
+                assertTrue(context.isCancelled());
+            } finally {
+                context.finish();
+            }
+        } finally {
+            release.countDown();
+        }
+    }
+
+    public void testCancellationInterruptIsClearedBeforeReaderThreadIsReused() throws Exception {
+        var context = remoteClusterStateService.newFullDownloadContext();
+        CountDownLatch entered = new CountDownLatch(1);
+        try {
+            var worker = threadPool.generic().submit(() -> {
+                Thread thread = Thread.currentThread();
+                context.registerReadThread(thread);
+                entered.countDown();
+                try {
+                    long start = System.nanoTime();
+                    while (thread.isInterrupted() == false && System.nanoTime() - start < TimeUnit.SECONDS.toNanos(10)) {
+                        java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+                    }
+                    assertTrue(thread.isInterrupted());
+                } finally {
+                    context.unregisterReadThread(thread);
+                }
+                return thread.isInterrupted();
+            });
+            assertTrue(entered.await(10, TimeUnit.SECONDS));
+            context.cancel(new RemoteStateTransferException("publication superseded"));
+            assertFalse(worker.get(10, TimeUnit.SECONDS));
+        } finally {
+            context.finish();
+        }
+    }
+
     public void testGetClusterStateFromManifest_CodecV1() throws IOException {
         ClusterMetadataManifest manifest = generateClusterMetadataManifestWithAllAttributes().codecVersion(CODEC_V1).build();
         mockBlobStoreObjects();
@@ -984,6 +1236,7 @@ public class RemoteClusterStateServiceTests extends OpenSearchTestCase {
             .numberOfReplicas(0)
             .build();
         RemoteIndexMetadataManager mockedIndexManager = mock(RemoteIndexMetadataManager.class);
+        when(mockedIndexManager.getIndexMetadata(any(), anyString())).thenReturn(indexMetadata);
         RemoteGlobalMetadataManager mockedGlobalMetadataManager = mock(RemoteGlobalMetadataManager.class);
         remoteClusterStateService.setRemoteIndexMetadataManager(mockedIndexManager);
         remoteClusterStateService.setRemoteGlobalMetadataManager(mockedGlobalMetadataManager);
@@ -1460,6 +1713,7 @@ public class RemoteClusterStateServiceTests extends OpenSearchTestCase {
 
         RemoteReadResult mockResult = mock(RemoteReadResult.class);
         RemoteIndexMetadataManager mockIndexMetadataManager = mock(RemoteIndexMetadataManager.class);
+        mockIndexMetadataRead(mockIndexMetadataManager);
         CheckedRunnable<IOException> mockRunnable = mock(CheckedRunnable.class);
         ArgumentCaptor<LatchedActionListener<RemoteReadResult>> latchCapture = ArgumentCaptor.forClass(LatchedActionListener.class);
         doAnswer(invocation -> {
@@ -1505,10 +1759,9 @@ public class RemoteClusterStateServiceTests extends OpenSearchTestCase {
         );
         assertEquals("Unknown component: mock-result", exception.getMessage());
         newIndicesToRead.forEach(
-            uploadedIndexMetadata -> verify(mockIndexMetadataManager, times(1)).readAsync(
-                eq("test-index-1"),
-                argThat(new BlobNameMatcher(uploadedIndexMetadata.getUploadedFilename())),
-                any()
+            uploadedIndexMetadata -> verify(mockIndexMetadataManager, times(1)).getIndexMetadata(
+                eq(uploadedIndexMetadata),
+                eq(manifest.getClusterUUID())
             )
         );
         verify(mockGlobalMetadataManager, times(1)).readAsync(
@@ -1634,6 +1887,7 @@ public class RemoteClusterStateServiceTests extends OpenSearchTestCase {
         TestClusterStateCustom3 updatedClusterStateCustom3 = new TestClusterStateCustom3("custom_3");
 
         RemoteIndexMetadataManager mockedIndexManager = mock(RemoteIndexMetadataManager.class);
+        when(mockedIndexManager.getIndexMetadata(any(), anyString())).thenReturn(newIndexMetadata);
         RemoteGlobalMetadataManager mockedGlobalMetadataManager = mock(RemoteGlobalMetadataManager.class);
         RemoteClusterStateAttributesManager mockedClusterStateAttributeManager = mock(RemoteClusterStateAttributesManager.class);
 
@@ -1758,10 +2012,9 @@ public class RemoteClusterStateServiceTests extends OpenSearchTestCase {
         uploadedClusterStateCustomMap.keySet().forEach(key -> assertTrue(updatedClusterState.customs().containsKey(key)));
         assertEquals(updatedClusterStateCustom3, updatedClusterState.custom("custom_3"));
         newIndicesToRead.forEach(
-            uploadedIndexMetadata -> verify(mockedIndexManager, times(1)).readAsync(
-                eq("test-index-1"),
-                argThat(new BlobNameMatcher(uploadedIndexMetadata.getUploadedFilename())),
-                any()
+            uploadedIndexMetadata -> verify(mockedIndexManager, times(1)).getIndexMetadata(
+                eq(uploadedIndexMetadata),
+                eq(manifest.getClusterUUID())
             )
         );
         verify(mockedGlobalMetadataManager, times(1)).readAsync(
@@ -1813,6 +2066,429 @@ public class RemoteClusterStateServiceTests extends OpenSearchTestCase {
                 any()
             );
         });
+    }
+
+    public void testReadClusterStateInParallelBoundsHighCardinalityReads() throws IOException {
+        final int fullReadParallelism = 2;
+        clusterSettings.applySettings(
+            Settings.builder()
+                .put(RemoteClusterStateService.REMOTE_STATE_FULL_READ_PARALLELISM_SETTING.getKey(), fullReadParallelism)
+                .build()
+        );
+
+        final int indexCount = 12;
+        final List<UploadedIndexMetadata> indicesToRead = IntStream.range(0, indexCount)
+            .mapToObj(i -> new UploadedIndexMetadata("test-index-" + i, "test-index-uuid-" + i, "test-index-file__" + i))
+            .collect(toList());
+        final List<UploadedIndexMetadata> indicesRoutingToRead = IntStream.range(0, indexCount)
+            .mapToObj(
+                i -> new UploadedIndexMetadata(
+                    "test-index-" + i,
+                    "test-index-uuid-" + i,
+                    "test-index-routing-file__" + i,
+                    INDEX_ROUTING_METADATA_PREFIX
+                )
+            )
+            .collect(toList());
+        final Map<String, UploadedIndexMetadata> routingByFilename = indicesRoutingToRead.stream()
+            .collect(Collectors.toMap(UploadedIndexMetadata::getUploadedFilename, Function.identity()));
+
+        final ClusterMetadataManifest manifest = ClusterMetadataManifest.builder()
+            .clusterUUID(TEST_CLUSTER_UUID_1)
+            .stateVersion(2L)
+            .stateUUID("state-uuid")
+            .metadataVersion(3L)
+            .opensearchVersion(Version.CURRENT)
+            .indices(indicesToRead)
+            .indicesRouting(indicesRoutingToRead)
+            .routingTableVersion(4L)
+            .build();
+        final ClusterState previousClusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .metadata(Metadata.builder().clusterUUID(TEST_CLUSTER_UUID_1).build())
+            .routingTable(RoutingTable.EMPTY_ROUTING_TABLE)
+            .build();
+
+        final AtomicInteger activeHighCardinalityReads = new AtomicInteger();
+        final AtomicInteger maxActiveHighCardinalityReads = new AtomicInteger();
+        final AtomicInteger activeIndexMetadataReads = new AtomicInteger();
+        final AtomicInteger maxActiveIndexMetadataReads = new AtomicInteger();
+        final RemoteIndexMetadataManager mockedIndexManager = mock(RemoteIndexMetadataManager.class);
+        when(mockedIndexManager.getIndexMetadata(any(), anyString())).thenAnswer(invocation -> {
+            final int activeHighCardinalityRead = activeHighCardinalityReads.incrementAndGet();
+            maxActiveHighCardinalityReads.accumulateAndGet(activeHighCardinalityRead, Math::max);
+            final int activeReads = activeIndexMetadataReads.incrementAndGet();
+            maxActiveIndexMetadataReads.accumulateAndGet(activeReads, Math::max);
+            try {
+                sleepForConcurrentRead();
+                final UploadedIndexMetadata uploadedIndexMetadata = invocation.getArgument(0);
+                return buildIndexMetadata(uploadedIndexMetadata.getIndexName(), uploadedIndexMetadata.getIndexUUID());
+            } finally {
+                activeIndexMetadataReads.decrementAndGet();
+                activeHighCardinalityReads.decrementAndGet();
+            }
+        });
+
+        final AtomicInteger activeIndexRoutingReads = new AtomicInteger();
+        final AtomicInteger maxActiveIndexRoutingReads = new AtomicInteger();
+        final RemoteRoutingTableService mockedRoutingTableService = mock(RemoteRoutingTableService.class);
+        when(mockedRoutingTableService.getIndexRoutingTable(anyString(), anyString(), any(Version.class))).thenAnswer(invocation -> {
+            final int activeHighCardinalityRead = activeHighCardinalityReads.incrementAndGet();
+            maxActiveHighCardinalityReads.accumulateAndGet(activeHighCardinalityRead, Math::max);
+            final int activeReads = activeIndexRoutingReads.incrementAndGet();
+            maxActiveIndexRoutingReads.accumulateAndGet(activeReads, Math::max);
+            try {
+                sleepForConcurrentRead();
+                final UploadedIndexMetadata uploadedIndexRouting = routingByFilename.get(invocation.getArgument(1));
+                final IndexMetadata indexMetadata = buildIndexMetadata(
+                    uploadedIndexRouting.getIndexName(),
+                    uploadedIndexRouting.getIndexUUID()
+                );
+                return RoutingTable.builder().addAsNew(indexMetadata).build().index(uploadedIndexRouting.getIndexName());
+            } finally {
+                activeIndexRoutingReads.decrementAndGet();
+                activeHighCardinalityReads.decrementAndGet();
+            }
+        });
+
+        remoteClusterStateService.start();
+        remoteClusterStateService.setRemoteIndexMetadataManager(mockedIndexManager);
+        remoteClusterStateService.setRemoteRoutingTableService(mockedRoutingTableService);
+
+        final ClusterState updatedClusterState = remoteClusterStateService.readClusterStateInParallel(
+            previousClusterState,
+            manifest,
+            manifest.getClusterUUID(),
+            NODE_ID,
+            indicesToRead,
+            emptyMap(),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            indicesRoutingToRead,
+            false,
+            emptyMap(),
+            false,
+            true
+        );
+
+        assertEquals(indexCount, updatedClusterState.metadata().indices().size());
+        assertEquals(indexCount, updatedClusterState.routingTable().getIndicesRouting().size());
+        assertTrue(maxActiveHighCardinalityReads.get() > 0);
+        assertTrue(maxActiveHighCardinalityReads.get() <= fullReadParallelism);
+        assertTrue(maxActiveIndexMetadataReads.get() > 0);
+        assertTrue(maxActiveIndexMetadataReads.get() <= fullReadParallelism);
+        assertTrue(maxActiveIndexRoutingReads.get() > 0);
+        assertTrue(maxActiveIndexRoutingReads.get() <= fullReadParallelism);
+        indicesToRead.forEach(
+            uploadedIndexMetadata -> verify(mockedIndexManager, times(1)).getIndexMetadata(
+                eq(uploadedIndexMetadata),
+                eq(manifest.getClusterUUID())
+            )
+        );
+        indicesRoutingToRead.forEach(
+            uploadedIndexRouting -> verify(mockedRoutingTableService, times(1)).getIndexRoutingTable(
+                eq(manifest.getClusterUUID()),
+                eq(uploadedIndexRouting.getUploadedFilename()),
+                eq(manifest.getOpensearchVersion())
+            )
+        );
+    }
+
+    public void testReadClusterStateInParallelYieldsBetweenBoundedReadChunks() throws IOException {
+        clusterSettings.applySettings(
+            Settings.builder().put(RemoteClusterStateService.REMOTE_STATE_FULL_READ_PARALLELISM_SETTING.getKey(), 1).build()
+        );
+
+        final int indexCount = 40;
+        final List<UploadedIndexMetadata> indicesToRead = IntStream.range(0, indexCount)
+            .mapToObj(i -> new UploadedIndexMetadata("test-index-" + i, "test-index-uuid-" + i, "test-index-file__" + i))
+            .collect(toList());
+        final ClusterMetadataManifest manifest = ClusterMetadataManifest.builder()
+            .clusterUUID(TEST_CLUSTER_UUID_1)
+            .stateVersion(2L)
+            .stateUUID("state-uuid")
+            .metadataVersion(3L)
+            .indices(indicesToRead)
+            .build();
+        final ClusterState previousClusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .metadata(Metadata.builder().clusterUUID(TEST_CLUSTER_UUID_1).build())
+            .build();
+        final RemoteIndexMetadataManager mockedIndexManager = mock(RemoteIndexMetadataManager.class);
+        mockIndexMetadataRead(mockedIndexManager);
+
+        remoteClusterStateService.start();
+        remoteClusterStateService.setRemoteIndexMetadataManager(mockedIndexManager);
+        final RemoteClusterStateService spiedService = spy(remoteClusterStateService);
+
+        final ClusterState updatedClusterState = spiedService.readClusterStateInParallel(
+            previousClusterState,
+            manifest,
+            manifest.getClusterUUID(),
+            NODE_ID,
+            indicesToRead,
+            emptyMap(),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            emptyList(),
+            false,
+            emptyMap(),
+            false,
+            true
+        );
+
+        assertEquals(indexCount, updatedClusterState.metadata().indices().size());
+        verify(spiedService, times(3)).submitRemoteStateReadWorker(any());
+    }
+
+    public void testReadClusterStateInParallelFailsFastWhenBoundedReadWorkerIsRejected() throws IOException {
+        final UploadedIndexMetadata uploadedIndexMetadata = new UploadedIndexMetadata(
+            "test-index",
+            "test-index-uuid",
+            "test-index-file__1"
+        );
+        final ClusterMetadataManifest manifest = ClusterMetadataManifest.builder()
+            .clusterUUID(TEST_CLUSTER_UUID_1)
+            .stateVersion(2L)
+            .stateUUID("state-uuid")
+            .metadataVersion(3L)
+            .indices(List.of(uploadedIndexMetadata))
+            .build();
+        final ClusterState previousClusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .metadata(Metadata.builder().clusterUUID(TEST_CLUSTER_UUID_1).build())
+            .build();
+        final RemoteIndexMetadataManager mockedIndexManager = mock(RemoteIndexMetadataManager.class);
+
+        remoteClusterStateService.start();
+        remoteClusterStateService.setRemoteIndexMetadataManager(mockedIndexManager);
+        final RemoteClusterStateService spiedService = spy(remoteClusterStateService);
+        doReturn(false).when(spiedService).submitRemoteStateReadWorker(any());
+
+        final RemoteStateTransferException exception = expectThrows(
+            RemoteStateTransferException.class,
+            () -> spiedService.readClusterStateInParallel(
+                previousClusterState,
+                manifest,
+                manifest.getClusterUUID(),
+                NODE_ID,
+                List.of(uploadedIndexMetadata),
+                emptyMap(),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                emptyList(),
+                false,
+                emptyMap(),
+                false,
+                true
+            )
+        );
+
+        assertEquals(1, exception.getSuppressed().length);
+        assertTrue(exception.getSuppressed()[0] instanceof RejectedExecutionException);
+        verify(mockedIndexManager, times(0)).getIndexMetadata(any(), anyString());
+    }
+
+    public void testReadClusterStateInParallelDoesNotStartHighCardinalityWorkersWhenAsyncReadIsRejected() throws IOException {
+        final List<UploadedIndexMetadata> indicesToRead = IntStream.range(0, 40)
+            .mapToObj(i -> new UploadedIndexMetadata("test-index-" + i, "test-index-uuid-" + i, "test-index-file__" + i))
+            .collect(toList());
+        final ClusterMetadataManifest manifest = ClusterMetadataManifest.builder()
+            .clusterUUID(TEST_CLUSTER_UUID_1)
+            .stateVersion(2L)
+            .stateUUID("state-uuid")
+            .metadataVersion(3L)
+            .indices(indicesToRead)
+            .build();
+        final ClusterState previousClusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .metadata(Metadata.builder().clusterUUID(TEST_CLUSTER_UUID_1).build())
+            .build();
+        final RemoteIndexMetadataManager mockedIndexManager = mock(RemoteIndexMetadataManager.class);
+        final RemoteGlobalMetadataManager mockedGlobalMetadataManager = mock(RemoteGlobalMetadataManager.class);
+        doThrow(new RejectedExecutionException("remote_state_read is saturated")).when(mockedGlobalMetadataManager)
+            .readAsync(anyString(), any(), any());
+
+        remoteClusterStateService.start();
+        remoteClusterStateService.setRemoteIndexMetadataManager(mockedIndexManager);
+        remoteClusterStateService.setRemoteGlobalMetadataManager(mockedGlobalMetadataManager);
+        final RemoteClusterStateService service = spy(remoteClusterStateService);
+
+        expectThrows(
+            RejectedExecutionException.class,
+            () -> service.readClusterStateInParallel(
+                previousClusterState,
+                manifest,
+                manifest.getClusterUUID(),
+                NODE_ID,
+                indicesToRead,
+                Map.of("custom", new UploadedMetadataAttribute("custom", "custom-file__1")),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                emptyList(),
+                false,
+                emptyMap(),
+                false,
+                true
+            )
+        );
+
+        verify(service, times(0)).submitRemoteStateReadWorker(any());
+        verify(mockedIndexManager, times(0)).getIndexMetadata(any(), anyString());
+    }
+
+    public void testReadClusterStateInParallelSkipsHighCardinalityWorkersAfterAsyncReadFailure() throws IOException {
+        final List<UploadedIndexMetadata> indicesToRead = IntStream.range(0, 40)
+            .mapToObj(i -> new UploadedIndexMetadata("test-index-" + i, "test-index-uuid-" + i, "test-index-file__" + i))
+            .collect(toList());
+        final ClusterMetadataManifest manifest = ClusterMetadataManifest.builder()
+            .clusterUUID(TEST_CLUSTER_UUID_1)
+            .stateVersion(2L)
+            .stateUUID("state-uuid")
+            .metadataVersion(3L)
+            .indices(indicesToRead)
+            .build();
+        final ClusterState previousClusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .metadata(Metadata.builder().clusterUUID(TEST_CLUSTER_UUID_1).build())
+            .build();
+        final RemoteIndexMetadataManager mockedIndexManager = mock(RemoteIndexMetadataManager.class);
+        final RemoteGlobalMetadataManager mockedGlobalMetadataManager = mock(RemoteGlobalMetadataManager.class);
+        doAnswer(invocation -> {
+            LatchedActionListener<RemoteReadResult> listener = invocation.getArgument(2);
+            listener.onFailure(new IOException("remote read failed"));
+            return null;
+        }).when(mockedGlobalMetadataManager).readAsync(anyString(), any(), any());
+
+        remoteClusterStateService.start();
+        remoteClusterStateService.setRemoteIndexMetadataManager(mockedIndexManager);
+        remoteClusterStateService.setRemoteGlobalMetadataManager(mockedGlobalMetadataManager);
+        final RemoteClusterStateService service = spy(remoteClusterStateService);
+
+        final RemoteStateTransferException exception = expectThrows(
+            RemoteStateTransferException.class,
+            () -> service.readClusterStateInParallel(
+                previousClusterState,
+                manifest,
+                manifest.getClusterUUID(),
+                NODE_ID,
+                indicesToRead,
+                Map.of("custom", new UploadedMetadataAttribute("custom", "custom-file__1")),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                emptyList(),
+                false,
+                emptyMap(),
+                false,
+                true
+            )
+        );
+
+        assertEquals(1, exception.getSuppressed().length);
+        assertTrue(exception.getSuppressed()[0] instanceof IOException);
+        verify(service, times(0)).submitRemoteStateReadWorker(any());
+        verify(mockedIndexManager, times(0)).getIndexMetadata(any(), anyString());
+    }
+
+    public void testReadClusterStateInParallelTimeoutStopsHighCardinalityWorkers() throws Exception {
+        clusterSettings.applySettings(
+            Settings.builder()
+                .put(RemoteClusterStateService.REMOTE_STATE_FULL_READ_PARALLELISM_SETTING.getKey(), 1)
+                .put(RemoteClusterStateService.REMOTE_STATE_READ_TIMEOUT_SETTING.getKey(), "100ms")
+                .build()
+        );
+
+        final int indexCount = 40;
+        final List<UploadedIndexMetadata> indicesToRead = IntStream.range(0, indexCount)
+            .mapToObj(i -> new UploadedIndexMetadata("test-index-" + i, "test-index-uuid-" + i, "test-index-file__" + i))
+            .collect(toList());
+        final ClusterMetadataManifest manifest = ClusterMetadataManifest.builder()
+            .clusterUUID(TEST_CLUSTER_UUID_1)
+            .stateVersion(2L)
+            .stateUUID("state-uuid")
+            .metadataVersion(3L)
+            .indices(indicesToRead)
+            .build();
+        final ClusterState previousClusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .metadata(Metadata.builder().clusterUUID(TEST_CLUSTER_UUID_1).build())
+            .build();
+        final CountDownLatch firstReadStarted = new CountDownLatch(1);
+        final CountDownLatch releaseFirstRead = new CountDownLatch(1);
+        final CountDownLatch firstReadFinished = new CountDownLatch(1);
+        final AtomicInteger readCount = new AtomicInteger();
+        final AtomicReference<Exception> readFailure = new AtomicReference<>();
+        final RemoteIndexMetadataManager mockedIndexManager = mock(RemoteIndexMetadataManager.class);
+        when(mockedIndexManager.getIndexMetadata(any(), anyString())).thenAnswer(invocation -> {
+            final int readNumber = readCount.incrementAndGet();
+            if (readNumber == 1) {
+                firstReadStarted.countDown();
+                try {
+                    assertTrue(releaseFirstRead.await(5, TimeUnit.SECONDS));
+                } finally {
+                    firstReadFinished.countDown();
+                }
+            }
+            final UploadedIndexMetadata uploadedIndexMetadata = invocation.getArgument(0);
+            return buildIndexMetadata(uploadedIndexMetadata.getIndexName(), uploadedIndexMetadata.getIndexUUID());
+        });
+
+        remoteClusterStateService.start();
+        remoteClusterStateService.setRemoteIndexMetadataManager(mockedIndexManager);
+        final Thread readThread = new Thread(() -> {
+            try {
+                remoteClusterStateService.readClusterStateInParallel(
+                    previousClusterState,
+                    manifest,
+                    manifest.getClusterUUID(),
+                    NODE_ID,
+                    indicesToRead,
+                    emptyMap(),
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    emptyList(),
+                    false,
+                    emptyMap(),
+                    false,
+                    true
+                );
+            } catch (Exception e) {
+                readFailure.set(e);
+            }
+        });
+
+        try {
+            readThread.start();
+            assertTrue(firstReadStarted.await(5, TimeUnit.SECONDS));
+            readThread.join(TimeUnit.SECONDS.toMillis(5));
+            assertFalse(readThread.isAlive());
+            assertTrue(readFailure.get() instanceof RemoteStateTransferException);
+        } finally {
+            releaseFirstRead.countDown();
+            readThread.join(TimeUnit.SECONDS.toMillis(5));
+        }
+
+        assertTrue(firstReadFinished.await(5, TimeUnit.SECONDS));
+        Thread.sleep(100L);
+        assertEquals(1, readCount.get());
     }
 
     /*
@@ -3303,6 +3979,7 @@ public class RemoteClusterStateServiceTests extends OpenSearchTestCase {
         remoteClusterStateService.start();
         RemoteReadResult mockedResult = mock(RemoteReadResult.class);
         RemoteIndexMetadataManager mockedIndexManager = mock(RemoteIndexMetadataManager.class);
+        mockIndexMetadataRead(mockedIndexManager);
         RemoteGlobalMetadataManager mockedGlobalMetadataManager = mock(RemoteGlobalMetadataManager.class);
         RemoteClusterStateAttributesManager mockedClusterStateAttributeManager = mock(RemoteClusterStateAttributesManager.class);
         remoteClusterStateService.setRemoteIndexMetadataManager(mockedIndexManager);
@@ -4406,5 +5083,29 @@ public class RemoteClusterStateServiceTests extends OpenSearchTestCase {
         public String toString() {
             return "BlobNameMatcher[Expected blobName: " + expectedBlobName + "]";
         }
+    }
+
+    private void mockIndexMetadataRead(RemoteIndexMetadataManager indexMetadataManager) {
+        when(indexMetadataManager.getIndexMetadata(any(), anyString())).thenAnswer(invocation -> {
+            UploadedIndexMetadata uploadedIndexMetadata = invocation.getArgument(0);
+            return buildIndexMetadata(uploadedIndexMetadata.getIndexName(), uploadedIndexMetadata.getIndexUUID());
+        });
+    }
+
+    private static void sleepForConcurrentRead() throws InterruptedException {
+        Thread.sleep(10L);
+    }
+
+    private static IndexMetadata buildIndexMetadata(String indexName, String indexUUID) {
+        return IndexMetadata.builder(indexName)
+            .settings(
+                Settings.builder()
+                    .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
+                    .put(IndexMetadata.SETTING_INDEX_UUID, indexUUID)
+                    .build()
+            )
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .build();
     }
 }

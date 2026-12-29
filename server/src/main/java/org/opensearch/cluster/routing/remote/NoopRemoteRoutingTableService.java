@@ -79,6 +79,11 @@ public class NoopRemoteRoutingTableService extends AbstractLifecycleComponent im
     }
 
     @Override
+    public IndexRoutingTable getIndexRoutingTable(String clusterUUID, String uploadedFilename, Version version) {
+        throw new UnsupportedOperationException("Remote routing table is not enabled");
+    }
+
+    @Override
     public void getAsyncIndexRoutingTableDiffReadAction(
         String clusterUUID,
         String uploadedFilename,
