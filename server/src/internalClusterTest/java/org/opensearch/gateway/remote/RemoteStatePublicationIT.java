@@ -23,11 +23,18 @@ import org.opensearch.cluster.coordination.CoordinationState;
 import org.opensearch.cluster.coordination.PersistedStateRegistry;
 import org.opensearch.cluster.coordination.PersistedStateStats;
 import org.opensearch.cluster.coordination.PublishClusterStateStats;
+import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.blobstore.BlobContainer;
 import org.opensearch.common.blobstore.BlobPath;
+import org.opensearch.common.blobstore.BlobStore;
+import org.opensearch.common.blobstore.fs.FsBlobContainer;
+import org.opensearch.common.blobstore.fs.FsBlobStore;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
+import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.discovery.DiscoveryStats;
+import org.opensearch.env.Environment;
 import org.opensearch.gateway.GatewayMetaState;
 import org.opensearch.gateway.remote.ClusterMetadataManifest.UploadedIndexMetadata;
 import org.opensearch.gateway.remote.model.RemoteClusterMetadataManifest;
@@ -38,9 +45,12 @@ import org.opensearch.indices.recovery.RecoverySettings;
 import org.opensearch.plugins.NetworkPlugin;
 import org.opensearch.plugins.Plugin;
 import org.opensearch.plugins.PluginsService;
+import org.opensearch.plugins.RepositoryPlugin;
 import org.opensearch.remotestore.RemoteStoreBaseIntegTestCase;
 import org.opensearch.repositories.RepositoriesService;
+import org.opensearch.repositories.Repository;
 import org.opensearch.repositories.blobstore.BlobStoreRepository;
+import org.opensearch.repositories.fs.FsRepository;
 import org.opensearch.repositories.fs.ReloadableFsRepository;
 import org.opensearch.tasks.Task;
 import org.opensearch.test.InternalTestCluster;
@@ -54,6 +64,8 @@ import org.opensearch.transport.client.Client;
 import org.junit.Before;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -67,6 +79,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -104,6 +118,7 @@ public class RemoteStatePublicationIT extends RemoteStoreBaseIntegTestCase {
     private static final String INDEX_NAME = "test-index";
     private static final String REMOTE_STATE_PREFIX = "!";
     private static final String REMOTE_ROUTING_PREFIX = "_";
+    private boolean injectRoutingThrottle;
     private boolean isRemoteStateEnabled = true;
     private boolean isRemotePublicationEnabled = true;
     private boolean hasRemoteStateCharPrefix;
@@ -138,7 +153,7 @@ public class RemoteStatePublicationIT extends RemoteStoreBaseIntegTestCase {
             .put(REMOTE_CLUSTER_STATE_ENABLED_SETTING.getKey(), isRemoteStateEnabled)
             .put(REMOTE_PUBLICATION_SETTING_KEY, isRemotePublicationEnabled)
             .put("node.attr." + REMOTE_STORE_ROUTING_TABLE_REPOSITORY_NAME_ATTRIBUTE_KEY, routingTableRepoName)
-            .put(routingTableRepoTypeAttributeKey, ReloadableFsRepository.TYPE)
+            .put(routingTableRepoTypeAttributeKey, injectRoutingThrottle ? ThrottlingRepositoryPlugin.TYPE : ReloadableFsRepository.TYPE)
             .put(routingTableRepoSettingsAttributeKeyPrefix + "location", segmentRepoPath)
             .put(
                 RemoteClusterStateService.REMOTE_CLUSTER_STATE_CHECKSUM_VALIDATION_MODE_SETTING.getKey(),
@@ -164,9 +179,101 @@ public class RemoteStatePublicationIT extends RemoteStoreBaseIntegTestCase {
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
         List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
+        if (injectRoutingThrottle) {
+            plugins.add(ThrottlingRepositoryPlugin.class);
+        }
         plugins.add(InterceptingTransportService.TestPlugin.class);
         plugins.add(StreamSearchIntegrationTests.MockStreamTransportPlugin.class);
         return plugins;
+    }
+
+    @LockFeatureFlag(STREAM_TRANSPORT)
+    public void testTransientRoutingUploadThrottlePreservesElectedManagerAndDurablePublication() throws Exception {
+        injectRoutingThrottle = true;
+        prepareCluster(3, 2, INDEX_NAME, 1, 1);
+        ensureGreen(INDEX_NAME);
+        ClusterState before = getClusterState();
+        ThrottlingRepositoryPlugin.rejectedKey.set(null);
+        ThrottlingRepositoryPlugin.replayed.set(false);
+        ThrottlingRepositoryPlugin.armed.set(true);
+        try {
+            String added = "after-throttle";
+            assertAcked(
+                client().admin()
+                    .indices()
+                    .prepareCreate(added)
+                    .setSettings(Settings.builder().put("index.number_of_shards", 1).put("index.number_of_replicas", 1))
+            );
+            ensureGreen(added);
+            assertAcked(client().admin().indices().prepareAliases().addAlias(added, "committed-marker"));
+            assertTrue(ThrottlingRepositoryPlugin.replayed.get());
+            ClusterState after = getClusterState();
+            assertEquals(before.term(), after.term());
+            assertEquals(before.nodes().getClusterManagerNodeId(), after.nodes().getClusterManagerNodeId());
+            ClusterState remote = internalCluster().getClusterManagerNodeInstance(RemoteClusterStateService.class)
+                .getLatestClusterState(after.getClusterName().value(), after.metadata().clusterUUID(), true);
+            assertTrue(remote.metadata().index(added).getAliases().containsKey("committed-marker"));
+            assertNotNull(remote.routingTable().index(added));
+        } finally {
+            ThrottlingRepositoryPlugin.armed.set(false);
+            ThrottlingRepositoryPlugin.rejectedKey.set(null);
+        }
+    }
+
+    public static class ThrottlingRepositoryPlugin extends Plugin implements RepositoryPlugin {
+        static final String TYPE = "reject-one-routing-write";
+        static final AtomicBoolean armed = new AtomicBoolean();
+        static final AtomicReference<String> rejectedKey = new AtomicReference<>();
+        static final AtomicBoolean replayed = new AtomicBoolean();
+
+        @Override
+        public Map<String, Repository.Factory> getRepositories(
+            Environment env,
+            NamedXContentRegistry registry,
+            ClusterService service,
+            RecoverySettings recoverySettings
+        ) {
+            return Map.of(TYPE, metadata -> new FsRepository(metadata, env, registry, service, recoverySettings) {
+                @Override
+                protected BlobStore createBlobStore() throws Exception {
+                    return new FsBlobStore(
+                        bufferSize,
+                        env.resolveRepoFile(REPOSITORIES_LOCATION_SETTING.get(metadata.settings())),
+                        isReadOnly()
+                    ) {
+                        @Override
+                        public boolean isThrottlingException(Exception failure) {
+                            return failure instanceof ThrottledWrite;
+                        }
+
+                        @Override
+                        public BlobContainer blobContainer(BlobPath path) {
+                            try {
+                                return new FsBlobContainer(this, path, buildAndCreate(path)) {
+                                    @Override
+                                    public void writeBlob(String name, InputStream stream, long length, boolean failIfExists)
+                                        throws IOException {
+                                        String key = path().buildAsString() + name;
+                                        if (name.startsWith("index_routing__") && armed.compareAndSet(true, false)) {
+                                            rejectedKey.set(key);
+                                            throw new ThrottledWrite();
+                                        }
+                                        super.writeBlob(name, stream, length, failIfExists);
+                                        if (key.equals(rejectedKey.get())) {
+                                            replayed.set(true);
+                                        }
+                                    }
+                                };
+                            } catch (IOException e) {
+                                throw new UncheckedIOException(e);
+                            }
+                        }
+                    };
+                }
+            });
+        }
+
+        private static class ThrottledWrite extends IOException {}
     }
 
     @LockFeatureFlag(STREAM_TRANSPORT)

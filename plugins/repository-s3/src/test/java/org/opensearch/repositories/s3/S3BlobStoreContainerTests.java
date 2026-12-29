@@ -136,6 +136,19 @@ import static org.mockito.Mockito.when;
 @ThreadLeakFilters(filters = ResponseInputStreamTimeoutThreadFilter.class)
 public class S3BlobStoreContainerTests extends OpenSearchTestCase {
 
+    public void testClassifiesOnlyExplicitRepositoryThrottling() {
+        S3BlobStore store = mock(S3BlobStore.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+        var slowDown = S3Exception.builder()
+            .statusCode(503)
+            .awsErrorDetails(AwsErrorDetails.builder().errorCode("SlowDown").build())
+            .build();
+        assertTrue(store.isThrottlingException(new IOException("upload rejected", slowDown)));
+        assertTrue(store.isThrottlingException(S3Exception.builder().statusCode(429).build()));
+        assertFalse(store.isThrottlingException(S3Exception.builder().statusCode(403).build()));
+        assertFalse(store.isThrottlingException(S3Exception.builder().statusCode(503).build()));
+        assertFalse(store.isThrottlingException(new IOException("SlowDown")));
+    }
+
     public void testExecuteSingleUploadBlobSizeTooLarge() {
         final long blobSize = ByteSizeUnit.GB.toBytes(randomIntBetween(6, 10));
         final S3BlobStore blobStore = mock(S3BlobStore.class);
