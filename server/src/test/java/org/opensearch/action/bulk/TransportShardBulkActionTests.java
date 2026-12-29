@@ -1215,6 +1215,113 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
     }
 
     /**
+     * Regression test for the yield handoff race: after the mapping-update callback schedules resumed execution on
+     * another thread, that resumed thread can open scope 2 before the yielding thread reaches its finally block. The
+     * yielding thread must not finish scope 2 out from under the resumed thread.
+     */
+    public void testMappingUpdateYieldDoesNotFinishResumedBatchScope() throws Exception {
+        IndexSettings indexSettings = new IndexSettings(indexMetadata(), Settings.EMPTY);
+
+        BulkItemRequest[] items = new BulkItemRequest[] {
+            new BulkItemRequest(0, new IndexRequest("index").id("a").source(Requests.INDEX_CONTENT_TYPE, "foo", "bar")),
+            new BulkItemRequest(1, new IndexRequest("index").id("b").source(Requests.INDEX_CONTENT_TYPE, "newfield", "baz")) };
+        BulkShardRequest request = new BulkShardRequest(shardId, RefreshPolicy.NONE, items);
+
+        IndexShard shard = mock(IndexShard.class);
+        when(shard.indexSettings()).thenReturn(indexSettings);
+        when(shard.shardId()).thenReturn(shardId);
+        when(shard.mapperService()).thenReturn(mock(MapperService.class));
+
+        Engine.IndexResult deferredA = new FakeIndexResult(1, 1, 0, true, null);
+        Engine.IndexResult mappingUpdate = new Engine.IndexResult(
+            new Mapping(null, mock(RootObjectMapper.class), new MetadataFieldMapper[0], Collections.emptyMap())
+        );
+        Engine.IndexResult deferredB = new FakeIndexResult(1, 1, 1, true, null);
+
+        CountDownLatch scope2Started = new CountDownLatch(1);
+        CountDownLatch scope1Exited = new CountDownLatch(1);
+        AtomicBoolean deferredBReturned = new AtomicBoolean(false);
+        AtomicBoolean scope2FinishedPrematurely = new AtomicBoolean(false);
+        AtomicInteger applyCalls = new AtomicInteger(0);
+
+        when(shard.applyIndexOperationOnPrimary(anyLong(), any(), any(), anyLong(), anyLong(), anyLong(), anyBoolean())).thenAnswer(
+            invocation -> {
+                int call = applyCalls.incrementAndGet();
+                if (call == 1) {
+                    return deferredA;
+                }
+                if (call == 2) {
+                    return mappingUpdate;
+                }
+                assertTrue(scope1Exited.await(5, TimeUnit.SECONDS));
+                deferredBReturned.set(true);
+                return deferredB;
+            }
+        );
+
+        final Translog.Location scope1Location = new Translog.Location(1, 10, 10);
+        final Translog.Location scope2Location = new Translog.Location(1, 30, 10);
+        List<Engine.TranslogBatch> batches = new CopyOnWriteArrayList<>();
+        when(shard.beginTranslogBatch()).thenAnswer(invocation -> {
+            boolean isFirst = batches.isEmpty();
+            Engine.TranslogBatch batch = mock(Engine.TranslogBatch.class);
+            Translog.Location loc = isFirst ? scope1Location : scope2Location;
+            when(batch.flush()).thenReturn(loc);
+            when(batch.finish()).thenAnswer(finishInvocation -> {
+                if (isFirst == false && deferredBReturned.get() == false) {
+                    scope2FinishedPrematurely.set(true);
+                }
+                return loc;
+            });
+            batches.add(batch);
+            if (isFirst == false) {
+                scope2Started.countDown();
+            }
+            return batch;
+        });
+
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<WritePrimaryResult<BulkShardRequest, BulkShardResponse>> primaryResult = new AtomicReference<>();
+        threadPool.generic().execute(() -> {
+            try {
+                TransportShardBulkAction.performOnPrimary(
+                    request,
+                    shard,
+                    null,
+                    threadPool::absoluteTimeInMillis,
+                    new NoopMappingUpdatePerformer(),
+                    listener -> {
+                        listener.onResponse(null);
+                        try {
+                            assertTrue(scope2Started.await(5, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new RuntimeException(e);
+                        }
+                    },
+                    new LatchedActionListener<>(
+                        ActionTestUtils.assertNoFailureListener(
+                            result -> primaryResult.set((WritePrimaryResult<BulkShardRequest, BulkShardResponse>) result)
+                        ),
+                        latch
+                    ),
+                    threadPool,
+                    Names.WRITE
+                );
+            } finally {
+                scope1Exited.countDown();
+            }
+        });
+        assertTrue(latch.await(10, TimeUnit.SECONDS));
+
+        assertFalse("resumed batch scope must not be finished by yielding thread", scope2FinishedPrematurely.get());
+        assertThat(batches.size(), equalTo(2));
+        verify(batches.get(0)).finish();
+        verify(batches.get(1)).finish();
+        assertThat(primaryResult.get().location, equalTo(scope2Location));
+    }
+
+    /**
      * When an operation requires a dynamic mapping update, execution yields the thread. Before yielding, the current
      * batch scope must be finalized with {@link Engine.TranslogBatch#finish()} (so a pending chunk never crosses
      * threads), and when execution resumes on another thread it must open a brand-new batch via
