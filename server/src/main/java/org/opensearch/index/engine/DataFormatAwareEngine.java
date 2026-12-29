@@ -1670,6 +1670,8 @@ public class DataFormatAwareEngine implements Indexer, SearcherSupplierProvider 
      * candidate selection runs. This guarantees force merge operates on the complete
      * set of segments.
      * <p>
+     * A {@code maxNumSegments} of 0 or less (the request's default) only triggers the merges the merge policy finds.
+     * <p>
      * Runs synchronously on the calling {@code FORCE_MERGE} thread.
      */
     @Override
@@ -1688,7 +1690,11 @@ public class DataFormatAwareEngine implements Indexer, SearcherSupplierProvider 
             logger.debug("forceMerge blocked — engine is frozen for tiering");
             return;
         }
-        mergeScheduler.forceMerge(maxNumSegments);
+        if (maxNumSegments <= 0) {
+            triggerPossibleMerges();
+        } else {
+            mergeScheduler.forceMerge(maxNumSegments);
+        }
         if (flush) {
             flush(true, true);
         }

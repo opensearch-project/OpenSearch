@@ -14,8 +14,10 @@ import org.opensearch.action.admin.indices.forcemerge.ForceMergeResponse;
 import org.opensearch.arrow.allocator.ArrowBasePlugin;
 import org.opensearch.be.datafusion.DataFusionPlugin;
 import org.opensearch.be.lucene.LucenePlugin;
+import org.opensearch.common.SuppressForbidden;
 import org.opensearch.common.concurrent.GatedCloseable;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.FeatureFlags;
 import org.opensearch.index.engine.DataFormatAwareEngine;
 import org.opensearch.index.engine.exec.coord.CatalogSnapshot;
@@ -35,6 +37,24 @@ import java.util.Collection;
 public class CompositeForceMergeIT extends OpenSearchIntegTestCase {
 
     private static final String INDEX_NAME = "test-force-merge";
+    private static final String MERGE_ENABLED_PROPERTY = "opensearch.pluggable.dataformat.merge.enabled";
+
+    @Override
+    @SuppressForbidden(reason = "turn background merges off, so each refresh leaves its own segment for the force merge")
+    public void setUp() throws Exception {
+        System.setProperty(MERGE_ENABLED_PROPERTY, "false");
+        super.setUp();
+    }
+
+    @Override
+    @SuppressForbidden(reason = "restore pluggable dataformat merge property after test")
+    public void tearDown() throws Exception {
+        try {
+            super.tearDown();
+        } finally {
+            System.clearProperty(MERGE_ENABLED_PROPERTY);
+        }
+    }
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
@@ -97,7 +117,32 @@ public class CompositeForceMergeIT extends OpenSearchIntegTestCase {
         assertEquals(docsPerCycle * cycles, getTotalDocCount());
     }
 
-    @AwaitsFix(bugUrl = "https://github.com/opensearch-project/OpenSearch/issues/22307")
+    /** More segments than the merge factor (10) take several rounds to reach one segment. */
+    public void testForceMergeToOneSegmentFromMoreSegmentsThanTheMergeFactor() throws Exception {
+        client().admin()
+            .indices()
+            .prepareCreate(INDEX_NAME)
+            .setSettings(compositeIndexSettings())
+            .setMapping("name", "type=keyword", "age", "type=integer")
+            .get();
+        ensureGreen(INDEX_NAME);
+
+        int totalDocs = 25;
+        for (int i = 0; i < totalDocs; i++) {
+            client().prepareIndex(INDEX_NAME).setSource("name", randomAlphaOfLength(8), "age", randomIntBetween(1, 100)).get();
+            client().admin().indices().prepareRefresh(INDEX_NAME).get();
+        }
+        client().admin().indices().prepareFlush(INDEX_NAME).setForce(true).get();
+        long segmentsBefore = getSegmentCount();
+        assertTrue("Expected more segments than the merge factor, got " + segmentsBefore, segmentsBefore > 10);
+
+        ForceMergeResponse response = client().admin().indices().prepareForceMerge(INDEX_NAME).setMaxNumSegments(1).setFlush(true).get();
+        assertEquals(0, response.getFailedShards());
+
+        assertEquals("Expected exactly 1 segment after force merge to 1", 1, getSegmentCount());
+        assertEquals(totalDocs, getTotalDocCount());
+    }
+
     public void testForceMergeWithMaxNumSegmentsGreaterThanOne() throws Exception {
         client().admin()
             .indices()
@@ -127,9 +172,30 @@ public class CompositeForceMergeIT extends OpenSearchIntegTestCase {
             .get();
         assertEquals(0, response.getFailedShards());
 
-        long segmentsAfter = getSegmentCount();
-        assertTrue("Expected segments <= " + maxNumSegments + " after force merge, got " + segmentsAfter, segmentsAfter <= maxNumSegments);
-        assertTrue("Expected segments reduced, before=" + segmentsBefore + " after=" + segmentsAfter, segmentsAfter < segmentsBefore);
+        // the log byte size policy leaves exactly maxNumSegments
+        assertEquals("Expected exactly " + maxNumSegments + " segments after force merge", maxNumSegments, getSegmentCount());
+        assertEquals(totalDocs, getTotalDocCount());
+    }
+
+    /** A force merge without max_num_segments (-1) only triggers background merges and does not fail. */
+    public void testForceMergeWithoutMaxNumSegments() throws Exception {
+        client().admin()
+            .indices()
+            .prepareCreate(INDEX_NAME)
+            .setSettings(compositeIndexSettings())
+            .setMapping("name", "type=keyword", "age", "type=integer")
+            .get();
+        ensureGreen(INDEX_NAME);
+
+        int totalDocs = 25;
+        for (int i = 0; i < totalDocs; i++) {
+            client().prepareIndex(INDEX_NAME).setSource("name", randomAlphaOfLength(8), "age", randomIntBetween(1, 100)).get();
+            client().admin().indices().prepareRefresh(INDEX_NAME).get();
+        }
+
+        // bounded, so a failing force merge fails the test instead of hanging it
+        ForceMergeResponse response = client().admin().indices().prepareForceMerge(INDEX_NAME).get(TimeValue.timeValueMinutes(1));
+        assertEquals(0, response.getFailedShards());
         assertEquals(totalDocs, getTotalDocCount());
     }
 
