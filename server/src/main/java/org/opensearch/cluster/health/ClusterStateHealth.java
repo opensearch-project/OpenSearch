@@ -292,6 +292,32 @@ public final class ClusterStateHealth implements Iterable<ClusterIndexHealth>, W
         return searchOnlyIndices;
     }
 
+    /** Computes the overall status used in reroute logs, without collecting cluster-wide counts or percentages. */
+    public static ClusterHealthStatus computeHealthStatus(ClusterState clusterState) {
+        if (clusterState.blocks().hasGlobalBlockWithStatus(RestStatus.SERVICE_UNAVAILABLE)) {
+            return ClusterHealthStatus.RED;
+        }
+        ClusterHealthStatus status = ClusterHealthStatus.GREEN;
+        for (String index : clusterState.metadata().getConcreteAllIndices()) {
+            IndexRoutingTable routing = clusterState.routingTable().index(index);
+            if (routing == null) {
+                continue;
+            }
+            IndexMetadata metadata = clusterState.metadata().index(index);
+            boolean searchOnly = isSearchOnlyClusterBlockEnabled(metadata);
+            ClusterIndexHealth health = new ClusterIndexHealth(
+                metadata,
+                routing,
+                searchOnly ? ClusterHealthRequest.Level.SHARDS : ClusterHealthRequest.Level.CLUSTER
+            );
+            status = getClusterHealthStatus(health, status);
+            if (status == ClusterHealthStatus.RED || (searchOnly && health.getUnassignedShards() > 0 && health.getActiveShards() == 0)) {
+                return ClusterHealthStatus.RED;
+            }
+        }
+        return status;
+    }
+
     private static ClusterHealthStatus getClusterHealthStatus(ClusterIndexHealth indexHealth, ClusterHealthStatus computeStatus) {
         switch (indexHealth.getStatus()) {
             case RED:
