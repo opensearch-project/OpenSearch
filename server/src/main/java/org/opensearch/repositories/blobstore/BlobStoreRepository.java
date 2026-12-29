@@ -2186,27 +2186,42 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
         Map<String, BlobMetadata> snapshotShardPaths,
         Map<String, ShardInfo> idToShardInfoMap
     ) {
+        final List<Map.Entry<String, BlobContainer>> staleIndices = new ArrayList<>();
+        for (Map.Entry<String, BlobContainer> indexEntry : foundIndices.entrySet()) {
+            if (survivingIndexIds.contains(indexEntry.getKey()) == false) {
+                staleIndices.add(indexEntry);
+            }
+        }
+
+        final long missingSurvivingIndexCount = survivingIndexIds.stream()
+            .filter(indexId -> foundIndices.containsKey(indexId) == false)
+            .count();
+        if (missingSurvivingIndexCount > 0L) {
+            logger.warn(
+                "[{}] Repository data references [{}] index folders missing from the storage listing",
+                metadata.name(),
+                missingSurvivingIndexCount
+            );
+        }
+
+        if (staleIndices.isEmpty()) {
+            listener.onResponse(DeleteResult.ZERO);
+            return;
+        }
+
         final GroupedActionListener<DeleteResult> groupedListener = new GroupedActionListener<>(ActionListener.wrap(deleteResults -> {
             DeleteResult deleteResult = DeleteResult.ZERO;
             for (DeleteResult result : deleteResults) {
                 deleteResult = deleteResult.add(result);
             }
             listener.onResponse(deleteResult);
-        }, listener::onFailure), foundIndices.size() - survivingIndexIds.size());
+        }, listener::onFailure), staleIndices.size());
 
         try {
-            final BlockingQueue<Map.Entry<String, BlobContainer>> staleIndicesToDelete = new LinkedBlockingQueue<>();
-            for (Map.Entry<String, BlobContainer> indexEntry : foundIndices.entrySet()) {
-                if (survivingIndexIds.contains(indexEntry.getKey()) == false) {
-                    staleIndicesToDelete.put(indexEntry);
-                }
-            }
+            final BlockingQueue<Map.Entry<String, BlobContainer>> staleIndicesToDelete = new LinkedBlockingQueue<>(staleIndices);
 
             // Start as many workers as fit into the snapshot pool at once at the most
-            final int workers = Math.min(
-                threadPool.info(ThreadPool.Names.SNAPSHOT_DELETION).getMax(),
-                foundIndices.size() - survivingIndexIds.size()
-            );
+            final int workers = Math.min(threadPool.info(ThreadPool.Names.SNAPSHOT_DELETION).getMax(), staleIndices.size());
             for (int i = 0; i < workers; ++i) {
                 executeOneStaleIndexDelete(
                     deletedSnapshots,

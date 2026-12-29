@@ -32,6 +32,8 @@
 
 package org.opensearch.repositories.blobstore;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
 import org.opensearch.Version;
 import org.opensearch.action.admin.cluster.snapshots.create.CreateSnapshotResponse;
 import org.opensearch.action.support.GroupedActionListener;
@@ -48,7 +50,6 @@ import org.opensearch.common.blobstore.DeleteResult;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.OpenSearchExecutors;
-import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.unit.ByteSizeUnit;
 import org.opensearch.core.compress.Compressor;
 import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
@@ -60,8 +61,6 @@ import org.opensearch.index.IndexSettings;
 import org.opensearch.index.remote.RemoteStoreEnums;
 import org.opensearch.index.remote.RemoteStorePathStrategy;
 import org.opensearch.index.store.RemoteSegmentStoreDirectoryFactory;
-import org.opensearch.index.store.lockmanager.RemoteStoreLockManager;
-import org.opensearch.index.store.lockmanager.RemoteStoreLockManagerFactory;
 import org.opensearch.indices.recovery.RecoverySettings;
 import org.opensearch.plugins.Plugin;
 import org.opensearch.plugins.RepositoryPlugin;
@@ -77,6 +76,7 @@ import org.opensearch.snapshots.SnapshotId;
 import org.opensearch.snapshots.SnapshotShardPaths;
 import org.opensearch.snapshots.SnapshotShardPaths.ShardInfo;
 import org.opensearch.snapshots.SnapshotState;
+import org.opensearch.test.MockLogAppender;
 import org.opensearch.test.OpenSearchIntegTestCase;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.client.Client;
@@ -110,11 +110,9 @@ import static org.opensearch.repositories.blobstore.BlobStoreRepository.calculat
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.nullable;
-import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -759,112 +757,114 @@ public class BlobStoreRepositoryTests extends BlobStoreRepositoryHelperTests {
         }
     }
 
-    public void testCleanupStaleIndices() throws Exception {
-        // Mock the BlobStoreRepository
-        BlobStoreRepository repository = mock(BlobStoreRepository.class);
+    public void testCleanupStaleIndicesCompletesWhenSurvivingIndexIsMissing() throws Exception {
+        BlobStoreRepository repository = setupRepo();
 
-        // Mock BlobContainer for stale index
-        BlobContainer staleIndexContainer = mock(BlobContainer.class);
-        when(staleIndexContainer.delete()).thenReturn(new DeleteResult(1, 100L));
+        try (MockLogAppender appender = MockLogAppender.createForLoggers(LogManager.getLogger(BlobStoreRepository.class))) {
+            appender.addExpectation(
+                new MockLogAppender.SeenEventExpectation(
+                    "missing surviving index warning",
+                    BlobStoreRepository.class.getCanonicalName(),
+                    Level.WARN,
+                    "[test-repo] Repository data references [1] index folders missing from the storage listing"
+                )
+            );
 
-        // Mock BlobContainer for current index
+            DeleteResult deleteResult = runCleanupStaleIndices(repository, Collections.emptyMap(), Collections.singleton("missing-index"));
+
+            assertEquals(0L, deleteResult.blobsDeleted());
+            assertEquals(0L, deleteResult.bytesDeleted());
+            appender.assertAllExpectationsMatched();
+        }
+    }
+
+    public void testCleanupStaleIndicesDeletesOnlyStaleIndex() throws Exception {
+        BlobStoreRepository repository = setupRepo();
         BlobContainer currentIndexContainer = mock(BlobContainer.class);
+        BlobContainer staleIndexContainer = mock(BlobContainer.class);
+        when(staleIndexContainer.delete()).thenReturn(new DeleteResult(1L, 100L));
 
         Map<String, BlobContainer> foundIndices = new HashMap<>();
-        foundIndices.put("stale-index", staleIndexContainer);
         foundIndices.put("current-index", currentIndexContainer);
+        foundIndices.put("stale-index", staleIndexContainer);
 
-        List<SnapshotId> snapshotIds = new ArrayList<>();
-        snapshotIds.add(new SnapshotId("snap1", UUIDs.randomBase64UUID()));
-        snapshotIds.add(new SnapshotId("snap2", UUIDs.randomBase64UUID()));
+        DeleteResult deleteResult = runCleanupStaleIndices(repository, foundIndices, Collections.singleton("current-index"));
 
-        Set<String> survivingIndexIds = new HashSet<>();
-        survivingIndexIds.add("current-index");
+        verify(currentIndexContainer, never()).delete();
+        verify(staleIndexContainer, times(1)).delete();
+        assertEquals(1L, deleteResult.blobsDeleted());
+        assertEquals(100L, deleteResult.bytesDeleted());
+    }
 
-        RepositoryData repositoryData = generateRandomRepoData();
+    public void testCleanupStaleIndicesDeletesStaleIndexWhenSurvivingIndexIsMissing() throws Exception {
+        BlobStoreRepository repository = setupRepo();
+        BlobContainer currentIndexContainer = mock(BlobContainer.class);
+        BlobContainer staleIndexContainer = mock(BlobContainer.class);
+        when(staleIndexContainer.delete()).thenReturn(new DeleteResult(1L, 100L));
 
-        // Create a mock RemoteStoreLockManagerFactory
-        RemoteStoreLockManagerFactory mockRemoteStoreLockManagerFactory = mock(RemoteStoreLockManagerFactory.class);
-        RemoteSegmentStoreDirectoryFactory mockRemoteSegmentStoreDirectoryFactory = mock(RemoteSegmentStoreDirectoryFactory.class);
-        RemoteStoreLockManager mockLockManager = mock(RemoteStoreLockManager.class);
-        when(mockRemoteStoreLockManagerFactory.newLockManager(anyString(), anyString(), anyString(), any())).thenReturn(mockLockManager);
+        Map<String, BlobContainer> foundIndices = new HashMap<>();
+        foundIndices.put("current-index", currentIndexContainer);
+        foundIndices.put("stale-index", staleIndexContainer);
 
-        // Create mock snapshot shard paths
-        Map<String, BlobMetadata> mockSnapshotShardPaths = new HashMap<>();
-        String validShardPath = "stale-index-id#stale-index#1#0#1";
-        mockSnapshotShardPaths.put(validShardPath, mock(BlobMetadata.class));
+        DeleteResult deleteResult = runCleanupStaleIndices(repository, foundIndices, Set.of("current-index", "missing-index"));
 
-        // Mock snapshotShardPathBlobContainer
-        BlobContainer mockSnapshotShardPathBlobContainer = mock(BlobContainer.class);
-        when(mockSnapshotShardPathBlobContainer.delete()).thenReturn(new DeleteResult(1, 50L));
-        when(repository.snapshotShardPathBlobContainer()).thenReturn(mockSnapshotShardPathBlobContainer);
+        verify(currentIndexContainer, never()).delete();
+        verify(staleIndexContainer, times(1)).delete();
+        assertEquals(1L, deleteResult.blobsDeleted());
+        assertEquals(100L, deleteResult.bytesDeleted());
+    }
 
-        // Mock the cleanupStaleIndices method to call our test implementation
-        doAnswer(invocation -> {
-            Map<String, BlobContainer> indices = invocation.getArgument(1);
-            Set<String> surviving = invocation.getArgument(2);
-            GroupedActionListener<DeleteResult> listener = invocation.getArgument(6);
+    public void testCleanupStaleIndicesWaitsForAllStaleIndicesWhenSurvivingIndexIsMissing() throws Exception {
+        BlobStoreRepository repository = setupRepo();
+        BlobContainer currentIndexContainer = mock(BlobContainer.class);
+        BlobContainer firstStaleIndexContainer = mock(BlobContainer.class);
+        BlobContainer secondStaleIndexContainer = mock(BlobContainer.class);
+        CountDownLatch deleteCalls = new CountDownLatch(2);
+        when(firstStaleIndexContainer.delete()).thenAnswer(invocation -> {
+            deleteCalls.countDown();
+            return new DeleteResult(1L, 100L);
+        });
+        when(secondStaleIndexContainer.delete()).thenAnswer(invocation -> {
+            deleteCalls.countDown();
+            return new DeleteResult(1L, 200L);
+        });
 
-            // Simulate the cleanup process
-            DeleteResult result = DeleteResult.ZERO;
-            for (Map.Entry<String, BlobContainer> entry : indices.entrySet()) {
-                if (!surviving.contains(entry.getKey())) {
-                    result = result.add(entry.getValue().delete());
-                }
-            }
-            result = result.add(mockSnapshotShardPathBlobContainer.delete());
+        Map<String, BlobContainer> foundIndices = new HashMap<>();
+        foundIndices.put("current-index", currentIndexContainer);
+        foundIndices.put("stale-index-1", firstStaleIndexContainer);
+        foundIndices.put("stale-index-2", secondStaleIndexContainer);
 
-            listener.onResponse(result);
-            return null;
-        }).when(repository).cleanupStaleIndices(any(), any(), any(), any(), any(), any(), any(), any(), anyMap());
+        DeleteResult deleteResult = runCleanupStaleIndices(repository, foundIndices, Set.of("current-index", "missing-index"));
 
-        AtomicReference<Collection<DeleteResult>> resultReference = new AtomicReference<>();
-        CountDownLatch latch = new CountDownLatch(1);
+        assertTrue("both stale index deletions must run", deleteCalls.await(30L, TimeUnit.SECONDS));
+        verify(currentIndexContainer, never()).delete();
+        verify(firstStaleIndexContainer, times(1)).delete();
+        verify(secondStaleIndexContainer, times(1)).delete();
+        assertEquals(2L, deleteResult.blobsDeleted());
+        assertEquals(300L, deleteResult.bytesDeleted());
+    }
 
-        GroupedActionListener<DeleteResult> listener = new GroupedActionListener<>(ActionListener.wrap(deleteResults -> {
-            resultReference.set(deleteResults);
-            latch.countDown();
-        }, e -> {
-            logger.error("Error in cleanupStaleIndices", e);
-            latch.countDown();
-        }), 1);
+    private DeleteResult runCleanupStaleIndices(
+        BlobStoreRepository repository,
+        Map<String, BlobContainer> foundIndices,
+        Set<String> survivingIndexIds
+    ) throws Exception {
+        PlainActionFuture<Collection<DeleteResult>> cleanupFuture = PlainActionFuture.newFuture();
+        GroupedActionListener<DeleteResult> listener = new GroupedActionListener<>(cleanupFuture, 1);
 
-        // Call the method we're testing
         repository.cleanupStaleIndices(
-            snapshotIds,
+            Collections.emptyList(),
             foundIndices,
             survivingIndexIds,
-            mockRemoteStoreLockManagerFactory,
             null,
-            repositoryData,
+            null,
+            RepositoryData.EMPTY,
             listener,
-            mockSnapshotShardPaths,
+            Collections.emptyMap(),
             Collections.emptyMap()
         );
 
-        assertTrue("Cleanup did not complete within the expected time", latch.await(30, TimeUnit.SECONDS));
-
-        Collection<DeleteResult> results = resultReference.get();
-        assertNotNull("DeleteResult collection should not be null", results);
-        assertFalse("DeleteResult collection should not be empty", results.isEmpty());
-
-        DeleteResult combinedResult = results.stream().reduce(DeleteResult.ZERO, DeleteResult::add);
-
-        assertTrue("Bytes deleted should be greater than 0", combinedResult.bytesDeleted() > 0);
-        assertTrue("Blobs deleted should be greater than 0", combinedResult.blobsDeleted() > 0);
-
-        // Verify that the stale index was processed for deletion
-        verify(staleIndexContainer, times(1)).delete();
-
-        // Verify that the current index was not processed for deletion
-        verify(currentIndexContainer, never()).delete();
-
-        // Verify that snapshot shard paths were considered in the cleanup process
-        verify(mockSnapshotShardPathBlobContainer, times(1)).delete();
-
-        // Verify the total number of bytes and blobs deleted
-        assertEquals("Total bytes deleted should be 150", 150L, combinedResult.bytesDeleted());
-        assertEquals("Total blobs deleted should be 2", 2, combinedResult.blobsDeleted());
+        return cleanupFuture.get(30L, TimeUnit.SECONDS).stream().reduce(DeleteResult.ZERO, DeleteResult::add);
     }
 
     public void testGetMetadata() {
