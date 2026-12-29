@@ -21,12 +21,18 @@ import reactor.util.annotation.NonNull;
  */
 public class SystemIngestPipelineCache {
     private final Map<String, CacheEntry> cache;
+    /**
+     * Existing indices that are known to not need a system ingest pipeline. This is not limited by {@link #MAX_ENTRIES} since an entry
+     * is tiny and there is at most one per index, which is removed when the index is changed or deleted.
+     */
+    private final Map<String, WithoutPipelineEntry> withoutPipeline;
 
     private final int MAX_ENTRIES = 100;
     private final long EXPIRES_IN_MINUTES = 60;
 
     public SystemIngestPipelineCache() {
         this.cache = new ConcurrentHashMap<>();
+        this.withoutPipeline = new ConcurrentHashMap<>();
     }
 
     /**
@@ -97,6 +103,26 @@ public class SystemIngestPipelineCache {
         return null;
     }
 
+    /**
+     * Remember that an existing index does not need a system ingest pipeline.
+     * @param index                [index_name/index_uuid]
+     * @param indexMetadataVersion version of the index metadata this was derived from
+     */
+    void cacheWithoutPipeline(@NonNull final String index, final long indexMetadataVersion) {
+        withoutPipeline.put(index, new WithoutPipelineEntry(indexMetadataVersion, System.currentTimeMillis()));
+    }
+
+    /**
+     * Check if an existing index is known to not need a system ingest pipeline.
+     * @param index                [index_name/index_uuid]
+     * @param indexMetadataVersion current version of the index metadata. An entry derived from another version is ignored, so that a
+     *                             request racing with an update of the index can not leave a stale entry behind.
+     */
+    boolean isKnownWithoutPipeline(@NonNull final String index, final long indexMetadataVersion) {
+        final WithoutPipelineEntry entry = withoutPipeline.get(index);
+        return entry != null && entry.indexMetadataVersion() == indexMetadataVersion && isExpired(entry.createTimestamp()) == false;
+    }
+
     public int size() {
         return cache.size();
     }
@@ -107,6 +133,14 @@ public class SystemIngestPipelineCache {
      */
     public void invalidateCacheForIndex(@NonNull final String index) {
         cache.remove(index);
+        withoutPipeline.remove(index);
+    }
+
+    private boolean isExpired(final long createTimestamp) {
+        return System.currentTimeMillis() - createTimestamp > TimeUnit.MINUTES.toMillis(EXPIRES_IN_MINUTES);
+    }
+
+    private record WithoutPipelineEntry(long indexMetadataVersion, long createTimestamp) {
     }
 
     private class CacheEntry {
@@ -125,7 +159,7 @@ public class SystemIngestPipelineCache {
         }
 
         public boolean isExpired() {
-            return System.currentTimeMillis() - createTimestamp > TimeUnit.MINUTES.toMillis(EXPIRES_IN_MINUTES);
+            return SystemIngestPipelineCache.this.isExpired(createTimestamp);
         }
 
         public void setLastAccessTimestamp(final long lastAccessTimestamp) {
