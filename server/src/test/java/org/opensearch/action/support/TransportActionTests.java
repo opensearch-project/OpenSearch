@@ -86,6 +86,11 @@ public class TransportActionTests extends OpenSearchTestCase {
         AtomicBoolean delegateRan = new AtomicBoolean(false);
         taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
             @Override
+            public boolean isEnabled(String action) {
+                return true;
+            }
+
+            @Override
             public void onTaskCompleted(Task task, TaskOutcome o) {
                 outcome.set(o);
             }
@@ -119,6 +124,11 @@ public class TransportActionTests extends OpenSearchTestCase {
         AtomicInteger delivered = new AtomicInteger();
         taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
             @Override
+            public boolean isEnabled(String action) {
+                return true;
+            }
+
+            @Override
             public void onTaskCompleted(Task task, TaskOutcome o) {
                 outcome.set(o);
             }
@@ -148,6 +158,11 @@ public class TransportActionTests extends OpenSearchTestCase {
         AtomicInteger delivered = new AtomicInteger();
         taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
             @Override
+            public boolean isEnabled(String action) {
+                return true;
+            }
+
+            @Override
             public void onTaskCompleted(Task task, TaskOutcome outcome) {}
 
             @Override
@@ -174,6 +189,11 @@ public class TransportActionTests extends OpenSearchTestCase {
     /** Registers a listener counting onTaskCompleted(Task, TaskOutcome) and onTaskResponseDelivered. */
     private static void register(TaskManager taskManager, AtomicInteger completed, AtomicInteger delivered) {
         taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
+            @Override
+            public boolean isEnabled(String action) {
+                return true;
+            }
+
             @Override
             public void onTaskCompleted(Task task, TaskOutcome o) {
                 completed.incrementAndGet();
@@ -298,6 +318,11 @@ public class TransportActionTests extends OpenSearchTestCase {
         };
         AtomicInteger delivered = new AtomicInteger();
         taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
+            @Override
+            public boolean isEnabled(String action) {
+                return true;
+            }
+
             @Override
             public void onTaskCompleted(Task task, TaskOutcome outcome) {}
 

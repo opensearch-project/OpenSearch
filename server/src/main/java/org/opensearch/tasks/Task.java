@@ -116,6 +116,12 @@ public class Task {
     private final AtomicInteger numActiveResourceTrackingThreads = new AtomicInteger(1);
 
     /**
+     * The {@link TaskOutcomeListener}s that received {@link TaskOutcomeListener#onTaskCompleted} for this task, so the
+     * response-delivered event goes to the same listeners. Set by {@link TaskManager#unregister(Task, TaskOutcome)}.
+     */
+    volatile List<TaskOutcomeListener> notifiedOutcomeListeners;
+
+    /**
      * The task's start time as a wall clock time since epoch ({@link System#currentTimeMillis()} style).
      */
     private final long startTime;

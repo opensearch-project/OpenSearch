@@ -328,6 +328,11 @@ public class TaskManagerTests extends OpenSearchTestCase {
         final AtomicReference<Task> delivered = new AtomicReference<>();
         taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
             @Override
+            public boolean isEnabled(String action) {
+                return true;
+            }
+
+            @Override
             public void onTaskCompleted(Task task, TaskOutcome outcome) {}
 
             @Override
@@ -346,6 +351,11 @@ public class TaskManagerTests extends OpenSearchTestCase {
         final TaskManager taskManager = taskManagerOnNode("local");
         taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
             @Override
+            public boolean isEnabled(String action) {
+                return true;
+            }
+
+            @Override
             public void onTaskCompleted(Task task, TaskOutcome outcome) {}
 
             @Override
@@ -355,6 +365,11 @@ public class TaskManagerTests extends OpenSearchTestCase {
         });
         final AtomicBoolean nextCalled = new AtomicBoolean();
         taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
+            @Override
+            public boolean isEnabled(String action) {
+                return true;
+            }
+
             @Override
             public void onTaskCompleted(Task task, TaskOutcome outcome) {}
 
@@ -477,6 +492,11 @@ public class TaskManagerTests extends OpenSearchTestCase {
         final TaskManager taskManager = taskManagerOnNode("local");
         taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
             @Override
+            public boolean isEnabled(String action) {
+                return true;
+            }
+
+            @Override
             public void onTaskCompleted(Task task, TaskOutcome outcome) {}
 
             @Override
@@ -485,6 +505,7 @@ public class TaskManagerTests extends OpenSearchTestCase {
             }
         });
         final Task task = taskManager.register("transport", "test", new CancellableRequest("1"));
+        taskManager.unregister(task, TaskOutcome.SUCCESS);
         final Logger taskManagerLogger = LogManager.getLogger(TaskManager.class);
 
         try (MockLogAppender appender = MockLogAppender.createForLoggers(taskManagerLogger)) {
@@ -626,6 +647,122 @@ public class TaskManagerTests extends OpenSearchTestCase {
         assertSame(task, taskManager.unregister(task, TaskOutcome.SUCCESS));
         assertTrue(secondCalled.get());
         assertNull(taskManager.getTask(task.getId()));
+    }
+
+    public void testOnTaskResponseDeliveredSkipsListenerNotEnabledForAction() {
+        final TaskManager taskManager = taskManagerOnNode("local");
+        final List<String> delivered = new CopyOnWriteArrayList<>();
+        taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
+            @Override
+            public boolean isEnabled(String action) {
+                return "action-a".equals(action);
+            }
+
+            @Override
+            public void onTaskCompleted(Task task, TaskOutcome outcome) {}
+
+            @Override
+            public void onTaskResponseDelivered(Task task) {
+                delivered.add(task.getAction());
+            }
+        });
+        for (String action : List.of("action-a", "action-b")) {
+            final Task task = taskManager.register("transport", action, new CancellableRequest(action));
+            taskManager.unregister(task, TaskOutcome.SUCCESS);
+            taskManager.onTaskResponseDelivered(task);
+        }
+
+        assertEquals(List.of("action-a"), delivered);
+    }
+
+    public void testOnTaskResponseDeliveredFollowsCompletionWhenEnabledAnswerChanges() {
+        final TaskManager taskManager = taskManagerOnNode("local");
+        final AtomicBoolean enabled = new AtomicBoolean();
+        final List<String> events = new CopyOnWriteArrayList<>();
+        taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
+            @Override
+            public boolean isEnabled(String action) {
+                return enabled.get();
+            }
+
+            @Override
+            public void onTaskCompleted(Task task, TaskOutcome outcome) {
+                events.add("completed-" + task.getId());
+            }
+
+            @Override
+            public void onTaskResponseDelivered(Task task) {
+                events.add("delivered-" + task.getId());
+            }
+        });
+
+        enabled.set(true);
+        final Task first = taskManager.register("transport", "test", new CancellableRequest("1"));
+        taskManager.unregister(first, TaskOutcome.SUCCESS);
+        enabled.set(false);
+        taskManager.onTaskResponseDelivered(first);
+
+        final Task second = taskManager.register("transport", "test", new CancellableRequest("2"));
+        taskManager.unregister(second, TaskOutcome.SUCCESS);
+        enabled.set(true);
+        taskManager.onTaskResponseDelivered(second);
+
+        assertEquals(List.of("completed-" + first.getId(), "delivered-" + first.getId()), events);
+    }
+
+    public void testOnTaskResponseDeliveredSkipsTaskWithoutCompletion() {
+        final TaskManager taskManager = taskManagerOnNode("local");
+        final AtomicBoolean delivered = new AtomicBoolean();
+        taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
+            @Override
+            public boolean isEnabled(String action) {
+                return true;
+            }
+
+            @Override
+            public void onTaskCompleted(Task task, TaskOutcome outcome) {}
+
+            @Override
+            public void onTaskResponseDelivered(Task task) {
+                delivered.set(true);
+            }
+        });
+        taskManager.onTaskResponseDelivered(taskManager.register("transport", "test", new CancellableRequest("1")));
+
+        assertFalse(delivered.get());
+    }
+
+    public void testOnTaskResponseDeliveredEnabledCheckFailureDoesNotSkipOtherListeners() {
+        final TaskManager taskManager = taskManagerOnNode("local");
+        final AtomicBoolean secondDelivered = new AtomicBoolean();
+        taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
+            @Override
+            public boolean isEnabled(String action) {
+                throw new RuntimeException("listener boom");
+            }
+
+            @Override
+            public void onTaskCompleted(Task task, TaskOutcome outcome) {}
+        });
+        taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
+            @Override
+            public boolean isEnabled(String action) {
+                return true;
+            }
+
+            @Override
+            public void onTaskCompleted(Task task, TaskOutcome outcome) {}
+
+            @Override
+            public void onTaskResponseDelivered(Task task) {
+                secondDelivered.set(true);
+            }
+        });
+        final Task task = taskManager.register("transport", "test", new CancellableRequest("1"));
+        taskManager.unregister(task, TaskOutcome.SUCCESS);
+        taskManager.onTaskResponseDelivered(task);
+
+        assertTrue(secondDelivered.get());
     }
 
     /** A {@link TaskOutcomeListener} enabled for {@code actions} that hands each completion to {@code onCompleted}. */

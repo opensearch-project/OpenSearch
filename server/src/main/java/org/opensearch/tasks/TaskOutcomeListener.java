@@ -42,9 +42,11 @@ public interface TaskOutcomeListener {
      * Called after the listener passed to {@code TransportAction#execute(Request, ActionListener)} or its {@code TaskListener}
      * variant has returned, including when it threw. Runs on that same thread, after unregistration has been attempted and
      * after {@link #onTaskCompleted}, so it must be cheap and must not block. Fires once per such {@code execute} call, so
-     * actions executed through a node client from inside another action fire it too; filter on {@link Task#getAction()} or
-     * the parent task id. Tasks registered by a transport request handler do not fire it. If the listener forks or chains
-     * further calls, the response may not have been sent yet.
+     * actions executed through a node client from inside another action fire it too; filter on the parent task id to tell
+     * them apart. Tasks registered by a transport request handler do not fire it. If the listener forks or chains further
+     * calls, the response may not have been sent yet. It is called exactly when this listener received
+     * {@link #onTaskCompleted} for the same task; {@link #isEnabled(String)} is not asked again, so a changed answer does not
+     * split the two events.
      */
     default void onTaskResponseDelivered(Task task) {}
 }

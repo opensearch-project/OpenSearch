@@ -49,19 +49,22 @@ public class TaskEventListenerRegistrationTests extends OpenSearchSingleNodeTest
         public List<TaskOutcomeListener> getTaskOutcomeListeners() {
             return List.of(new TaskOutcomeListener() {
                 @Override
+                public boolean isEnabled(String action) {
+                    return ClusterHealthAction.NAME.equals(action);
+                }
+
+                @Override
                 public void onTaskCompleted(Task task, TaskOutcome outcome) {
-                    if (outcome != null && ClusterHealthAction.NAME.equals(task.getAction())) {
+                    if (outcome != null) {
                         COMPLETED.computeIfAbsent(task.getId(), id -> new AtomicInteger()).incrementAndGet();
                     }
                 }
 
                 @Override
                 public void onTaskResponseDelivered(Task task) {
-                    if (ClusterHealthAction.NAME.equals(task.getAction())) {
-                        DELIVERED.computeIfAbsent(task.getId(), id -> new AtomicInteger()).incrementAndGet();
-                    }
+                    DELIVERED.computeIfAbsent(task.getId(), id -> new AtomicInteger()).incrementAndGet();
                 }
-            }, ClusterHealthAction.NAME));
+            });
         }
     }
 

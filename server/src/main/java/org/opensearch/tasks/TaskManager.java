@@ -322,14 +322,22 @@ public class TaskManager implements ClusterStateApplier {
                 logListenerFailure(taskEventListener, "task completed", task, e);
             }
         }
+        List<TaskOutcomeListener> notified = null;
         for (TaskOutcomeListener taskOutcomeListener : taskOutcomeListeners) {
             try {
                 if (taskOutcomeListener.isEnabled(task.getAction())) {
+                    if (notified == null) {
+                        notified = new ArrayList<>(1);
+                    }
+                    notified.add(taskOutcomeListener);
                     taskOutcomeListener.onTaskCompleted(task, outcome);
                 }
             } catch (Exception e) {
                 logListenerFailure(taskOutcomeListener, "task completed", task, e);
             }
+        }
+        if (notified != null) {
+            task.notifiedOutcomeListeners = notified;
         }
 
         // Decrement the task's self-thread as part of unregistration.
@@ -379,12 +387,17 @@ public class TaskManager implements ClusterStateApplier {
     }
 
     /**
-     * Notifies the {@link TaskOutcomeListener}s that the listener passed to {@code TransportAction#execute} has returned.
+     * Notifies the {@link TaskOutcomeListener}s that received {@link TaskOutcomeListener#onTaskCompleted} for this task
+     * that the listener passed to {@code TransportAction#execute} has returned.
      * Runs on the caller's thread, so listeners must be cheap and must not block; a listener exception is logged and
      * not surfaced to the caller.
      */
     public void onTaskResponseDelivered(Task task) {
-        for (TaskOutcomeListener taskOutcomeListener : taskOutcomeListeners) {
+        final List<TaskOutcomeListener> notified = task.notifiedOutcomeListeners;
+        if (notified == null) {
+            return;
+        }
+        for (TaskOutcomeListener taskOutcomeListener : notified) {
             try {
                 taskOutcomeListener.onTaskResponseDelivered(task);
             } catch (Exception e) {
