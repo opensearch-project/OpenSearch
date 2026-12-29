@@ -70,6 +70,7 @@ import org.opensearch.common.xcontent.json.JsonXContent;
 import org.opensearch.core.index.Index;
 import org.opensearch.env.Environment;
 import org.opensearch.index.IndexService;
+import org.opensearch.index.IndexSettings;
 import org.opensearch.index.mapper.ContentPath;
 import org.opensearch.index.mapper.DateFieldMapper;
 import org.opensearch.index.mapper.DocumentMapper;
@@ -1112,6 +1113,7 @@ public class MetadataRolloverServiceTests extends OpenSearchTestCase {
             IndexService indexService = mock(IndexService.class);
             IndexMetadata indexMetadata = (IndexMetadata) invocationOnMock.getArguments()[0];
             when(indexService.index()).thenReturn(indexMetadata.getIndex());
+            when(indexService.getIndexSettings()).thenReturn(new IndexSettings(indexMetadata, Settings.EMPTY));
             MapperService mapperService = mock(MapperService.class);
             when(indexService.mapperService()).thenReturn(mapperService);
             when(mapperService.documentMapper()).thenReturn(documentMapper);

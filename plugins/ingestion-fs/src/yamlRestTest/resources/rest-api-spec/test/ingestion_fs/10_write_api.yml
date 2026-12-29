@@ -23,6 +23,7 @@ setup:
             index.ingestion_source.pointer.init.reset: earliest
             index.ingestion_source.write.enabled: true
           mappings:
+            dynamic: strict
             properties:
               item: { type: keyword }
 
