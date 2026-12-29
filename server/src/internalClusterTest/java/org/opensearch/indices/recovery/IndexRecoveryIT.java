@@ -75,6 +75,7 @@ import org.opensearch.common.Priority;
 import org.opensearch.common.SetOnce;
 import org.opensearch.common.SuppressForbidden;
 import org.opensearch.common.concurrent.GatedCloseable;
+import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.common.Strings;
@@ -145,6 +146,7 @@ import java.util.Spliterators;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
@@ -514,46 +516,45 @@ public class IndexRecoveryIT extends OpenSearchIntegTestCase {
         logger.info("--> slowing down recoveries");
         slowDownRecovery(shardSize);
 
-        logger.info("--> move shard from: {} to: {}", nodeA, nodeB);
-        client().admin()
-            .cluster()
-            .prepareReroute()
-            .add(new MoveAllocationCommand(INDEX_NAME, 0, nodeA, nodeB))
-            .execute()
-            .actionGet()
-            .getState();
-
-        logger.info("--> waiting for recovery to start both on source and target");
-        final Index index = resolveIndex(INDEX_NAME);
-        assertBusyWithFixedSleepTime(() -> {
+        NodesStatsResponse statsResponse;
+        try (Releasable paused = moveShardAndPausePeerRecovery(nodeA, nodeB, nodeA)) {
+            final Index index = resolveIndex(INDEX_NAME);
             IndicesService indicesService = internalCluster().getInstance(IndicesService.class, nodeA);
             assertThat(indicesService.indexServiceSafe(index).getShard(0).recoveryStats().currentAsSource(), equalTo(1));
             indicesService = internalCluster().getInstance(IndicesService.class, nodeB);
             assertThat(indicesService.indexServiceSafe(index).getShard(0).recoveryStats().currentAsTarget(), equalTo(1));
-        }, TimeValue.timeValueSeconds(60), TimeValue.timeValueMillis(500));
 
-        logger.info("--> request recoveries");
-        RecoveryResponse response = client().admin().indices().prepareRecoveries(INDEX_NAME).execute().actionGet();
+            logger.info("--> request recoveries");
+            RecoveryResponse response = client().admin().indices().prepareRecoveries(INDEX_NAME).execute().actionGet();
 
-        List<RecoveryState> recoveryStates = response.shardRecoveryStates().get(INDEX_NAME);
-        List<RecoveryState> nodeARecoveryStates = findRecoveriesForTargetNode(nodeA, recoveryStates);
-        assertThat(nodeARecoveryStates.size(), equalTo(1));
-        List<RecoveryState> nodeBRecoveryStates = findRecoveriesForTargetNode(nodeB, recoveryStates);
-        assertThat(nodeBRecoveryStates.size(), equalTo(1));
+            List<RecoveryState> recoveryStates = response.shardRecoveryStates().get(INDEX_NAME);
+            List<RecoveryState> nodeARecoveryStates = findRecoveriesForTargetNode(nodeA, recoveryStates);
+            assertThat(nodeARecoveryStates.size(), equalTo(1));
+            List<RecoveryState> nodeBRecoveryStates = findRecoveriesForTargetNode(nodeB, recoveryStates);
+            assertThat(nodeBRecoveryStates.size(), equalTo(1));
 
-        assertRecoveryState(nodeARecoveryStates.get(0), 0, RecoverySource.EmptyStoreRecoverySource.INSTANCE, true, Stage.DONE, null, nodeA);
-        validateIndexRecoveryState(nodeARecoveryStates.get(0).getIndex());
+            assertRecoveryState(
+                nodeARecoveryStates.get(0),
+                0,
+                RecoverySource.EmptyStoreRecoverySource.INSTANCE,
+                true,
+                Stage.DONE,
+                null,
+                nodeA
+            );
+            validateIndexRecoveryState(nodeARecoveryStates.get(0).getIndex());
 
-        assertOnGoingRecoveryState(nodeBRecoveryStates.get(0), 0, PeerRecoverySource.INSTANCE, true, nodeA, nodeB);
-        validateIndexRecoveryState(nodeBRecoveryStates.get(0).getIndex());
+            assertOnGoingRecoveryState(nodeBRecoveryStates.get(0), 0, PeerRecoverySource.INSTANCE, true, nodeA, nodeB);
+            validateIndexRecoveryState(nodeBRecoveryStates.get(0).getIndex());
 
-        logger.info("--> request node recovery stats");
-        NodesStatsResponse statsResponse = client().admin()
-            .cluster()
-            .prepareNodesStats()
-            .clear()
-            .setIndices(new CommonStatsFlags(CommonStatsFlags.Flag.Recovery))
-            .get();
+            logger.info("--> request node recovery stats");
+            statsResponse = client().admin()
+                .cluster()
+                .prepareNodesStats()
+                .clear()
+                .setIndices(new CommonStatsFlags(CommonStatsFlags.Flag.Recovery))
+                .get();
+        }
         long nodeAThrottling = Long.MAX_VALUE;
         long nodeBThrottling = Long.MAX_VALUE;
         for (NodeStats nodeStats : statsResponse.getNodes()) {
@@ -610,9 +611,9 @@ public class IndexRecoveryIT extends OpenSearchIntegTestCase {
         // wait for it to be finished
         ensureGreen();
 
-        response = client().admin().indices().prepareRecoveries(INDEX_NAME).execute().actionGet();
+        RecoveryResponse response = client().admin().indices().prepareRecoveries(INDEX_NAME).execute().actionGet();
 
-        recoveryStates = response.shardRecoveryStates().get(INDEX_NAME);
+        List<RecoveryState> recoveryStates = response.shardRecoveryStates().get(INDEX_NAME);
         assertThat(recoveryStates.size(), equalTo(1));
 
         assertRecoveryState(recoveryStates.get(0), 0, PeerRecoverySource.INSTANCE, true, Stage.DONE, nodeA, nodeB);
@@ -657,55 +658,48 @@ public class IndexRecoveryIT extends OpenSearchIntegTestCase {
         logger.info("--> slowing down recoveries");
         slowDownRecovery(shardSize);
 
-        logger.info("--> move replica shard from: {} to: {}", nodeA, nodeC);
-        client().admin()
-            .cluster()
-            .prepareReroute()
-            .add(new MoveAllocationCommand(INDEX_NAME, 0, nodeA, nodeC))
-            .execute()
-            .actionGet()
-            .getState();
-
-        response = client().admin().indices().prepareRecoveries(INDEX_NAME).execute().actionGet();
-        recoveryStates = response.shardRecoveryStates().get(INDEX_NAME);
-
-        nodeARecoveryStates = findRecoveriesForTargetNode(nodeA, recoveryStates);
-        assertThat(nodeARecoveryStates.size(), equalTo(1));
-        nodeBRecoveryStates = findRecoveriesForTargetNode(nodeB, recoveryStates);
-        assertThat(nodeBRecoveryStates.size(), equalTo(1));
-        List<RecoveryState> nodeCRecoveryStates = findRecoveriesForTargetNode(nodeC, recoveryStates);
-        assertThat(nodeCRecoveryStates.size(), equalTo(1));
-
-        assertRecoveryState(nodeARecoveryStates.get(0), 0, PeerRecoverySource.INSTANCE, false, Stage.DONE, nodeB, nodeA);
-        validateIndexRecoveryState(nodeARecoveryStates.get(0).getIndex());
-
-        assertRecoveryState(nodeBRecoveryStates.get(0), 0, PeerRecoverySource.INSTANCE, true, Stage.DONE, nodeA, nodeB);
-        validateIndexRecoveryState(nodeBRecoveryStates.get(0).getIndex());
-
-        // relocations of replicas are marked as REPLICA and the source node is the node holding the primary (B)
-        assertOnGoingRecoveryState(nodeCRecoveryStates.get(0), 0, PeerRecoverySource.INSTANCE, false, nodeB, nodeC);
-        validateIndexRecoveryState(nodeCRecoveryStates.get(0).getIndex());
-
-        if (randomBoolean() && shouldAssertOngoingRecoveryInRerouteRecovery()) {
-            // shutdown node with relocation source of replica shard and check if recovery continues
-            internalCluster().stopRandomNode(InternalTestCluster.nameFilter(nodeA));
-            ensureStableCluster(2);
-
+        try (Releasable paused = moveShardAndPausePeerRecovery(nodeA, nodeC, nodeB)) {
             response = client().admin().indices().prepareRecoveries(INDEX_NAME).execute().actionGet();
             recoveryStates = response.shardRecoveryStates().get(INDEX_NAME);
 
-            nodeARecoveryStates = findRecoveriesForTargetNode(nodeA, recoveryStates);
-            assertThat(nodeARecoveryStates.size(), equalTo(0));
-            nodeBRecoveryStates = findRecoveriesForTargetNode(nodeB, recoveryStates);
+            List<RecoveryState> nodeARecoveryStates = findRecoveriesForTargetNode(nodeA, recoveryStates);
+            assertThat(nodeARecoveryStates.size(), equalTo(1));
+            List<RecoveryState> nodeBRecoveryStates = findRecoveriesForTargetNode(nodeB, recoveryStates);
             assertThat(nodeBRecoveryStates.size(), equalTo(1));
-            nodeCRecoveryStates = findRecoveriesForTargetNode(nodeC, recoveryStates);
+            List<RecoveryState> nodeCRecoveryStates = findRecoveriesForTargetNode(nodeC, recoveryStates);
             assertThat(nodeCRecoveryStates.size(), equalTo(1));
+
+            assertRecoveryState(nodeARecoveryStates.get(0), 0, PeerRecoverySource.INSTANCE, false, Stage.DONE, nodeB, nodeA);
+            validateIndexRecoveryState(nodeARecoveryStates.get(0).getIndex());
 
             assertRecoveryState(nodeBRecoveryStates.get(0), 0, PeerRecoverySource.INSTANCE, true, Stage.DONE, nodeA, nodeB);
             validateIndexRecoveryState(nodeBRecoveryStates.get(0).getIndex());
 
+            // relocations of replicas are marked as REPLICA and the source node is the node holding the primary (B)
             assertOnGoingRecoveryState(nodeCRecoveryStates.get(0), 0, PeerRecoverySource.INSTANCE, false, nodeB, nodeC);
             validateIndexRecoveryState(nodeCRecoveryStates.get(0).getIndex());
+
+            if (randomBoolean() && shouldAssertOngoingRecoveryInRerouteRecovery()) {
+                // shutdown node with relocation source of replica shard and check if recovery continues
+                internalCluster().stopRandomNode(InternalTestCluster.nameFilter(nodeA));
+                ensureStableCluster(2);
+
+                response = client().admin().indices().prepareRecoveries(INDEX_NAME).execute().actionGet();
+                recoveryStates = response.shardRecoveryStates().get(INDEX_NAME);
+
+                nodeARecoveryStates = findRecoveriesForTargetNode(nodeA, recoveryStates);
+                assertThat(nodeARecoveryStates.size(), equalTo(0));
+                nodeBRecoveryStates = findRecoveriesForTargetNode(nodeB, recoveryStates);
+                assertThat(nodeBRecoveryStates.size(), equalTo(1));
+                nodeCRecoveryStates = findRecoveriesForTargetNode(nodeC, recoveryStates);
+                assertThat(nodeCRecoveryStates.size(), equalTo(1));
+
+                assertRecoveryState(nodeBRecoveryStates.get(0), 0, PeerRecoverySource.INSTANCE, true, Stage.DONE, nodeA, nodeB);
+                validateIndexRecoveryState(nodeBRecoveryStates.get(0).getIndex());
+
+                assertOnGoingRecoveryState(nodeCRecoveryStates.get(0), 0, PeerRecoverySource.INSTANCE, false, nodeB, nodeC);
+                validateIndexRecoveryState(nodeCRecoveryStates.get(0).getIndex());
+            }
         }
 
         logger.info("--> speeding up recoveries");
@@ -715,11 +709,11 @@ public class IndexRecoveryIT extends OpenSearchIntegTestCase {
         response = client().admin().indices().prepareRecoveries(INDEX_NAME).execute().actionGet();
         recoveryStates = response.shardRecoveryStates().get(INDEX_NAME);
 
-        nodeARecoveryStates = findRecoveriesForTargetNode(nodeA, recoveryStates);
+        List<RecoveryState> nodeARecoveryStates = findRecoveriesForTargetNode(nodeA, recoveryStates);
         assertThat(nodeARecoveryStates.size(), equalTo(0));
-        nodeBRecoveryStates = findRecoveriesForTargetNode(nodeB, recoveryStates);
+        List<RecoveryState> nodeBRecoveryStates = findRecoveriesForTargetNode(nodeB, recoveryStates);
         assertThat(nodeBRecoveryStates.size(), equalTo(1));
-        nodeCRecoveryStates = findRecoveriesForTargetNode(nodeC, recoveryStates);
+        List<RecoveryState> nodeCRecoveryStates = findRecoveriesForTargetNode(nodeC, recoveryStates);
         assertThat(nodeCRecoveryStates.size(), equalTo(1));
 
         assertRecoveryState(nodeBRecoveryStates.get(0), 0, PeerRecoverySource.INSTANCE, true, Stage.DONE, nodeA, nodeB);
@@ -728,6 +722,42 @@ public class IndexRecoveryIT extends OpenSearchIntegTestCase {
         // relocations of replicas are marked as REPLICA and the source node is the node holding the primary (B)
         assertRecoveryState(nodeCRecoveryStates.get(0), 0, PeerRecoverySource.INSTANCE, false, Stage.DONE, nodeB, nodeC);
         validateIndexRecoveryState(nodeCRecoveryStates.get(0).getIndex());
+    }
+
+    private Releasable moveShardAndPausePeerRecovery(String from, String to, String primary) throws Exception {
+        MockTransportService source = (MockTransportService) internalCluster().getInstance(TransportService.class, primary);
+        MockTransportService target = (MockTransportService) internalCluster().getInstance(TransportService.class, to);
+        CountDownLatch reached = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        source.addSendBehavior(target, (connection, requestId, action, request, options) -> {
+            if (PeerRecoveryTargetService.Actions.FILE_CHUNK.equals(action)
+                || PeerRecoveryTargetService.Actions.PREPARE_TRANSLOG.equals(action)) {
+                reached.countDown();
+                try {
+                    resume.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(e);
+                }
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+        Releasable release = () -> {
+            resume.countDown();
+            source.clearOutboundRules(target);
+        };
+        boolean paused = false;
+        try {
+            client().admin().cluster().prepareReroute().add(new MoveAllocationCommand(INDEX_NAME, 0, from, to)).get();
+            // Remote-backed recoveries can enter the translog phase without transferring a file chunk.
+            assertTrue("peer recovery did not reach the target", reached.await(60, TimeUnit.SECONDS));
+            paused = true;
+            return release;
+        } finally {
+            if (paused == false) {
+                release.close();
+            }
+        }
     }
 
     protected boolean shouldAssertOngoingRecoveryInRerouteRecovery() {

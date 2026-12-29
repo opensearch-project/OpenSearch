@@ -938,8 +938,36 @@ public class CoordinationStateTests extends OpenSearchTestCase {
         Mockito.verify(persistedStateRegistrySpy, Mockito.times(0)).getPersistedState(PersistedStateType.REMOTE);
         assertThat(persistedStateRegistry.getPersistedState(PersistedStateType.REMOTE), nullValue());
         coordinationState.handlePreCommit();
+        coordinationState.handlePreCommit(clusterState2);
         Mockito.verify(persistedStateRegistrySpy, Mockito.times(0)).getPersistedState(PersistedStateType.REMOTE);
         assertThat(persistedStateRegistry.getPersistedState(PersistedStateType.REMOTE), nullValue());
+    }
+
+    public void testPreCommitRequiresTheExactAcceptedRemoteState() {
+        VotingConfiguration oldConfig = VotingConfiguration.of(node1);
+        VotingConfiguration newConfig = VotingConfiguration.of(node1, node2);
+        ClusterState accepted = clusterState(2L, 5L, node1, oldConfig, newConfig, 42L);
+        PersistedState remote = new InMemoryPersistedState(2L, accepted);
+        psr1.addPersistedState(PersistedStateType.REMOTE, remote);
+        CoordinationState coordination = createCoordinationState(psr1, node1, remoteStateSettings());
+
+        remote.setLastAcceptedState(null);
+        expectThrows(CoordinationStateRejectedException.class, () -> coordination.handlePreCommit(accepted));
+        remote.setLastAcceptedStateAndManifest(accepted, null);
+        ClusterState otherTerm = ClusterState.builder(clusterState(1L, 5L, node1, oldConfig, newConfig, 42L))
+            .stateUUID(accepted.stateUUID())
+            .build();
+        ClusterState otherVersion = ClusterState.builder(accepted).version(4L).build();
+        ClusterState otherUuid = ClusterState.builder(accepted).stateUUID("other-publication").build();
+        for (ClusterState stale : new ClusterState[] { otherTerm, otherVersion, otherUuid }) {
+            expectThrows(CoordinationStateRejectedException.class, () -> coordination.handlePreCommit(stale));
+            assertSame(accepted, remote.getLastAcceptedState());
+            assertEquals(oldConfig, remote.getLastAcceptedState().getLastCommittedConfiguration());
+        }
+
+        coordination.handlePreCommit(ClusterState.builder(accepted).build());
+        assertEquals(newConfig, remote.getLastAcceptedState().getLastCommittedConfiguration());
+        assertTrue(remote.getLastAcceptedState().metadata().clusterUUIDCommitted());
     }
 
     public void testHandlePrePublishAndCommitWhenRemoteStateEnabled() throws IOException {
