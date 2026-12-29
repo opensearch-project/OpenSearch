@@ -38,6 +38,7 @@ import org.opensearch.Version;
 import org.opensearch.action.DocWriteRequest;
 import org.opensearch.action.DocWriteResponse;
 import org.opensearch.action.LatchedActionListener;
+import org.opensearch.action.RoutingMissingException;
 import org.opensearch.action.delete.DeleteRequest;
 import org.opensearch.action.delete.DeleteResponse;
 import org.opensearch.action.index.IndexRequest;
@@ -687,6 +688,56 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
         DocWriteResponse response = primaryResponse.getResponse();
         assertThat(response.status(), equalTo(created ? RestStatus.CREATED : RestStatus.OK));
         assertThat(response.getSeqNo(), equalTo(13L));
+    }
+
+    public void testUpdateRequestWithMissingRequiredRoutingFailsWithRoutingMissingException() throws Exception {
+        // index whose mapping requires _routing
+        IndexMetadata metadata = IndexMetadata.builder("index")
+            .putMapping("{\"_routing\":{\"required\":true},\"properties\":{\"field\":{\"type\":\"keyword\"}}}")
+            .settings(idxSettings)
+            .primaryTerm(0, 1)
+            .build();
+        IndexSettings indexSettings = new IndexSettings(metadata, Settings.EMPTY);
+
+        // a bulk update item; bulk never sets UpdateRequest#concreteIndex
+        UpdateRequest writeRequest = new UpdateRequest("index", "id").doc(Requests.INDEX_CONTENT_TYPE, "field", "value");
+        BulkItemRequest primaryRequest = new BulkItemRequest(0, writeRequest);
+
+        // what the update translates to for a document that has lost its _routing: an index request without routing
+        IndexRequest translated = new IndexRequest("index").id("id").source(Requests.INDEX_CONTENT_TYPE, "field", "value");
+
+        IndexShard shard = mock(IndexShard.class);
+        when(shard.indexSettings()).thenReturn(indexSettings);
+        when(shard.shardId()).thenReturn(shardId);
+
+        UpdateHelper updateHelper = mock(UpdateHelper.class);
+        when(updateHelper.prepare(any(), eq(shard), any())).thenReturn(
+            new UpdateHelper.Result(
+                translated,
+                DocWriteResponse.Result.UPDATED,
+                Collections.singletonMap("field", "value"),
+                Requests.INDEX_CONTENT_TYPE
+            )
+        );
+
+        BulkItemRequest[] items = new BulkItemRequest[] { primaryRequest };
+        BulkShardRequest bulkShardRequest = new BulkShardRequest(shardId, RefreshPolicy.NONE, items);
+        BulkPrimaryExecutionContext context = new BulkPrimaryExecutionContext(bulkShardRequest, shard);
+
+        // before the fix this throws NullPointerException instead
+        RoutingMissingException e = expectThrows(
+            RoutingMissingException.class,
+            () -> TransportShardBulkAction.executeBulkItemRequest(
+                context,
+                updateHelper,
+                threadPool::absoluteTimeInMillis,
+                new NoopMappingUpdatePerformer(),
+                listener -> {},
+                ASSERTING_DONE_LISTENER
+            )
+        );
+        assertEquals("index", e.getIndex().getName());
+        assertEquals(RestStatus.BAD_REQUEST, e.status());
     }
 
     public void testUpdateWithDelete() throws Exception {
