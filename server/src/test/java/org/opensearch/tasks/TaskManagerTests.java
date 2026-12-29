@@ -732,6 +732,32 @@ public class TaskManagerTests extends OpenSearchTestCase {
         assertFalse(delivered.get());
     }
 
+    public void testOnTaskResponseDeliveredReachesListenerWhoseCompletionThrew() {
+        final TaskManager taskManager = taskManagerOnNode("local");
+        final AtomicBoolean delivered = new AtomicBoolean();
+        taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
+            @Override
+            public boolean isEnabled(String action) {
+                return true;
+            }
+
+            @Override
+            public void onTaskCompleted(Task task, TaskOutcome outcome) {
+                throw new RuntimeException("listener boom");
+            }
+
+            @Override
+            public void onTaskResponseDelivered(Task task) {
+                delivered.set(true);
+            }
+        });
+        final Task task = taskManager.register("transport", "test", new CancellableRequest("1"));
+        taskManager.unregister(task, TaskOutcome.SUCCESS);
+        taskManager.onTaskResponseDelivered(task);
+
+        assertTrue("a listener whose onTaskCompleted threw still gets the delivered event to clean up", delivered.get());
+    }
+
     public void testOnTaskResponseDeliveredEnabledCheckFailureDoesNotSkipOtherListeners() {
         final TaskManager taskManager = taskManagerOnNode("local");
         final AtomicBoolean secondDelivered = new AtomicBoolean();

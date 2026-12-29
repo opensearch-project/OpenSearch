@@ -337,7 +337,7 @@ public class TaskManager implements ClusterStateApplier {
             }
         }
         if (notified != null) {
-            task.notifiedOutcomeListeners = notified;
+            task.setNotifiedOutcomeListeners(notified);
         }
 
         // Decrement the task's self-thread as part of unregistration.
@@ -393,7 +393,7 @@ public class TaskManager implements ClusterStateApplier {
      * not surfaced to the caller.
      */
     public void onTaskResponseDelivered(Task task) {
-        final List<TaskOutcomeListener> notified = task.notifiedOutcomeListeners;
+        final List<TaskOutcomeListener> notified = task.getNotifiedOutcomeListeners();
         if (notified == null) {
             return;
         }

@@ -119,7 +119,7 @@ public class Task {
      * The {@link TaskOutcomeListener}s that received {@link TaskOutcomeListener#onTaskCompleted} for this task, so the
      * response-delivered event goes to the same listeners. Set by {@link TaskManager#unregister(Task, TaskOutcome)}.
      */
-    volatile List<TaskOutcomeListener> notifiedOutcomeListeners;
+    private volatile List<TaskOutcomeListener> notifiedOutcomeListeners;
 
     /**
      * The task's start time as a wall clock time since epoch ({@link System#currentTimeMillis()} style).
@@ -575,6 +575,14 @@ public class Task {
      */
     public int incrementResourceTrackingThreads() {
         return numActiveResourceTrackingThreads.incrementAndGet();
+    }
+
+    List<TaskOutcomeListener> getNotifiedOutcomeListeners() {
+        return notifiedOutcomeListeners;
+    }
+
+    void setNotifiedOutcomeListeners(List<TaskOutcomeListener> notifiedOutcomeListeners) {
+        this.notifiedOutcomeListeners = notifiedOutcomeListeners;
     }
 
     /**
