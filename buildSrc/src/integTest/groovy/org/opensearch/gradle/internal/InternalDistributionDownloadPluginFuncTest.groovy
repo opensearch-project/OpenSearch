@@ -89,6 +89,52 @@ class InternalDistributionDownloadPluginFuncTest extends AbstractGradleFuncTest 
         assertExtractedDistroIsCreated("build/distro", 'current-marker.txt')
     }
 
+    def "resolves local mac distributions only when requested for #architecture"() {
+        given:
+        internalBuild()
+        localDistroSetup("darwin-arm64-tar")
+        buildFile << """
+            apply plugin: 'opensearch.internal-distribution-download'
+
+            opensearch_distributions {
+              test_distro {
+                  version = "${VersionProperties.getOpenSearch()}"
+                  type = "archive"
+                  platform = "darwin"
+                  architecture = Architecture.${architecture}
+              }
+            }
+            tasks.register("setupDistro", Sync) {
+                from(opensearch_distributions.test_distro.extracted)
+                into("build/distro")
+            }
+        """
+
+        when:
+        def help = gradleRunner("help").build()
+
+        then:
+        help.task(":help").outcome == TaskOutcome.SUCCESS
+        help.task(":distribution:archives:darwin-arm64-tar:buildExpanded") == null
+
+        when:
+        def runner = gradleRunner("setupDistro")
+        def result = supported ? runner.build() : runner.buildAndFail()
+
+        then:
+        if (supported) {
+            assert result.task(":setupDistro").outcome == TaskOutcome.SUCCESS
+            assert assertExtractedDistroIsCreated("build/distro", 'current-marker.txt')
+        } else {
+            assert assertOutputContains(result.output, "no project [:distribution:archives:darwin-tar]")
+        }
+
+        where:
+        architecture       | supported
+        Architecture.X64   | false
+        Architecture.ARM64 | true
+    }
+
     def "resolves expanded bwc versions from source"() {
         given:
         internalBuild()
@@ -185,7 +231,7 @@ class InternalDistributionDownloadPluginFuncTest extends AbstractGradleFuncTest 
     }
 
     private String archiveTask() {
-        return Architecture.current() == Architecture.X64 ? "linux-tar" : "linux-${Architecture.current().name().toLowerCase()}-tar"; 
+        return Architecture.current() == Architecture.X64 ? "linux-tar" : "linux-${Architecture.current().name().toLowerCase()}-tar";
     }
 
     private void localDistroSetup(def archive) {
