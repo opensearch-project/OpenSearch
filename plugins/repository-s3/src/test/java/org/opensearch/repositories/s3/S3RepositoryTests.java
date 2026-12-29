@@ -130,6 +130,43 @@ public class S3RepositoryTests extends OpenSearchTestCase implements ConfigPathS
         }
     }
 
+    public void testValidBasePathsPassRegistrationValidation() {
+        try (S3Repository repository = createS3Repo(repositoryMetadataWithBasePath("foo/bar"))) {
+            repository.validateMetadata(repositoryMetadataWithBasePath(""));
+            repository.validateMetadata(repositoryMetadataWithBasePath("foo/bar"));
+        }
+    }
+
+    public void testInvalidBasePathsFailRegistrationValidation() {
+        try (S3Repository repository = createS3Repo(repositoryMetadataWithBasePath("foo/bar"))) {
+            for (String basePath : List.of("/foo/bar", "foo/bar/", "foo//bar", "/")) {
+                IllegalArgumentException exception = expectThrows(
+                    IllegalArgumentException.class,
+                    () -> repository.validateMetadata(repositoryMetadataWithBasePath(basePath))
+                );
+                assertThat(
+                    exception.getMessage(),
+                    containsString("[base_path] must not start or end with '/' or contain empty path segments")
+                );
+            }
+        }
+    }
+
+    public void testExistingTrailingSlashBasePathMetadataStillLoads() {
+        try (S3Repository repository = createS3Repo(repositoryMetadataWithBasePath("foo/bar/"))) {
+            assertArrayEquals(new String[] { "foo/bar/" }, repository.basePath().toArray());
+            assertEquals("foo/bar/", repository.basePath().buildAsString());
+        }
+    }
+
+    private RepositoryMetadata repositoryMetadataWithBasePath(String basePath) {
+        return new RepositoryMetadata(
+            "dummy-repo",
+            "mock",
+            Settings.builder().put(S3Repository.BASE_PATH_SETTING.getKey(), basePath).build()
+        );
+    }
+
     public void testDefaultBufferSize() {
         Settings settings = Settings.builder().build();
         final RepositoryMetadata metadata = new RepositoryMetadata("dummy-repo", "mock", settings);

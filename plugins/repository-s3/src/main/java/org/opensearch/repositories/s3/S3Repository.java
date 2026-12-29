@@ -652,6 +652,14 @@ class S3Repository extends MeteredBlobStoreRepository {
     public void validateMetadata(RepositoryMetadata newRepositoryMetadata) {
         super.validateMetadata(newRepositoryMetadata);
         validateRepositoryMetadata(newRepositoryMetadata);
+        validateBasePath(newRepositoryMetadata);
+    }
+
+    private static void validateBasePath(RepositoryMetadata newRepositoryMetadata) {
+        final String basePath = BASE_PATH_SETTING.get(newRepositoryMetadata.settings());
+        if (Strings.hasLength(basePath) && (basePath.startsWith("/") || basePath.endsWith("/") || basePath.contains("//"))) {
+            throw new IllegalArgumentException("[base_path] must not start or end with '/' or contain empty path segments");
+        }
     }
 
     private void validateRepositoryMetadata(RepositoryMetadata newRepositoryMetadata) {
