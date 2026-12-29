@@ -167,7 +167,7 @@ public class CatalogSnapshotStatsCache implements ReferenceManager.RefreshListen
         return stats;
     }
 
-    // Fast API methods - just return cached values
+    // Fast API methods - use precomputed values
 
     /**
      * Returns precomputed docs stats. Called frequently by stats APIs.
@@ -179,12 +179,17 @@ public class CatalogSnapshotStatsCache implements ReferenceManager.RefreshListen
     }
 
     /**
-     * Returns precomputed segments stats. Called frequently by stats APIs.
-     * @return cached SegmentsStats or empty stats if not yet computed
+     * Returns a mutable copy of the precomputed segment stats for callers to augment.
+     * @return a copy of the cached SegmentsStats or empty stats if not yet computed
      */
     public SegmentsStats getSegmentsStats() {
-        SegmentsStats cached = cachedSegmentsStats;
-        return cached != null ? cached : new SegmentsStats();
+        return getSegmentsStats(true);
+    }
+
+    SegmentsStats getSegmentsStats(boolean includeFileSizes) {
+        SegmentsStats stats = new SegmentsStats();
+        stats.add(cachedSegmentsStats, includeFileSizes);
+        return stats;
     }
 
     /**
