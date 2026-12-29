@@ -12,6 +12,7 @@ import org.opensearch.action.support.ChannelActionListener;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.transport.TransportResponse;
 import org.opensearch.tasks.TaskManager;
+import org.opensearch.tasks.TaskManagerTests;
 import org.opensearch.tasks.TaskOutcome;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.TestThreadPool;
@@ -41,10 +42,10 @@ public class RequestHandlerRegistryTests extends OpenSearchTestCase {
         super.setUp();
         threadPool = new TestThreadPool(getTestName());
         taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
-        taskManager.addTaskOutcomeListener((task, outcome) -> {
+        taskManager.addTaskOutcomeListener(TaskManagerTests.outcomeListener((task, outcome) -> {
             completed.incrementAndGet();
             outcomes.add(Optional.ofNullable(outcome));
-        });
+        }, "internal:test"));
     }
 
     @Override

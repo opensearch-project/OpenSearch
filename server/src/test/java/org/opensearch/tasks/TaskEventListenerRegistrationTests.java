@@ -46,11 +46,11 @@ public class TaskEventListenerRegistrationTests extends OpenSearchSingleNodeTest
     public static class CountingListenerPlugin extends Plugin implements ActionPlugin {
         @Override
         public List<TaskOutcomeListener> getTaskOutcomeListeners() {
-            return List.of((task, outcome) -> {
-                if (outcome != null && ClusterHealthAction.NAME.equals(task.getAction())) {
+            return List.of(TaskManagerTests.outcomeListener((task, outcome) -> {
+                if (outcome != null) {
                     COMPLETED.computeIfAbsent(task.getId(), id -> new AtomicInteger()).incrementAndGet();
                 }
-            });
+            }, ClusterHealthAction.NAME));
         }
     }
 

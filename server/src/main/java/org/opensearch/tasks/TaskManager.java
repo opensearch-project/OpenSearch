@@ -168,7 +168,8 @@ public class TaskManager implements ClusterStateApplier {
     }
 
     /**
-     * Adds a listener notified with each task's {@link TaskOutcome} when the task is unregistered.
+     * Adds a listener notified with the {@link TaskOutcome} of each unregistered task whose action it
+     * {@linkplain TaskOutcomeListener#isEnabled(String) is enabled} for.
      */
     public void addTaskOutcomeListener(TaskOutcomeListener taskOutcomeListener) {
         this.taskOutcomeListeners.add(taskOutcomeListener);
@@ -322,7 +323,9 @@ public class TaskManager implements ClusterStateApplier {
         }
         for (TaskOutcomeListener taskOutcomeListener : taskOutcomeListeners) {
             try {
-                taskOutcomeListener.onTaskCompleted(task, outcome);
+                if (taskOutcomeListener.isEnabled(task.getAction())) {
+                    taskOutcomeListener.onTaskCompleted(task, outcome);
+                }
             } catch (Exception e) {
                 logListenerFailure(taskOutcomeListener, "task completed", task, e);
             }

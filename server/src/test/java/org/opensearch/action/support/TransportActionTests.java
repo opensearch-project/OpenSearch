@@ -18,6 +18,7 @@ import org.opensearch.node.Node;
 import org.opensearch.tasks.Task;
 import org.opensearch.tasks.TaskListener;
 import org.opensearch.tasks.TaskManager;
+import org.opensearch.tasks.TaskManagerTests;
 import org.opensearch.tasks.TaskOutcome;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.ThreadPool;
@@ -77,7 +78,7 @@ public class TransportActionTests extends OpenSearchTestCase {
     public void testSuccessOutcomeIsCarriedToCompletion() {
         TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
         AtomicReference<TaskOutcome> outcome = new AtomicReference<>();
-        taskManager.addTaskOutcomeListener((task, o) -> { outcome.set(o); });
+        taskManager.addTaskOutcomeListener(TaskManagerTests.outcomeListener((task, o) -> { outcome.set(o); }, "internal:test"));
 
         action(taskManager, false).execute(new TestRequest(), new ActionListener<>() {
             @Override
@@ -94,7 +95,7 @@ public class TransportActionTests extends OpenSearchTestCase {
     public void testFailureOutcomeIsCarriedToCompletion() {
         TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
         AtomicReference<TaskOutcome> outcome = new AtomicReference<>();
-        taskManager.addTaskOutcomeListener((task, o) -> { outcome.set(o); });
+        taskManager.addTaskOutcomeListener(TaskManagerTests.outcomeListener((task, o) -> { outcome.set(o); }, "internal:test"));
 
         action(taskManager, true).execute(new TestRequest(), new ActionListener<>() {
             @Override
@@ -111,7 +112,9 @@ public class TransportActionTests extends OpenSearchTestCase {
 
     /** Registers a listener counting onTaskCompleted(Task, TaskOutcome). */
     private static void register(TaskManager taskManager, AtomicInteger completed) {
-        taskManager.addTaskOutcomeListener((task, o) -> { completed.incrementAndGet(); });
+        taskManager.addTaskOutcomeListener(
+            TaskManagerTests.outcomeListener((task, o) -> { completed.incrementAndGet(); }, "internal:test")
+        );
     }
 
     /**
@@ -187,7 +190,9 @@ public class TransportActionTests extends OpenSearchTestCase {
 
     public void testCompletionListenerExceptionDoesNotReachCaller() {
         TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
-        taskManager.addTaskOutcomeListener((task, outcome) -> { throw new RuntimeException("listener boom"); });
+        taskManager.addTaskOutcomeListener(
+            TaskManagerTests.outcomeListener((task, outcome) -> { throw new RuntimeException("listener boom"); }, "internal:test")
+        );
         AtomicInteger responses = new AtomicInteger();
         AtomicReference<Exception> failure = new AtomicReference<>();
 
