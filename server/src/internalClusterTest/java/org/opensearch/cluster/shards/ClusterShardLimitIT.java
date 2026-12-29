@@ -533,6 +533,14 @@ public class ClusterShardLimitIT extends ParameterizedStaticSettingsOpenSearchIn
         Metadata clusterState = client().admin().cluster().prepareState().get().getState().metadata();
         assertEquals(firstIndexReplicas, clusterState.index("test-1-index").getNumberOfReplicas());
         assertEquals(secondIndexReplicas, clusterState.index("test-2-index").getNumberOfReplicas());
+        // The second index has one more copy per shard than there are eligible nodes.
+        // Let every assignable copy finish recovery before teardown removes the indices.
+        ClusterHealthResponse health = clusterAdmin().prepareHealth("test-1-index", "test-2-index")
+            .setWaitForActiveShards(firstIndexShards + secondIndexShards * dataNodes)
+            .setWaitForNoInitializingShards(true)
+            .setWaitForNoRelocatingShards(true)
+            .get();
+        assertFalse(health.toString(), health.isTimedOut());
     }
 
     public void testPreserveExistingSkipsCheck() {
