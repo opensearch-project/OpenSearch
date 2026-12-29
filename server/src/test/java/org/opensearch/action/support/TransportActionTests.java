@@ -18,6 +18,7 @@ import org.opensearch.node.Node;
 import org.opensearch.tasks.Task;
 import org.opensearch.tasks.TaskListener;
 import org.opensearch.tasks.TaskManager;
+import org.opensearch.tasks.TaskManagerTests;
 import org.opensearch.tasks.TaskOutcome;
 import org.opensearch.tasks.TaskOutcomeListener;
 import org.opensearch.test.OpenSearchTestCase;
@@ -264,7 +265,9 @@ public class TransportActionTests extends OpenSearchTestCase {
 
     public void testCompletionListenerExceptionDoesNotReachCaller() {
         TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
-        taskManager.addTaskOutcomeListener((task, outcome) -> { throw new RuntimeException("listener boom"); });
+        taskManager.addTaskOutcomeListener(
+            TaskManagerTests.outcomeListener((task, outcome) -> { throw new RuntimeException("listener boom"); }, "internal:test")
+        );
         AtomicInteger responses = new AtomicInteger();
         AtomicReference<Exception> failure = new AtomicReference<>();
 

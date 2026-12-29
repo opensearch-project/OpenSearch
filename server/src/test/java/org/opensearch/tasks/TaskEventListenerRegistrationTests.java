@@ -61,7 +61,7 @@ public class TaskEventListenerRegistrationTests extends OpenSearchSingleNodeTest
                         DELIVERED.computeIfAbsent(task.getId(), id -> new AtomicInteger()).incrementAndGet();
                     }
                 }
-            });
+            }, ClusterHealthAction.NAME));
         }
     }
 
