@@ -384,6 +384,47 @@ public class RemoteStatePublicationIT extends RemoteStoreBaseIntegTestCase {
         });
     }
 
+    public void testCommittedPublicationAfterDataNodeRestartAndLeaderLoss() throws Exception {
+        prepareCluster(3, 2, INDEX_NAME, 1, 1);
+        client().prepareIndex(INDEX_NAME).setId("before-restart").setSource("sequence", 1).get();
+        ensureGreen(INDEX_NAME);
+        ClusterState before = getClusterState();
+        String dataNodeId = before.routingTable().index(INDEX_NAME).shard(0).primaryShard().currentNodeId();
+        String dataNode = before.nodes().get(dataNodeId).getName();
+        internalCluster().restartNode(dataNode);
+        internalCluster().stopCurrentClusterManagerNode();
+        ensureStableCluster(4);
+        ensureGreen(INDEX_NAME);
+
+        String alias = "after-election";
+        assertAcked(client(dataNode).admin().indices().prepareAliases().addAlias(INDEX_NAME, alias));
+        ClusterState after = getClusterState();
+        assertEquals(before.metadata().clusterUUID(), after.metadata().clusterUUID());
+        assertTrue(after.term() > before.term());
+        assertTrue(after.version() > before.version());
+        String managerId = after.nodes().getClusterManagerNodeId();
+        assertNotNull(managerId);
+        assertNotEquals(before.nodes().getClusterManagerNodeId(), managerId);
+        for (String node : internalCluster().getNodeNames()) {
+            assertBusy(() -> {
+                ClusterState local = client(node).admin().cluster().prepareState().setLocal(true).get().getState();
+                assertEquals(managerId, local.nodes().getClusterManagerNodeId());
+                assertTrue(local.metadata().index(INDEX_NAME).getAliases().containsKey(alias));
+            });
+        }
+        RemoteClusterStateService service = internalCluster().getClusterManagerNodeInstance(RemoteClusterStateService.class);
+        assertBusy(() -> {
+            ClusterMetadataManifest manifest = service.getLatestClusterMetadataManifest(
+                after.getClusterName().value(),
+                after.metadata().clusterUUID()
+            ).orElseThrow();
+            assertTrue(manifest.isCommitted());
+            assertEquals(after.term(), manifest.getClusterTerm());
+            assertTrue(manifest.getStateVersion() >= after.version());
+        });
+        assertTrue(client(dataNode).prepareGet(INDEX_NAME, "before-restart").get().isExists());
+    }
+
     public void testMasterReElectionUsesIncrementalUpload() throws IOException {
         prepareCluster(3, 2, INDEX_NAME, 1, 1);
         PersistedStateRegistry persistedStateRegistry = internalCluster().getClusterManagerNodeInstance(PersistedStateRegistry.class);
