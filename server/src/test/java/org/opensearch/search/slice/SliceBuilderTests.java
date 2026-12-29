@@ -343,6 +343,16 @@ public class SliceBuilderTests extends OpenSearchTestCase {
         }
     }
 
+    public void testUnmappedCustomSliceField() {
+        QueryShardContext context = mock(QueryShardContext.class);
+        SliceBuilder builder = new SliceBuilder("missing", 0, 2);
+        IllegalArgumentException error = expectThrows(
+            IllegalArgumentException.class,
+            () -> builder.toFilter(null, createRequest(0), context, Version.CURRENT)
+        );
+        assertEquals("field missing not found", error.getMessage());
+    }
+
     public void testInvalidField() throws IOException {
         Directory dir = new ByteBuffersDirectory();
         try (IndexWriter writer = new IndexWriter(dir, newIndexWriterConfig(new MockAnalyzer(random())))) {
