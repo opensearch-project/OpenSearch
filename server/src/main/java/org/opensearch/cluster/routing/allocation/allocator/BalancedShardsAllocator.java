@@ -704,9 +704,32 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         }
 
         float weight(ShardsBalancer balancer, ModelNode node, String index) {
-            final float weightShard = node.numShards() - balancer.avgShardsPerNode();
-            final float weightIndex = node.numShards(index) - balancer.avgShardsPerNode(index);
+            return weight(balancer, index, node.numShards(), node.numShards(index));
+        }
+
+        float weight(ShardsBalancer balancer, String index, int shards, int indexShards) {
+            final float weightShard = shards - balancer.avgShardsPerNode();
+            final float weightIndex = indexShards - balancer.avgShardsPerNode(index);
             return theta0 * weightShard + theta1 * weightIndex;
+        }
+
+        float weightWithRebalanceConstraints(
+            ShardsBalancer balancer,
+            String index,
+            int shards,
+            int indexShards,
+            int primaryShards,
+            int indexPrimaryShards
+        ) {
+            float balancerWeight = weight(balancer, index, shards, indexShards);
+            return balancerWeight + rebalanceConstraints.weight(
+                balancer,
+                index,
+                indexShards,
+                primaryShards,
+                indexPrimaryShards,
+                primaryConstraintThreshold
+            );
         }
 
         void updateAllocationConstraint(String constraint, boolean enable) {
