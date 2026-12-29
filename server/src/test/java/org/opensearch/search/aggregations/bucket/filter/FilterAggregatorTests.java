@@ -33,12 +33,18 @@ package org.opensearch.search.aggregations.bucket.filter;
 
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
+import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.index.Term;
+import org.apache.lucene.search.CollectionTerminatedException;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
+import org.apache.lucene.search.Query;
+import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
+import org.opensearch.index.mapper.DocCountFieldMapper;
 import org.opensearch.index.mapper.KeywordFieldMapper;
 import org.opensearch.index.mapper.MappedFieldType;
 import org.opensearch.index.query.MatchAllQueryBuilder;
@@ -130,7 +136,9 @@ public class FilterAggregatorTests extends AggregatorTestCase {
             }
             try (IndexReader indexReader = DirectoryReader.open(directory)) {
                 IndexSearcher indexSearcher = newSearcher(indexReader, true, true);
-                FilterAggregationBuilder builder = new FilterAggregationBuilder("test", new MatchAllQueryBuilder());
+                FilterAggregationBuilder builder = new FilterAggregationBuilder("test", new MatchAllQueryBuilder()).subAggregation(
+                    new FilterAggregationBuilder("sub", new MatchAllQueryBuilder())
+                );
                 FilterAggregator agg = createAggregator(builder, indexSearcher, fieldType);
                 agg.preCollection();
                 LeafBucketCollector collector = agg.getLeafCollector(indexReader.leaves().get(0));
@@ -154,6 +162,109 @@ public class FilterAggregatorTests extends AggregatorTestCase {
                             + "Either drop the key (a la \"test\") or change it to \"doc_count\" (a la \"test.doc_count\") or \"key\"."
                     )
                 );
+            }
+        }
+    }
+
+    public void testWeightCountPrecomputeMatchAll() throws Exception {
+        try (Directory directory = newDirectory()) {
+            try (RandomIndexWriter indexWriter = new RandomIndexWriter(random(), directory)) {
+                Document document = new Document();
+                document.add(new Field("field", "foo", KeywordFieldMapper.Defaults.FIELD_TYPE));
+                indexWriter.addDocument(document);
+                document.clear();
+                document.add(new Field("field", "bar", KeywordFieldMapper.Defaults.FIELD_TYPE));
+                indexWriter.addDocument(document);
+                indexWriter.commit();
+                document.clear();
+                document.add(new Field("field", "foo", KeywordFieldMapper.Defaults.FIELD_TYPE));
+                indexWriter.addDocument(document);
+            }
+            try (IndexReader indexReader = DirectoryReader.open(directory)) {
+                IndexSearcher indexSearcher = newSearcher(indexReader, true, true);
+                FilterAggregationBuilder builder = new FilterAggregationBuilder("test", QueryBuilders.termQuery("field", "foo"));
+                FilterAggregator agg = createAggregator(new MatchAllDocsQuery(), builder, indexSearcher, createIndexSettings(), fieldType);
+                agg.preCollection();
+                for (var leaf : indexReader.leaves()) {
+                    expectThrows(CollectionTerminatedException.class, () -> agg.getLeafCollector(leaf));
+                }
+                agg.postCollection();
+                InternalFilter response = (InternalFilter) agg.buildAggregations(new long[] { 0 })[0];
+                assertEquals(2, response.getDocCount());
+            }
+        }
+    }
+
+    public void testWeightCountPrecomputeWithQuery() throws Exception {
+        try (Directory directory = newDirectory()) {
+            try (RandomIndexWriter indexWriter = new RandomIndexWriter(random(), directory)) {
+                Document document = new Document();
+                document.add(new Field("field", "foo", KeywordFieldMapper.Defaults.FIELD_TYPE));
+                indexWriter.addDocument(document);
+                document.clear();
+                document.add(new Field("field", "bar", KeywordFieldMapper.Defaults.FIELD_TYPE));
+                indexWriter.addDocument(document);
+                indexWriter.commit();
+                document.clear();
+                document.add(new Field("field", "foo", KeywordFieldMapper.Defaults.FIELD_TYPE));
+                indexWriter.addDocument(document);
+            }
+            try (IndexReader indexReader = DirectoryReader.open(directory)) {
+                IndexSearcher indexSearcher = newSearcher(indexReader, true, true);
+                Query query = new TermQuery(new Term("field", "foo"));
+                FilterAggregationBuilder builder = new FilterAggregationBuilder("test", QueryBuilders.termQuery("field", "foo"));
+                InternalFilter response = searchAndReduce(indexSearcher, query, builder, fieldType);
+                assertEquals(2, response.getDocCount());
+            }
+        }
+    }
+
+    public void testWeightCountSkippedWithSubAgg() throws Exception {
+        try (Directory directory = newDirectory()) {
+            try (RandomIndexWriter indexWriter = new RandomIndexWriter(random(), directory)) {
+                Document document = new Document();
+                document.add(new Field("field", "foo", KeywordFieldMapper.Defaults.FIELD_TYPE));
+                indexWriter.addDocument(document);
+                document.clear();
+                document.add(new Field("field", "bar", KeywordFieldMapper.Defaults.FIELD_TYPE));
+                indexWriter.addDocument(document);
+            }
+            try (IndexReader indexReader = DirectoryReader.open(directory)) {
+                IndexSearcher indexSearcher = newSearcher(indexReader, true, true);
+                FilterAggregationBuilder builder = new FilterAggregationBuilder("test", QueryBuilders.termQuery("field", "foo"))
+                    .subAggregation(new FilterAggregationBuilder("sub", new MatchAllQueryBuilder()));
+                FilterAggregator agg = createAggregator(new MatchAllDocsQuery(), builder, indexSearcher, createIndexSettings(), fieldType);
+                agg.preCollection();
+                assertNotNull(agg.getLeafCollector(indexReader.leaves().get(0)));
+
+                InternalFilter response = searchAndReduce(indexSearcher, new MatchAllDocsQuery(), builder, fieldType);
+                assertEquals(1, response.getDocCount());
+                InternalFilter sub = response.getAggregations().get("sub");
+                assertEquals(1, sub.getDocCount());
+            }
+        }
+    }
+
+    public void testWeightCountSkippedWithDocCountField() throws Exception {
+        try (Directory directory = newDirectory()) {
+            try (RandomIndexWriter indexWriter = new RandomIndexWriter(random(), directory)) {
+                Document document = new Document();
+                document.add(new Field("field", "foo", KeywordFieldMapper.Defaults.FIELD_TYPE));
+                document.add(new NumericDocValuesField(DocCountFieldMapper.NAME, 5));
+                indexWriter.addDocument(document);
+                document.clear();
+                document.add(new Field("field", "foo", KeywordFieldMapper.Defaults.FIELD_TYPE));
+                indexWriter.addDocument(document);
+            }
+            try (IndexReader indexReader = DirectoryReader.open(directory)) {
+                IndexSearcher indexSearcher = newSearcher(indexReader, true, true);
+                FilterAggregationBuilder builder = new FilterAggregationBuilder("test", QueryBuilders.termQuery("field", "foo"));
+                FilterAggregator agg = createAggregator(new MatchAllDocsQuery(), builder, indexSearcher, createIndexSettings(), fieldType);
+                agg.preCollection();
+                assertNotNull(agg.getLeafCollector(indexReader.leaves().get(0)));
+
+                InternalFilter response = searchAndReduce(indexSearcher, new MatchAllDocsQuery(), builder, fieldType);
+                assertEquals(6, response.getDocCount());
             }
         }
     }
