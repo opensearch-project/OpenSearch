@@ -51,7 +51,7 @@ reactor_netty     = "1.4.1"
 reactor           = "3.9.1"
 
 # client dependencies
-httpclient5       = "5.6.6"
+httpclient5       = "5.7"
 httpcore5         = "5.5.1"
 httpclient        = "4.5.14"
 httpcore          = "4.4.16"
