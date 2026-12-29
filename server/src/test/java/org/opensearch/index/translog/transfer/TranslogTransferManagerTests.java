@@ -54,6 +54,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
@@ -65,6 +66,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.mockito.stubbing.Answer;
 
@@ -80,6 +82,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -1103,6 +1106,30 @@ public class TranslogTransferManagerTests extends OpenSearchTestCase {
         translogTransferManager.deleteGenerationAsync(primaryTerm, Set.of(19L), () -> {});
         assertBusy(() -> assertEquals(0, tracker.allUploaded().size()));
         verify(blobContainer).deleteBlobsIgnoringIfNotExists(eq(files));
+    }
+
+    /**
+     * {@code deleteTranslogFiles} runs on the snapshot restore path right after the shard sealed the fence. It must
+     * remove the translog lineage but leave the {@code fence__} objects, which share the metadata container, or the
+     * fresh seal is destroyed and the shard has no fence object until its first upload.
+     */
+    public void testDeleteTranslogFilesKeepsTheFence() throws Exception {
+        BlobPath mdPath = remoteBaseTransferPath.add(METADATA.getName());
+        BlobPath dataPath = remoteBaseTransferPath.add(TRANSLOG.getName());
+        String md1 = new TranslogTransferMetadata(1, 1, 1, 2).getFileName();
+        String md2 = new TranslogTransferMetadata(1, 2, 1, 2).getFileName();
+        String fence = RemoteStoreFence.fenceBlobName(1);
+        when(transferService.listAll(mdPath)).thenReturn(Set.of(md1, md2, fence));
+
+        translogTransferManager.deleteTranslogFiles();
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<List<String>> deleted = ArgumentCaptor.forClass(List.class);
+        verify(transferService).deleteBlobs(eq(mdPath), deleted.capture());
+        assertEquals(Set.of(md1, md2), new HashSet<>(deleted.getValue()));
+        assertFalse("the fence must survive the translog delete", deleted.getValue().contains(fence));
+        verify(transferService, never()).delete(mdPath);
+        verify(transferService).delete(dataPath);
     }
 
     public void testDeleteStaleTranslogMetadata() {
