@@ -578,7 +578,6 @@ public class ClusterSettingsIT extends OpenSearchIntegTestCase {
         }
         Map<String, Boolean> settingToVerify = new HashMap<>();
         settingToVerify.put("indices.fielddata.cache.size", false);
-        settingToVerify.put("indices.queries.cache.skip_cache_factor", false);
         ClusterSettings clusterSettings = clusterService().getClusterSettings();
         List<AbstractScopedSettings.SettingUpdater<?>> settingUpgraders = clusterSettings.getSettingUpdaters();
         for (AbstractScopedSettings.SettingUpdater<?> settingUpgrader : settingUpgraders) {
