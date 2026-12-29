@@ -11,7 +11,6 @@ package org.opensearch.transport;
 import org.opensearch.action.support.ChannelActionListener;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.transport.TransportResponse;
-import org.opensearch.tasks.Task;
 import org.opensearch.tasks.TaskManager;
 import org.opensearch.tasks.TaskOutcome;
 import org.opensearch.test.OpenSearchTestCase;
@@ -20,6 +19,9 @@ import org.opensearch.threadpool.ThreadPool;
 
 import java.io.IOException;
 import java.util.Collections;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -32,17 +34,16 @@ public class RequestHandlerRegistryTests extends OpenSearchTestCase {
     private ThreadPool threadPool;
     private TaskManager taskManager;
     private final AtomicInteger completed = new AtomicInteger();
+    private final List<Optional<TaskOutcome>> outcomes = new CopyOnWriteArrayList<>();
 
     @Override
     public void setUp() throws Exception {
         super.setUp();
         threadPool = new TestThreadPool(getTestName());
         taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
-        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
-            @Override
-            public void onTaskCompleted(Task task, TaskOutcome outcome) {
-                completed.incrementAndGet();
-            }
+        taskManager.addTaskOutcomeListener((task, outcome) -> {
+            completed.incrementAndGet();
+            outcomes.add(Optional.ofNullable(outcome));
         });
     }
 
@@ -87,6 +88,23 @@ public class RequestHandlerRegistryTests extends OpenSearchTestCase {
         }).processMessageReceived(request, channel()));
 
         assertEquals(1, completed.get());
+        assertTrue(taskManager.getTasks().isEmpty());
+    }
+
+    public void testInboundTaskCompletesWithoutOutcome() throws Exception {
+        TransportRequest request = new TransportRequest() {
+        };
+        boolean fail = randomBoolean();
+
+        registry((req, taskChannel, task) -> {
+            if (fail) {
+                taskChannel.sendResponse(new IllegalStateException("handler failed"));
+            } else {
+                taskChannel.sendResponse(TransportResponse.Empty.INSTANCE);
+            }
+        }).processMessageReceived(request, channel());
+
+        assertEquals(List.of(Optional.empty()), outcomes);
         assertTrue(taskManager.getTasks().isEmpty());
     }
 }

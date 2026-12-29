@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.opensearch.common.util.FeatureFlags.STREAM_TRANSPORT;
 
 /**
- * A plugin {@link TaskManager.TaskEventListeners} is registered once on a node that has a stream transport,
+ * A plugin {@link TaskOutcomeListener} is registered once on a node that has a stream transport,
  * so each event reaches it once.
  */
 public class TaskEventListenerRegistrationTests extends OpenSearchSingleNodeTestCase {
@@ -46,13 +46,10 @@ public class TaskEventListenerRegistrationTests extends OpenSearchSingleNodeTest
 
     public static class CountingListenerPlugin extends Plugin implements ActionPlugin {
         @Override
-        public List<TaskManager.TaskEventListeners> getTaskEventListeners() {
-            return List.of(new TaskManager.TaskEventListeners() {
-                @Override
-                public void onTaskCompleted(Task task, TaskOutcome outcome) {
-                    if (outcome != null && ClusterHealthAction.NAME.equals(task.getAction())) {
-                        COMPLETED.computeIfAbsent(task.getId(), id -> new AtomicInteger()).incrementAndGet();
-                    }
+        public List<TaskOutcomeListener> getTaskOutcomeListeners() {
+            return List.of((task, outcome) -> {
+                if (outcome != null && ClusterHealthAction.NAME.equals(task.getAction())) {
+                    COMPLETED.computeIfAbsent(task.getId(), id -> new AtomicInteger()).incrementAndGet();
                 }
 
                 @Override
