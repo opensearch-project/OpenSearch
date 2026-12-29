@@ -54,6 +54,7 @@ import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexTemplateMetadata;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.metadata.MetadataIndexTemplateService;
+import org.opensearch.cluster.metadata.Template;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.SetOnce;
@@ -125,9 +126,11 @@ import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyString;
 import static org.mockito.Mockito.argThat;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.eq;
@@ -136,6 +139,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
@@ -2858,6 +2862,8 @@ public class IngestServiceTests extends OpenSearchSingleNodeTestCase {
         assertTrue(indexRequest2.isPipelineResolved());
         assertEquals("[idx/uuid]", indexRequest2.getSystemIngestPipeline());
         verify(cache, times(2)).getSystemIngestPipeline(eq("[idx/uuid]"));
+        // only checked for the first request since the second one finds the cached pipeline
+        verify(cache, times(1)).isKnownWithoutPipeline(eq("[idx/uuid]"), anyLong());
         verifyNoMoreInteractions(cache);
     }
 
@@ -3041,6 +3047,143 @@ public class IngestServiceTests extends OpenSearchSingleNodeTestCase {
         verifySystemPipelineResolvedSuccessfully("[idx/template]", hasPipeline, indexRequest, cache);
         assertEquals(NOOP_PIPELINE_NAME, indexRequest.getPipeline());
         assertEquals(NOOP_PIPELINE_NAME, indexRequest.getFinalPipeline());
+    }
+
+    public void testResolvePipelines_whenNoSystemProcessorFactory_thenMappingIsNotRead() throws Exception {
+        final IngestService ingestService = createIngestServiceWithProcessors(Collections.emptyMap());
+        final IndexMetadata indexMetadata = spy(createIndexMetadata("idx", 1));
+        final Metadata metadata = Metadata.builder().indices(Map.of("idx", indexMetadata)).build();
+        // building the metadata may read the mapping
+        clearInvocations(indexMetadata);
+
+        final IndexRequest indexRequest = new IndexRequest("idx");
+        assertFalse(ingestService.resolvePipelines(indexRequest, indexRequest, metadata));
+        assertTrue(indexRequest.isPipelineResolved());
+        assertEquals(NOOP_PIPELINE_NAME, indexRequest.getSystemIngestPipeline());
+
+        final IndexRequest indexRequest2 = new IndexRequest("idx");
+        assertFalse(ingestService.resolveSystemIngestPipeline(indexRequest2, indexRequest2, metadata));
+        assertTrue(indexRequest2.isPipelineResolved());
+        assertEquals(NOOP_PIPELINE_NAME, indexRequest2.getSystemIngestPipeline());
+
+        verify(indexMetadata, never()).mapping();
+        verifyNoInteractions(ingestService.getSystemIngestPipelineCache());
+    }
+
+    public void testResolvePipelines_whenNoSystemProcessorFactoryAndTemplate_thenSettingsPipelinesAreStillResolved() throws Exception {
+        final Settings templateSettings = Settings.builder().put(IndexSettings.DEFAULT_PIPELINE.getKey(), "default-pipeline").build();
+        final Metadata.Builder metadata = Metadata.builder();
+        if (randomBoolean()) {
+            metadata.put(IndexTemplateMetadata.builder("v1-template").patterns(List.of("idx*")).settings(templateSettings).build());
+        } else {
+            metadata.put(
+                "v2-template",
+                new ComposableIndexTemplate(List.of("idx*"), new Template(templateSettings, null, null), null, null, null, null, null)
+            );
+        }
+        final IngestService ingestService = createIngestServiceWithProcessors(Collections.emptyMap());
+
+        final IndexRequest indexRequest = new IndexRequest("idx");
+        assertTrue(ingestService.resolvePipelines(indexRequest, indexRequest, metadata.build()));
+        assertEquals("default-pipeline", indexRequest.getPipeline());
+        assertEquals(NOOP_PIPELINE_NAME, indexRequest.getSystemIngestPipeline());
+        verifyNoInteractions(ingestService.getSystemIngestPipelineCache());
+    }
+
+    public void testResolvePipelines_whenManyIndicesWithoutSystemProcessor_thenEachIndexIsResolvedOnce() throws Exception {
+        // the factory decides that no index needs a system processor
+        when(mockSystemProcessorFactory.create(any(), any(), any(), any())).thenReturn(null);
+        final IngestService ingestService = createIngestServiceWithProcessors();
+
+        // more than the number of pipelines that can be cached
+        final int numberOfIndices = randomIntBetween(101, 300);
+        final Map<String, IndexMetadata> indices = new HashMap<>();
+        for (int i = 0; i < numberOfIndices; i++) {
+            indices.put("idx" + i, createIndexMetadata("idx" + i, 1));
+        }
+        final Metadata metadata = Metadata.builder().indices(indices).build();
+
+        for (int round = 0; round < 3; round++) {
+            for (String index : indices.keySet()) {
+                final IndexRequest indexRequest = new IndexRequest(index);
+                assertFalse(ingestService.resolvePipelines(indexRequest, indexRequest, metadata));
+                assertEquals(NOOP_PIPELINE_NAME, indexRequest.getSystemIngestPipeline());
+            }
+        }
+
+        verify(mockSystemProcessorFactory, times(numberOfIndices)).create(any(), any(), any(), any());
+        assertEquals(0, ingestService.getSystemIngestPipelineCache().size());
+    }
+
+    public void testResolvePipelines_whenIndexStartsToNeedSystemProcessor_thenPipelineIsResolvedAgain() throws Exception {
+        when(mockSystemProcessor.isSystemGenerated()).thenReturn(true);
+        when(mockSystemProcessorFactory.create(any(), any(), any(), any())).thenReturn(null);
+        final IngestService ingestService = createIngestServiceWithProcessors();
+
+        final IndexMetadata previous = createIndexMetadata("idx", 1);
+        final IndexMetadata current = createIndexMetadata("idx", 2);
+        final Metadata previousMetadata = Metadata.builder().indices(Map.of("idx", previous)).build();
+        final Metadata currentMetadata = Metadata.builder().indices(Map.of("idx", current)).build();
+
+        final IndexRequest before = new IndexRequest("idx");
+        assertFalse(ingestService.resolvePipelines(before, before, previousMetadata));
+
+        when(mockSystemProcessorFactory.create(any(), any(), any(), any())).thenReturn(mockSystemProcessor);
+        final ClusterState previousState = ClusterState.builder(new ClusterName("_name")).metadata(previousMetadata).build();
+        final ClusterState currentState = ClusterState.builder(new ClusterName("_name")).metadata(currentMetadata).build();
+        ingestService.applyClusterState(new ClusterChangedEvent("", currentState, previousState));
+
+        // a request that still uses the previous metadata must not affect requests using the current one
+        when(mockSystemProcessorFactory.create(any(), any(), any(), any())).thenReturn(null);
+        final IndexRequest racing = new IndexRequest("idx");
+        assertFalse(ingestService.resolvePipelines(racing, racing, previousMetadata));
+
+        when(mockSystemProcessorFactory.create(any(), any(), any(), any())).thenReturn(mockSystemProcessor);
+        final IndexRequest after = new IndexRequest("idx");
+        assertTrue(ingestService.resolvePipelines(after, after, currentMetadata));
+        assertEquals(current.getIndex().toString(), after.getSystemIngestPipeline());
+    }
+
+    public void testExecuteBulkRequest_whenForwardedSystemPipelineAndNoSystemProcessorFactory_thenComplete() throws Exception {
+        // the request is resolved by a node with a system ingest processor factory and forwarded to a node without any
+        final IngestService ingestService = createIngestServiceWithProcessors(Collections.emptyMap());
+        final IndexMetadata indexMetadata = createIndexMetadata("idx", 1);
+        final ClusterState state = ClusterState.builder(new ClusterName("_name"))
+            .metadata(Metadata.builder().indices(Map.of("idx", indexMetadata)).build())
+            .build();
+        ingestService.applyClusterState(new ClusterChangedEvent("", state, state));
+
+        final BulkRequest bulkRequest = new BulkRequest();
+        for (int i = 0; i < 2; i++) {
+            bulkRequest.add(
+                new IndexRequest("idx").id("_id" + i)
+                    .source(emptyMap())
+                    .setPipeline(NOOP_PIPELINE_NAME)
+                    .setFinalPipeline(NOOP_PIPELINE_NAME)
+                    .setSystemIngestPipeline(indexMetadata.getIndex().toString())
+                    .isPipelineResolved(true)
+            );
+        }
+
+        final Map<Integer, Exception> failures = new HashMap<>();
+        final Map<Thread, Exception> completions = new HashMap<>();
+        final List<Integer> dropped = new ArrayList<>();
+        ingestService.executeBulkRequest(2, bulkRequest.requests(), failures::put, completions::put, dropped::add, Names.WRITE);
+
+        assertTrue(failures.isEmpty());
+        assertTrue(dropped.isEmpty());
+        assertEquals(1, completions.size());
+        assertNull(completions.values().iterator().next());
+    }
+
+    private static IndexMetadata createIndexMetadata(final String name, final long version) throws Exception {
+        return IndexMetadata.builder(name)
+            .settings(settings(Version.CURRENT).put(IndexMetadata.SETTING_INDEX_UUID, name + "-uuid"))
+            .putMapping("{\"properties\":{\"field\":{\"type\":\"keyword\"}}}")
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .version(version)
+            .build();
     }
 
     private void verifySystemPipelineResolvedSuccessfully(
