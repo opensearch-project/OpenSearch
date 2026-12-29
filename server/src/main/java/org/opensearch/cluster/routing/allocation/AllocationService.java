@@ -58,6 +58,7 @@ import org.opensearch.cluster.routing.allocation.allocator.ShardsAllocator;
 import org.opensearch.cluster.routing.allocation.command.AllocationCommands;
 import org.opensearch.cluster.routing.allocation.decider.AllocationDeciders;
 import org.opensearch.cluster.routing.allocation.decider.Decision;
+import org.opensearch.common.MemoizedSupplier;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.gateway.GatewayAllocator;
@@ -350,14 +351,17 @@ public class AllocationService {
      * Returns an updated cluster state if changes were necessary, or the identical cluster if no changes were required.
      */
     public ClusterState adaptAutoExpandReplicas(ClusterState clusterState) {
-        RoutingAllocation allocation = new RoutingAllocation(
-            allocationDeciders,
-            clusterState.getRoutingNodes(),
-            clusterState,
-            clusterInfoService.getClusterInfo(),
-            snapshotsInfoService.snapshotShardSizes(),
-            currentNanoTime(),
-            settings
+        // Both replica types can use the same allocation. Fixed-replica indices never need the routing-node view.
+        final var allocation = new MemoizedSupplier<>(
+            () -> new RoutingAllocation(
+                allocationDeciders,
+                clusterState.getRoutingNodes(),
+                clusterState,
+                clusterInfoService.getClusterInfo(),
+                snapshotsInfoService.snapshotShardSizes(),
+                currentNanoTime(),
+                settings
+            )
         );
         final Map<Integer, List<String>> autoExpandReplicaChanges = AutoExpandReplicas.getAutoExpandReplicaChanges(
             clusterState.metadata(),
