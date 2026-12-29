@@ -96,26 +96,24 @@ public class AutoTaggingActionFilter implements ActionFilter {
         if (isSearchRequest) {
             attributeExtractors.add(new IndicesExtractor((IndicesRequest) request));
         } else {
-            // Scroll: recover the original user-provided indices from ParsedScrollId
+            // Scroll: indices come from ParsedScrollId; with none, only rules leaving index_pattern unset match
             final String[] originalIndices = ((SearchScrollRequest) request).originalIndicesOrEmpty();
-            if (originalIndices.length > 0) {
-                attributeExtractors.add(new AttributeExtractor<>() {
-                    @Override
-                    public Attribute getAttribute() {
-                        return RuleAttribute.INDEX_PATTERN;
-                    }
+            attributeExtractors.add(new AttributeExtractor<>() {
+                @Override
+                public Attribute getAttribute() {
+                    return RuleAttribute.INDEX_PATTERN;
+                }
 
-                    @Override
-                    public Iterable<String> extract() {
-                        return Arrays.asList(originalIndices);
-                    }
+                @Override
+                public Iterable<String> extract() {
+                    return Arrays.asList(originalIndices);
+                }
 
-                    @Override
-                    public LogicalOperator getLogicalOperator() {
-                        return LogicalOperator.AND;
-                    }
-                });
-            }
+                @Override
+                public LogicalOperator getLogicalOperator() {
+                    return LogicalOperator.AND;
+                }
+            });
         }
 
         List<String> principalValues = null;

@@ -17,10 +17,13 @@ import org.opensearch.test.OpenSearchTestCase;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @SuppressWarnings("unchecked")
@@ -48,6 +51,8 @@ public class FeatureValueResolverTests extends OpenSearchTestCase {
         when(extractor2.getAttribute()).thenReturn(attr2);
         when(storeFactory.getAttributeValueStore(attr1)).thenReturn(store1);
         when(storeFactory.getAttributeValueStore(attr2)).thenReturn(store2);
+        when(extractor1.extract()).thenReturn(List.of("v1"));
+        when(extractor2.extract()).thenReturn(List.of("v2"));
     }
 
     public void testResolveSingleIntersection() {
@@ -141,5 +146,18 @@ public class FeatureValueResolverTests extends OpenSearchTestCase {
 
         FeatureValueResolver resolver = new FeatureValueResolver(storeFactory, Arrays.asList(extractor1, extractor2));
         assertFalse(resolver.resolve().isPresent());
+    }
+
+    public void testResolveUsesUnsetValueRulesWhenExtractorHasNoValues() {
+        // No values for attr2 uses the unset-value rules, skipping findAttributeMatches (PrincipalAttribute throws on "")
+        when(extractor2.extract()).thenReturn(List.of());
+        when(attr1.findAttributeMatches(extractor1, store1)).thenReturn(
+            Arrays.asList(new MatchLabel<>("a", 1f), new MatchLabel<>("b", 1f))
+        );
+        when(store2.getMatches("")).thenReturn(Arrays.asList(new MatchLabel<>("a", 0f)));
+
+        FeatureValueResolver resolver = new FeatureValueResolver(storeFactory, Arrays.asList(extractor1, extractor2));
+        assertEquals(Optional.of("a"), resolver.resolve());
+        verify(attr2, never()).findAttributeMatches(extractor2, store2);
     }
 }

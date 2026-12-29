@@ -30,6 +30,7 @@ import java.util.stream.Collectors;
  * by computing the intersection of feature values matches across all extractors.
  * The workflow is as follows:
  *   Each AttributeExtractor is used to fetch candidate feature values for its attribute.
+ *   An extractor with no values only matches the rules that leave its attribute unset.
  *   A list of feature values matches are collected for each attribute.
  *   An intersection of all candidate feature values (or rule ids) is computed.
  *   The intersection is then reduced to a final feature value using tie-breaking logic.
@@ -77,7 +78,10 @@ public class FeatureValueResolver {
         for (AttributeExtractor<String> extractor : orderedExtractors) {
             Attribute attr = extractor.getAttribute();
             AttributeValueStore<String, String> store = storeFactory.getAttributeValueStore(attr);
-            List<MatchLabel<String>> matchLabels = attr.findAttributeMatches(extractor, store);
+            // A request with no value for the attribute only matches rules that leave the attribute unset
+            List<MatchLabel<String>> matchLabels = extractor.extract().iterator().hasNext()
+                ? attr.findAttributeMatches(extractor, store)
+                : store.getMatches("");
             matchLabelMap.put(attr, matchLabels);
             Set<String> flattenedValues = matchLabels.stream().map(MatchLabel::getFeatureValue).collect(Collectors.toSet());
             if (intersection == null) {

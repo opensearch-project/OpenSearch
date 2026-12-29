@@ -174,6 +174,39 @@ public class InMemoryRuleProcessingServiceTests extends OpenSearchTestCase {
         assertFalse(service.evaluateLabel(twoAttributeExtractors("a", "y")).isPresent());
     }
 
+    public void testEvaluateLabelDoesNotCombineSingleAttributeRules() {
+        // Each rule sets a different attribute, so a request matching neither rule must stay untagged
+        InMemoryRuleProcessingService service = twoAttributeService();
+        service.add(twoAttributeRule("first", "a"));
+        service.add(secondAttributeRule("second", "x"));
+
+        assertEquals(Optional.of("test_id"), service.evaluateLabel(twoAttributeExtractors("a", "y")));
+        assertEquals(Optional.of("test_id"), service.evaluateLabel(twoAttributeExtractors("b", "x")));
+        assertFalse(service.evaluateLabel(twoAttributeExtractors("b", "y")).isPresent());
+    }
+
+    public void testEvaluateLabelWhenRequestHasNoValueForUnsetAttribute() {
+        // The request has no second value, which only rules out rules that set the second attribute
+        InMemoryRuleProcessingService service = twoAttributeService();
+        service.add(twoAttributeRule("first", "a"));
+
+        assertEquals(Optional.of("test_id"), service.evaluateLabel(twoAttributeExtractors(List.of("a"), List.of())));
+    }
+
+    public void testEvaluateLabelWhenRequestHasNoValueForFirstAttribute() {
+        InMemoryRuleProcessingService service = twoAttributeService();
+        service.add(secondAttributeRule("first", "x"));
+
+        assertEquals(Optional.of("test_id"), service.evaluateLabel(twoAttributeExtractors(List.of(), List.of("x"))));
+    }
+
+    public void testEvaluateLabelWhenRequestHasNoValueForSetAttribute() {
+        InMemoryRuleProcessingService service = twoAttributeService();
+        service.add(twoAttributeRule("first", "a", "x"));
+
+        assertFalse(service.evaluateLabel(twoAttributeExtractors(List.of("a"), List.of())).isPresent());
+    }
+
     public void testEvaluateLabelUsesBestRuleOfEachGroup() {
         // test_id's two wildcard rules no longer add up to beat test_id1's exact rule
         sut.add(getRule(Set.of("logs*"), "test_id"));
@@ -315,8 +348,23 @@ public class InMemoryRuleProcessingServiceTests extends OpenSearchTestCase {
         );
     }
 
+    private static Rule secondAttributeRule(String id, String secondValue) {
+        return new Rule(
+            id,
+            "test description",
+            Map.of(SECOND_ATTRIBUTE, Set.of(secondValue)),
+            TWO_ATTRIBUTES,
+            "test_id",
+            "2025-02-24T07:42:10.123456Z"
+        );
+    }
+
     private static List<AttributeExtractor<String>> twoAttributeExtractors(String firstValue, String secondValue) {
-        List<AttributeExtractor<String>> extractors = getAttributeExtractors(List.of(firstValue));
+        return twoAttributeExtractors(List.of(firstValue), List.of(secondValue));
+    }
+
+    private static List<AttributeExtractor<String>> twoAttributeExtractors(List<String> firstValues, List<String> secondValues) {
+        List<AttributeExtractor<String>> extractors = getAttributeExtractors(firstValues);
         extractors.add(new AttributeExtractor<>() {
             @Override
             public Attribute getAttribute() {
@@ -325,7 +373,7 @@ public class InMemoryRuleProcessingServiceTests extends OpenSearchTestCase {
 
             @Override
             public Iterable<String> extract() {
-                return List.of(secondValue);
+                return secondValues;
             }
 
             @Override
