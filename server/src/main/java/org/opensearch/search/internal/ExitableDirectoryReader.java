@@ -573,10 +573,89 @@ class ExitableDirectoryReader extends FilterDirectoryReader {
         }
 
         void check() {
-            if (++docsSinceCheck >= DOCS_BETWEEN_CANCELLATION_CHECK) {
+            check(1);
+        }
+
+        /** Counts {@code docs} scored as one batch, running the cancellation check once the interval is reached. */
+        void check(int docs) {
+            docsSinceCheck += docs;
+            if (docsSinceCheck >= DOCS_BETWEEN_CANCELLATION_CHECK) {
                 docsSinceCheck = 0;
                 queryCancellation.checkCancelled();
             }
+        }
+    }
+
+    /**
+     * Wraps the {@link VectorScorer} a codec returns from {@link FloatVectorValues#scorer}, {@link FloatVectorValues#rescorer}
+     * and their byte counterparts so the docs it scores are checked for cancellation. Exact (brute force) vector search,
+     * such as Lucene's {@code AbstractKnnVectorQuery} fallback, drives the scorer's own {@link #iterator()} or its
+     * {@link Bulk} scorer and never touches {@link KnnVectorValues#iterator()}, so wrapping the vector values alone leaves
+     * that loop running to completion after a timeout.
+     */
+    static final class ExitableVectorScorer implements VectorScorer {
+
+        private final VectorScorer in;
+        private final CancellationCheckpoint checkpoint;
+
+        ExitableVectorScorer(VectorScorer in, CancellationCheckpoint checkpoint) {
+            this.in = in;
+            this.checkpoint = checkpoint;
+        }
+
+        @Override
+        public float score() throws IOException {
+            return in.score();
+        }
+
+        @Override
+        public DocIdSetIterator iterator() {
+            return new ExitableDocIdSetIterator(in.iterator(), checkpoint);
+        }
+
+        @Override
+        public Bulk bulk(DocIdSetIterator iterator) throws IOException {
+            // Keep the codec's bulk implementation (SIMD kernels, prefetching) and check once per batch instead of per doc.
+            final Bulk bulk = in.bulk(iterator);
+            return (upTo, liveDocs, buffer) -> {
+                final float maxScore = bulk.nextDocsAndScores(upTo, liveDocs, buffer);
+                checkpoint.check(buffer.size);
+                return maxScore;
+            };
+        }
+    }
+
+    /** Wraps a scorer's {@link DocIdSetIterator} so advancing through docs is checked for cancellation. */
+    private static final class ExitableDocIdSetIterator extends DocIdSetIterator {
+
+        private final DocIdSetIterator in;
+        private final CancellationCheckpoint checkpoint;
+
+        private ExitableDocIdSetIterator(DocIdSetIterator in, CancellationCheckpoint checkpoint) {
+            this.in = in;
+            this.checkpoint = checkpoint;
+        }
+
+        @Override
+        public int docID() {
+            return in.docID();
+        }
+
+        @Override
+        public int nextDoc() throws IOException {
+            checkpoint.check();
+            return in.nextDoc();
+        }
+
+        @Override
+        public int advance(int target) throws IOException {
+            checkpoint.check();
+            return in.advance(target);
+        }
+
+        @Override
+        public long cost() {
+            return in.cost();
         }
     }
 
@@ -620,6 +699,11 @@ class ExitableDirectoryReader extends FilterDirectoryReader {
         public long cost() {
             return in.cost();
         }
+    }
+
+    /** Wraps a codec scorer so its iteration is cancellable; a scorer the codec does not provide stays {@code null}. */
+    private static VectorScorer exitableScorer(VectorScorer scorer, QueryCancellation queryCancellation) {
+        return scorer == null ? null : new ExitableVectorScorer(scorer, new CancellationCheckpoint(queryCancellation));
     }
 
     /**
@@ -666,13 +750,13 @@ class ExitableDirectoryReader extends FilterDirectoryReader {
 
         @Override
         public VectorScorer scorer(float[] query) throws IOException {
-            return in.scorer(query);
+            return exitableScorer(in.scorer(query), queryCancellation);
         }
 
         @Override
         public VectorScorer rescorer(float[] target) throws IOException {
             // The default rescorer() falls back to scorer(), which would drop a codec's full-precision rescorer
-            return in.rescorer(target);
+            return exitableScorer(in.rescorer(target), queryCancellation);
         }
 
         @Override
@@ -746,13 +830,13 @@ class ExitableDirectoryReader extends FilterDirectoryReader {
 
         @Override
         public VectorScorer scorer(byte[] query) throws IOException {
-            return in.scorer(query);
+            return exitableScorer(in.scorer(query), queryCancellation);
         }
 
         @Override
         public VectorScorer rescorer(byte[] target) throws IOException {
             // The default rescorer() falls back to scorer(), which would drop a codec's full-precision rescorer
-            return in.rescorer(target);
+            return exitableScorer(in.rescorer(target), queryCancellation);
         }
 
         @Override
