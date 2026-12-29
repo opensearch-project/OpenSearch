@@ -323,7 +323,10 @@ public class TaskManagerTests extends OpenSearchTestCase {
     public void testOnTaskResponseDeliveredNotifiesListeners() {
         final TaskManager taskManager = taskManagerOnNode("local");
         final AtomicReference<Task> delivered = new AtomicReference<>();
-        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+        taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
+            @Override
+            public void onTaskCompleted(Task task, TaskOutcome outcome) {}
+
             @Override
             public void onTaskResponseDelivered(Task task) {
                 delivered.set(task);
@@ -338,14 +341,20 @@ public class TaskManagerTests extends OpenSearchTestCase {
 
     public void testOnTaskResponseDeliveredSwallowsListenerException() {
         final TaskManager taskManager = taskManagerOnNode("local");
-        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+        taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
+            @Override
+            public void onTaskCompleted(Task task, TaskOutcome outcome) {}
+
             @Override
             public void onTaskResponseDelivered(Task task) {
                 throw new RuntimeException("listener boom");
             }
         });
         final AtomicBoolean nextCalled = new AtomicBoolean();
-        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+        taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
+            @Override
+            public void onTaskCompleted(Task task, TaskOutcome outcome) {}
+
             @Override
             public void onTaskResponseDelivered(Task task) {
                 nextCalled.set(true);
@@ -456,6 +465,55 @@ public class TaskManagerTests extends OpenSearchTestCase {
                 new MockLogAppender.SeenEventExpectation("later", TaskManager.class.getName(), Level.DEBUG, "*failed on task completed*")
             );
             taskManager.unregister(task);
+            appender.assertAllExpectationsMatched();
+        }
+    }
+
+    @TestLogging(value = "org.opensearch.tasks.TaskManager:DEBUG", reason = "checks the level of repeated listener failures")
+    public void testRepeatedResponseDeliveredFailureLoggedAtErrorOnce() throws Exception {
+        final TaskManager taskManager = taskManagerOnNode("local");
+        taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
+            @Override
+            public void onTaskCompleted(Task task, TaskOutcome outcome) {}
+
+            @Override
+            public void onTaskResponseDelivered(Task task) {
+                throw new RuntimeException("listener boom");
+            }
+        });
+        final Task task = taskManager.register("transport", "test", new CancellableRequest("1"));
+        final Logger taskManagerLogger = LogManager.getLogger(TaskManager.class);
+
+        try (MockLogAppender appender = MockLogAppender.createForLoggers(taskManagerLogger)) {
+            appender.addExpectation(
+                new MockLogAppender.SeenEventExpectation(
+                    "first",
+                    TaskManager.class.getName(),
+                    Level.ERROR,
+                    "*failed on response delivered*"
+                )
+            );
+            taskManager.onTaskResponseDelivered(task);
+            appender.assertAllExpectationsMatched();
+        }
+        try (MockLogAppender appender = MockLogAppender.createForLoggers(taskManagerLogger)) {
+            appender.addExpectation(
+                new MockLogAppender.UnseenEventExpectation(
+                    "later",
+                    TaskManager.class.getName(),
+                    Level.ERROR,
+                    "*failed on response delivered*"
+                )
+            );
+            appender.addExpectation(
+                new MockLogAppender.SeenEventExpectation(
+                    "later",
+                    TaskManager.class.getName(),
+                    Level.DEBUG,
+                    "*failed on response delivered*"
+                )
+            );
+            taskManager.onTaskResponseDelivered(task);
             appender.assertAllExpectationsMatched();
         }
     }

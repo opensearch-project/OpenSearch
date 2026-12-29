@@ -310,7 +310,7 @@ public class TaskManager implements ClusterStateApplier {
      * is {@code null} when the caller does not know it (every caller other than the
      * {@code TransportAction#execute(Request, ...)} wrappers). This is the method a subclass overrides to observe
      * unregistration (see MockTaskManager).
-     * Overriding it does not observe {@link TaskEventListeners#onTaskResponseDelivered}, which is a separate event.
+     * Overriding it does not observe {@link TaskOutcomeListener#onTaskResponseDelivered}, which is a separate event.
      */
     public Task unregister(Task task, @Nullable TaskOutcome outcome) {
         logger.trace("unregister task for id: {}", task.getId());
@@ -376,16 +376,16 @@ public class TaskManager implements ClusterStateApplier {
     }
 
     /**
-     * Notify listeners that the listener passed to {@code TransportAction#execute} has returned. Runs on the
-     * caller's thread after the task is unregistered; a listener exception is logged and swallowed rather than
-     * surfaced to the caller.
+     * Notifies the {@link TaskOutcomeListener}s that the listener passed to {@code TransportAction#execute} has returned.
+     * Runs on the caller's thread, so listeners must be cheap and must not block; a listener exception is logged and
+     * not surfaced to the caller.
      */
     public void onTaskResponseDelivered(Task task) {
-        for (TaskEventListeners taskEventListener : taskEventListeners) {
+        for (TaskOutcomeListener taskOutcomeListener : taskOutcomeListeners) {
             try {
-                taskEventListener.onTaskResponseDelivered(task);
+                taskOutcomeListener.onTaskResponseDelivered(task);
             } catch (Exception e) {
-                logger.error("task event listener failed on response delivered for task [{}]", task.getId(), e);
+                logListenerFailure(taskOutcomeListener, "response delivered", task, e);
             }
         }
     }

@@ -19,6 +19,7 @@ import org.opensearch.tasks.Task;
 import org.opensearch.tasks.TaskListener;
 import org.opensearch.tasks.TaskManager;
 import org.opensearch.tasks.TaskOutcome;
+import org.opensearch.tasks.TaskOutcomeListener;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.ThreadPool;
 import org.junit.After;
@@ -82,7 +83,7 @@ public class TransportActionTests extends OpenSearchTestCase {
         AtomicInteger delivered = new AtomicInteger();
         AtomicBoolean delegateRanBeforeEvent = new AtomicBoolean(false);
         AtomicBoolean delegateRan = new AtomicBoolean(false);
-        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+        taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
             @Override
             public void onTaskCompleted(Task task, TaskOutcome o) {
                 outcome.set(o);
@@ -115,7 +116,7 @@ public class TransportActionTests extends OpenSearchTestCase {
         TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
         AtomicReference<TaskOutcome> outcome = new AtomicReference<>();
         AtomicInteger delivered = new AtomicInteger();
-        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+        taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
             @Override
             public void onTaskCompleted(Task task, TaskOutcome o) {
                 outcome.set(o);
@@ -144,35 +145,34 @@ public class TransportActionTests extends OpenSearchTestCase {
     public void testResponseDeliveredFiresEvenWhenDelegateThrows() {
         TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
         AtomicInteger delivered = new AtomicInteger();
-        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+        taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
+            @Override
+            public void onTaskCompleted(Task task, TaskOutcome outcome) {}
+
             @Override
             public void onTaskResponseDelivered(Task task) {
                 delivered.incrementAndGet();
             }
         });
 
-        try {
-            action(taskManager, false).execute(new TestRequest(), new ActionListener<>() {
-                @Override
-                public void onResponse(TestResponse response) {
-                    throw new RuntimeException("delegate onResponse failed");
-                }
+        expectThrows(RuntimeException.class, () -> action(taskManager, false).execute(new TestRequest(), new ActionListener<>() {
+            @Override
+            public void onResponse(TestResponse response) {
+                throw new RuntimeException("delegate onResponse failed");
+            }
 
-                @Override
-                public void onFailure(Exception e) {
-                    throw new RuntimeException("delegate onFailure failed");
-                }
-            });
-        } catch (RuntimeException expected) {
-            // the delegate's onFailure throw propagates out; the event still fired exactly once
-        }
+            @Override
+            public void onFailure(Exception e) {
+                throw new RuntimeException("delegate onFailure failed");
+            }
+        }));
 
         assertEquals("response-delivered fires exactly once even when the delegate throws", 1, delivered.get());
     }
 
     /** Registers a listener counting onTaskCompleted(Task, TaskOutcome) and onTaskResponseDelivered. */
     private static void register(TaskManager taskManager, AtomicInteger completed, AtomicInteger delivered) {
-        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+        taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
             @Override
             public void onTaskCompleted(Task task, TaskOutcome o) {
                 completed.incrementAndGet();
@@ -294,7 +294,10 @@ public class TransportActionTests extends OpenSearchTestCase {
             }
         };
         AtomicInteger delivered = new AtomicInteger();
-        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+        taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
+            @Override
+            public void onTaskCompleted(Task task, TaskOutcome outcome) {}
+
             @Override
             public void onTaskResponseDelivered(Task task) {
                 delivered.incrementAndGet();

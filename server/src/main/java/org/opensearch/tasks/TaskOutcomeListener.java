@@ -15,9 +15,9 @@ import org.opensearch.common.annotation.ExperimentalApi;
  * Notified when a task on this node completes, with its {@link TaskOutcome}. Plugins supply these through
  * {@link org.opensearch.plugins.ActionPlugin#getTaskOutcomeListeners()}.
  * <p>
- * Listeners run on the thread that completes the task, before the result is handed back to the caller, so they add
- * to the latency of every action: they must be cheap and must not block, and slow work such as I/O belongs on another
- * thread. An exception thrown by a listener is logged and does not affect the task or its caller.
+ * Listeners run on the thread that completes the task, so they add to the latency of every action: they must be cheap
+ * and must not block, and slow work such as I/O belongs on another thread. An exception thrown by a listener is logged
+ * and does not affect the task or its caller.
  *
  * @opensearch.experimental
  */
@@ -25,8 +25,19 @@ import org.opensearch.common.annotation.ExperimentalApi;
 public interface TaskOutcomeListener {
 
     /**
-     * Called when {@code task} is unregistered from the task manager. {@code outcome} is {@code null} when the code that completed the task
-     * did not supply one; today only actions run through {@code TransportAction#execute} supply it.
+     * Called when {@code task} is unregistered from the task manager, before the result is handed back to the caller. {@code outcome}
+     * is {@code null} when the code that completed the task did not supply one; today only actions run through
+     * {@code TransportAction#execute} supply it.
      */
     void onTaskCompleted(Task task, @Nullable TaskOutcome outcome);
+
+    /**
+     * Called after the listener passed to {@code TransportAction#execute(Request, ActionListener)} or its {@code TaskListener}
+     * variant has returned, including when it threw. Runs on that same thread, after unregistration has been attempted and
+     * after {@link #onTaskCompleted}, so it must be cheap and must not block. Fires once per such {@code execute} call, so
+     * actions executed through a node client from inside another action fire it too; filter on {@link Task#getAction()} or
+     * the parent task id. Tasks registered by a transport request handler do not fire it. If the listener forks or chains
+     * further calls, the response may not have been sent yet.
+     */
+    default void onTaskResponseDelivered(Task task) {}
 }
