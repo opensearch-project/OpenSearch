@@ -161,6 +161,7 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
     private final AllocationService allocationService;
     private final JoinHelper joinHelper;
     private final NodeRemovalClusterStateTaskExecutor nodeRemovalExecutor;
+    private final JoinDamping joinDamping;
     private final Supplier<CoordinationState.PersistedState> persistedStateSupplier;
     private final NoClusterManagerBlockService noClusterManagerBlockService;
     final Object mutex = new Object(); // package-private to allow tests to call methods that assert that the mutex is held
@@ -299,7 +300,17 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
             nodeHealthService,
             clusterManagerMetrics
         );
-        this.nodeRemovalExecutor = new NodeRemovalClusterStateTaskExecutor(allocationService, logger);
+        this.joinDamping = new JoinDamping(settings, clusterSettings, transportService.getThreadPool()::relativeTimeInMillis);
+        this.nodeRemovalExecutor = new NodeRemovalClusterStateTaskExecutor(allocationService, logger) {
+            @Override
+            public ClusterTasksResult<Task> execute(ClusterState currentState, List<Task> tasks) throws Exception {
+                final ClusterTasksResult<Task> result = super.execute(currentState, tasks);
+                // Counts every node-left removal (follower checker, lag detector, health check), once per node even if several
+                // paths fired for it. Nodes that JoinTaskExecutor trims while this node becomes leader are deliberately not counted.
+                tasks.stream().map(Task::node).filter(currentState.nodes()::nodeExists).distinct().forEach(joinDamping::onNodeRemoved);
+                return result;
+            }
+        };
         this.clusterApplier = clusterApplier;
         clusterManagerService.setClusterStateSupplier(this::getStateForClusterManagerService);
         this.reconfigurator = new Reconfigurator(settings, clusterSettings);
@@ -674,6 +685,18 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
             return;
         }
 
+        final Optional<String> joinRefusalReason = joinDamping.getJoinRefusalReason(joinRequest.getSourceNode());
+        if (joinRefusalReason.isPresent()) {
+            logger.debug("refusing join request from [{}]: {}", joinRequest.getSourceNode(), joinRefusalReason.get());
+            clusterManagerMetrics.incrementCounter(
+                clusterManagerMetrics.joinDampingRefusedCounter,
+                1.0,
+                Optional.of(Tags.create().addTag(FOLLOWER_NODE_ID_TAG, joinRequest.getSourceNode().getId()))
+            );
+            joinCallback.onFailure(new CoordinationStateRejectedException(joinRefusalReason.get()));
+            return;
+        }
+
         transportService.connectToNode(joinRequest.getSourceNode(), ActionListener.wrap(ignore -> {
             final ClusterState stateForJoinValidation = getStateForClusterManagerService();
             if (stateForJoinValidation.nodes().isLocalNodeElectedClusterManager()) {
@@ -766,6 +789,7 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
 
             if (prevMode == Mode.LEADER) {
                 cleanClusterManagerService();
+                joinDamping.clear();
             }
 
             if (applierState.nodes().getClusterManagerNodeId() != null) {
