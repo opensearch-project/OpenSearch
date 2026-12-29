@@ -444,7 +444,16 @@ final class DefaultSearchContext extends SearchContext {
         // initialize the filtering alias based on the provided filters
         try {
             final QueryBuilder queryBuilder = request.getAliasFilter().getQueryBuilder();
-            aliasFilter = queryBuilder == null ? null : queryBuilder.toQuery(queryShardContext);
+            if (queryBuilder == null) {
+                aliasFilter = null;
+            } else if (request.getAliasFilter().getScoringMode() == AliasFilter.ScoringMode.FILTERED_STATS) {
+                // Declares the alias filter as the population of this request's statistics, and enforces it as a filter.
+                // A filter that the request declared with VisibleSubsetQueryBuilder combines with it.
+                aliasFilter = queryBuilder.toQuery(queryShardContext);
+                searcher.visibleSubsetAliasFilter(aliasFilter);
+            } else {
+                aliasFilter = queryBuilder.toQuery(queryShardContext);
+            }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
