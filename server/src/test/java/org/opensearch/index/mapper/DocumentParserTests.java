@@ -3622,6 +3622,244 @@ public class DocumentParserTests extends MapperServiceTestCase {
         }
     }
 
+    public void testDisableObjectsParsesArrayValueAsWhole() throws Exception {
+        DocumentMapper mapper = createDocumentMapper(topMapping(b -> {
+            b.field("disable_objects", true);
+            b.startObject("properties");
+            {
+                b.startObject("loc").field("type", "geo_point").field("doc_values", false).endObject();
+                b.startObject("user.loc").field("type", "geo_point").field("doc_values", false).endObject();
+                b.startObject("items.loc").field("type", "geo_point").field("doc_values", false).endObject();
+                b.startObject("point");
+                {
+                    b.field("type", "geo_point");
+                    b.field("doc_values", false);
+                    b.field("copy_to", "location_copy");
+                }
+                b.endObject();
+                b.startObject("location_copy").field("type", "geo_point").field("doc_values", false).endObject();
+                b.startObject("tags").field("type", "keyword").endObject();
+                b.startObject("note").field("type", "keyword").endObject();
+            }
+            b.endObject();
+        }));
+
+        ParsedDocument point = mapper.parse(source(b -> b.array("loc", 74.0, 40.71)));
+        assertEquals(1, point.rootDoc().getFields("loc").length);
+        assertNull(point.dynamicMappingsUpdate());
+
+        ParsedDocument points = mapper.parse(source(b -> {
+            b.startArray("loc");
+            {
+                b.startArray().value(0).value(0).endArray();
+                b.startArray().value(1).value(1).endArray();
+            }
+            b.endArray();
+        }));
+        assertEquals(2, points.rootDoc().getFields("loc").length);
+        assertNull(points.dynamicMappingsUpdate());
+
+        ParsedDocument dotted = mapper.parse(source(b -> b.array("user.loc", 74.0, 40.71)));
+        assertEquals(1, dotted.rootDoc().getFields("user.loc").length);
+        assertNull(dotted.dynamicMappingsUpdate());
+
+        ParsedDocument nested = mapper.parse(source(b -> b.startObject("user").array("loc", 74.0, 40.71).endObject()));
+        assertEquals(1, nested.rootDoc().getFields("user.loc").length);
+        assertNull(nested.dynamicMappingsUpdate());
+
+        ParsedDocument arrayOfObjects = mapper.parse(source(b -> {
+            b.startArray("items");
+            {
+                b.startObject().array("loc", 74.0, 40.71).endObject();
+                b.startObject().array("loc", 10.0, 20.0).endObject();
+            }
+            b.endArray();
+        }));
+        assertEquals(2, arrayOfObjects.rootDoc().getFields("items.loc").length);
+        assertNull(arrayOfObjects.dynamicMappingsUpdate());
+
+        ParsedDocument copied = mapper.parse(source(b -> b.array("point", 74.0, 40.71)));
+        assertEquals(1, copied.rootDoc().getFields("point").length);
+        assertEquals(1, copied.rootDoc().getFields("location_copy").length);
+
+        // parsesArrayValue is false, so the array is still split per element
+        ParsedDocument tags = mapper.parse(source(b -> b.startArray("tags").value("a").value("b").endArray()));
+        assertEquals(4, tags.rootDoc().getFields("tags").length);
+        assertNull(tags.dynamicMappingsUpdate());
+
+        // Objects keep the existing flatten behavior.
+        ParsedDocument note = mapper.parse(source(b -> b.startObject("note").field("text", "hi").endObject()));
+        assertNotNull(note.rootDoc().getField("note.text"));
+        assertNull(note.rootDoc().getField("note"));
+    }
+
+    public void testDisableObjectsOnSubObjectParsesWholeValuesAndSplitsScalars() throws Exception {
+        DocumentMapper mapper = createDocumentMapper(topMapping(b -> {
+            b.startObject("properties");
+            {
+                b.startObject("payload");
+                {
+                    b.field("type", "object");
+                    b.field("disable_objects", true);
+                    b.startObject("properties");
+                    {
+                        b.startObject("tags").field("type", "keyword").endObject();
+                        b.startObject("loc").field("type", "geo_point").field("doc_values", false).endObject();
+                        b.startObject("user.loc").field("type", "geo_point").field("doc_values", false).endObject();
+                        b.startObject("items.loc").field("type", "geo_point").field("doc_values", false).endObject();
+                    }
+                    b.endObject();
+                }
+                b.endObject();
+            }
+            b.endObject();
+        }));
+
+        ParsedDocument doc = mapper.parse(source(b -> {
+            b.startObject("payload");
+            {
+                b.startArray("tags").value("a").value("b").endArray();
+                b.array("loc", 74.0, 40.71);
+                b.startObject("user").array("loc", 74.0, 40.71).endObject();
+                b.startArray("items");
+                {
+                    b.startObject().array("loc", 1.0, 2.0).endObject();
+                    b.startObject().array("loc", 3.0, 4.0).endObject();
+                }
+                b.endArray();
+            }
+            b.endObject();
+        }));
+
+        assertEquals(4, doc.rootDoc().getFields("payload.tags").length);
+        assertEquals(1, doc.rootDoc().getFields("payload.loc").length);
+        assertEquals(1, doc.rootDoc().getFields("payload.user.loc").length);
+        assertEquals(2, doc.rootDoc().getFields("payload.items.loc").length);
+        assertNull(doc.dynamicMappingsUpdate());
+
+        ParsedDocument dottedInSubObject = mapper.parse(source(b -> b.startObject("payload").array("user.loc", 74.0, 40.71).endObject()));
+        assertEquals(1, dottedInSubObject.rootDoc().getFields("payload.user.loc").length);
+        assertNull(dottedInSubObject.dynamicMappingsUpdate());
+
+        ParsedDocument dottedFromRoot = mapper.parse(source(b -> b.array("payload.user.loc", 74.0, 40.71)));
+        assertEquals(1, dottedFromRoot.rootDoc().getFields("payload.user.loc").length);
+        assertNull(dottedFromRoot.dynamicMappingsUpdate());
+    }
+
+    public void testDisableObjectsDynamicTemplatesParsesArrayValueAsWhole() throws Exception {
+        DocumentMapper rootMapper = createDocumentMapper(topMapping(b -> {
+            b.field("disable_objects", true);
+            b.startArray("dynamic_templates");
+            {
+                b.startObject();
+                {
+                    b.startObject("geo_points");
+                    {
+                        b.field("match", "*_loc");
+                        b.startObject("mapping").field("type", "geo_point").field("doc_values", false).endObject();
+                    }
+                    b.endObject();
+                }
+                b.endObject();
+            }
+            b.endArray();
+        }));
+
+        ParsedDocument rootDoc = rootMapper.parse(source(b -> {
+            b.array("home_loc", 74.0, 40.71);
+            b.startObject("user").array("work_loc", 10.0, 20.0).endObject();
+            b.startArray("items");
+            {
+                b.startObject().array("stop_loc", 1.0, 2.0).endObject();
+                b.startObject().array("stop_loc", 3.0, 4.0).endObject();
+            }
+            b.endArray();
+            b.startArray("tags").value("a").value("b").endArray();
+        }));
+
+        assertEquals(1, rootDoc.rootDoc().getFields("home_loc").length);
+        assertEquals(1, rootDoc.rootDoc().getFields("user.work_loc").length);
+        assertEquals(2, rootDoc.rootDoc().getFields("items.stop_loc").length);
+        assertEquals(2, rootDoc.rootDoc().getFields("tags").length);
+
+        Mapping rootUpdate = rootDoc.dynamicMappingsUpdate();
+        assertNotNull(rootUpdate);
+        assertTrue(rootUpdate.root().getMapper("home_loc") instanceof GeoPointFieldMapper);
+        assertNull(rootUpdate.root().getMapper("user"));
+        assertTrue(rootUpdate.root().getMapper("user.work_loc") instanceof GeoPointFieldMapper);
+        assertNull(rootUpdate.root().getMapper("items"));
+        assertTrue(rootUpdate.root().getMapper("items.stop_loc") instanceof GeoPointFieldMapper);
+
+        DocumentMapper subObjectMapper = createDocumentMapper(topMapping(b -> {
+            b.startArray("dynamic_templates");
+            {
+                b.startObject();
+                {
+                    b.startObject("geo_points");
+                    {
+                        b.field("match", "*_loc");
+                        b.startObject("mapping").field("type", "geo_point").field("doc_values", false).endObject();
+                    }
+                    b.endObject();
+                }
+                b.endObject();
+            }
+            b.endArray();
+            b.startObject("properties");
+            {
+                b.startObject("payload").field("type", "object").field("disable_objects", true).endObject();
+            }
+            b.endObject();
+        }));
+
+        ParsedDocument subDoc = subObjectMapper.parse(source(b -> {
+            b.startObject("payload");
+            {
+                b.array("home_loc", 74.0, 40.71);
+                b.startObject("user").array("work_loc", 10.0, 20.0).endObject();
+            }
+            b.endObject();
+        }));
+
+        assertEquals(1, subDoc.rootDoc().getFields("payload.home_loc").length);
+        assertEquals(1, subDoc.rootDoc().getFields("payload.user.work_loc").length);
+        Mapping subUpdate = subDoc.dynamicMappingsUpdate();
+        assertNotNull(subUpdate);
+        ObjectMapper payloadUpdate = (ObjectMapper) subUpdate.root().getMapper("payload");
+        assertNotNull(payloadUpdate);
+        assertTrue(payloadUpdate.getMapper("home_loc") instanceof GeoPointFieldMapper);
+        assertNull(payloadUpdate.getMapper("user"));
+        assertTrue(payloadUpdate.getMapper("user.work_loc") instanceof GeoPointFieldMapper);
+    }
+
+    public void testDisableObjectsStrictModeWithMappedArrayOfObjects() throws Exception {
+        DocumentMapper mapper = createDocumentMapper(topMapping(b -> {
+            b.field("disable_objects", true);
+            b.field("dynamic", "strict");
+            b.startObject("properties");
+            {
+                b.startObject("items.name").field("type", "keyword").endObject();
+                b.startObject("items.loc").field("type", "geo_point").field("doc_values", false).endObject();
+            }
+            b.endObject();
+        }));
+
+        ParsedDocument doc = mapper.parse(source(b -> {
+            b.startArray("items");
+            {
+                b.startObject().field("name", "a").array("loc", 74.0, 40.71).endObject();
+                b.startObject().field("name", "b").array("loc", 10.0, 20.0).endObject();
+            }
+            b.endArray();
+        }));
+
+        assertEquals(4, doc.rootDoc().getFields("items.name").length);
+        assertEquals(2, doc.rootDoc().getFields("items.loc").length);
+        assertNull(doc.dynamicMappingsUpdate());
+
+        expectThrows(StrictDynamicMappingException.class, () -> mapper.parse(source(b -> b.startArray("unknown").value("a").endArray())));
+    }
+
     public void testGeoPointWithCopyTo() throws Exception {
         DocumentMapper mapper = createDocumentMapper(mapping(b -> {
             b.startObject("point");
