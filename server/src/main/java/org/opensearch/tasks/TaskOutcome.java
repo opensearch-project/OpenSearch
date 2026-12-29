@@ -15,8 +15,12 @@ import java.util.Objects;
 
 /**
  * The outcome of a completed task: whether it succeeded, and, when it failed, the exception that
- * failed it. Passed to {@link TaskManager.TaskEventListeners#onTaskCompleted(Task, TaskOutcome)} so
- * a listener can tell success from failure without re-running the action.
+ * failed it. Passed to {@link TaskOutcomeListener#onTaskCompleted(Task, TaskOutcome)} so a listener can
+ * tell success from failure without re-running the action.
+ * <p>
+ * It reports the action's own result, not whether the response reached the caller or the client: it is
+ * reported before the caller's listener runs, so a {@link #SUCCESS} stands even if that listener throws or
+ * rendering the response fails afterwards.
  *
  * @opensearch.experimental
  */

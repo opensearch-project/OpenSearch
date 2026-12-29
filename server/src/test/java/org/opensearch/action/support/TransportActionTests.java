@@ -77,12 +77,7 @@ public class TransportActionTests extends OpenSearchTestCase {
     public void testSuccessOutcomeIsCarriedToCompletion() {
         TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
         AtomicReference<TaskOutcome> outcome = new AtomicReference<>();
-        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
-            @Override
-            public void onTaskCompleted(Task task, TaskOutcome o) {
-                outcome.set(o);
-            }
-        });
+        taskManager.addTaskOutcomeListener((task, o) -> { outcome.set(o); });
 
         action(taskManager, false).execute(new TestRequest(), new ActionListener<>() {
             @Override
@@ -99,12 +94,7 @@ public class TransportActionTests extends OpenSearchTestCase {
     public void testFailureOutcomeIsCarriedToCompletion() {
         TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
         AtomicReference<TaskOutcome> outcome = new AtomicReference<>();
-        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
-            @Override
-            public void onTaskCompleted(Task task, TaskOutcome o) {
-                outcome.set(o);
-            }
-        });
+        taskManager.addTaskOutcomeListener((task, o) -> { outcome.set(o); });
 
         action(taskManager, true).execute(new TestRequest(), new ActionListener<>() {
             @Override
@@ -121,12 +111,7 @@ public class TransportActionTests extends OpenSearchTestCase {
 
     /** Registers a listener counting onTaskCompleted(Task, TaskOutcome). */
     private static void register(TaskManager taskManager, AtomicInteger completed) {
-        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
-            @Override
-            public void onTaskCompleted(Task task, TaskOutcome o) {
-                completed.incrementAndGet();
-            }
-        });
+        taskManager.addTaskOutcomeListener((task, o) -> { completed.incrementAndGet(); });
     }
 
     /**
@@ -202,12 +187,7 @@ public class TransportActionTests extends OpenSearchTestCase {
 
     public void testCompletionListenerExceptionDoesNotReachCaller() {
         TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
-        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
-            @Override
-            public void onTaskCompleted(Task task, TaskOutcome outcome) {
-                throw new RuntimeException("listener boom");
-            }
-        });
+        taskManager.addTaskOutcomeListener((task, outcome) -> { throw new RuntimeException("listener boom"); });
         AtomicInteger responses = new AtomicInteger();
         AtomicReference<Exception> failure = new AtomicReference<>();
 

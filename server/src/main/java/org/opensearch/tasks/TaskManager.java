@@ -44,7 +44,6 @@ import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.SetOnce;
-import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.lease.Releasables;
 import org.opensearch.common.settings.ClusterSettings;
@@ -133,6 +132,8 @@ public class TaskManager implements ClusterStateApplier {
     private volatile boolean taskResourceConsumersEnabled;
     private final Set<Consumer<Task>> taskResourceConsumer;
     private final List<TaskEventListeners> taskEventListeners = new ArrayList<>();
+    private final List<TaskOutcomeListener> taskOutcomeListeners = new ArrayList<>();
+    private final Set<Object> failedListeners = ConcurrentCollections.newConcurrentSet();
 
     public static TaskManager createTaskManagerWithClusterSettings(
         Settings settings,
@@ -155,31 +156,22 @@ public class TaskManager implements ClusterStateApplier {
 
     /**
      * Listener that gets invoked during an event such as task cancellation/completion.
-     *
-     * The interface is left unannotated: marking it {@code @ExperimentalApi} makes the API annotation
-     * processor require {@code CancellableTask} (referenced by {@link #onTaskCancelled}) to be annotated
-     * too. The new method below carries {@code @ExperimentalApi} individually.
      */
     public interface TaskEventListeners {
         default void onTaskCancelled(CancellableTask task) {}
 
         default void onTaskCompleted(Task task) {}
-
-        /**
-         * Invoked when a task completes, carrying its {@link TaskOutcome}. The default delegates to
-         * {@link #onTaskCompleted(Task)} so existing listeners keep working; {@code outcome} is
-         * {@code null} when the completion point did not supply one.
-         *
-         * @opensearch.experimental
-         */
-        @ExperimentalApi
-        default void onTaskCompleted(Task task, @Nullable TaskOutcome outcome) {
-            onTaskCompleted(task);
-        }
     }
 
     public void addTaskEventListeners(TaskEventListeners taskEventListeners) {
         this.taskEventListeners.add(taskEventListeners);
+    }
+
+    /**
+     * Adds a listener notified with each task's {@link TaskOutcome} when the task is unregistered.
+     */
+    public void addTaskOutcomeListener(TaskOutcomeListener taskOutcomeListener) {
+        this.taskOutcomeListeners.add(taskOutcomeListener);
     }
 
     public void registerTaskResourceConsumer(Consumer<Task> consumer) {
@@ -295,7 +287,7 @@ public class TaskManager implements ClusterStateApplier {
             try {
                 taskEventListener.onTaskCancelled(task);
             } catch (Exception e) {
-                logger.error("task event listener failed on task cancelled for task [{}]", task.getId(), e);
+                logListenerFailure(taskEventListener, "task cancelled", task, e);
             }
         }
         if (holder != null) {
@@ -314,7 +306,7 @@ public class TaskManager implements ClusterStateApplier {
     }
 
     /**
-     * Unregister the task, carrying its {@link TaskOutcome} to the completion listeners. {@code outcome}
+     * Unregister the task, carrying its {@link TaskOutcome} to the {@link TaskOutcomeListener}s. {@code outcome}
      * is {@code null} when the caller does not know it (every caller other than the
      * {@code TransportAction#execute(Request, ...)} wrappers). This is the method a subclass overrides to observe
      * unregistration (see MockTaskManager).
@@ -323,9 +315,16 @@ public class TaskManager implements ClusterStateApplier {
         logger.trace("unregister task for id: {}", task.getId());
         for (TaskEventListeners taskEventListener : taskEventListeners) {
             try {
-                taskEventListener.onTaskCompleted(task, outcome);
+                taskEventListener.onTaskCompleted(task);
             } catch (Exception e) {
-                logger.error("task event listener failed on task completed for task [{}]", task.getId(), e);
+                logListenerFailure(taskEventListener, "task completed", task, e);
+            }
+        }
+        for (TaskOutcomeListener taskOutcomeListener : taskOutcomeListeners) {
+            try {
+                taskOutcomeListener.onTaskCompleted(task, outcome);
+            } catch (Exception e) {
+                logListenerFailure(taskOutcomeListener, "task completed", task, e);
             }
         }
 
@@ -352,6 +351,26 @@ public class TaskManager implements ClusterStateApplier {
             }
         } else {
             return tasks.remove(task.getId());
+        }
+    }
+
+    // A listener that keeps throwing would log on every task, so only its first failure is logged at ERROR.
+    private void logListenerFailure(Object listener, String event, Task task, Exception e) {
+        if (failedListeners.add(listener)) {
+            logger.error(
+                () -> new ParameterizedMessage(
+                    "task event listener [{}] failed on {} for task [{}]; its later failures are logged at DEBUG",
+                    listener,
+                    event,
+                    task.getId()
+                ),
+                e
+            );
+        } else {
+            logger.debug(
+                () -> new ParameterizedMessage("task event listener [{}] failed on {} for task [{}]", listener, event, task.getId()),
+                e
+            );
         }
     }
 
