@@ -701,7 +701,7 @@ public class RemoteStoreRefreshListenerTests extends IndexShardTestCase {
             false
         );
 
-        assertBusy(() -> assertTrue(tuple.v2().getRemoteSegmentTransferTracker(indexShard.shardId()).getTotalUploadsFailed() >= 1));
+        assertBusy(() -> assertEquals(1, tuple.v2().getRemoteSegmentTransferTracker(indexShard.shardId()).getTotalUploadsFailed()));
         assertBusy(() -> assertEquals(0, refreshCountLatch.getCount()));
         assertEquals(1, reachedCheckpointPublishLatch.getCount());
     }

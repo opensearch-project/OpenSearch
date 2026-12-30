@@ -10,15 +10,19 @@ package org.opensearch.remotestore;
 
 import org.opensearch.action.admin.cluster.remotestore.restore.RestoreRemoteStoreRequest;
 import org.opensearch.action.admin.cluster.remotestore.restore.RestoreRemoteStoreResponse;
+import org.opensearch.action.admin.indices.refresh.RefreshResponse;
 import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.cluster.health.ClusterHealthStatus;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.common.unit.ByteSizeUnit;
 import org.opensearch.core.index.Index;
 import org.opensearch.index.IndexService;
+import org.opensearch.index.remote.RemoteSegmentTransferTracker;
+import org.opensearch.index.remote.RemoteStoreStatsTrackerFactory;
 import org.opensearch.index.shard.IndexShard;
 import org.opensearch.index.store.remote.metadata.RemoteSegmentMetadata;
 import org.opensearch.indices.IndicesService;
@@ -514,6 +518,135 @@ public class RemoteStoreRestoreIT extends BaseRemoteStoreRestoreIT {
             Repository segmentRepo = repositoriesService.repository(REPOSITORY_NAME);
             assertNull(segmentRepo.getMetadata().settings().get("max_remote_download_bytes_per_sec"));
         }
+    }
+
+    /**
+     * End-to-end regression test for overlapping refresh during a retried remote segment upload.
+     * Fails one segment upload so a retry is scheduled, slows down the retry while indexing and refreshing
+     * additional acknowledged documents, then loses the primary before the newer refresh uploads its segments
+     * and restores from remote store to verify no acknowledged documents are lost.
+     */
+    public void testRestoreAfterOverlappingRefreshDuringRetriedSegmentUpload() throws Exception {
+        clusterSettingsSuppliedByTest = true;
+        Path segmentRepoPath = randomRepoPath();
+        Path tlogRepoPath = randomRepoPath();
+        prepareCluster(
+            1,
+            2,
+            INDEX_NAME,
+            0,
+            1,
+            buildRemoteStoreNodeAttributes(REPOSITORY_NAME, segmentRepoPath, REPOSITORY_2_NAME, tlogRepoPath, false)
+        );
+
+        String primaryNode = primaryNodeName(INDEX_NAME);
+        IndexShard primaryShard = getIndexShard(primaryNode, INDEX_NAME);
+        RemoteSegmentTransferTracker tracker = internalCluster().getInstance(RemoteStoreStatsTrackerFactory.class, primaryNode)
+            .getRemoteSegmentTransferTracker(primaryShard.shardId());
+
+        int initialDocs = 5;
+        for (int i = 0; i < initialDocs; i++) {
+            indexSingleDoc(INDEX_NAME);
+        }
+        refresh(INDEX_NAME);
+        assertBusy(() -> assertTrue(primaryShard.isRemoteSegmentStoreInSync()), 30, TimeUnit.SECONDS);
+
+        // Fail segment uploads (segment repository only) so the next refresh schedules an async retry.
+        updateSegmentRepository(segmentRepoPath, 100, 0);
+        long failedBefore = tracker.getTotalUploadsFailed();
+
+        int retriedBatchDocs = 5;
+        for (int i = 0; i < retriedBatchDocs; i++) {
+            indexSingleDoc(INDEX_NAME);
+        }
+        refresh(INDEX_NAME);
+        assertBusy(() -> {
+            assertTrue(tracker.getTotalUploadsFailed() > failedBefore);
+            assertFalse(primaryShard.isRemoteSegmentStoreInSync());
+        }, 30, TimeUnit.SECONDS);
+
+        // Allow the scheduled retry to proceed, but slow segment repository writes down so it stays in flight.
+        long succeededBeforeRetry = tracker.getTotalUploadsSucceeded();
+        updateSegmentRepository(segmentRepoPath, 0, 3);
+
+        // Wait until the retry has acquired its catalog snapshot and is actively uploading segment bytes.
+        assertBusy(() -> {
+            assertTrue(tracker.getInflightUploads() > 0);
+            assertTrue(tracker.getInflightUploadBytes() > 0);
+        }, 30, TimeUnit.SECONDS);
+
+        // Index additional acknowledged documents (persisted to remote translog, which is not failed/slowed)
+        // and trigger an overlapping refresh while the retry upload is still in flight.
+        int overlappingBatchDocs = 5;
+        for (int i = 0; i < overlappingBatchDocs; i++) {
+            indexSingleDoc(INDEX_NAME);
+        }
+        long localRefreshSeqNoBeforeOverlap = tracker.getLocalRefreshSeqNo();
+
+        ActionFuture<RefreshResponse> overlappingRefresh = client(internalCluster().getClusterManagerName()).admin()
+            .indices()
+            .prepareRefresh(INDEX_NAME)
+            .execute();
+        try {
+            // Confirm the overlapping refresh ran beforeRefresh() (advancing currentOngoingRefreshCheckpoint)
+            // and entered afterRefresh() (incrementing localRefreshSeqNo before blocking on the listener lock)
+            // while the retried upload for the older batch is still running.
+            assertBusy(() -> assertTrue(tracker.getLocalRefreshSeqNo() > localRefreshSeqNoBeforeOverlap), 30, TimeUnit.SECONDS);
+
+            // Wait for the retried upload (which contains only the older segments) to upload its metadata.
+            assertBusy(() -> assertTrue(tracker.getTotalUploadsSucceeded() > succeededBeforeRetry), 60, TimeUnit.SECONDS);
+
+            // Fail further segment uploads immediately so the overlapping refresh cannot overwrite the
+            // retry's remote metadata while the primary shuts down.
+            updateSegmentRepository(segmentRepoPath, 100, 0);
+            assertEquals(succeededBeforeRetry + 1, tracker.getTotalUploadsSucceeded());
+
+            internalCluster().stopRandomNode(InternalTestCluster.nameFilter(primaryNode));
+            ensureRed(INDEX_NAME);
+        } finally {
+            try {
+                overlappingRefresh.get(30, TimeUnit.SECONDS);
+            } catch (Exception ignored) {
+                // Expected if the primary node is stopped before the overlapping refresh completes.
+            }
+        }
+
+        // Re-enable segment repository and restore from remote store; all acknowledged documents must survive.
+        updateSegmentRepository(segmentRepoPath, 0, 0);
+        restore(INDEX_NAME);
+        ensureGreen(INDEX_NAME);
+        refresh(INDEX_NAME);
+
+        int totalDocs = initialDocs + retriedBatchDocs + overlappingBatchDocs;
+        assertBusy(
+            () -> assertHitCount(client().prepareSearch(INDEX_NAME).setSize(0).setTrackTotalHits(true).get(), totalDocs),
+            30,
+            TimeUnit.SECONDS
+        );
+    }
+
+    private void updateSegmentRepository(Path segmentRepoPath, int failRate, int slowdownSeconds) {
+        ClusterService clusterService = internalCluster().getInstance(ClusterService.class);
+        DiscoveryNode node = clusterService.localNode();
+        String settingsAttributeKeyPrefix = String.format(
+            Locale.getDefault(),
+            REMOTE_STORE_REPOSITORY_SETTINGS_ATTRIBUTE_KEY_PREFIX,
+            REPOSITORY_NAME
+        );
+        Settings.Builder settings = Settings.builder();
+        node.getAttributes()
+            .keySet()
+            .stream()
+            .filter(key -> key.startsWith(settingsAttributeKeyPrefix))
+            .forEach(key -> settings.put(key.replace(settingsAttributeKeyPrefix, ""), node.getAttributes().get(key)));
+        settings.put("location", segmentRepoPath);
+        if (failRate > 0) {
+            settings.put(ReloadableFsRepository.REPOSITORIES_FAILRATE_SETTING.getKey(), failRate);
+        }
+        if (slowdownSeconds > 0) {
+            settings.put(ReloadableFsRepository.REPOSITORIES_SLOWDOWN_SETTING.getKey(), slowdownSeconds);
+        }
+        createRepository(REPOSITORY_NAME, ReloadableFsRepository.TYPE, settings);
     }
 
     // TODO: Restore flow - index aliases
