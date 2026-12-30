@@ -39,11 +39,12 @@ import org.opensearch.wlm.stats.WorkloadGroupStats;
 import org.opensearch.wlm.stats.WorkloadGroupStats.WorkloadGroupStatsHolder;
 
 import java.io.IOException;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 
@@ -74,6 +75,7 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
     private final ClusterService clusterService;
     private final WorkloadManagementSettings workloadManagementSettings;
     private Set<WorkloadGroup> activeWorkloadGroups;
+    private volatile Map<String, WorkloadGroup> activeWorkloadGroupsById;
     private final Set<WorkloadGroup> deletedWorkloadGroups;
     private final NodeDuressTrackers nodeDuressTrackers;
     private final WorkloadGroupsStateAccessor workloadGroupsStateAccessor;
@@ -164,6 +166,7 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         this.workloadManagementSettings = workloadManagementSettings;
         this.nodeDuressTrackers = nodeDuressTrackers;
         this.activeWorkloadGroups = activeWorkloadGroups;
+        this.activeWorkloadGroupsById = workloadGroupsById(activeWorkloadGroups);
         this.throttlingConfigured = anyGroupConfiguresThrottling(activeWorkloadGroups);
         this.queueSizePerBucketByGroup = queueSizesByGroup(activeWorkloadGroups);
         this.hasWorkloadGroups = activeWorkloadGroups.isEmpty() == false;
@@ -256,10 +259,22 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
             }
         }
         this.activeWorkloadGroups = new HashSet<>(currentMetadata.workloadGroups().values());
+        this.activeWorkloadGroupsById = workloadGroupsById(currentWorkloadGroups.values());
         this.throttlingConfigured = anyGroupConfiguresThrottling(currentWorkloadGroups.values());
         this.queueSizePerBucketByGroup = queueSizesByGroup(currentWorkloadGroups.values());
         this.hasWorkloadGroups = activeWorkloadGroups.isEmpty() == false;
         nodeThrottleService.sweepGroupsAsync(changedGroupIds);
+    }
+
+    private static Map<String, WorkloadGroup> workloadGroupsById(Collection<WorkloadGroup> workloadGroups) {
+        if (workloadGroups.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<String, WorkloadGroup> byId = HashMap.newHashMap(workloadGroups.size());
+        for (WorkloadGroup workloadGroup : workloadGroups) {
+            byId.put(workloadGroup.get_id(), workloadGroup);
+        }
+        return Collections.unmodifiableMap(byId);
     }
 
     private static boolean anyGroupConfiguresThrottling(Iterable<WorkloadGroup> workloadGroups) {
@@ -370,53 +385,47 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         }
 
         // Rejections do not happen for MONITOR mode and only happen for SOFT mode when the node is in duress.
-        Optional<WorkloadGroup> optionalWorkloadGroup = activeWorkloadGroups.stream()
-            .filter(x -> x.get_id().equals(workloadGroupId))
-            .findFirst();
-
-        if (optionalWorkloadGroup.isPresent()) {
-            MutableWorkloadGroupFragment.ResiliencyMode resiliencyMode = optionalWorkloadGroup.get().getResiliencyMode();
-            if (resiliencyMode == MutableWorkloadGroupFragment.ResiliencyMode.MONITOR
-                || (resiliencyMode == MutableWorkloadGroupFragment.ResiliencyMode.SOFT && !nodeDuressTrackers.isNodeInDuress())) {
-                return;
-            }
+        WorkloadGroup workloadGroup = activeWorkloadGroupsById.get(workloadGroupId);
+        if (workloadGroup == null) {
+            return;
         }
 
-        optionalWorkloadGroup.ifPresent(workloadGroup -> {
-            boolean reject = false;
-            final StringBuilder reason = new StringBuilder();
-            for (ResourceType resourceType : TRACKED_RESOURCES) {
-                if (workloadGroup.getResourceLimits().containsKey(resourceType)) {
-                    final double threshold = getNormalisedRejectionThreshold(
-                        workloadGroup.getResourceLimits().get(resourceType),
-                        resourceType
-                    );
-                    final double lastRecordedUsage = workloadGroupState.getResourceState().get(resourceType).getLastRecordedUsage();
-                    if (threshold < lastRecordedUsage) {
-                        reject = true;
-                        reason.append(resourceType)
-                            .append(" limit is breaching for workload group ")
-                            .append(workloadGroup.get_id())
-                            .append(", ")
-                            .append(threshold)
-                            .append(" < ")
-                            .append(lastRecordedUsage)
-                            .append(", wlm mode is ")
-                            .append(workloadGroup.getResiliencyMode())
-                            .append(". ");
-                        workloadGroupState.getResourceState().get(resourceType).rejections.inc();
-                        // should not double count even if both the resource limits are breaching
-                        break;
-                    }
+        MutableWorkloadGroupFragment.ResiliencyMode resiliencyMode = workloadGroup.getResiliencyMode();
+        if (resiliencyMode == MutableWorkloadGroupFragment.ResiliencyMode.MONITOR
+            || (resiliencyMode == MutableWorkloadGroupFragment.ResiliencyMode.SOFT && !nodeDuressTrackers.isNodeInDuress())) {
+            return;
+        }
+
+        boolean reject = false;
+        final StringBuilder reason = new StringBuilder();
+        for (ResourceType resourceType : TRACKED_RESOURCES) {
+            if (workloadGroup.getResourceLimits().containsKey(resourceType)) {
+                final double threshold = getNormalisedRejectionThreshold(workloadGroup.getResourceLimits().get(resourceType), resourceType);
+                final double lastRecordedUsage = workloadGroupState.getResourceState().get(resourceType).getLastRecordedUsage();
+                if (threshold < lastRecordedUsage) {
+                    reject = true;
+                    reason.append(resourceType)
+                        .append(" limit is breaching for workload group ")
+                        .append(workloadGroup.get_id())
+                        .append(", ")
+                        .append(threshold)
+                        .append(" < ")
+                        .append(lastRecordedUsage)
+                        .append(", wlm mode is ")
+                        .append(workloadGroup.getResiliencyMode())
+                        .append(". ");
+                    workloadGroupState.getResourceState().get(resourceType).rejections.inc();
+                    // should not double count even if both the resource limits are breaching
+                    break;
                 }
             }
-            if (reject) {
-                workloadGroupState.totalRejections.inc();
-                throw new OpenSearchRejectedExecutionException(
-                    "WorkloadGroup " + workloadGroupId + " is already contended. " + reason.toString()
-                );
-            }
-        });
+        }
+        if (reject) {
+            workloadGroupState.totalRejections.inc();
+            throw new OpenSearchRejectedExecutionException(
+                "WorkloadGroup " + workloadGroupId + " is already contended. " + reason.toString()
+            );
+        }
     }
 
     /** Late-binds the cluster-level ({@code shared_limit}) tier, which needs the transport service built after this one. */
@@ -819,8 +828,7 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         WorkloadGroupTask task = (WorkloadGroupTask) t;
         boolean isInvalidWorkloadGroupTask = true;
         if (task.isWorkloadGroupSet() && !WorkloadGroupTask.DEFAULT_WORKLOAD_GROUP_ID_SUPPLIER.get().equals(task.getWorkloadGroupId())) {
-            isInvalidWorkloadGroupTask = activeWorkloadGroups.stream()
-                .noneMatch(workloadGroup -> workloadGroup.get_id().equals(task.getWorkloadGroupId()));
+            isInvalidWorkloadGroupTask = activeWorkloadGroupsById.containsKey(task.getWorkloadGroupId()) == false;
         }
         return workloadManagementSettings.getWlmMode() != WlmMode.ENABLED || isInvalidWorkloadGroupTask;
     }
@@ -837,10 +845,7 @@ public class WorkloadGroupService extends AbstractLifecycleComponent
         String workloadGroupId = workloadGroupTask.getWorkloadGroupId();
 
         // set the default workloadGroupId if not existing in the active workload groups
-        String finalWorkloadGroupId = workloadGroupId;
-        boolean exists = activeWorkloadGroups.stream().anyMatch(workloadGroup -> workloadGroup.get_id().equals(finalWorkloadGroupId));
-
-        if (!exists) {
+        if (activeWorkloadGroupsById.containsKey(workloadGroupId) == false) {
             workloadGroupId = WorkloadGroupTask.DEFAULT_WORKLOAD_GROUP_ID_SUPPLIER.get();
         }
 
