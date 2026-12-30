@@ -57,6 +57,11 @@ public class TraceableHttpChannel implements HttpChannel {
     }
 
     @Override
+    public HttpChannel unwrap() {
+        return delegate.unwrap();
+    }
+
+    @Override
     public void handleException(Exception ex) {
         span.addEvent("The HttpChannel was closed without sending the response");
         span.setError(ex);
