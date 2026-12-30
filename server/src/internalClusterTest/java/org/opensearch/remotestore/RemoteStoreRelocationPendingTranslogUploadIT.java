@@ -45,7 +45,6 @@ import java.util.Collection;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -53,20 +52,9 @@ import static java.util.Collections.singletonMap;
 import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertAcked;
 
 /**
- * Primary relocation of a remote-store index under REQUEST durability must not lose acknowledged operations.
- * <p>
- * Under REQUEST durability a write is acknowledged after {@code RemoteFsTranslog.ensureSynced}; when another upload holds the
- * single sync permit, {@code ensureSynced} returns {@code false} without uploading and the write is still acknowledged, with the
- * operation only in the local writer. The hand-off ({@code IndexShard.relocated}) drains uploads and then hands over to a target
- * that rebuilds from the remote store; anything not uploaded by then is lost. Lost operations below the remote translog's
- * highest sequence number leave a gap that pins the new primary's local checkpoint and, with it, translog trimming
- * ({@code minSeqNoToKeep}) for the life of that primary; lost operations above it simply vanish and their sequence numbers
- * are reused.
- * <p>
- * The interleaving is made deterministic with three controls: a test token filter parks document B inside analysis after its
- * sequence number is assigned; the recovery is held just before FINALIZE so the writes fall after the phase-2 history
- * snapshot (whose refresh uploads segments at the processed checkpoint and would otherwise protect them); and the sync permit is
- * held while B and D are acknowledged, standing in for an in-flight background upload.
+ * Verifies remote-translog durability across primary relocation. REQUEST-durability writes must be uploaded before acknowledgement,
+ * while acknowledged ASYNC-durability writes that are still local must be uploaded by the final relocation hand-off. Recovery is held
+ * before FINALIZE so the writes land after the phase-2 history snapshot and must be recovered from the remote translog.
  */
 @OpenSearchIntegTestCase.ClusterScope(scope = OpenSearchIntegTestCase.Scope.TEST, numDataNodes = 0)
 public class RemoteStoreRelocationPendingTranslogUploadIT extends RemoteStoreBaseIntegTestCase {
@@ -127,7 +115,7 @@ public class RemoteStoreRelocationPendingTranslogUploadIT extends RemoteStoreBas
             .build();
     }
 
-    public void testAckedOperationsPendingUploadSurviveRelocation() throws Exception {
+    public void testRequestDurabilityWritesCompleteBeforeRelocationHandoff() throws Exception {
         blockedDocArrived = new CountDownLatch(1);
         releaseBlockedDoc = new CountDownLatch(1);
 
@@ -189,7 +177,6 @@ public class RemoteStoreRelocationPendingTranslogUploadIT extends RemoteStoreBas
             }
             connection.sendRequest(requestId, action, request, options);
         });
-        final AtomicReference<Releasable> permitHolder = new AtomicReference<>();
         try {
             assertAcked(
                 client().admin()
@@ -202,7 +189,7 @@ public class RemoteStoreRelocationPendingTranslogUploadIT extends RemoteStoreBas
             assertTrue("recovery never reached FINALIZE", finalizeReached.await(60, TimeUnit.SECONDS));
             assertEquals("phase 1/2 refreshed at checkpoint of A", seqA, sourceEngine.lastRefreshedCheckpoint());
 
-            // B takes seqNo A+1 and parks in analysis; C takes A+2 and is uploaded. Remote translog now ends at A+2 without A+1.
+            // B takes seqNo A+1 and parks in analysis; C takes A+2 and is uploaded first.
             ActionFuture<IndexResponse> bFuture = client().prepareIndex(INDEX_NAME).setId("B").setSource("text", BLOCK_TOKEN).execute();
             assertTrue("B never reached the blocking token filter", blockedDocArrived.await(30, TimeUnit.SECONDS));
             final long genC = sourceTranslog.currentFileGeneration();
@@ -210,40 +197,27 @@ public class RemoteStoreRelocationPendingTranslogUploadIT extends RemoteStoreBas
             final long seqC = c.getSeqNo();
             assertEquals(seqA + 2, seqC);
             assertBusy(() -> assertTrue(sourceTranslog.allUploaded().contains(Translog.getFilename(genC))));
-            final long genPending = sourceTranslog.currentFileGeneration();
-            assertTrue(genPending > genC);
 
-            // Hold the sync permit (stands in for an in-flight background upload), then release B and index D.
-            // Both are acknowledged while their generation is local-only.
-            permitHolder.set(sourceEngine.translogManager().drainSync());
+            // Release B and then write D. A successful response now means each generation is already remote.
+            final long genB = sourceTranslog.currentFileGeneration();
             releaseBlockedDoc.countDown();
             IndexResponse b = bFuture.actionGet(TimeValue.timeValueSeconds(30));
             assertEquals(RestStatus.CREATED, b.status());
             final long seqB = b.getSeqNo();
             assertEquals(seqA + 1, seqB);
+            assertBusy(() -> assertTrue(sourceTranslog.allUploaded().contains(Translog.getFilename(genB))));
+
+            final long genD = sourceTranslog.currentFileGeneration();
             IndexResponse d = client().prepareIndex(INDEX_NAME).setId("D").setSource("text", "delta").get();
             assertEquals(RestStatus.CREATED, d.status());
             final long seqD = d.getSeqNo();
             assertEquals(seqC + 1, seqD);
+            assertBusy(() -> assertTrue(sourceTranslog.allUploaded().contains(Translog.getFilename(genD))));
             assertEquals(seqD, source.getProcessedLocalCheckpoint());
-            assertEquals("B and D not persisted: their syncs were skipped", seqA, source.getLocalCheckpoint());
-            assertEquals(genPending, sourceTranslog.currentFileGeneration());
-            assertFalse("B and D's generation is local-only", sourceTranslog.allUploaded().contains(Translog.getFilename(genPending)));
+            assertEquals(seqD, source.getLocalCheckpoint());
 
-            // Let the recovery continue. relocated() blocks operations and syncAndDrainForRelocation() waits for the permit we hold.
+            // Continue recovery only after every successful write is remotely durable.
             releaseFinalize.countDown();
-            assertBusy(
-                () -> assertEquals(
-                    "relocated() should be waiting with operations blocked",
-                    IndexShard.OPERATIONS_BLOCKED,
-                    source.getActiveOperationsCount()
-                ),
-                60,
-                TimeUnit.SECONDS
-            );
-            // Hand the permit to syncAndDrainForRelocation(). It must upload the pending generation and retain the permit.
-            permitHolder.get().close();
-
             ensureGreen(TimeValue.timeValueSeconds(60), INDEX_NAME);
             assertBusy(() -> {
                 assertEquals(
@@ -262,8 +236,9 @@ public class RemoteStoreRelocationPendingTranslogUploadIT extends RemoteStoreBas
                 assertEquals(targetNode, primaryNodeName(INDEX_NAME));
             }, 60, TimeUnit.SECONDS);
 
-            // The hand-off uploaded B and D's generation.
-            assertTrue(sourceTranslog.allUploaded().contains(Translog.getFilename(genPending)));
+            // B and D were already uploaded before the hand-off completed.
+            assertTrue(sourceTranslog.allUploaded().contains(Translog.getFilename(genB)));
+            assertTrue(sourceTranslog.allUploaded().contains(Translog.getFilename(genD)));
 
             // New primary: complete history, both acknowledged documents present, no reused sequence number.
             final IndexShard target = getIndexShard(targetNode, INDEX_NAME);
@@ -296,8 +271,111 @@ public class RemoteStoreRelocationPendingTranslogUploadIT extends RemoteStoreBas
         } finally {
             releaseBlockedDoc.countDown();
             releaseFinalize.countDown();
-            Releasables.close(permitHolder.get());
             sourceTransport.clearAllRules();
         }
     }
+
+    public void testAsyncDurabilityPendingOperationUploadedAtRelocationHandoff() throws Exception {
+        internalCluster().startClusterManagerOnlyNode();
+        internalCluster().startDataOnlyNodes(2);
+
+        Settings indexSettings = Settings.builder()
+            .put(remoteStoreIndexSettings(0, 1))
+            .put(IndexSettings.INDEX_TRANSLOG_DURABILITY_SETTING.getKey(), Translog.Durability.ASYNC)
+            .put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), "-1")
+            .build();
+        assertAcked(prepareCreate(INDEX_NAME).setSettings(indexSettings));
+        ensureGreen(INDEX_NAME);
+
+        final String sourceNode = primaryNodeName(INDEX_NAME);
+        final String targetNode = internalCluster().getDataNodeNames()
+            .stream()
+            .filter(node -> node.equals(sourceNode) == false)
+            .findFirst()
+            .orElseThrow();
+        final IndexShard source = getIndexShard(sourceNode, INDEX_NAME);
+        final InternalEngine sourceEngine = (InternalEngine) IndexShardTestCase.getEngine(source);
+        final RemoteFsTranslog sourceTranslog = (RemoteFsTranslog) ((InternalTranslogManager) sourceEngine.translogManager()).getTranslog();
+
+        IndexResponse initial = client().prepareIndex(INDEX_NAME).setId("initial").setSource("field", "initial").get();
+        final long initialSeqNo = initial.getSeqNo();
+        refresh(INDEX_NAME);
+
+        final CountDownLatch finalizeReached = new CountDownLatch(1);
+        final CountDownLatch releaseFinalize = new CountDownLatch(1);
+        final MockTransportService sourceTransport = (MockTransportService) internalCluster().getInstance(
+            TransportService.class,
+            sourceNode
+        );
+        sourceTransport.addSendBehavior((connection, requestId, action, request, options) -> {
+            if (PeerRecoveryTargetService.Actions.FINALIZE.equals(action)) {
+                finalizeReached.countDown();
+                try {
+                    assertTrue(releaseFinalize.await(2, TimeUnit.MINUTES));
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                }
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+
+        Releasable permitHolder = null;
+        try {
+            assertAcked(
+                client().admin()
+                    .cluster()
+                    .prepareReroute()
+                    .add(new MoveAllocationCommand(INDEX_NAME, 0, sourceNode, targetNode))
+                    .execute()
+                    .actionGet()
+            );
+            assertTrue("recovery never reached FINALIZE", finalizeReached.await(60, TimeUnit.SECONDS));
+            assertEquals("phase 1/2 refreshed at the initial operation", initialSeqNo, sourceEngine.lastRefreshedCheckpoint());
+
+            // Keep the generation local after phase 2. ASYNC durability allows the response to complete while the permit is held.
+            permitHolder = sourceEngine.translogManager().drainSync();
+            final long pendingGeneration = sourceTranslog.currentFileGeneration();
+            IndexResponse pending = client().prepareIndex(INDEX_NAME).setId("pending").setSource("field", "pending").get();
+            final long pendingSeqNo = pending.getSeqNo();
+            assertEquals(RestStatus.CREATED, pending.status());
+            assertEquals(initialSeqNo + 1, pendingSeqNo);
+            assertEquals(pendingSeqNo, source.getProcessedLocalCheckpoint());
+            assertFalse(
+                "pending generation must still be local before relocation hand-off",
+                sourceTranslog.allUploaded().contains(Translog.getFilename(pendingGeneration))
+            );
+
+            releaseFinalize.countDown();
+            assertBusy(
+                () -> assertEquals(
+                    "relocation must wait for the held translog permit",
+                    IndexShard.OPERATIONS_BLOCKED,
+                    source.getActiveOperationsCount()
+                ),
+                60,
+                TimeUnit.SECONDS
+            );
+
+            permitHolder.close();
+            permitHolder = null;
+
+            ensureGreen(TimeValue.timeValueSeconds(60), INDEX_NAME);
+            assertBusy(() -> assertEquals(targetNode, primaryNodeName(INDEX_NAME)), 60, TimeUnit.SECONDS);
+            assertTrue(
+                "relocation hand-off did not upload the pending generation",
+                sourceTranslog.allUploaded().contains(Translog.getFilename(pendingGeneration))
+            );
+
+            final IndexShard target = getIndexShard(targetNode, INDEX_NAME);
+            assertEquals(pendingSeqNo, target.seqNoStats().getMaxSeqNo());
+            assertEquals(pendingSeqNo, target.getProcessedLocalCheckpoint());
+            assertTrue(client().prepareGet(INDEX_NAME, "initial").get().isExists());
+            assertTrue("pending operation did not survive relocation", client().prepareGet(INDEX_NAME, "pending").get().isExists());
+        } finally {
+            releaseFinalize.countDown();
+            Releasables.close(permitHolder);
+            sourceTransport.clearAllRules();
+        }
+    }
+
 }

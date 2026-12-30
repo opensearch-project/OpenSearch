@@ -161,7 +161,23 @@ public class RemoteFsTimestampAwareTranslogTests extends RemoteFsTranslogTests {
             DefaultRemoteStoreSettings.INSTANCE,
             TranslogOperationHelper.DEFAULT,
             isServerSideEncryptionEnabled
-        );
+        ) {
+            @Override
+            protected boolean upload(long primaryTerm, long generation, long maxSeqNo) throws IOException {
+                if (blockUpload.get()) {
+                    blockedUploadStarted.countDown();
+                    try {
+                        if (releaseBlockedUpload.await(30, TimeUnit.SECONDS) == false) {
+                            throw new IOException("timed out waiting to release blocked test upload");
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("interrupted while waiting to release blocked test upload", e);
+                    }
+                }
+                return super.upload(primaryTerm, generation, maxSeqNo);
+            }
+        };
     }
 
     @Override
@@ -574,12 +590,12 @@ public class RemoteFsTimestampAwareTranslogTests extends RemoteFsTranslogTests {
         assertEquals(2, translog.allUploaded().size());
         assertEquals(mdFiles, blobStoreTransferService.listAll(getTranslogDirectory().add(METADATA_DIR)));
 
-        // Case 4 - After drainSync, if an upload is an attempted, we do not upload to remote store.
-        Translog.Location loc = addToTranslogAndListAndUpload(
-            translog,
-            ops,
-            new Translog.Index(String.valueOf(2), 2, primaryTerm.get(), new byte[] { 1 })
-        );
+        // Case 4 - After drainSync, an attempted upload fails instead of acknowledging a local-only operation.
+        Translog.Index operation = new Translog.Index(String.valueOf(2), 2, primaryTerm.get(), new byte[] { 1 });
+        Translog.Location loc = translog.add(operation);
+        ops.add(operation);
+        TranslogUploadFailedException failure = expectThrows(TranslogUploadFailedException.class, () -> translog.ensureSynced(loc));
+        assertTrue(failure.getMessage().contains("remote translog syncs are paused"));
         assertEquals(1, translog.readers.size());
         assertEquals(2, translog.allUploaded().size());
         assertEquals(mdFiles, blobStoreTransferService.listAll(getTranslogDirectory().add(METADATA_DIR)));

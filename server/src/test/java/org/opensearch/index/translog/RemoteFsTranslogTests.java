@@ -157,6 +157,10 @@ public class RemoteFsTranslogTests extends OpenSearchTestCase {
 
     TestTranslog.SlowDownWriteSwitch slowDown;
 
+    protected final AtomicBoolean blockUpload = new AtomicBoolean();
+    protected volatile CountDownLatch blockedUploadStarted = new CountDownLatch(1);
+    protected volatile CountDownLatch releaseBlockedUpload = new CountDownLatch(1);
+
     protected LongConsumer getPersistedSeqNoConsumer() {
         return seqNo -> {
             final LongConsumer consumer = persistedSeqNoConsumer.get();
@@ -171,6 +175,9 @@ public class RemoteFsTranslogTests extends OpenSearchTestCase {
     public void setUp() throws Exception {
         super.setUp();
         primaryTerm.set(randomLongBetween(1, Integer.MAX_VALUE));
+        blockUpload.set(false);
+        blockedUploadStarted = new CountDownLatch(1);
+        releaseBlockedUpload = new CountDownLatch(1);
         // if a previous test failed we clean up things here
         translogDir = createTempDir();
         translog = create(translogDir);
@@ -230,7 +237,23 @@ public class RemoteFsTranslogTests extends OpenSearchTestCase {
             TranslogOperationHelper.DEFAULT,
             null,
             isServerSideEncryptionEnabled
-        );
+        ) {
+            @Override
+            protected boolean upload(long primaryTerm, long generation, long maxSeqNo) throws IOException {
+                if (blockUpload.get()) {
+                    blockedUploadStarted.countDown();
+                    try {
+                        if (releaseBlockedUpload.await(30, TimeUnit.SECONDS) == false) {
+                            throw new IOException("timed out waiting to release blocked test upload");
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("interrupted while waiting to release blocked test upload", e);
+                    }
+                }
+                return super.upload(primaryTerm, generation, maxSeqNo);
+            }
+        };
     }
 
     private RemoteFsTranslog create(Path path, BlobStoreRepository repository, String translogUUID, boolean isServerSideEncryptionEnabled)
@@ -962,6 +985,207 @@ public class RemoteFsTranslogTests extends OpenSearchTestCase {
         }
     }
 
+    public void testEnsureSyncedWaitsForInflightUploadThenUploadsNewerGeneration() throws Exception {
+        final Translog.Location first = translog.add(new Translog.Index("0", 0, primaryTerm.get(), new byte[] { 1 }));
+        blockUpload.set(true);
+        final AtomicReference<Boolean> firstResult = new AtomicReference<>();
+        final AtomicReference<Exception> firstFailure = new AtomicReference<>();
+        final Thread firstUpload = new Thread(() -> {
+            try {
+                firstResult.set(translog.ensureSynced(first));
+            } catch (Exception e) {
+                firstFailure.set(e);
+            }
+        }, "test-first-translog-upload");
+        firstUpload.start();
+        assertTrue(blockedUploadStarted.await(30, TimeUnit.SECONDS));
+
+        blockUpload.set(false);
+        final Translog.Location second = translog.add(new Translog.Index("1", 1, primaryTerm.get(), new byte[] { 1 }));
+        final AtomicReference<Boolean> secondResult = new AtomicReference<>();
+        final AtomicReference<Exception> secondFailure = new AtomicReference<>();
+        final CountDownLatch secondCompleted = new CountDownLatch(1);
+        final Thread secondUpload = new Thread(() -> {
+            try {
+                secondResult.set(translog.ensureSynced(second));
+            } catch (Exception e) {
+                secondFailure.set(e);
+            } finally {
+                secondCompleted.countDown();
+            }
+        }, "test-second-translog-upload");
+        secondUpload.start();
+        try {
+            assertBusy(
+                () -> assertThat(secondUpload.getState(), anyOf(equalTo(Thread.State.WAITING), equalTo(Thread.State.TIMED_WAITING)))
+            );
+            assertEquals("second sync should wait for the in-flight upload", 1L, secondCompleted.getCount());
+        } finally {
+            releaseBlockedUpload.countDown();
+            firstUpload.join(TimeUnit.SECONDS.toMillis(30));
+            secondUpload.join(TimeUnit.SECONDS.toMillis(30));
+        }
+
+        assertFalse(firstUpload.isAlive());
+        assertFalse(secondUpload.isAlive());
+        assertNull(firstFailure.get());
+        assertNull(secondFailure.get());
+        assertEquals(Boolean.TRUE, firstResult.get());
+        assertEquals(Boolean.TRUE, secondResult.get());
+        assertTrue(translog.allUploaded().contains(Translog.getFilename(first.generation)));
+        assertTrue(translog.allUploaded().contains(Translog.getFilename(second.generation)));
+    }
+
+    public void testEnsureSyncedFailsWhenPermitWaitIsInterrupted() throws Exception {
+        final Translog.Location inFlight = translog.add(new Translog.Index("0", 0, primaryTerm.get(), new byte[] { 1 }));
+        blockUpload.set(true);
+        final AtomicReference<Exception> uploadFailure = new AtomicReference<>();
+        final Thread upload = new Thread(() -> {
+            try {
+                translog.ensureSynced(inFlight);
+            } catch (Exception e) {
+                uploadFailure.set(e);
+            }
+        }, "test-interrupted-wait-covering-upload");
+        upload.start();
+        assertTrue(blockedUploadStarted.await(30, TimeUnit.SECONDS));
+
+        blockUpload.set(false);
+        final Translog.Location waiting = translog.add(new Translog.Index("1", 1, primaryTerm.get(), new byte[] { 1 }));
+        final AtomicReference<Exception> waiterFailure = new AtomicReference<>();
+        final AtomicBoolean waiterInterrupted = new AtomicBoolean();
+        final Thread waiter = new Thread(() -> {
+            try {
+                translog.ensureSynced(waiting);
+            } catch (Exception e) {
+                waiterFailure.set(e);
+                waiterInterrupted.set(Thread.currentThread().isInterrupted());
+            }
+        }, "test-interrupted-permit-waiter");
+        waiter.start();
+        assertBusy(() -> assertThat(waiter.getState(), anyOf(equalTo(Thread.State.WAITING), equalTo(Thread.State.TIMED_WAITING))));
+
+        try {
+            waiter.interrupt();
+            waiter.join(TimeUnit.SECONDS.toMillis(30));
+        } finally {
+            releaseBlockedUpload.countDown();
+            upload.join(TimeUnit.SECONDS.toMillis(30));
+        }
+
+        assertFalse(upload.isAlive());
+        assertFalse(waiter.isAlive());
+        assertNull(uploadFailure.get());
+        assertThat(waiterFailure.get(), instanceOf(TranslogUploadFailedException.class));
+        assertThat(waiterFailure.get().getMessage(), containsString("Interrupted while waiting"));
+        assertTrue(waiterInterrupted.get());
+        assertFalse(translog.allUploaded().contains(Translog.getFilename(waiting.generation)));
+
+        assertTrue(translog.ensureSynced(waiting));
+    }
+
+    public void testEnsureSyncedFailsIfPrimaryAuthorityIsLostWhileWaiting() throws Exception {
+        final Translog.Location inFlight = translog.add(new Translog.Index("0", 0, primaryTerm.get(), new byte[] { 1 }));
+        blockUpload.set(true);
+        final AtomicReference<Exception> uploadFailure = new AtomicReference<>();
+        final Thread upload = new Thread(() -> {
+            try {
+                translog.ensureSynced(inFlight);
+            } catch (Exception e) {
+                uploadFailure.set(e);
+            }
+        }, "test-authority-loss-covering-upload");
+        upload.start();
+        assertTrue(blockedUploadStarted.await(30, TimeUnit.SECONDS));
+
+        blockUpload.set(false);
+        final Translog.Location waiting = translog.add(new Translog.Index("1", 1, primaryTerm.get(), new byte[] { 1 }));
+        final AtomicReference<Exception> waiterFailure = new AtomicReference<>();
+        final Thread waiter = new Thread(() -> {
+            try {
+                translog.ensureSynced(waiting);
+            } catch (Exception e) {
+                waiterFailure.set(e);
+            }
+        }, "test-authority-loss-waiter");
+        waiter.start();
+        assertBusy(() -> assertThat(waiter.getState(), anyOf(equalTo(Thread.State.WAITING), equalTo(Thread.State.TIMED_WAITING))));
+
+        primaryMode.set(false);
+        try {
+            releaseBlockedUpload.countDown();
+            upload.join(TimeUnit.SECONDS.toMillis(30));
+            waiter.join(TimeUnit.SECONDS.toMillis(30));
+        } finally {
+            releaseBlockedUpload.countDown();
+            primaryMode.set(true);
+        }
+
+        assertFalse(upload.isAlive());
+        assertFalse(waiter.isAlive());
+        assertNull(uploadFailure.get());
+        assertThat(waiterFailure.get(), instanceOf(TranslogUploadFailedException.class));
+        assertThat(waiterFailure.get().getMessage(), containsString("Lost primary authority"));
+        assertFalse(translog.allUploaded().contains(Translog.getFilename(waiting.generation)));
+    }
+
+    public void testEnsureSyncedWaitsForInflightUploadThatCoversLocation() throws Exception {
+        final Translog.Location location = translog.add(new Translog.Index("0", 0, primaryTerm.get(), new byte[] { 1 }));
+        blockUpload.set(true);
+        final AtomicReference<Boolean> firstResult = new AtomicReference<>();
+        final AtomicReference<Exception> firstFailure = new AtomicReference<>();
+        final Thread firstUpload = new Thread(() -> {
+            try {
+                firstResult.set(translog.ensureSynced(location));
+            } catch (Exception e) {
+                firstFailure.set(e);
+            }
+        }, "test-covering-translog-upload");
+        firstUpload.start();
+        assertTrue(blockedUploadStarted.await(30, TimeUnit.SECONDS));
+
+        blockUpload.set(false);
+        final AtomicReference<Boolean> waiterResult = new AtomicReference<>();
+        final AtomicReference<Exception> waiterFailure = new AtomicReference<>();
+        final CountDownLatch waiterCompleted = new CountDownLatch(1);
+        final Thread waiter = new Thread(() -> {
+            try {
+                waiterResult.set(translog.ensureSynced(location));
+            } catch (Exception e) {
+                waiterFailure.set(e);
+            } finally {
+                waiterCompleted.countDown();
+            }
+        }, "test-covered-location-waiter");
+        waiter.start();
+        try {
+            assertBusy(() -> assertThat(waiter.getState(), anyOf(equalTo(Thread.State.WAITING), equalTo(Thread.State.TIMED_WAITING))));
+            assertEquals("sync should wait until the covering upload completes", 1L, waiterCompleted.getCount());
+        } finally {
+            releaseBlockedUpload.countDown();
+            firstUpload.join(TimeUnit.SECONDS.toMillis(30));
+            waiter.join(TimeUnit.SECONDS.toMillis(30));
+        }
+
+        assertFalse(firstUpload.isAlive());
+        assertFalse(waiter.isAlive());
+        assertNull(firstFailure.get());
+        assertNull(waiterFailure.get());
+        assertEquals(Boolean.TRUE, firstResult.get());
+        assertEquals(Boolean.FALSE, waiterResult.get());
+        assertTrue(translog.allUploaded().contains(Translog.getFilename(location.generation)));
+    }
+
+    public void testEnsureSyncedSkipsUploadWhenShardIsNotStartedPrimary() throws Exception {
+        final Translog.Location location = translog.add(new Translog.Index("0", 0, primaryTerm.get(), new byte[] { 1 }));
+        primaryMode.set(false);
+        assertFalse(translog.ensureSynced(location));
+        assertFalse(translog.allUploaded().contains(Translog.getFilename(location.generation)));
+
+        primaryMode.set(true);
+        assertTrue(translog.ensureSynced(location));
+    }
+
     public void testSyncAndDrainForRelocationUploadsPendingOperationsAndPausesUploads() throws Exception {
         final Translog.Location pending = translog.add(new Translog.Index("0", 0, primaryTerm.get(), new byte[] { 1 }));
         final long pendingGeneration = pending.generation;
@@ -973,7 +1197,11 @@ public class RemoteFsTranslogTests extends OpenSearchTestCase {
             assertEquals(0, translog.availablePermits());
 
             whileDrained = translog.add(new Translog.Index("1", 1, primaryTerm.get(), new byte[] { 1 }));
-            assertFalse(translog.ensureSynced(whileDrained));
+            TranslogUploadFailedException failure = expectThrows(
+                TranslogUploadFailedException.class,
+                () -> translog.ensureSynced(whileDrained)
+            );
+            assertThat(failure.getMessage(), containsString("remote translog syncs are paused"));
             assertFalse(translog.allUploaded().contains(Translog.getFilename(whileDrained.generation)));
         }
 
@@ -1087,12 +1315,12 @@ public class RemoteFsTranslogTests extends OpenSearchTestCase {
         assertEquals(6, translog.allUploaded().size());
         assertEquals(mdFiles, blobStoreTransferService.listAll(getTranslogDirectory().add(METADATA_DIR)));
 
-        // Case 4 - After drainSync, if an upload is an attempted, we do not upload to remote store.
-        Translog.Location loc = addToTranslogAndListAndUpload(
-            translog,
-            ops,
-            new Translog.Index(String.valueOf(2), 2, primaryTerm.get(), new byte[] { 1 })
-        );
+        // Case 4 - After drainSync, an attempted upload fails instead of acknowledging a local-only operation.
+        Translog.Index operation = new Translog.Index(String.valueOf(2), 2, primaryTerm.get(), new byte[] { 1 });
+        Translog.Location loc = translog.add(operation);
+        ops.add(operation);
+        TranslogUploadFailedException failure = expectThrows(TranslogUploadFailedException.class, () -> translog.ensureSynced(loc));
+        assertThat(failure.getMessage(), containsString("remote translog syncs are paused"));
         assertEquals(1, translog.readers.size());
         assertEquals(6, translog.allUploaded().size());
         assertEquals(mdFiles, blobStoreTransferService.listAll(getTranslogDirectory().add(METADATA_DIR)));
@@ -2380,7 +2608,23 @@ public class RemoteFsTranslogTests extends OpenSearchTestCase {
             TranslogOperationHelper.DEFAULT,
             null,
             false
-        );
+        ) {
+            @Override
+            protected boolean upload(long primaryTerm, long generation, long maxSeqNo) throws IOException {
+                if (blockUpload.get()) {
+                    blockedUploadStarted.countDown();
+                    try {
+                        if (releaseBlockedUpload.await(30, TimeUnit.SECONDS) == false) {
+                            throw new IOException("timed out waiting to release blocked fenced upload");
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("interrupted while waiting to release blocked fenced upload", e);
+                    }
+                }
+                return super.upload(primaryTerm, generation, maxSeqNo);
+            }
+        };
     }
 
     private BlobPath fenceDirectory(BlobStoreRepository fencedRepository) {
@@ -2413,6 +2657,71 @@ public class RemoteFsTranslogTests extends OpenSearchTestCase {
             // The CAS chain advanced: a new version token over new content
             assertNotEquals(afterFirst.versionToken(), afterSecond.versionToken());
             assertNotEquals(afterFirstContent, new String(afterSecond.content(), StandardCharsets.UTF_8));
+        }
+    }
+
+    public void testWaitingSyncSeesClosedTranslogAfterInflightUploadIsFenced() throws Exception {
+        BlobStoreRepository fencedRepository = createIsolatedRepository();
+        RemoteFsTranslog fenced = createFencedTranslog("node-old", fencedRepository);
+        AtomicReference<Thread> backgroundUploadRef = new AtomicReference<>();
+        AtomicReference<Thread> waitingSyncRef = new AtomicReference<>();
+        try {
+            fenced.add(new Translog.Index("0", 0, primaryTerm.get(), new byte[] { 1 }));
+            fenced.sync();
+
+            fenced.add(new Translog.Index("1", 1, primaryTerm.get(), new byte[] { 1 }));
+            blockUpload.set(true);
+            AtomicReference<Exception> backgroundFailure = new AtomicReference<>();
+            Thread backgroundUpload = new Thread(() -> {
+                try {
+                    fenced.sync();
+                } catch (Exception e) {
+                    backgroundFailure.set(e);
+                }
+            }, "test-fenced-background-upload");
+            backgroundUploadRef.set(backgroundUpload);
+            backgroundUpload.start();
+            assertTrue("background upload did not acquire the permit", blockedUploadStarted.await(30, TimeUnit.SECONDS));
+
+            blockUpload.set(false);
+            Translog.Location pending = fenced.add(new Translog.Index("2", 2, primaryTerm.get(), new byte[] { 1 }));
+            AtomicReference<Exception> waitingFailure = new AtomicReference<>();
+            Thread waitingSync = new Thread(() -> {
+                try {
+                    fenced.ensureSynced(pending);
+                } catch (Exception e) {
+                    waitingFailure.set(e);
+                }
+            }, "test-sync-waiting-behind-fenced-upload");
+            waitingSyncRef.set(waitingSync);
+            waitingSync.start();
+            assertBusy(() -> assertThat(waitingSync.getState(), anyOf(equalTo(Thread.State.WAITING), equalTo(Thread.State.TIMED_WAITING))));
+
+            BlobContainer fenceContainer = fencedRepository.blobStore().blobContainer(fenceDirectory(fencedRepository));
+            new RemoteStoreFence(fenceContainer, allocationIdOf("node-new"), "node-new", shardId).validateAndAdvance(primaryTerm.get() + 1);
+            releaseBlockedUpload.countDown();
+
+            backgroundUpload.join(TimeUnit.SECONDS.toMillis(30));
+            waitingSync.join(TimeUnit.SECONDS.toMillis(30));
+            assertFalse("background upload did not finish", backgroundUpload.isAlive());
+            assertFalse("waiting sync did not finish", waitingSync.isAlive());
+            assertThat(backgroundFailure.get(), instanceOf(TranslogFencedException.class));
+            assertThat(waitingFailure.get(), instanceOf(AlreadyClosedException.class));
+            assertFalse(fenced.allUploaded().contains(Translog.getFilename(pending.generation)));
+            assertEquals(1, fenced.availablePermits());
+        } finally {
+            releaseBlockedUpload.countDown();
+            if (backgroundUploadRef.get() != null) {
+                backgroundUploadRef.get().join(TimeUnit.SECONDS.toMillis(30));
+            }
+            if (waitingSyncRef.get() != null) {
+                waitingSyncRef.get().join(TimeUnit.SECONDS.toMillis(30));
+            }
+            try {
+                fenced.close();
+            } catch (Exception e) {
+                // closing a tragically-failed translog is expected to rethrow
+            }
         }
     }
 
