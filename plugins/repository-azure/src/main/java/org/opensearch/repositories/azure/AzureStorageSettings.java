@@ -107,17 +107,14 @@ final class AzureStorageSettings {
             if (Strings.hasText(value) == true) {
                 TokenCredentialType.valueOfType(value);
             }
-        }, Property.NodeScope),
-        () -> ACCOUNT_SETTING
+        }, Property.NodeScope)
     );
 
     /** max_retries: Number of retries in case of Azure errors. Defaults to 3 (RetryPolicy.DEFAULT_CLIENT_RETRY_COUNT). */
     public static final AffixSetting<Integer> MAX_RETRIES_SETTING = Setting.affixKeySetting(
         AZURE_CLIENT_PREFIX_KEY,
         "max_retries",
-        (key) -> Setting.intSetting(key, 3, Setting.Property.NodeScope),
-        () -> ACCOUNT_SETTING,
-        () -> KEY_SETTING
+        (key) -> Setting.intSetting(key, 3, Setting.Property.NodeScope)
     );
     /**
      * Azure endpoint suffix. Default to core.windows.net (CloudStorageAccount.DEFAULT_DNS).
@@ -125,77 +122,63 @@ final class AzureStorageSettings {
     public static final AffixSetting<String> ENDPOINT_SUFFIX_SETTING = Setting.affixKeySetting(
         AZURE_CLIENT_PREFIX_KEY,
         "endpoint_suffix",
-        key -> Setting.simpleString(key, Property.NodeScope),
-        () -> ACCOUNT_SETTING
+        key -> Setting.simpleString(key, Property.NodeScope)
     );
 
     // The overall operation timeout
     public static final AffixSetting<TimeValue> TIMEOUT_SETTING = Setting.affixKeySetting(
         AZURE_CLIENT_PREFIX_KEY,
         "timeout",
-        (key) -> Setting.timeSetting(key, TimeValue.timeValueMinutes(-1), Property.NodeScope),
-        () -> ACCOUNT_SETTING,
-        () -> KEY_SETTING
+        (key) -> Setting.timeSetting(key, TimeValue.timeValueMinutes(-1), Property.NodeScope)
     );
 
     // See please NettyAsyncHttpClientBuilder#DEFAULT_CONNECT_TIMEOUT
     public static final AffixSetting<TimeValue> CONNECT_TIMEOUT_SETTING = Setting.affixKeySetting(
         AZURE_CLIENT_PREFIX_KEY,
         "connect.timeout",
-        (key) -> Setting.timeSetting(key, TimeValue.timeValueSeconds(10), Property.NodeScope),
-        () -> ACCOUNT_SETTING,
-        () -> KEY_SETTING
+        (key) -> Setting.timeSetting(key, TimeValue.timeValueSeconds(10), Property.NodeScope)
     );
 
     // See please NettyAsyncHttpClientBuilder#DEFAULT_WRITE_TIMEOUT
     public static final AffixSetting<TimeValue> WRITE_TIMEOUT_SETTING = Setting.affixKeySetting(
         AZURE_CLIENT_PREFIX_KEY,
         "write.timeout",
-        (key) -> Setting.timeSetting(key, TimeValue.timeValueSeconds(60), Property.NodeScope),
-        () -> ACCOUNT_SETTING,
-        () -> KEY_SETTING
+        (key) -> Setting.timeSetting(key, TimeValue.timeValueSeconds(60), Property.NodeScope)
     );
 
     // See please NettyAsyncHttpClientBuilder#DEFAULT_READ_TIMEOUT
     public static final AffixSetting<TimeValue> READ_TIMEOUT_SETTING = Setting.affixKeySetting(
         AZURE_CLIENT_PREFIX_KEY,
         "read.timeout",
-        (key) -> Setting.timeSetting(key, TimeValue.timeValueSeconds(60), Property.NodeScope),
-        () -> ACCOUNT_SETTING,
-        () -> KEY_SETTING
+        (key) -> Setting.timeSetting(key, TimeValue.timeValueSeconds(60), Property.NodeScope)
     );
 
     // See please NettyAsyncHttpClientBuilder#DEFAULT_RESPONSE_TIMEOUT
     public static final AffixSetting<TimeValue> RESPONSE_TIMEOUT_SETTING = Setting.affixKeySetting(
         AZURE_CLIENT_PREFIX_KEY,
         "response.timeout",
-        (key) -> Setting.timeSetting(key, TimeValue.timeValueSeconds(60), Property.NodeScope),
-        () -> ACCOUNT_SETTING,
-        () -> KEY_SETTING
+        (key) -> Setting.timeSetting(key, TimeValue.timeValueSeconds(60), Property.NodeScope)
     );
 
     /** Read block size. Defaults to 8 MiB, matching the default file-cache block size; -1 selects the Azure SDK default. */
     public static final AffixSetting<ByteSizeValue> READ_BLOCK_SIZE_SETTING = Setting.affixKeySetting(
         AZURE_CLIENT_PREFIX_KEY,
         "read.block_size",
-        key -> transferSizeSetting(key, DEFAULT_READ_BLOCK_SIZE, MAX_READ_BLOCK_SIZE),
-        () -> ACCOUNT_SETTING
+        key -> transferSizeSetting(key, DEFAULT_READ_BLOCK_SIZE, MAX_READ_BLOCK_SIZE)
     );
 
     /** Upload block size. The Azure SDK default is used when unset. */
     public static final AffixSetting<ByteSizeValue> WRITE_BLOCK_SIZE_SETTING = Setting.affixKeySetting(
         AZURE_CLIENT_PREFIX_KEY,
         "write.block_size",
-        key -> transferSizeSetting(key, UNSET_TRANSFER_SIZE, AzureStorageService.MAX_CHUNK_SIZE),
-        () -> ACCOUNT_SETTING
+        key -> transferSizeSetting(key, UNSET_TRANSFER_SIZE, AzureStorageService.MAX_CHUNK_SIZE)
     );
 
     /** Largest upload sent as one Put Blob request. The Azure SDK default is used when unset. */
     public static final AffixSetting<ByteSizeValue> MAX_SINGLE_UPLOAD_SIZE_SETTING = Setting.affixKeySetting(
         AZURE_CLIENT_PREFIX_KEY,
         "write.max_single_upload_size",
-        key -> transferSizeSetting(key, UNSET_TRANSFER_SIZE, MAX_SINGLE_UPLOAD_SIZE),
-        () -> ACCOUNT_SETTING
+        key -> transferSizeSetting(key, UNSET_TRANSFER_SIZE, MAX_SINGLE_UPLOAD_SIZE)
     );
 
     /** Maximum concurrent requests per upload. The Azure SDK default is used when unset. */
@@ -206,61 +189,42 @@ final class AzureStorageSettings {
             if (value == 0) {
                 throw new IllegalArgumentException("setting [" + key + "] must be -1 or at least 1");
             }
-        }, Property.NodeScope),
-        () -> ACCOUNT_SETTING
+        }, Property.NodeScope)
     );
 
     /** The type of the proxy to connect to azure through. Can be direct (no proxy, default), http or socks */
     public static final AffixSetting<ProxySettings.ProxyType> PROXY_TYPE_SETTING = Setting.affixKeySetting(
         AZURE_CLIENT_PREFIX_KEY,
         "proxy.type",
-        (key) -> new Setting<>(key, "direct", s -> ProxySettings.ProxyType.valueOf(s.toUpperCase(Locale.ROOT)), Property.NodeScope),
-        () -> ACCOUNT_SETTING,
-        () -> KEY_SETTING
+        (key) -> new Setting<>(key, "direct", s -> ProxySettings.ProxyType.valueOf(s.toUpperCase(Locale.ROOT)), Property.NodeScope)
     );
 
     /** The host name of a proxy to connect to azure through. */
     public static final AffixSetting<String> PROXY_HOST_SETTING = Setting.affixKeySetting(
         AZURE_CLIENT_PREFIX_KEY,
         "proxy.host",
-        (key) -> Setting.simpleString(key, Property.NodeScope),
-        () -> KEY_SETTING,
-        () -> ACCOUNT_SETTING,
-        () -> PROXY_TYPE_SETTING
+        (key) -> Setting.simpleString(key, Property.NodeScope)
     );
 
     /** The port of a proxy to connect to azure through. */
     public static final AffixSetting<Integer> PROXY_PORT_SETTING = Setting.affixKeySetting(
         AZURE_CLIENT_PREFIX_KEY,
         "proxy.port",
-        (key) -> Setting.intSetting(key, 0, 0, 65535, Setting.Property.NodeScope),
-        () -> KEY_SETTING,
-        () -> ACCOUNT_SETTING,
-        () -> PROXY_TYPE_SETTING,
-        () -> PROXY_HOST_SETTING
+        (key) -> Setting.intSetting(key, 0, 0, 65535, Setting.Property.NodeScope)
     );
 
     /** The username of a proxy to connect */
     static final AffixSetting<SecureString> PROXY_USERNAME_SETTING = Setting.affixKeySetting(
         AZURE_CLIENT_PREFIX_KEY,
         "proxy.username",
-        key -> SecureSetting.secureString(key, null),
-        () -> KEY_SETTING,
-        () -> ACCOUNT_SETTING,
-        () -> PROXY_TYPE_SETTING,
-        () -> PROXY_HOST_SETTING
+        key -> SecureSetting.secureString(key, null)
     );
 
     /** The password of a proxy to connect */
     static final AffixSetting<SecureString> PROXY_PASSWORD_SETTING = Setting.affixKeySetting(
         AZURE_CLIENT_PREFIX_KEY,
         "proxy.password",
-        key -> SecureSetting.secureString(key, null),
-        () -> KEY_SETTING,
-        () -> ACCOUNT_SETTING,
-        () -> PROXY_TYPE_SETTING,
-        () -> PROXY_HOST_SETTING,
-        () -> PROXY_USERNAME_SETTING
+        key -> SecureSetting.secureString(key, null)
     );
 
     private final String account;
@@ -511,7 +475,7 @@ final class AzureStorageSettings {
     public static Map<String, AzureStorageSettings> load(Settings settings) {
         // Get the list of existing named configurations
         final Map<String, AzureStorageSettings> storageSettings = new HashMap<>();
-        for (final String clientName : ACCOUNT_SETTING.getNamespaces(settings)) {
+        for (final String clientName : settings.getGroups(AZURE_CLIENT_PREFIX_KEY).keySet()) {
             storageSettings.put(clientName, getClientSettings(settings, clientName));
         }
         if (false == storageSettings.containsKey("default") && false == storageSettings.isEmpty()) {
@@ -557,26 +521,31 @@ final class AzureStorageSettings {
         final ProxySettings.ProxyType proxyType = getConfigValue(settings, clientName, PROXY_TYPE_SETTING);
         final String proxyHost = getConfigValue(settings, clientName, PROXY_HOST_SETTING);
         final int proxyPort = getConfigValue(settings, clientName, PROXY_PORT_SETTING);
-        final SecureString proxyUserName = getConfigValue(settings, clientName, PROXY_USERNAME_SETTING);
-        final SecureString proxyPassword = getConfigValue(settings, clientName, PROXY_PASSWORD_SETTING);
-        // Validate proxy settings
-        if (proxyType == ProxySettings.ProxyType.DIRECT
-            && (proxyPort != 0 || Strings.hasText(proxyHost) || Strings.hasText(proxyUserName) || Strings.hasText(proxyPassword))) {
-            throw new SettingsException("Azure proxy port or host or username or password have been set but proxy type is not defined.");
-        }
-        if (proxyType != ProxySettings.ProxyType.DIRECT && (proxyPort == 0 || Strings.isEmpty(proxyHost))) {
-            throw new SettingsException("Azure proxy type has been set but proxy host or port is not defined.");
-        }
+        try (
+            final SecureString proxyUserName = getConfigValue(settings, clientName, PROXY_USERNAME_SETTING);
+            final SecureString proxyPassword = getConfigValue(settings, clientName, PROXY_PASSWORD_SETTING)
+        ) {
+            // Validate proxy settings
+            if (proxyType == ProxySettings.ProxyType.DIRECT
+                && (proxyPort != 0 || Strings.hasText(proxyHost) || Strings.hasText(proxyUserName) || Strings.hasText(proxyPassword))) {
+                throw new SettingsException(
+                    "Azure proxy port or host or username or password have been set but proxy type is not defined."
+                );
+            }
+            if (proxyType != ProxySettings.ProxyType.DIRECT && (proxyPort == 0 || !Strings.hasText(proxyHost))) {
+                throw new SettingsException("Azure proxy type has been set but proxy host or port is not defined.");
+            }
 
-        if (proxyType == ProxySettings.ProxyType.DIRECT) {
-            return ProxySettings.NO_PROXY_SETTINGS;
-        }
+            if (proxyType == ProxySettings.ProxyType.DIRECT) {
+                return ProxySettings.NO_PROXY_SETTINGS;
+            }
 
-        try {
-            final InetAddress proxyHostAddress = InetAddress.getByName(proxyHost);
-            return new ProxySettings(proxyType, proxyHostAddress, proxyPort, proxyUserName.toString(), proxyPassword.toString());
-        } catch (final UnknownHostException e) {
-            throw new SettingsException("Azure proxy host is unknown.", e);
+            try {
+                final InetAddress proxyHostAddress = InetAddress.getByName(proxyHost);
+                return new ProxySettings(proxyType, proxyHostAddress, proxyPort, proxyUserName.toString(), proxyPassword.toString());
+            } catch (final UnknownHostException e) {
+                throw new SettingsException("Azure proxy host is unknown.", e);
+            }
         }
     }
 

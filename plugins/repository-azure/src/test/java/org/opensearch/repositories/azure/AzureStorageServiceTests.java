@@ -1007,24 +1007,6 @@ public class AzureStorageServiceTests extends OpenSearchTestCase {
         }
     }
 
-    public void testTokenCredentialWhenAccountIsNotProvided() {
-        // Setting with an account specified
-        final MockSecureSettings secureSettings = new MockSecureSettings();
-
-        // Enabled Managed Identity in the settings
-        final Settings settings = Settings.builder()
-            .setSecureSettings(secureSettings)
-            .put("azure.client.azure.token_credential_type", TokenCredentialType.MANAGED_IDENTITY.name())
-            .build();
-        final Exception e = expectThrows(Exception.class, () -> storageServiceWithSettingsValidation(settings));
-
-        // Expect failure due to missing account name
-        assertEquals(
-            "missing required setting [azure.client.azure.account] for setting [azure.client.azure.token_credential_type]",
-            e.getMessage()
-        );
-    }
-
     public void testAuthenticationMethodNotProvided() {
         final MockSecureSettings secureSettings = new MockSecureSettings();
         // Azure client without account key and sas token.
