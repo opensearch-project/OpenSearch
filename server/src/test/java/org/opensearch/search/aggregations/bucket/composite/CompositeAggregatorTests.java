@@ -48,7 +48,9 @@ import org.opensearch.search.aggregations.bucket.terms.StringTerms;
 import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.search.aggregations.composite.BaseCompositeAggregatorTestCase;
 import org.opensearch.search.aggregations.metrics.InternalMax;
+import org.opensearch.search.aggregations.metrics.InternalSum;
 import org.opensearch.search.aggregations.metrics.MaxAggregationBuilder;
+import org.opensearch.search.aggregations.metrics.SumAggregationBuilder;
 import org.opensearch.search.aggregations.metrics.TopHits;
 import org.opensearch.search.aggregations.metrics.TopHitsAggregationBuilder;
 import org.opensearch.search.aggregations.support.ValueType;
@@ -62,6 +64,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -998,6 +1001,72 @@ public class CompositeAggregatorTests extends BaseCompositeAggregatorTestCase {
                 assertEquals(1L, result.getBuckets().get(1).getDocCount());
                 assertEquals("{keyword=null, long=null}", result.getBuckets().get(2).getKeyAsString());
                 assertEquals(2L, result.getBuckets().get(2).getDocCount());
+            }
+        );
+    }
+
+    public void testMultiValuedSameBucketCountsDocumentOnce() throws Exception {
+        final List<Map<String, List<Object>>> dataset = Arrays.asList(
+            createDocument(
+                "long",
+                Arrays.asList(6L, 6L, 7L),
+                "double",
+                Arrays.asList(1.5d, 1.5d, 2.5d),
+                "date",
+                Arrays.asList(asLong("2017-10-20T03:08:45"), asLong("2017-10-20T04:08:45"), asLong("2017-10-21T04:08:45")),
+                "price",
+                10
+            ),
+            createDocument("long", 6L, "double", 1.5d, "date", asLong("2017-10-20T05:08:45"), "price", 100)
+        );
+        final Map<CompositeValuesSourceBuilder<?>, List<String>> sources = new LinkedHashMap<>();
+        sources.put(new TermsValuesSourceBuilder("k").field("long"), List.of("{k=6}", "{k=7}"));
+        sources.put(new TermsValuesSourceBuilder("k").field("double"), List.of("{k=1.5}", "{k=2.5}"));
+        sources.put(new HistogramValuesSourceBuilder("k").field("long").interval(0.5), List.of("{k=6.0}", "{k=7.0}"));
+        sources.put(new HistogramValuesSourceBuilder("k").field("double").interval(1), List.of("{k=1.0}", "{k=2.0}"));
+        sources.put(
+            new DateHistogramValuesSourceBuilder("k").field("date").fixedInterval(DateHistogramInterval.days(1)),
+            List.of("{k=1508457600000}", "{k=1508544000000}")
+        );
+
+        for (Map.Entry<CompositeValuesSourceBuilder<?>, List<String>> entry : sources.entrySet()) {
+            testSearchCase(
+                Arrays.asList(
+                    MatchAllDocsQuery.INSTANCE,
+                    LongPoint.newRangeQuery("long", 0, 100),
+                    LongPoint.newRangeQuery("date", 0, Long.MAX_VALUE)
+                ),
+                dataset,
+                () -> new CompositeAggregationBuilder("name", Collections.singletonList(entry.getKey())).subAggregation(
+                    new SumAggregationBuilder("sum").field("price")
+                ),
+                (result) -> {
+                    assertEquals(2, result.getBuckets().size());
+                    assertEquals(entry.getValue().get(0), result.getBuckets().get(0).getKeyAsString());
+                    assertEquals(2L, result.getBuckets().get(0).getDocCount());
+                    assertEquals(110d, ((InternalSum) result.getBuckets().get(0).getAggregations().get("sum")).getValue(), 0d);
+                    assertEquals(entry.getValue().get(1), result.getBuckets().get(1).getKeyAsString());
+                    assertEquals(1L, result.getBuckets().get(1).getDocCount());
+                    assertEquals(10d, ((InternalSum) result.getBuckets().get(1).getAggregations().get("sum")).getValue(), 0d);
+                }
+            );
+        }
+
+        // each combination of distinct values is one bucket
+        testSearchCase(
+            Collections.singletonList(MatchAllDocsQuery.INSTANCE),
+            dataset,
+            () -> new CompositeAggregationBuilder(
+                "name",
+                Arrays.asList(new TermsValuesSourceBuilder("l").field("long"), new TermsValuesSourceBuilder("d").field("double"))
+            ),
+            (result) -> {
+                assertEquals(4, result.getBuckets().size());
+                assertEquals("{l=6, d=1.5}", result.getBuckets().get(0).getKeyAsString());
+                assertEquals(2L, result.getBuckets().get(0).getDocCount());
+                for (int i = 1; i < 4; i++) {
+                    assertEquals(1L, result.getBuckets().get(i).getDocCount());
+                }
             }
         );
     }

@@ -42,14 +42,22 @@ import org.apache.lucene.search.FieldExistsQuery;
 import org.apache.lucene.search.IndexOrDocValuesQuery;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.util.BytesRef;
 import org.opensearch.common.util.BigArrays;
+import org.opensearch.index.fielddata.AbstractSortedNumericDocValues;
+import org.opensearch.index.fielddata.SortedBinaryDocValues;
 import org.opensearch.index.mapper.IpFieldMapper;
 import org.opensearch.index.mapper.KeywordFieldMapper;
 import org.opensearch.index.mapper.MappedFieldType;
 import org.opensearch.index.mapper.NumberFieldMapper;
 import org.opensearch.search.DocValueFormat;
+import org.opensearch.search.aggregations.LeafBucketCollector;
 import org.opensearch.search.aggregations.bucket.missing.MissingOrder;
 import org.opensearch.test.OpenSearchTestCase;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -115,6 +123,102 @@ public class SingleDimensionValuesSourceTests extends OpenSearchTestCase {
             1
         );
         assertNull(source.createSortedDocsProducerOrNull(reader, null));
+    }
+
+    public void testUnsignedLongCollectsEachDistinctValueOnce() throws IOException {
+        // -1 is 2^64 - 1 when read as unsigned
+        final long[] values = { 0, 0, 5, -1, -1 };
+        UnsignedLongValuesSource source = new UnsignedLongValuesSource(
+            BigArrays.NON_RECYCLING_INSTANCE,
+            new NumberFieldMapper.NumberFieldType("number", NumberFieldMapper.NumberType.UNSIGNED_LONG),
+            context -> new AbstractSortedNumericDocValues() {
+                private int next;
+
+                @Override
+                public boolean advanceExact(int target) {
+                    next = 0;
+                    return true;
+                }
+
+                @Override
+                public int docID() {
+                    return 0;
+                }
+
+                @Override
+                public long nextValue() {
+                    return values[next++];
+                }
+
+                @Override
+                public int docValueCount() {
+                    return values.length;
+                }
+            },
+            DocValueFormat.RAW,
+            false,
+            MissingOrder.DEFAULT,
+            1,
+            1
+        );
+        assertEquals(List.of("0", "5", "18446744073709551615"), collectValues(source));
+    }
+
+    public void testBinaryCollectsEachDistinctValueOnce() throws IOException {
+        final String[] values = { "", "", "a", "b", "b" };
+        // the same instance is returned for every value, which SortedBinaryDocValues allows
+        final BytesRef reused = new BytesRef();
+        BinaryValuesSource source = new BinaryValuesSource(
+            BigArrays.NON_RECYCLING_INSTANCE,
+            (b) -> {},
+            new KeywordFieldMapper.KeywordFieldType("keyword"),
+            context -> new SortedBinaryDocValues() {
+                private int next;
+
+                @Override
+                public boolean advanceExact(int doc) {
+                    next = 0;
+                    return true;
+                }
+
+                @Override
+                public int docValueCount() {
+                    return values.length;
+                }
+
+                @Override
+                public BytesRef nextValue() {
+                    BytesRef value = new BytesRef(values[next++]);
+                    reused.bytes = value.bytes;
+                    reused.length = value.length;
+                    return reused;
+                }
+            },
+            DocValueFormat.RAW,
+            false,
+            MissingOrder.DEFAULT,
+            1,
+            1
+        );
+        assertEquals(
+            List.of(new BytesRef("").toString(), new BytesRef("a").toString(), new BytesRef("b").toString()),
+            collectValues(source)
+        );
+    }
+
+    private static List<String> collectValues(SingleDimensionValuesSource<?> source) throws IOException {
+        final List<String> collected = new ArrayList<>();
+        try (source) {
+            LeafBucketCollector collector = source.getLeafCollector(null, new LeafBucketCollector() {
+                @Override
+                public void collect(int doc, long bucket) throws IOException {
+                    source.copyCurrent(0);
+                    collected.add(source.toComparable(0).toString());
+                }
+            });
+            collector.collect(0, 0);
+        }
+        return collected;
     }
 
     public void testGlobalOrdinalsSorted() {
