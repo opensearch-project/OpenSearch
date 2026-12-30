@@ -57,7 +57,7 @@ public abstract class AbstractRangeCollector implements RangeCollector {
 
     @Override
     public boolean withinUpperBound(byte[] value) {
-        return ranges.withinUpperBound(value, ranges.getUppers()[activeIndex]);
+        return ranges.withinUpperBound(value, activeIndex);
     }
 
     @Override
