@@ -131,7 +131,7 @@ public final class NodeEnvironment implements Closeable {
         /*
           Cache reserved size can default to a different value depending on configuration
         */
-        public ByteSizeValue fileCacheReservedSize;
+        public volatile ByteSizeValue fileCacheReservedSize;
         public final int majorDeviceNumber;
         public final int minorDeviceNumber;
 

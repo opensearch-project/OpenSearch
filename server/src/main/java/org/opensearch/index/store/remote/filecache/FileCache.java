@@ -78,6 +78,10 @@ public class FileCache implements RefCountedCache<Path, CachedIndexInput> {
         return theCache.capacity();
     }
 
+    boolean increaseCapacity(long requested, long available) {
+        return theCache.increaseCapacity(requested, available);
+    }
+
     @Override
     public CachedIndexInput put(Path filePath, CachedIndexInput indexInput) {
         CachedIndexInput cachedIndexInput = theCache.put(filePath, indexInput);

@@ -15,11 +15,14 @@ import org.opensearch.action.admin.cluster.node.stats.NodesStatsRequest;
 import org.opensearch.action.admin.cluster.node.stats.NodesStatsResponse;
 import org.opensearch.action.admin.cluster.snapshots.restore.RestoreSnapshotRequest;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.core.common.unit.ByteSizeUnit;
 import org.opensearch.index.IndexModule;
 import org.opensearch.index.store.remote.file.CleanerDaemonThreadLeakFilter;
 import org.opensearch.index.store.remote.filecache.AggregateFileCacheStats;
+import org.opensearch.node.Node;
 import org.opensearch.repositories.fs.FsRepository;
 import org.opensearch.snapshots.AbstractSnapshotIntegTestCase;
+import org.opensearch.test.InternalTestCluster;
 import org.opensearch.transport.client.Client;
 
 import static org.opensearch.cluster.metadata.IndexMetadata.SETTING_NUMBER_OF_REPLICAS;
@@ -48,6 +51,28 @@ public class FileCacheStatsIT extends AbstractSnapshotIntegTestCase {
         settings.put("location", randomRepoPath()).put("compress", randomBoolean());
         settings.put(FsRepository.BASE_PATH_SETTING.getKey(), "file_cache_stats_it");
         return settings;
+    }
+
+    public void testExpandWarmFileCacheThroughClusterSettings() throws Exception {
+        internalCluster().ensureAtLeastNumDataNodes(1);
+        String setting = Node.NODE_SEARCH_CACHE_SIZE_SETTING.getKey();
+        String warmNode = internalCluster().startNode(Settings.builder().putList("node.roles", "warm").put(setting, "1mb"));
+        try {
+            NodesStatsRequest stats = new NodesStatsRequest(warmNode).addMetric(NodesStatsRequest.Metric.FILE_CACHE_STATS.metricName());
+            var cluster = client().admin().cluster();
+            var initial = cluster.nodesStats(stats).actionGet();
+            assertFalse(initial.hasFailures());
+            assertEquals(ByteSizeUnit.MB.toBytes(1), initial.getNodes().get(0).getFileCacheStats().getTotal().getBytes());
+            assertTrue(cluster.prepareUpdateSettings().setTransientSettings(Settings.builder().put(setting, "8mb")).get().isAcknowledged());
+            assertBusy(() -> {
+                var result = cluster.nodesStats(stats).actionGet();
+                assertFalse(result.hasFailures());
+                assertEquals(ByteSizeUnit.MB.toBytes(8), result.getNodes().get(0).getFileCacheStats().getTotal().getBytes());
+            });
+        } finally {
+            client().admin().cluster().prepareUpdateSettings().setTransientSettings(Settings.builder().putNull(setting)).get();
+            internalCluster().stopRandomNode(InternalTestCluster.nameFilter(warmNode));
+        }
     }
 
     /**

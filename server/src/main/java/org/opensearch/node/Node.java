@@ -466,10 +466,16 @@ public class Node implements Closeable {
 
     private static final String ZERO = "0";
 
+    /**
+     * Total warm-cache budget in bytes or as a percentage of the cache filesystem.
+     * Live increases grow the file cache. Plugin reservations are determined at startup.
+     * Reducing or clearing the setting does not shrink a running cache.
+     */
     public static final Setting<String> NODE_SEARCH_CACHE_SIZE_SETTING = new Setting<>(
         "node.search.cache.size",
         s -> (DiscoveryNode.isDedicatedWarmNode(s)) ? "80%" : ZERO,
         Node::validateFileCacheSize,
+        Property.Dynamic,
         Property.NodeScope
     );
 
@@ -883,6 +889,11 @@ public class Node implements Closeable {
 
             if (DiscoveryNode.isWarmNode(settings)) {
                 this.nodeCacheService = NodeCacheService.create(settings, nodeEnvironment, blockCacheProviders);
+                settingsModule.getClusterSettings()
+                    .addSettingsUpdateConsumer(
+                        NODE_SEARCH_CACHE_SIZE_SETTING,
+                        size -> nodeCacheService.expandFileCache(size, nodeEnvironment.fileCacheNodePath())
+                    );
             }
 
             pluginsService.filterPlugins(CircuitBreakerPlugin.class).forEach(plugin -> {

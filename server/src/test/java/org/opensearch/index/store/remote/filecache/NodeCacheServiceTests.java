@@ -10,23 +10,55 @@ package org.opensearch.index.store.remote.filecache;
 
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.settings.SettingsException;
+import org.opensearch.core.common.unit.ByteSizeUnit;
+import org.opensearch.env.NodeEnvironment;
+import org.opensearch.monitor.fs.FsProbe;
+import org.opensearch.node.Node;
 import org.opensearch.plugins.BlockCache;
 import org.opensearch.plugins.BlockCacheProvider;
 import org.opensearch.plugins.BlockCacheStats;
 import org.opensearch.plugins.BlockCacheTieredStats;
 import org.opensearch.test.OpenSearchTestCase;
 
+import java.io.IOException;
 import java.util.Map;
 import java.util.Optional;
 
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * Unit tests for {@link NodeCacheService}: budget validation, addBlockCache,
- * capacity and utilization accessors — all without real FileCache from disk.
+ * Unit tests for {@link NodeCacheService} covering budgets, block-cache registration and utilization.
  */
 public class NodeCacheServiceTests extends OpenSearchTestCase {
+
+    public void testOnlineExpansionKeepsPluginReservation() throws IOException {
+        Settings settings = Settings.builder()
+            .putList("node.roles", "warm")
+            .put(Node.NODE_SEARCH_CACHE_SIZE_SETTING.getKey(), "4mb")
+            .build();
+        var provider = mockProvider("25%", 2.0);
+        long oneMb = ByteSizeUnit.MB.toBytes(1);
+        try (
+            NodeEnvironment environment = newNodeEnvironment(settings);
+            NodeCacheService service = NodeCacheService.create(settings, environment, Map.of("blocks", provider))
+        ) {
+            var path = environment.fileCacheNodePath();
+            assertEquals(3 * oneMb, service.fileCache().capacity());
+            service.expandFileCache("9mb", path);
+            assertEquals(8 * oneMb, service.fileCache().capacity());
+            assertEquals(8 * oneMb, path.fileCacheReservedSize.getBytes());
+            service.expandFileCache("100%", path);
+            long diskBytes = FsProbe.getTotalSize(path);
+            long expanded = service.fileCache().capacity();
+            assertTrue(expanded > 8 * oneMb);
+            assertTrue(expanded <= diskBytes - oneMb);
+            service.expandFileCache(Long.MAX_VALUE + "b", path);
+            assertEquals(expanded, service.fileCache().capacity());
+            verify(provider).setReservedCapacityBytes(oneMb);
+        }
+    }
 
     // ── validate() ────────────────────────────────────────────────────────────
 

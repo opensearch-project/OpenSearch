@@ -25,6 +25,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiFunction;
+import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
 /**
@@ -49,7 +50,7 @@ import java.util.function.Predicate;
  */
 class LRUCache<K, V> implements RefCountedCache<K, V> {
     private static final Logger logger = LogManager.getLogger(LRUCache.class);
-    private final long capacity;
+    private final LongSupplier capacity;
 
     private final HashMap<K, Node<K, V>> data;
 
@@ -89,6 +90,10 @@ class LRUCache<K, V> implements RefCountedCache<K, V> {
     }
 
     public LRUCache(long capacity, RemovalListener<K, V> listener, Weigher<V> weigher) {
+        this(() -> capacity, listener, weigher);
+    }
+
+    LRUCache(LongSupplier capacity, RemovalListener<K, V> listener, Weigher<V> weigher) {
         this.capacity = capacity;
         this.listener = listener;
         this.weigher = weigher;
@@ -483,7 +488,7 @@ class LRUCache<K, V> implements RefCountedCache<K, V> {
     }
 
     private boolean hasOverflowed() {
-        return statsCounter.usage() >= capacity;
+        return statsCounter.usage() >= capacity.getAsLong();
     }
 
     private void evict() {
