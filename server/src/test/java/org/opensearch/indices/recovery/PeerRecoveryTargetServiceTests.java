@@ -76,6 +76,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.LongStream;
 
@@ -299,6 +300,52 @@ public class PeerRecoveryTargetServiceTests extends IndexShardTestCase {
         assertThat(replica.recoveryState().getTranslog().recoveredOperations(), equalTo(0));
         assertThat(replica.getLastKnownGlobalCheckpoint(), equalTo(UNASSIGNED_SEQ_NO));
         assertThat(replica.recoveryState().getStage(), equalTo(RecoveryState.Stage.TRANSLOG));
+        closeShards(replica);
+    }
+
+    public void testLocalTranslogRecoveryReportsProgressOnce() throws Exception {
+        final DiscoveryNode localNode = new DiscoveryNode(
+            "foo",
+            buildNewFakeTransportAddress(),
+            Collections.emptyMap(),
+            Collections.emptySet(),
+            Version.CURRENT
+        );
+        final IndexShard shard = newStartedShard(false);
+        final int numOps = between(1, 20);
+        for (long seqNo = 0; seqNo < numOps; seqNo++) {
+            shard.applyIndexOperationOnReplica(
+                UUID.randomUUID().toString(),
+                seqNo,
+                1,
+                shard.getOperationPrimaryTerm(),
+                IndexRequest.UNSET_AUTO_GENERATED_TIMESTAMP,
+                false,
+                new SourceToParse(shard.shardId().getIndexName(), UUIDs.randomBase64UUID(), new BytesArray("{}"), MediaTypeRegistry.JSON)
+            );
+        }
+        shard.sync();
+        shard.updateGlobalCheckpointOnReplica(shard.getLocalCheckpoint(), "test");
+        shard.sync();
+        final IndexShard replica = reinitShard(
+            shard,
+            ShardRoutingHelper.initWithSameId(shard.routingEntry(), RecoverySource.PeerRecoverySource.INSTANCE)
+        );
+        replica.markAsRecovering("for testing", new RecoveryState(replica.routingEntry(), localNode, localNode));
+
+        // the first attempt replays the local translog and reports every replayed operation
+        replica.prepareForIndexRecovery();
+        final AtomicInteger progress = new AtomicInteger();
+        assertThat(replica.recoverLocallyAndFetchStartSeqNo(true, progress::incrementAndGet), equalTo((long) numOps));
+        assertThat(progress.get(), equalTo(numOps));
+        assertThat(replica.recoveryState().getTranslog().recoveredOperations(), equalTo(numOps));
+
+        // a retried attempt finds a safe commit at the global checkpoint, so it replays and reports nothing
+        replica.performRecoveryRestart();
+        replica.prepareForIndexRecovery();
+        final AtomicInteger retryProgress = new AtomicInteger();
+        assertThat(replica.recoverLocallyAndFetchStartSeqNo(true, retryProgress::incrementAndGet), equalTo((long) numOps));
+        assertThat(retryProgress.get(), equalTo(0));
         closeShards(replica);
     }
 

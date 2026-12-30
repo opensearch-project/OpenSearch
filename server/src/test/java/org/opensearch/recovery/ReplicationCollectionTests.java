@@ -75,16 +75,71 @@ public class ReplicationCollectionTests extends OpenSearchIndexLevelReplicationT
     public void testLastAccessTimeUpdate() throws Exception {
         try (ReplicationGroup shards = createGroup(0)) {
             final ReplicationCollection<RecoveryTarget> collection = new ReplicationCollection<>(logger, threadPool);
-            final long recoveryId = startRecovery(collection, shards.getPrimaryNode(), shards.addReplica());
-            try (ReplicationCollection.ReplicationRef<RecoveryTarget> status = collection.get(recoveryId)) {
-                final long lastSeenTime = status.get().lastAccessTime();
+            final IndexShard shard = shards.addReplica();
+            final long recoveryId = startRecovery(collection, shards.getPrimaryNode(), shard);
+            try {
+                final long lastSeenTime = collection.getTarget(recoveryId).lastAccessTime();
+                // a plain lookup is not activity
+                try (ReplicationCollection.ReplicationRef<RecoveryTarget> status = collection.get(recoveryId)) {
+                    assertThat(status.get().lastAccessTime(), equalTo(lastSeenTime));
+                }
+                // handling a request sent to the target is
                 assertBusy(() -> {
-                    try (ReplicationCollection.ReplicationRef<RecoveryTarget> currentStatus = collection.get(recoveryId)) {
+                    try (
+                        ReplicationCollection.ReplicationRef<RecoveryTarget> currentStatus = collection.getSafe(recoveryId, shard.shardId())
+                    ) {
                         assertThat("access time failed to update", lastSeenTime, lessThan(currentStatus.get().lastAccessTime()));
                     }
                 });
             } finally {
                 collection.cancel(recoveryId, "life");
+            }
+        }
+    }
+
+    public void testResetKeepsLastAccessTime() throws Exception {
+        try (ReplicationGroup shards = createGroup(0)) {
+            shards.startAll();
+            final ReplicationCollection<RecoveryTarget> collection = new ReplicationCollection<>(logger, threadPool);
+            final long recoveryId = startRecovery(collection, shards.getPrimaryNode(), shards.addReplica());
+            final long lastAccessTime = collection.getTarget(recoveryId).lastAccessTime();
+            final RecoveryTarget resetRecovery = collection.reset(recoveryId, TimeValue.timeValueMinutes(60));
+            try {
+                assertNotEquals(recoveryId, resetRecovery.getId());
+                assertThat("a retry is not activity", resetRecovery.lastAccessTime(), equalTo(lastAccessTime));
+            } finally {
+                collection.cancel(resetRecovery.getId(), "done");
+            }
+        }
+    }
+
+    public void testRecoveryTimeoutAcrossResets() throws Exception {
+        try (ReplicationGroup shards = createGroup(0)) {
+            shards.startAll();
+            final ReplicationCollection<RecoveryTarget> collection = new ReplicationCollection<>(logger, threadPool);
+            final TimeValue activityTimeout = TimeValue.timeValueMillis(500);
+            final CountDownLatch failed = new CountDownLatch(1);
+            long recoveryId = startRecovery(collection, shards.getPrimaryNode(), shards.addReplica(), new ReplicationListener() {
+                @Override
+                public void onDone(ReplicationState state) {}
+
+                @Override
+                public void onFailure(ReplicationState state, ReplicationFailedException e, boolean sendShardFailure) {
+                    failed.countDown();
+                }
+            }, activityTimeout);
+            // retry far more often than the activity timeout, as a recovery does while its source keeps asking it to wait
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            while (failed.await(activityTimeout.millis() / 10, TimeUnit.MILLISECONDS) == false && System.nanoTime() < deadline) {
+                final RecoveryTarget resetRecovery = collection.reset(recoveryId, activityTimeout);
+                if (resetRecovery != null) {
+                    recoveryId = resetRecovery.getId();
+                }
+            }
+            try {
+                assertEquals("a recovery that only retries must still time out", 0, failed.getCount());
+            } finally {
+                collection.cancel(recoveryId, "done");
             }
         }
     }
