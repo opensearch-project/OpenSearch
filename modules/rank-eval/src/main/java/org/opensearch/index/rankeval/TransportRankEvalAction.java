@@ -53,7 +53,7 @@ import org.opensearch.search.SearchHit;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.tasks.Task;
 import org.opensearch.transport.TransportService;
-import org.opensearch.transport.client.Client;
+import org.opensearch.transport.client.node.NodeClient;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -80,21 +80,19 @@ import static org.opensearch.index.rankeval.RatedRequest.validateEvaluatedQuery;
  * averaged precision at n.
  */
 public class TransportRankEvalAction extends HandledTransportAction<RankEvalRequest, RankEvalResponse> {
-    private final Client client;
-    private final TransportService transportService;
+    private final NodeClient client;
     private final ScriptService scriptService;
     private final NamedXContentRegistry namedXContentRegistry;
 
     @Inject
     public TransportRankEvalAction(
         ActionFilters actionFilters,
-        Client client,
+        NodeClient client,
         TransportService transportService,
         ScriptService scriptService,
         NamedXContentRegistry namedXContentRegistry
     ) {
         super(RankEvalAction.NAME, transportService, actionFilters, (Writeable.Reader<RankEvalRequest>) RankEvalRequest::new);
-        this.transportService = transportService;
         this.scriptService = scriptService;
         this.namedXContentRegistry = namedXContentRegistry;
         this.client = client;
@@ -114,8 +112,11 @@ public class TransportRankEvalAction extends HandledTransportAction<RankEvalRequ
         }
 
         MultiSearchRequest msearchRequest = new MultiSearchRequest();
-        if (task != null && transportService.getLocalNode() != null) {
-            msearchRequest.setParentTask(transportService.getLocalNode().getId(), task.getId());
+        if (task != null) {
+            String localNodeId = client.getLocalNodeId();
+            if (localNodeId != null) {
+                msearchRequest.setParentTask(localNodeId, task.getId());
+            }
         }
         msearchRequest.maxConcurrentSearchRequests(evaluationSpecification.getMaxConcurrentSearches());
         List<RatedRequest> ratedRequestsInSearch = new ArrayList<>();

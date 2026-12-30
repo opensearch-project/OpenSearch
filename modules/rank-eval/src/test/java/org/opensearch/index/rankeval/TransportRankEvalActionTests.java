@@ -37,7 +37,6 @@ import org.opensearch.action.search.MultiSearchResponse;
 import org.opensearch.action.search.SearchType;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.IndicesOptions;
-import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.tasks.TaskId;
@@ -126,15 +125,15 @@ public class TransportRankEvalActionTests extends OpenSearchTestCase {
         AtomicReference<MultiSearchRequest> capturedMultiSearch = new AtomicReference<>();
         NodeClient client = new NodeClient(settings, null) {
             @Override
+            public String getLocalNodeId() {
+                return "rank-eval-node";
+            }
+
+            @Override
             public void multiSearch(MultiSearchRequest request, ActionListener<MultiSearchResponse> listener) {
                 capturedMultiSearch.set(request);
             }
         };
-
-        TransportService transportService = mock(TransportService.class);
-        DiscoveryNode localNode = mock(DiscoveryNode.class);
-        when(localNode.getId()).thenReturn("rank-eval-node");
-        when(transportService.getLocalNode()).thenReturn(localNode);
 
         Task task = mock(Task.class);
         when(task.getId()).thenReturn(99L);
@@ -142,7 +141,7 @@ public class TransportRankEvalActionTests extends OpenSearchTestCase {
         TransportRankEvalAction action = new TransportRankEvalAction(
             mock(ActionFilters.class),
             client,
-            transportService,
+            mock(TransportService.class),
             mock(ScriptService.class),
             NamedXContentRegistry.EMPTY
         );
@@ -163,22 +162,23 @@ public class TransportRankEvalActionTests extends OpenSearchTestCase {
         );
 
         AtomicReference<MultiSearchRequest> capturedMultiSearch = new AtomicReference<>();
+        AtomicReference<String> localNodeId = new AtomicReference<>("rank-eval-node");
         NodeClient client = new NodeClient(settings, null) {
+            @Override
+            public String getLocalNodeId() {
+                return localNodeId.get();
+            }
+
             @Override
             public void multiSearch(MultiSearchRequest request, ActionListener<MultiSearchResponse> listener) {
                 capturedMultiSearch.set(request);
             }
         };
 
-        TransportService transportService = mock(TransportService.class);
-        DiscoveryNode localNode = mock(DiscoveryNode.class);
-        when(localNode.getId()).thenReturn("rank-eval-node");
-        when(transportService.getLocalNode()).thenReturn(localNode);
-
         TransportRankEvalAction action = new TransportRankEvalAction(
             mock(ActionFilters.class),
             client,
-            transportService,
+            mock(TransportService.class),
             mock(ScriptService.class),
             NamedXContentRegistry.EMPTY
         );
@@ -188,7 +188,7 @@ public class TransportRankEvalActionTests extends OpenSearchTestCase {
         assertFalse(capturedMultiSearch.get().getParentTask().isSet());
 
         capturedMultiSearch.set(null);
-        when(transportService.getLocalNode()).thenReturn(null);
+        localNodeId.set(null);
         Task task = mock(Task.class);
         when(task.getId()).thenReturn(99L);
         action.doExecute(task, rankEvalRequest, null);
