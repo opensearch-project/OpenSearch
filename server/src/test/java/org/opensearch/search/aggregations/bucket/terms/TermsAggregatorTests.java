@@ -120,6 +120,7 @@ import org.opensearch.search.aggregations.support.ValueType;
 import org.opensearch.search.aggregations.support.ValuesSourceType;
 import org.opensearch.search.sort.FieldSortBuilder;
 import org.opensearch.search.sort.ScoreSortBuilder;
+import org.opensearch.test.SequentialSearch;
 import org.opensearch.test.geo.RandomGeoGenerator;
 
 import java.io.IOException;
@@ -396,7 +397,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
                     );
 
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
                     Terms result = reduce(aggregator);
                     assertEquals(5, result.getBuckets().size());
@@ -507,7 +508,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
                     CountingAggregator aggregator = createCountingAggregator(aggregationBuilder, indexSearcher, false, fieldType);
 
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
                     Terms result = reduce(aggregator);
                     assertEquals(5, result.getBuckets().size());
@@ -580,7 +581,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
 
                     TermsAggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
                     Terms result = reduce(aggregator);
                     assertEquals(10, result.getBuckets().size());
@@ -615,7 +616,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType2);
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
                     result = reduce(aggregator);
                     assertEquals(5, result.getBuckets().size());
@@ -639,7 +640,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
                     result = reduce(aggregator);
                     assertEquals(8, result.getBuckets().size());
@@ -668,7 +669,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
                         .order(BucketOrder.key(true));
                     aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
                     result = reduce(aggregator);
                     assertEquals(2, result.getBuckets().size());
@@ -685,7 +686,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
                         .order(BucketOrder.key(true));
                     aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
                     result = reduce(aggregator);
                     assertEquals(2, result.getBuckets().size());
@@ -717,7 +718,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
                         .order(BucketOrder.key(true));
                     aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
                     result = reduce(aggregator);
                     assertEquals(2, result.getBuckets().size());
@@ -770,7 +771,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
                         .order(BucketOrder.key(true));
                     TermsAggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
                     Terms result = reduce(aggregator);
                     assertEquals(2, result.getBuckets().size());
@@ -787,7 +788,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
                         .order(BucketOrder.key(true));
                     aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
                     result = reduce(aggregator);
                     assertEquals(4, result.getBuckets().size());
@@ -809,7 +810,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
                         .order(BucketOrder.key(true));
                     aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
                     result = reduce(aggregator);
                     assertEquals(2, result.getBuckets().size());
@@ -826,7 +827,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
                         .order(BucketOrder.key(true));
                     aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
                     result = reduce(aggregator);
                     assertEquals(4, result.getBuckets().size());
@@ -1005,7 +1006,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
 
                     Aggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
                     Terms result = reduce(aggregator);
                     assertEquals(size, result.getBuckets().size());
@@ -1032,7 +1033,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
                         );
                         aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType, filterFieldType);
                         aggregator.preCollection();
-                        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                         aggregator.postCollection();
                         result = ((Filter) reduce(aggregator)).getAggregations().get("_name2");
                         int expectedFilteredCounts = 0;
@@ -1111,7 +1112,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
                     MappedFieldType fieldType2 = new NumberFieldMapper.NumberFieldType("value", NumberFieldMapper.NumberType.LONG);
                     Aggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType, fieldType2);
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
                     Terms result = reduce(aggregator);
                     assertEquals(size, result.getBuckets().size());
@@ -1137,7 +1138,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
                         .field("string");
                     Aggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType1);
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
                     Terms result = reduce(aggregator);
                     assertEquals("_name", result.getName());
@@ -1146,7 +1147,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
                     aggregationBuilder = new TermsAggregationBuilder("_name").userValueTypeHint(ValueType.LONG).field("long");
                     aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType2);
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
                     result = reduce(aggregator);
                     assertEquals("_name", result.getName());
@@ -1155,7 +1156,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
                     aggregationBuilder = new TermsAggregationBuilder("_name").userValueTypeHint(ValueType.DOUBLE).field("double");
                     aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType3);
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
                     result = reduce(aggregator);
                     assertEquals("_name", result.getName());
@@ -1177,7 +1178,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
                             .field(fieldNames[i]);
                         Aggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, (MappedFieldType) null);
                         aggregator.preCollection();
-                        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                         aggregator.postCollection();
                         Terms result = reduce(aggregator);
                         assertEquals("_name", result.getName());
@@ -1212,7 +1213,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
                             .missing(missingValues[i]);
                         Aggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType1);
                         aggregator.preCollection();
-                        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                         aggregator.postCollection();
                         Terms result = reduce(aggregator);
                         assertEquals("_name", result.getName());
@@ -1281,7 +1282,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
                     // Note - other places we throw IllegalArgumentException
                     Aggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
                     Terms result = reduce(aggregator);
                     assertEquals("_name", result.getName());
@@ -1329,7 +1330,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
 
                     Aggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType1, fieldType2);
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
                     Terms result = reduce(aggregator);
                     assertEquals(3, result.getBuckets().size());
@@ -1711,7 +1712,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
                         assertThat(aggregator, instanceOf(GlobalOrdinalsStringTermsAggregator.class));
 
                         aggregator.preCollection();
-                        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                         aggregator.postCollection();
                         Terms result = reduce(aggregator);
                         assertEquals(3, result.getBuckets().size());
@@ -1755,7 +1756,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
                         assertThat(aggregator, instanceOf(GlobalOrdinalsStringTermsAggregator.class));
 
                         aggregator.preCollection();
-                        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                         aggregator.postCollection();
                         Terms result = reduce(aggregator);
                         assertEquals(3, result.getBuckets().size());
@@ -1905,7 +1906,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
         throws IOException {
         TermsAggregator aggregator = createAggregator(builder, searcher, fieldType);
         aggregator.preCollection();
-        searcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+        SequentialSearch.search(searcher, MatchAllDocsQuery.INSTANCE, aggregator);
         aggregator.postCollection();
         return aggregator.buildTopLevel();
     }

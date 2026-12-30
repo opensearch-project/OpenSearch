@@ -73,6 +73,7 @@ import org.opensearch.search.lookup.LeafDocLookup;
 import org.opensearch.search.lookup.LeafSearchLookup;
 import org.opensearch.search.lookup.SearchLookup;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -443,7 +444,7 @@ public class QueryShardContextTests extends OpenSearchTestCase {
                 } else {
                     indexFieldData = queryShardContext.lookup().doc().getForField(fieldType);
                 }
-                searcher.search(query, new Collector() {
+                SequentialSearch.search(searcher, query, new Collector() {
                     @Override
                     public ScoreMode scoreMode() {
                         return ScoreMode.COMPLETE_NO_SCORES;

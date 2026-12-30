@@ -19,6 +19,8 @@ import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.SortedDocValues;
+import org.apache.lucene.search.Collector;
+import org.apache.lucene.search.CollectorManager;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.Sort;
@@ -47,6 +49,7 @@ import org.openjdk.jmh.annotations.Warmup;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.Collection;
 import java.util.Locale;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
@@ -154,7 +157,7 @@ public class CollapsingTopDocsCollectorBenchmark {
         IndexSearcher countingSearcher = new IndexSearcher(countingReader);
         countingSearcher.setQueryCache(null);
         CollapsingTopDocsCollector<?> collector = CollapsingTopDocsCollector.createKeyword("group", fieldType, sort, topN);
-        countingSearcher.search(MatchAllDocsQuery.INSTANCE, collector);
+        searchAll(countingSearcher, collector);
         CollapseTopFieldDocs topDocs = collector.getTopDocs();
         if (topDocs.scoreDocs.length != cardinality) {
             throw new IllegalStateException("expected " + cardinality + " collapsed hits, got " + topDocs.scoreDocs.length);
@@ -183,11 +186,29 @@ public class CollapsingTopDocsCollectorBenchmark {
             ? CollapsingTopDocsCollector.createKeyword("group", fieldType, sort, topN)
             : CollapsingTopDocsCollector.createNumeric("group", fieldType, sort, topN);
         try {
-            searcher.search(MatchAllDocsQuery.INSTANCE, collector);
+            searchAll(searcher, collector);
             return collector.getTopDocs();
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    /**
+     * Collects all docs into the given collector. The searchers here have no executor, so there is a single slice and the
+     * manager is asked for exactly one collector.
+     */
+    private static void searchAll(IndexSearcher searcher, Collector collector) throws IOException {
+        searcher.search(MatchAllDocsQuery.INSTANCE, new CollectorManager<Collector, Void>() {
+            @Override
+            public Collector newCollector() {
+                return collector;
+            }
+
+            @Override
+            public Void reduce(Collection<Collector> collectors) {
+                return null;
+            }
+        });
     }
 
     private static final class CountingLookupOrdDirectoryReader extends FilterDirectoryReader {

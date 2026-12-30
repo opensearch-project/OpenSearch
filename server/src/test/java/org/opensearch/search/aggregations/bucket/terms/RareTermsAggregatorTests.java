@@ -96,6 +96,7 @@ import org.opensearch.search.aggregations.pipeline.PipelineAggregator.PipelineTr
 import org.opensearch.search.aggregations.support.ValueType;
 import org.opensearch.search.sort.FieldSortBuilder;
 import org.opensearch.search.sort.ScoreSortBuilder;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -363,7 +364,7 @@ public class RareTermsAggregatorTests extends AggregatorTestCase {
                         RareTermsAggregationBuilder aggregationBuilder = new RareTermsAggregationBuilder("_name").field(fieldNames[i]);
                         Aggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType1, fieldType2);
                         aggregator.preCollection();
-                        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                         aggregator.postCollection();
                         RareTerms result = (RareTerms) aggregator.buildTopLevel();
                         assertEquals("_name", result.getName());
@@ -629,7 +630,7 @@ public class RareTermsAggregatorTests extends AggregatorTestCase {
                         StringRareTermsAggregator rareTermsAggregator = (StringRareTermsAggregator) aggregator;
 
                         rareTermsAggregator.preCollection();
-                        indexSearcher.search(MatchAllDocsQuery.INSTANCE, rareTermsAggregator);
+                        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, rareTermsAggregator);
                         rareTermsAggregator.postCollection();
                         StringRareTerms result = reduce(rareTermsAggregator);
                         assertEquals(3, result.getBuckets().size());
@@ -673,7 +674,7 @@ public class RareTermsAggregatorTests extends AggregatorTestCase {
                         assertThat(aggregator, instanceOf(GlobalOrdinalsStringTermsAggregator.class));
 
                         aggregator.preCollection();
-                        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                         aggregator.postCollection();
                         Terms result = reduce(aggregator);
                         assertEquals(3, result.getBuckets().size());

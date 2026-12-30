@@ -39,6 +39,7 @@ import org.opensearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
 import org.opensearch.search.aggregations.pipeline.PipelineAggregator.PipelineTree;
 import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.streaming.FlushMode;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -91,7 +92,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     InternalCardinality result = (InternalCardinality) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -126,7 +127,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
                     );
 
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     InternalCardinality result = (InternalCardinality) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -167,7 +168,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     InternalCardinality result = (InternalCardinality) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -217,7 +218,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     InternalCardinality result = (InternalCardinality) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -257,7 +258,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     InternalCardinality firstResult = (InternalCardinality) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -267,7 +268,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     InternalCardinality secondResult = (InternalCardinality) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -377,7 +378,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
                     // Execute the aggregator
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, searcher.getIndexReader().leaves().size());
-                    searcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(searcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     // Get the result and reduce it
@@ -437,7 +438,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     InternalCardinality result = (InternalCardinality) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -482,7 +483,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
                     // First batch
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     InternalCardinality firstBatch = (InternalCardinality) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -493,7 +494,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
 
                     // Second batch
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     InternalCardinality secondBatch = (InternalCardinality) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -533,7 +534,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     InternalCardinality result = (InternalCardinality) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -576,7 +577,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     InternalCardinality result = (InternalCardinality) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -619,7 +620,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     InternalCardinality result = (InternalCardinality) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -747,7 +748,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
                     );
 
                     lowPrecisionAgg.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, lowPrecisionAgg);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, lowPrecisionAgg);
                     lowPrecisionAgg.postCollection();
 
                     InternalCardinality lowPrecisionResult = (InternalCardinality) lowPrecisionAgg.buildAggregations(new long[] { 0 })[0];
@@ -769,7 +770,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
                     );
 
                     highPrecisionAgg.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, highPrecisionAgg);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, highPrecisionAgg);
                     highPrecisionAgg.postCollection();
 
                     InternalCardinality highPrecisionResult = (InternalCardinality) highPrecisionAgg.buildAggregations(new long[] { 0 })[0];
@@ -810,7 +811,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
 
                     // First collection
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
                     InternalCardinality firstResult = (InternalCardinality) aggregator.buildAggregations(new long[] { 0 })[0];
                     long firstCardinality = firstResult.getValue();
@@ -820,7 +821,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
 
                     // Second collection - should start fresh
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
                     InternalCardinality secondResult = (InternalCardinality) aggregator.buildAggregations(new long[] { 0 })[0];
                     long secondCardinality = secondResult.getValue();
@@ -865,7 +866,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
                     // This should throw IllegalStateException when getLeafCollector is called with non-ordinal value source
                     IllegalStateException exception = expectThrows(
                         IllegalStateException.class,
-                        () -> indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator)
+                        () -> SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator)
                     );
                     assertTrue(exception.getMessage().contains("only supports ordinal value sources"));
                 }
@@ -931,7 +932,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
                     );
 
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     // Test metric() method
@@ -969,7 +970,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
                     );
 
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     // Collect debug info
@@ -1028,7 +1029,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     // This will call getLeafCollector multiple times (once per segment)
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     InternalCardinality result = (InternalCardinality) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -1067,7 +1068,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
                     );
 
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
 
                     // Post collection should properly clean up stream collector
                     aggregator.postCollection();
@@ -1112,7 +1113,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
                     );
 
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     InternalCardinality result = (InternalCardinality) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -1150,7 +1151,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
                     );
 
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     // Reset should work even if called multiple times
@@ -1159,7 +1160,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
 
                     // Should be able to collect again after multiple resets
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     InternalCardinality result = (InternalCardinality) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -1195,7 +1196,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
                     );
 
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     InternalCardinality result = (InternalCardinality) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -1240,7 +1241,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
                     );
 
                     aggregator.preCollection();
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     InternalAggregation topLevel = aggregator.buildTopLevel();
@@ -1391,7 +1392,7 @@ public class StreamCardinalityAggregatorTests extends AggregatorTestCase {
 
         aggregator.preCollection();
         assertEquals("strictly single segment", 1, searcher.getIndexReader().leaves().size());
-        searcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+        SequentialSearch.search(searcher, MatchAllDocsQuery.INSTANCE, aggregator);
         aggregator.postCollection();
         return aggregator.buildTopLevel();
     }

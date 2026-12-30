@@ -71,6 +71,7 @@ import org.opensearch.search.profile.aggregation.AggregationProfiler;
 import org.opensearch.search.profile.aggregation.ProfilingAggregator;
 import org.opensearch.search.query.QuerySearchResult;
 import org.opensearch.search.streaming.FlushMode;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -135,7 +136,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     StringTerms result = (StringTerms) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -205,7 +206,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
                 StreamStringTermsAggregator aggregator = createAggregator(aggregationBuilder, searchContext);
 
                 aggregator.preCollection();
-                indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                 aggregator.postCollection();
 
                 long baselineBytes = breakerBytes.get();
@@ -242,7 +243,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertThat("strictly single segment", indexSearcher.getIndexReader().leaves().size(), lessThanOrEqualTo(1));
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     StringTerms result = (StringTerms) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -284,7 +285,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     StringTerms result = (StringTerms) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -356,7 +357,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     StringTerms result = (StringTerms) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -413,7 +414,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     StringTerms result = (StringTerms) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -696,7 +697,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     StringTerms firstResult = (StringTerms) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -706,7 +707,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     StringTerms secondResult = (StringTerms) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -744,7 +745,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     StringTerms firstBatch = (StringTerms) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -796,7 +797,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     StringTerms result = (StringTerms) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -869,7 +870,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     StringTerms result = (StringTerms) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -940,7 +941,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     StringTerms result = (StringTerms) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -1015,7 +1016,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     StringTerms result = (StringTerms) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -1107,7 +1108,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     StringTerms result = (StringTerms) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -1432,7 +1433,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
                     // Execute the aggregator
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, searcher.getIndexReader().leaves().size());
-                    searcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(searcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     // Get the result and reduce it
@@ -1511,7 +1512,10 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
 
-                    assertThrows(IllegalStateException.class, () -> { searcher.search(MatchAllDocsQuery.INSTANCE, aggregator); });
+                    assertThrows(
+                        IllegalStateException.class,
+                        () -> { SequentialSearch.search(searcher, MatchAllDocsQuery.INSTANCE, aggregator); }
+                    );
                 }
             }
         }
@@ -1561,7 +1565,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
         aggregator.preCollection();
         assertEquals("strictly single segment", 1, searcher.getIndexReader().leaves().size());
-        searcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+        SequentialSearch.search(searcher, MatchAllDocsQuery.INSTANCE, aggregator);
         aggregator.postCollection();
         return aggregator.buildTopLevel();
     }
@@ -1659,7 +1663,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     StringTerms result = (StringTerms) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -1740,7 +1744,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     StringTerms result = (StringTerms) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -1829,7 +1833,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     StringTerms result = (StringTerms) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -1911,7 +1915,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     StringTerms result = (StringTerms) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -1996,7 +2000,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     StringTerms result = (StringTerms) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -2077,7 +2081,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     StringTerms result = (StringTerms) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -2137,7 +2141,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     StringTerms result = (StringTerms) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -2214,7 +2218,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     StringTerms result = (StringTerms) aggregator.buildAggregations(new long[] { 0 })[0];
@@ -2289,7 +2293,7 @@ public class StreamStringTermsAggregatorTests extends AggregatorTestCase {
 
                     aggregator.preCollection();
                     assertEquals("strictly single segment", 1, indexSearcher.getIndexReader().leaves().size());
-                    indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+                    SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
                     aggregator.postCollection();
 
                     StringTerms result = (StringTerms) aggregator.buildAggregations(new long[] { 0 })[0];

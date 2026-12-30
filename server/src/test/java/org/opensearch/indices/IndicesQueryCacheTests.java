@@ -68,6 +68,7 @@ import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.cache.query.QueryCacheStats;
 import org.opensearch.index.mapper.KeywordFieldMapper;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -594,7 +595,7 @@ public class IndicesQueryCacheTests extends OpenSearchTestCase {
             BooleanQuery.Builder booleanQuery = new BooleanQuery.Builder();
             booleanQuery.add(IntPoint.newRangeQuery("age", 1, 9999), BooleanClause.Occur.FILTER);
             booleanQuery.add(new TermQuery(new Term("name", "1")), BooleanClause.Occur.FILTER);
-            searcher.search(booleanQuery.build(), collector);
+            SequentialSearch.search(searcher, booleanQuery.build(), collector);
             QueryCacheStats stats = cache.getStats(shard);
             assertEquals(0L, stats.getCacheSize());
             assertEquals(0L, stats.getCacheCount());
@@ -602,7 +603,7 @@ public class IndicesQueryCacheTests extends OpenSearchTestCase {
             assertEquals(6L, stats.getMissCount());
 
             queryCachingPolicy.setMinFrequency(2);
-            searcher.search(booleanQuery.build(), collector);
+            SequentialSearch.search(searcher, booleanQuery.build(), collector);
             stats = cache.getStats(shard);
             // ensure result is cached
             assertEquals(1L, stats.getCacheSize());
@@ -617,8 +618,8 @@ public class IndicesQueryCacheTests extends OpenSearchTestCase {
             booleanQuery.add(IntPoint.newRangeQuery("age", 2, 9999), BooleanClause.Occur.FILTER);
             booleanQuery.add(new TermQuery(new Term("name", "3")), BooleanClause.Occur.MUST);
             cache.setSkipCacheFactor(20000);
-            searcher.search(booleanQuery.build(), collector);
-            searcher.search(booleanQuery.build(), collector);
+            SequentialSearch.search(searcher, booleanQuery.build(), collector);
+            SequentialSearch.search(searcher, booleanQuery.build(), collector);
             QueryCacheStats stats = cache.getStats(shard);
             // only range can be cached, assert the range query has been cached because of skipCacheFactor
             assertEquals(2L, stats.getCacheSize());

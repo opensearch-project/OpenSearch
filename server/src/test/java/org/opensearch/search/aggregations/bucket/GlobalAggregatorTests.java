@@ -48,6 +48,7 @@ import org.opensearch.search.aggregations.bucket.global.GlobalAggregator;
 import org.opensearch.search.aggregations.bucket.global.InternalGlobal;
 import org.opensearch.search.aggregations.metrics.InternalMin;
 import org.opensearch.search.aggregations.metrics.MinAggregationBuilder;
+import org.opensearch.test.SequentialSearch;
 
 import java.io.IOException;
 import java.util.function.BiConsumer;
@@ -92,7 +93,7 @@ public class GlobalAggregatorTests extends AggregatorTestCase {
 
         GlobalAggregator aggregator = createAggregator(aggregationBuilder, indexSearcher, fieldType);
         aggregator.preCollection();
-        indexSearcher.search(MatchAllDocsQuery.INSTANCE, aggregator);
+        SequentialSearch.search(indexSearcher, MatchAllDocsQuery.INSTANCE, aggregator);
         aggregator.postCollection();
         InternalGlobal result = (InternalGlobal) aggregator.buildTopLevel();
         verify.accept(result, (InternalMin) result.getAggregations().asMap().get("in_global"));
