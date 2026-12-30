@@ -37,6 +37,7 @@ import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefIterator;
+import org.opensearch.common.hash.MessageDigests;
 import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.util.concurrent.AbstractRefCounted;
 import org.opensearch.common.util.concurrent.ConcurrentCollections;
@@ -48,6 +49,7 @@ import org.opensearch.indices.replication.common.ReplicationLuceneIndex;
 import org.opensearch.transport.Transports;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
@@ -93,11 +95,23 @@ public class MultiFileWriter extends AbstractRefCounted implements Releasable {
         writer.writeChunk(new FileChunk(fileMetadata, content, position, lastChunk));
     }
 
-    /** Get a temporary name for the provided file name. */
+    // Common filesystem NAME_MAX (ext4, XFS, btrfs, tmpfs, APFS, NTFS).
+    static final int MAX_TEMP_FILE_NAME_BYTES = 255;
+
+    /**
+     * Get a temporary name for the provided file name. When prepending {@link #tempFilePrefix} would push the
+     * file name component past {@link #MAX_TEMP_FILE_NAME_BYTES}, a deterministic SHA-256 digest of the original
+     * file name is used instead so valid on-disk files remain writable during recovery and segment replication.
+     */
     String getTempNameForFile(String origFile) {
         Path filePath = Path.of(origFile);
-        Path name = filePath.getFileName();
+        String name = filePath.getFileName().toString();
         String prefixedName = tempFilePrefix + name;
+        if (Strings.hasText(tempFilePrefix) && prefixedName.getBytes(StandardCharsets.UTF_8).length > MAX_TEMP_FILE_NAME_BYTES) {
+            prefixedName = tempFilePrefix
+                + "hashed."
+                + MessageDigests.toHexString(MessageDigests.sha256().digest(name.getBytes(StandardCharsets.UTF_8)));
+        }
         Path parent = filePath.getParent();
         return parent == null ? prefixedName : parent.resolve(prefixedName).toString();
     }
