@@ -72,6 +72,8 @@ public final class FilterRewriteOptimizationContext {
         if (context.maxAggRewriteFilters() == 0) return false;
 
         if (parent != null) return false;
+        // docs are counted without computing their score, so a minimum score that may exclude docs can't be applied
+        if (context.minimumScore() != null && context.minimumScore() > 0) return false;
         this.hasSubAgg = subAggLength > 0;
 
         boolean canOptimize = aggregatorBridge.canOptimize();
@@ -114,6 +116,9 @@ public final class FilterRewriteOptimizationContext {
         if (!canOptimize) {
             return false;
         }
+
+        // no scorer is available for the sub-aggregations, for example top_hits
+        if (hasSubAgg && collectableSubAggregators.scoreMode().needsScores()) return false;
 
         // Since we explicitly create bitset of matching docIds for each bucket
         // in case of sub-aggregations, deleted documents can be filtered out

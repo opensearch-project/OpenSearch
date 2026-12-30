@@ -12,6 +12,7 @@ import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
 import org.opensearch.action.admin.cluster.settings.ClusterUpdateSettingsResponse;
 import org.opensearch.action.index.IndexRequestBuilder;
+import org.opensearch.action.search.SearchRequestBuilder;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.time.DateFormatter;
@@ -20,6 +21,7 @@ import org.opensearch.index.query.QueryBuilders;
 import org.opensearch.search.aggregations.bucket.histogram.DateHistogramInterval;
 import org.opensearch.search.aggregations.bucket.histogram.Histogram;
 import org.opensearch.search.aggregations.metrics.Avg;
+import org.opensearch.search.aggregations.metrics.TopHits;
 import org.opensearch.test.OpenSearchIntegTestCase;
 import org.opensearch.test.ParameterizedDynamicSettingsOpenSearchIntegTestCase;
 
@@ -33,15 +35,19 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.opensearch.common.xcontent.XContentFactory.jsonBuilder;
+import static org.opensearch.search.SearchService.AGGREGATION_REWRITE_FILTER_SEGMENT_THRESHOLD;
 import static org.opensearch.search.SearchService.CLUSTER_CONCURRENT_SEGMENT_SEARCH_SETTING;
 import static org.opensearch.search.SearchService.CONCURRENT_SEGMENT_SEARCH_PARTITION_MIN_SEGMENT_SIZE;
 import static org.opensearch.search.SearchService.CONCURRENT_SEGMENT_SEARCH_PARTITION_STRATEGY;
 import static org.opensearch.search.SearchService.MAX_AGGREGATION_REWRITE_FILTERS;
 import static org.opensearch.search.aggregations.AggregationBuilders.avg;
 import static org.opensearch.search.aggregations.AggregationBuilders.dateHistogram;
+import static org.opensearch.search.aggregations.AggregationBuilders.topHits;
 import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertAcked;
+import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertNoFailures;
 import static org.hamcrest.Matchers.equalTo;
 
 @OpenSearchIntegTestCase.SuiteScopeTestCase
@@ -158,6 +164,88 @@ public class FilterRewriteIT extends ParameterizedDynamicSettingsOpenSearchInteg
             .prepareUpdateSettings()
             .setTransientSettings(Settings.builder().putNull(MAX_AGGREGATION_REWRITE_FILTERS.getKey()))
             .get();
+    }
+
+    /** a range on the histogram field gives the same result with and without the optimization, also inside bool.filter */
+    public void testRangeQueryInBoolFilter() throws Exception {
+        final QueryBuilder range = QueryBuilders.rangeQuery("date").gte("2024-01-02").lt("2024-01-12");
+        final List<QueryBuilder> queries = List.of(
+            range,
+            QueryBuilders.boolQuery().filter(range),
+            QueryBuilders.boolQuery().filter(QueryBuilders.boolQuery().filter(range)),
+            QueryBuilders.constantScoreQuery(range).boost(3)
+        );
+        final long expectedTotal = expected.entrySet()
+            .stream()
+            .filter(e -> e.getKey().compareTo("2024-01-02") >= 0 && e.getKey().compareTo("2024-01-12") < 0)
+            .mapToLong(Map.Entry::getValue)
+            .sum();
+        // also use the optimization for sub-aggregations on small segments
+        updateSetting(AGGREGATION_REWRITE_FILTER_SEGMENT_THRESHOLD.getKey(), 0);
+        try {
+            for (QueryBuilder query : queries) {
+                for (Float minScore : Arrays.asList(null, 0.5f, 2f, 4f)) {
+                    final Histogram optimized = dateHistogramWithTopHits(query, minScore);
+                    final Histogram expectedHistogram;
+                    updateSetting(MAX_AGGREGATION_REWRITE_FILTERS.getKey(), 0);
+                    try {
+                        expectedHistogram = dateHistogramWithTopHits(query, minScore);
+                    } finally {
+                        updateSetting(MAX_AGGREGATION_REWRITE_FILTERS.getKey(), null);
+                    }
+                    assertEquals(query + " min_score " + minScore, summary(expectedHistogram), summary(optimized));
+                    if (minScore == null) {
+                        assertEquals(expectedTotal, optimized.getBuckets().stream().mapToLong(Histogram.Bucket::getDocCount).sum());
+                    }
+                }
+            }
+        } finally {
+            updateSetting(AGGREGATION_REWRITE_FILTER_SEGMENT_THRESHOLD.getKey(), null);
+        }
+    }
+
+    private static Histogram dateHistogramWithTopHits(QueryBuilder query, Float minScore) {
+        final SearchRequestBuilder request = client().prepareSearch("idx")
+            .setSize(0)
+            .setRequestCache(false)
+            .setQuery(query)
+            .addAggregation(
+                dateHistogram("histo").field("date")
+                    .calendarInterval(DateHistogramInterval.DAY)
+                    .minDocCount(1)
+                    .subAggregation(topHits("top").size(1))
+            )
+            .addAggregation(dateHistogram("no_sub").field("date").calendarInterval(DateHistogramInterval.DAY).minDocCount(1));
+        if (minScore != null) {
+            request.setMinScore(minScore);
+        }
+        final SearchResponse response = request.get();
+        assertNoFailures(response);
+        final Histogram histogram = response.getAggregations().get("histo");
+        final Histogram noSub = response.getAggregations().get("no_sub");
+        assertEquals(counts(histogram), counts(noSub));
+        return histogram;
+    }
+
+    private static Map<String, Long> counts(Histogram histogram) {
+        return histogram.getBuckets().stream().collect(Collectors.toMap(b -> b.getKeyAsString(), b -> b.getDocCount()));
+    }
+
+    private static Map<String, String> summary(Histogram histogram) {
+        return histogram.getBuckets().stream().collect(Collectors.toMap(b -> b.getKeyAsString(), b -> {
+            final TopHits topHits = b.getAggregations().get("top");
+            return b.getDocCount() + " docs, max score " + topHits.getHits().getMaxScore();
+        }));
+    }
+
+    private static void updateSetting(String key, Integer value) {
+        final Settings.Builder settings = Settings.builder();
+        if (value == null) {
+            settings.putNull(key);
+        } else {
+            settings.put(key, value);
+        }
+        assertAcked(client().admin().cluster().prepareUpdateSettings().setTransientSettings(settings).get());
     }
 
     /** date_histogram + sub-agg: per-bucket doc counts must match the indexed per-day frequencies exactly. */
