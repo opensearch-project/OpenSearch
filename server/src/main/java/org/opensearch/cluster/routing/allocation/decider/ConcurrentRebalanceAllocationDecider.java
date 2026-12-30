@@ -209,6 +209,9 @@ public class ConcurrentRebalanceAllocationDecider extends AllocationDecider {
         int limit,
         IntSupplier relocatingShards
     ) {
+        if (allocation.isSimulating()) {
+            return allocation.decision(Decision.YES, NAME, "concurrent rebalance limits apply when executing the plan");
+        }
         if (limit == -1) {
             return allocation.decision(Decision.YES, NAME, "unlimited concurrent %srebalances are allowed", kind);
         }

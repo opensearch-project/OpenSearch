@@ -198,6 +198,14 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         Property.NodeScope
     );
 
+    /** Plan voluntary local rebalancing on the elected cluster manager. */
+    public static final Setting<Boolean> DESIRED_PLACEMENT_ENABLED_SETTING = Setting.boolSetting(
+        "cluster.routing.allocation.desired_placement.enabled",
+        false,
+        Property.Dynamic,
+        Property.NodeScope
+    );
+
     public static final Setting<TimeValue> ALLOCATOR_TIMEOUT_SETTING = Setting.timeSetting(
         "cluster.routing.allocation.balanced_shards_allocator.allocator_timeout",
         TimeValue.MINUS_ONE,
@@ -260,6 +268,8 @@ public class BalancedShardsAllocator implements ShardsAllocator {
     private volatile Priority followUpRerouteTaskPriority;
     private long startTime;
     private RerouteService rerouteService;
+    private volatile boolean desiredPlacementEnabled;
+    private DesiredPlacementPlanner desiredPlacementPlanner;
 
     public BalancedShardsAllocator(Settings settings) {
         this(settings, new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS));
@@ -267,6 +277,8 @@ public class BalancedShardsAllocator implements ShardsAllocator {
 
     @Inject
     public BalancedShardsAllocator(Settings settings, ClusterSettings clusterSettings) {
+        desiredPlacementEnabled = DESIRED_PLACEMENT_ENABLED_SETTING.get(settings);
+        clusterSettings.addSettingsUpdateConsumer(DESIRED_PLACEMENT_ENABLED_SETTING, this::setDesiredPlacementEnabled);
         setShardBalanceFactor(SHARD_BALANCE_FACTOR_SETTING.get(settings));
         setIndexBalanceFactor(INDEX_BALANCE_FACTOR_SETTING.get(settings));
         setPreferPrimaryShardRebalanceBuffer(PRIMARY_SHARD_REBALANCE_BUFFER.get(settings));
@@ -296,6 +308,23 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         clusterSettings.addSettingsUpdateConsumer(IGNORE_THROTTLE_FOR_REMOTE_RESTORE, this::setIgnoreThrottleInRestore);
         clusterSettings.addSettingsUpdateConsumer(ALLOCATOR_TIMEOUT_SETTING, this::setAllocatorTimeout);
         clusterSettings.addSettingsUpdateConsumer(FOLLOW_UP_REROUTE_PRIORITY_SETTING, this::setFollowUpRerouteTaskPriority);
+    }
+
+    /** Called once during node construction, only for the built-in allocator and deciders. */
+    public void initializeDesiredPlacement() {
+        assert desiredPlacementPlanner == null;
+        desiredPlacementPlanner = new DesiredPlacementPlanner(this);
+    }
+
+    private void setDesiredPlacementEnabled(boolean enabled) {
+        desiredPlacementEnabled = enabled;
+        if (enabled == false && desiredPlacementPlanner != null) {
+            desiredPlacementPlanner.invalidate();
+        }
+    }
+
+    DesiredPlacementPlanner planner() {
+        return desiredPlacementEnabled ? desiredPlacementPlanner : null;
     }
 
     @Override
@@ -437,7 +466,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             return;
         }
         // Data nodes and search nodes never hold each other's shard copies, so each group gets a balancer of its own.
-        final ShardsBalancer[] localShardsBalancers = {
+        final LocalShardsBalancer[] localShardsBalancers = {
             newLocalShardsBalancer(allocation, NodeGroup.DATA, this::allocatorTimedOut),
             newLocalShardsBalancer(allocation, NodeGroup.SEARCH, this::allocatorTimedOut) };
         this.startTime = System.nanoTime();
@@ -447,9 +476,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         for (ShardsBalancer localShardsBalancer : localShardsBalancers) {
             localShardsBalancer.moveShards();
         }
-        for (ShardsBalancer localShardsBalancer : localShardsBalancers) {
-            localShardsBalancer.balance();
-        }
+        balanceLocalShards(allocation, localShardsBalancers);
         scheduleRerouteIfAllocatorTimedOut();
 
         final ShardsBalancer remoteShardsBalancer = new RemoteShardsBalancer(logger, allocation);
@@ -480,7 +507,28 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         return new ShardAllocationDecision(allocateUnassignedDecision, moveDecision);
     }
 
-    private ShardsBalancer newLocalShardsBalancer(RoutingAllocation allocation, NodeGroup group, Supplier<Boolean> timedOutFunc) {
+    private void balanceLocalShards(RoutingAllocation allocation, LocalShardsBalancer[] balancers) {
+        DesiredPlacementPlanner planner = planner();
+        // Unassigned copies and explicit commands keep the ordinary allocation path.
+        if (planner != null && allocation.debugDecision() == false && allocation.routingNodes().hasUnassignedShards() == false) {
+            // The private projection starts from the immutable input. Let earlier moves settle first.
+            if (allocation.routingNodesChanged() || allocation.hasPendingAsyncFetch() || allocatorTimedOut()) {
+                return;
+            }
+            DesiredPlacement placement = planner.currentFor(allocation);
+            if (allocatorTimedOut() == false) {
+                for (LocalShardsBalancer balancer : balancers) {
+                    balancer.reconcile(placement);
+                }
+            }
+            return;
+        }
+        for (LocalShardsBalancer balancer : balancers) {
+            balancer.balance();
+        }
+    }
+
+    LocalShardsBalancer newLocalShardsBalancer(RoutingAllocation allocation, NodeGroup group, Supplier<Boolean> timedOutFunc) {
         return new LocalShardsBalancer(
             logger,
             allocation,

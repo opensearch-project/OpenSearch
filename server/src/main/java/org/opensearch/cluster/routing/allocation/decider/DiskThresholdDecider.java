@@ -566,19 +566,21 @@ public class DiskThresholdDecider extends AllocationDecider {
             }
         }
 
-        final DiskUsageWithRelocations diskUsageWithRelocations = new DiskUsageWithRelocations(
-            usage,
-            diskThresholdSettings.includeRelocations()
-                ? sizeOfRelocatingShards(
-                    node,
-                    subtractLeavingShards,
-                    usage.getPath(),
-                    allocation.clusterInfo(),
-                    allocation.metadata(),
-                    allocation.routingTable()
-                )
-                : 0
-        );
+        long incomingBytes = 0L;
+        if (diskThresholdSettings.includeRelocations()) {
+            incomingBytes = sizeOfRelocatingShards(
+                node,
+                subtractLeavingShards,
+                usage.getPath(),
+                allocation.clusterInfo(),
+                allocation.metadata(),
+                allocation.routingTable()
+            );
+        }
+        if (allocation.isSimulating()) {
+            incomingBytes = Math.addExact(incomingBytes, allocation.simulatedIncomingBytes(node.nodeId()));
+        }
+        final DiskUsageWithRelocations diskUsageWithRelocations = new DiskUsageWithRelocations(usage, incomingBytes);
         if (logger.isTraceEnabled()) {
             logger.trace("getDiskUsage(subtractLeavingShards={}) returning {}", subtractLeavingShards, diskUsageWithRelocations);
         }

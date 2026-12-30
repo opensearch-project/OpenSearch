@@ -160,9 +160,16 @@ public class ClusterModule extends AbstractModule {
         Class<? extends ShardStateAction> shardStateActionClass
     ) {
         this.clusterPlugins = clusterPlugins;
-        this.deciderList = createAllocationDeciders(settings, clusterService.getClusterSettings(), clusterPlugins);
+        final ClusterSettings clusterSettings = clusterService.getClusterSettings();
+        final Map<Class, AllocationDecider> deciders = builtInDeciders(settings, clusterSettings);
+        int builtInCount = deciders.size();
+        this.deciderList = addPluginDeciders(deciders, settings, clusterSettings, clusterPlugins);
         this.allocationDeciders = new AllocationDeciders(deciderList);
-        this.shardsAllocator = createShardsAllocator(settings, clusterService.getClusterSettings(), clusterPlugins);
+        this.shardsAllocator = createShardsAllocator(settings, clusterSettings, clusterPlugins);
+        // Only the built-in allocator and deciders support simulation.
+        if (BALANCED_ALLOCATOR.equals(SHARDS_ALLOCATOR_TYPE_SETTING.get(settings)) && deciderList.size() == builtInCount) {
+            ((BalancedShardsAllocator) shardsAllocator).initializeDesiredPlacement();
+        }
         this.clusterService = clusterService;
         this.indexNameExpressionResolver = new IndexNameExpressionResolver(threadContext, getCustomResolvers(clusterPlugins));
         this.allocationService = new AllocationService(
@@ -387,6 +394,10 @@ public class ClusterModule extends AbstractModule {
         ClusterSettings clusterSettings,
         List<ClusterPlugin> clusterPlugins
     ) {
+        return addPluginDeciders(builtInDeciders(settings, clusterSettings), settings, clusterSettings, clusterPlugins);
+    }
+
+    private static Map<Class, AllocationDecider> builtInDeciders(Settings settings, ClusterSettings clusterSettings) {
         // collect deciders by class so that we can detect duplicates
         Map<Class, AllocationDecider> deciders = new LinkedHashMap<>();
         addAllocationDecider(deciders, new MaxRetryAllocationDecider());
@@ -413,6 +424,15 @@ public class ClusterModule extends AbstractModule {
         addAllocationDecider(deciders, new DeploymentAllocationDecider());
         addAllocationDecider(deciders, new RemoteStoreMigrationAllocationDecider(settings, clusterSettings));
 
+        return deciders;
+    }
+
+    private static Collection<AllocationDecider> addPluginDeciders(
+        Map<Class, AllocationDecider> deciders,
+        Settings settings,
+        ClusterSettings clusterSettings,
+        List<ClusterPlugin> clusterPlugins
+    ) {
         clusterPlugins.stream()
             .flatMap(p -> p.createAllocationDeciders(settings, clusterSettings).stream())
             .forEach(d -> addAllocationDecider(deciders, d));

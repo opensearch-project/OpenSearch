@@ -66,6 +66,9 @@ public class ConcurrentRecoveriesAllocationDecider extends AllocationDecider {
 
     @Override
     public Decision canMoveAnyShard(RoutingAllocation allocation) {
+        if (allocation.isSimulating()) {
+            return allocation.decision(Decision.YES, NAME, "concurrent recovery limits apply when executing the plan");
+        }
         if (clusterConcurrentRecoveries == -1) {
             return allocation.decision(Decision.YES, NAME, "undefined cluster concurrent recoveries");
         }

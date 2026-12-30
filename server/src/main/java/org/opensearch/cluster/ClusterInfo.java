@@ -74,6 +74,21 @@ public class ClusterInfo implements ToXContentFragment, Writeable {
     private long avgTotalBytes;
     private long avgFreeByte;
 
+    /**
+     * ClusterInfoService creates a new wrapper on each read. Compare the underlying snapshots in constant time
+     * so a reroute never scans shard sizes or paths on the cluster-manager thread.
+     */
+    public boolean hasSameAllocationInputs(ClusterInfo other) {
+        return this == other
+            || (other != null
+                && leastAvailableSpaceUsage == other.leastAvailableSpaceUsage
+                && mostAvailableSpaceUsage == other.mostAvailableSpaceUsage
+                && shardSizes == other.shardSizes
+                && routingToDataPath == other.routingToDataPath
+                && reservedSpace == other.reservedSpace
+                && nodeFileCacheStats == other.nodeFileCacheStats);
+    }
+
     protected ClusterInfo() {
         this(Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), Map.of());
     }

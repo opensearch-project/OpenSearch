@@ -34,6 +34,7 @@ package org.opensearch.cluster.routing.allocation;
 
 import org.opensearch.cluster.ClusterInfo;
 import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.DiskUsage;
 import org.opensearch.cluster.RestoreInProgress;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.node.DiscoveryNodes;
@@ -97,15 +98,13 @@ public class RoutingAllocation {
     private boolean hasPendingAsyncFetch = false;
 
     private final long currentNanoTime;
+    private final ClusterState originalState;
+    private final Simulation simulation;
 
     private final IndexMetadataUpdater indexMetadataUpdater = new IndexMetadataUpdater();
     private final RoutingNodesChangedObserver nodesChangedObserver = new RoutingNodesChangedObserver();
     private final RestoreInProgressUpdater restoreInProgressUpdater = new RestoreInProgressUpdater();
-    private final RoutingChangesObserver routingChangesObserver = new RoutingChangesObserver.DelegatingRoutingChangesObserver(
-        nodesChangedObserver,
-        indexMetadataUpdater,
-        restoreInProgressUpdater
-    );
+    private final RoutingChangesObserver routingChangesObserver;
 
     /**
      * Creates a new {@link RoutingAllocation}
@@ -142,6 +141,34 @@ public class RoutingAllocation {
         long currentNanoTime,
         Settings nodeSettings
     ) {
+        this(deciders, routingNodes, clusterState, clusterInfo, shardSizeInfo, currentNanoTime, nodeSettings, false);
+    }
+
+    /**
+     * Creates a private, mutable routing view for planning. Changes to this view must never be published.
+     * Only execution limits may be relaxed by deciders in this view.
+     */
+    public static RoutingAllocation forSimulation(
+        AllocationDeciders deciders,
+        ClusterState state,
+        ClusterInfo info,
+        SnapshotShardSizeInfo sizes,
+        long currentNanoTime,
+        Settings settings
+    ) {
+        return new RoutingAllocation(deciders, new RoutingNodes(state, false), state, info, sizes, currentNanoTime, settings, true);
+    }
+
+    private RoutingAllocation(
+        AllocationDeciders deciders,
+        RoutingNodes routingNodes,
+        ClusterState clusterState,
+        ClusterInfo clusterInfo,
+        SnapshotShardSizeInfo shardSizeInfo,
+        long currentNanoTime,
+        Settings nodeSettings,
+        boolean simulating
+    ) {
         this.deciders = deciders;
         this.routingNodes = routingNodes;
         this.metadata = clusterState.metadata();
@@ -152,6 +179,16 @@ public class RoutingAllocation {
         this.clusterInfo = clusterInfo;
         this.shardSizeInfo = shardSizeInfo;
         this.currentNanoTime = currentNanoTime;
+        this.originalState = clusterState;
+        this.simulation = simulating ? new Simulation() : null;
+        // Simulated changes are never published, so do not accumulate in-sync allocation IDs or restore updates.
+        this.routingChangesObserver = simulating
+            ? new RoutingChangesObserver.DelegatingRoutingChangesObserver(nodesChangedObserver, simulation)
+            : new RoutingChangesObserver.DelegatingRoutingChangesObserver(
+                nodesChangedObserver,
+                indexMetadataUpdater,
+                restoreInProgressUpdater
+            );
         if (isMigratingToRemoteStore(metadata)) {
             indexMetadataUpdater.setOngoingRemoteStoreMigration(true);
         }
@@ -160,6 +197,54 @@ public class RoutingAllocation {
     /** returns the nano time captured at the beginning of the allocation. used to make sure all time based decisions are aligned */
     public long getCurrentNanoTime() {
         return currentNanoTime;
+    }
+
+    /** Immutable input to this reroute, before changes to the mutable routing nodes. */
+    public ClusterState originalState() {
+        return originalState;
+    }
+
+    /** Whether this allocation is a private planning simulation. */
+    public boolean isSimulating() {
+        return simulation != null;
+    }
+
+    /** Bytes consumed by simulated relocations that have finished since the input disk sample. */
+    public long simulatedIncomingBytes(String nodeId) {
+        return simulation == null ? 0L : simulation.incomingBytes.getOrDefault(nodeId, 0L);
+    }
+
+    /**
+     * Starting a simulated relocation removes the initializing copy counted by the disk decider, but does not
+     * refresh disk usage. Keep its charge across passes. A further move releases only this simulated charge:
+     * never assume space on an original owner has been freed before the next disk sample.
+     */
+    private final class Simulation extends RoutingChangesObserver.AbstractRoutingChangesObserver {
+        private final Map<String, Long> incomingBytes = new HashMap<>();
+
+        @Override
+        public void shardStarted(ShardRouting initializingShard, ShardRouting startedShard) {
+            if (initializingShard.isRelocationTarget() && clusterInfo != null) {
+                long bytes = clusterInfo.getShardSize(startedShard, 0L);
+                if (bytes > 0) {
+                    adjustBytes(initializingShard.relocatingNodeId(), startedShard, -bytes);
+                    adjustBytes(startedShard.currentNodeId(), startedShard, bytes);
+                }
+            }
+        }
+
+        private void adjustBytes(String nodeId, ShardRouting shard, long delta) {
+            for (ShardRouting original : routingTable.shardRoutingTable(shard.shardId()).assignedShards()) {
+                if (original.active() && nodeId.equals(original.currentNodeId()) && original.primary() == shard.primary()) {
+                    return;
+                }
+            }
+            DiskUsage usage = clusterInfo.getNodeMostAvailableDiskUsages().get(nodeId);
+            if (usage != null && clusterInfo.getReservedSpace(nodeId, usage.getPath()).containsShardId(shard.shardId())) {
+                return;
+            }
+            incomingBytes.merge(nodeId, delta, Math::addExact);
+        }
     }
 
     /**
