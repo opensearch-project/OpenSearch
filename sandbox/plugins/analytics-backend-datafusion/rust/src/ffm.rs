@@ -373,8 +373,12 @@ pub unsafe extern "C" fn df_execute_query(
     query_config_ptr: i64,
     // Engine-internal point lookup. 0 = normal query (decode `plan_ptr` as Substrait);
     // 1 = get-by-row-id (`__row_id__ = internal_search_bound`); 2 = seq-no scan
-    // (`_seq_no > internal_search_bound`). When non-zero, `plan_ptr`/`plan_len` are
+    // (`_seq_no > internal_search_bound`). For modes 1 and 2, `plan_ptr`/`plan_len` are
     // ignored and the plan is built natively via the DataFrame API — no Substrait.
+    // 3 = planned document lookup: `plan_ptr`/`plan_len` hold a Substrait plan for a GET
+    // with document-level restrictions, which filters by the row id and the DLS rule. It
+    // is decoded like a normal query, but runs on the ListingTable path.
+    // `internal_search_bound` is ignored.
     internal_search_mode: i64,
     internal_search_bound: i64,
 ) -> i64 {

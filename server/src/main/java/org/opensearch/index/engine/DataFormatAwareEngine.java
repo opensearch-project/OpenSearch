@@ -70,6 +70,7 @@ import org.opensearch.index.engine.exec.FilesListener;
 import org.opensearch.index.engine.exec.IndexReaderProvider;
 import org.opensearch.index.engine.exec.Indexer;
 import org.opensearch.index.engine.exec.LiveDocsSource;
+import org.opensearch.index.engine.exec.PolicyAwareGet;
 import org.opensearch.index.engine.exec.PrimaryTermFieldType;
 import org.opensearch.index.engine.exec.Segment;
 import org.opensearch.index.engine.exec.WriterFileSet;
@@ -2345,15 +2346,16 @@ public class DataFormatAwareEngine implements Indexer, SearcherSupplierProvider 
      * Throws {@link UnsupportedOperationException} if no plugin is wired.
      */
     @Override
-    public Engine.GetResult getById(Engine.Get get, BiFunction<String, Engine.SearcherScope, Engine.Searcher> searcherFactory)
+    public Engine.GetResult getById(PolicyAwareGet get, BiFunction<String, Engine.SearcherScope, Engine.Searcher> searcherFactory)
         throws IOException {
         if (documentLookup.isSupported() == false) {
             throw new UnsupportedOperationException("getById not supported: no DocumentLookupProvider installed");
         }
+        boolean documentLevelRestricted = get.readAccessPolicy().documentLevel().hasRestrictions();
         try (ReleasableLock ignored = readLock.acquire()) {
             ensureOpen();
+            VersionValue versionValue = null;
             if (get.realtime()) {
-                VersionValue versionValue;
                 try (Releasable ignore = versionMap.acquireLock(get.uid().bytes())) {
                     versionValue = getVersionFromMap(get.uid().bytes());
                 }
@@ -2379,20 +2381,26 @@ public class DataFormatAwareEngine implements Indexer, SearcherSupplierProvider 
                             versionValue.term
                         );
                     }
-                    if (get.isReadFromTranslog() && versionValue.getLocation() != null) {
+                    // The translog contains the unfiltered source, to which document-level restrictions cannot be
+                    // applied. Restricted gets are read from the reader instead.
+                    if (documentLevelRestricted == false && get.isReadFromTranslog() && versionValue.getLocation() != null) {
                         try {
                             Translog.Operation operation = translogManager.readOperation(versionValue.getLocation());
                             if (operation != null) {
                                 Translog.Index index = (Translog.Index) operation;
-                                return new DocumentLookupResult(
-                                    get.id(),
-                                    index.version(),
-                                    true,
-                                    index.source(),
-                                    index.seqNo(),
-                                    index.primaryTerm(),
-                                    Map.of(),
-                                    Map.of()
+                                // The translog contains the unfiltered source.
+                                return documentLookup.applyReadAccessPolicy(
+                                    get,
+                                    new DocumentLookupResult(
+                                        get.id(),
+                                        index.version(),
+                                        true,
+                                        index.source(),
+                                        index.seqNo(),
+                                        index.primaryTerm(),
+                                        Map.of(),
+                                        Map.of()
+                                    )
                                 ).toGetResult();
                             }
                         } catch (IOException e) {
@@ -2403,15 +2411,24 @@ public class DataFormatAwareEngine implements Indexer, SearcherSupplierProvider 
                 }
             }
 
-            // Fall through: read from parquet. Resolved through DocumentLookupSupport#getById,
-            // which applies read-time version/if_seq_no conflicts to the result — the realtime
-            // branch above checks them inline, and the read-only and NRT replica engines already
-            // go through this same helper. Calling lookupFromReader directly skipped the checks,
-            // so a stale precondition on a get (and therefore on an update of any committed
-            // document, since UpdateHelper rebuilds the index request from the get's seqNo) was
-            // silently dropped rather than enforced.
+            // Fall through: read from parquet. The read-time version/if_seq_no conflicts must be applied to the result,
+            // as DocumentLookupSupport#getById does for the read-only and NRT replica engines. Otherwise, a stale
+            // precondition on a get (and therefore on an update of any committed document, since UpdateHelper rebuilds
+            // the index request from the get's seqNo) would be silently dropped rather than enforced. The lookup and
+            // the check are separate, so that a restricted get can first reject a row older than the version map entry.
             try (GatedCloseable<Reader> readerRef = acquireReader()) {
-                DocumentLookupResult result = documentLookup.getById(get, readerRef.get());
+                DocumentLookupResult result = documentLookup.lookupFromReader(get, readerRef.get());
+                if (documentLevelRestricted
+                    && versionValue != null
+                    && result.exists()
+                    && (result.version() != versionValue.version
+                        || result.seqNo() != versionValue.seqNo
+                        || result.primaryTerm() != versionValue.term)) {
+                    // The current version is not in the reader yet. The document-level restrictions were applied to an
+                    // older version, so the current version is treated as not found until it is in the reader.
+                    return Engine.GetResult.NOT_EXISTS;
+                }
+                documentLookup.applyReadVersionConflicts(get, result);
                 return result.exists() ? result.toGetResult() : Engine.GetResult.NOT_EXISTS;
             }
         } // readLock

@@ -1094,6 +1094,8 @@ public final class NativeBridge {
     public static final long INTERNAL_SEARCH_BY_ROW_ID = 1L;
     /** {@code internal_search_mode}: seq-no scan — native plan filters {@code _seq_no > bound}, {@code substraitPlan} ignored. */
     public static final long INTERNAL_SEARCH_SEQ_NO_ABOVE = 2L;
+    /** {@code internal_search_mode}: decode the supplied secured lookup plan on the ListingTable path. */
+    public static final long INTERNAL_SEARCH_PLANNED_DOCUMENT_LOOKUP = 3L;
 
     public static void executeQueryAsync(
         long readerPtr,
@@ -1115,6 +1117,9 @@ public final class NativeBridge {
      * or {@link #INTERNAL_SEARCH_SEQ_NO_ABOVE}, the native side ignores {@code substraitPlan} and
      * builds a single pushed-down filter plan via the DataFusion DataFrame API, using
      * {@code internalSearchBound} as the {@code __row_id__} value or the {@code _seq_no} floor.
+     * When it is {@link #INTERNAL_SEARCH_PLANNED_DOCUMENT_LOOKUP}, {@code substraitPlan} is the
+     * plan of a GET with document-level restrictions, which filters by the row id and the DLS
+     * rule. It is decoded like a normal query, and {@code internalSearchBound} is ignored.
      * The returned stream is drained identically in all modes.
      */
     public static void executeQueryAsync(
