@@ -1259,6 +1259,25 @@ public class QueryPhaseTests extends IndexShardTestCase {
         }
     }
 
+    public void testTotalHitCountShortcutGivesUpWhenTimedOut() throws Exception {
+        Directory dir = newDirectory();
+        RandomIndexWriter w = new RandomIndexWriter(random(), dir);
+        Document doc = new Document();
+        doc.add(new StringField("foo", "bar", Store.NO));
+        w.addDocument(doc);
+        w.close();
+
+        IndexReader reader = DirectoryReader.open(dir);
+        ContextIndexSearcher searcher = newContextSearcher(reader, null);
+        TermQuery query = new TermQuery(new Term("foo", "bar"));
+        assertEquals(1, TopDocsCollectorContext.shortcutTotalHitCountOrSkip(searcher.getIndexReader(), query));
+
+        searcher.addQueryCancellation(() -> { throw new QueryPhase.TimeExceededException(); });
+        assertEquals(-1, TopDocsCollectorContext.shortcutTotalHitCountOrSkip(searcher.getIndexReader(), query));
+        reader.close();
+        dir.close();
+    }
+
     public void testQueryTimeoutChecker() throws Exception {
         long timeCacheLifespan = ThreadPool.ESTIMATED_TIME_INTERVAL_SETTING.get(Settings.EMPTY).millis();
         long timeTolerance = timeCacheLifespan / 20;
