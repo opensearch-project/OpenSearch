@@ -41,6 +41,7 @@ import org.opensearch.index.engine.exec.EngineReaderManager;
 import org.opensearch.index.engine.exec.FileDeleter;
 import org.opensearch.index.engine.exec.Indexer;
 import org.opensearch.index.engine.exec.LiveDocsSource;
+import org.opensearch.index.engine.exec.PolicyAwareGet;
 import org.opensearch.index.engine.exec.commit.Committer;
 import org.opensearch.index.engine.exec.commit.Committer.CommitInput;
 import org.opensearch.index.engine.exec.commit.Committer.CommitResult;
@@ -416,7 +417,7 @@ public class DataFormatAwareNRTReplicationEngine implements Indexer {
      * so reads go straight to the snapshot.
      */
     @Override
-    public Engine.GetResult getById(Engine.Get get, BiFunction<String, Engine.SearcherScope, Engine.Searcher> searcherFactory)
+    public Engine.GetResult getById(PolicyAwareGet get, BiFunction<String, Engine.SearcherScope, Engine.Searcher> searcherFactory)
         throws IOException {
         try (ReleasableLock ignored = readLock.acquire()) {
             ensureOpen();
