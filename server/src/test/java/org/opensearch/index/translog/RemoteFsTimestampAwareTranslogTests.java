@@ -12,6 +12,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.opensearch.action.LatchedActionListener;
+import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.RepositoryMetadata;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.blobstore.BlobContainer;
@@ -35,6 +36,7 @@ import org.opensearch.index.translog.transfer.TranslogTransferMetadata;
 import org.opensearch.index.translog.transfer.TranslogUploadFailedException;
 import org.opensearch.indices.DefaultRemoteStoreSettings;
 import org.opensearch.indices.RemoteStoreSettings;
+import org.opensearch.indices.replication.common.ReplicationType;
 import org.opensearch.node.Node;
 import org.opensearch.node.remotestore.RemoteStoreNodeAttribute;
 import org.opensearch.node.remotestore.RemoteStorePinnedTimestampService;
@@ -47,6 +49,7 @@ import org.junit.Before;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -58,6 +61,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -162,6 +166,84 @@ public class RemoteFsTimestampAwareTranslogTests extends RemoteFsTranslogTests {
             TranslogOperationHelper.DEFAULT,
             isServerSideEncryptionEnabled
         );
+    }
+
+    /**
+     * Reading who owns the fence is a remote listing, and it only gates the remote deletion. A trim that returns before
+     * deleting - no trim is due, or the deletion permits are taken - must not pay for it. When a due trim is skipped
+     * because the fence could not be read, it gives back the permits and is asked for again.
+     */
+    public void testTrimReadsTheFenceOnlyWhenARemoteDeletionWouldRun() throws Exception {
+        final AtomicInteger fenceReads = new AtomicInteger();
+        final AtomicBoolean fenceUnreadable = new AtomicBoolean();
+        final Path path = createTempDir();
+        final String translogUUID = Translog.createEmptyTranslog(path, SequenceNumbers.NO_OPS_PERFORMED, shardId, primaryTerm.get());
+        final Settings settings = Settings.builder()
+            .put(IndexMetadata.SETTING_VERSION_CREATED, org.opensearch.Version.CURRENT)
+            .put(IndexMetadata.SETTING_REPLICATION_TYPE, ReplicationType.SEGMENT)
+            .put(IndexMetadata.SETTING_REMOTE_STORE_ENABLED, true)
+            .put(IndexMetadata.SETTING_REMOTE_STORE_FENCING_ENABLED, true)
+            .build();
+        final TranslogConfig config = getTranslogConfig(path, settings, "node-old");
+        try (
+            RemoteFsTimestampAwareTranslog fenced = new RemoteFsTimestampAwareTranslog(
+                config,
+                translogUUID,
+                createTranslogDeletionPolicy(config.getIndexSettings()),
+                () -> globalCheckpoint.get(),
+                primaryTerm::get,
+                getPersistedSeqNoConsumer(),
+                createIsolatedRepository(),
+                threadPool,
+                primaryMode::get,
+                new RemoteTranslogTransferTracker(shardId, 10),
+                DefaultRemoteStoreSettings.INSTANCE,
+                TranslogOperationHelper.DEFAULT,
+                false
+            ) {
+                @Override
+                public boolean isRemoteStoreFenceSuperseded() throws IOException {
+                    fenceReads.incrementAndGet();
+                    if (fenceUnreadable.get()) {
+                        throw new IOException("fence unreadable");
+                    }
+                    return super.isRemoteStoreFenceSuperseded();
+                }
+            }
+        ) {
+            fenced.add(new Translog.Index("1", 0, primaryTerm.get(), new byte[] { 1 }));
+            fenced.sync();
+            updatePinnedTimstampTask.run();
+
+            // No trim is due: the minimum referenced generation has not changed since the last one.
+            fenced.trimUnreferencedReaders();
+            final int readsBeforeADueTrim = fenceReads.get();
+            fenced.trimUnreferencedReaders();
+            assertEquals("a trim that is not due must not read the fence", readsBeforeADueTrim, fenceReads.get());
+
+            // A trim is due, but a deletion is in flight and holds the permits.
+            fenced.onMinRemoteGenReferencedChange();
+            fenced.remoteGenerationDeletionPermits.acquire(RemoteFsTranslog.REMOTE_DELETION_PERMITS);
+            try {
+                fenced.trimUnreferencedReaders();
+                assertEquals("a trim that cannot delete must not read the fence", readsBeforeADueTrim, fenceReads.get());
+            } finally {
+                fenced.remoteGenerationDeletionPermits.release(RemoteFsTranslog.REMOTE_DELETION_PERMITS);
+            }
+
+            // A trim is due and can run, but the fence cannot be read: skipped, and the permits are given back.
+            fenced.onMinRemoteGenReferencedChange();
+            fenceUnreadable.set(true);
+            fenced.trimUnreferencedReaders();
+            assertEquals(readsBeforeADueTrim + 1, fenceReads.get());
+            assertTrue(fenced.isRemoteGenerationDeletionPermitsAvailable());
+
+            // The skipped trim is retried on the next call, without waiting for the generation to move again.
+            fenceUnreadable.set(false);
+            fenced.trimUnreferencedReaders();
+            assertEquals(readsBeforeADueTrim + 2, fenceReads.get());
+            assertBusy(() -> assertTrue(fenced.isRemoteGenerationDeletionPermitsAvailable()));
+        }
     }
 
     @Override

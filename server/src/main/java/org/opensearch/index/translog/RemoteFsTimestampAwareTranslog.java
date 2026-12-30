@@ -151,21 +151,6 @@ public class RemoteFsTimestampAwareTranslog extends RemoteFsTranslog {
             return;
         }
 
-        // As in RemoteFsTranslog: remote deletions are gated on still owning the fence, so a superseded copy cannot
-        // remove files a legitimate owner is still recovering from. Index deletion is exempt - there is no owner left
-        // to protect, and the cleanup has to proceed.
-        if (indexDeleted == false) {
-            try {
-                if (isRemoteStoreFenceSuperseded()) {
-                    logger.info("Skipping remote translog cleanup: a higher primary term has taken the remote store fence");
-                    return;
-                }
-            } catch (IOException e) {
-                logger.warn("Could not determine remote store fence ownership; skipping remote translog cleanup", e);
-                return;
-            }
-        }
-
         // This is to fail fast and avoid listing md files un-necessarily.
         if (indexDeleted == false && RemoteStoreUtils.isPinnedTimestampStateStale()) {
             logger.debug("Skipping remote translog garbage collection as last fetch of pinned timestamp is stale");
@@ -185,6 +170,29 @@ public class RemoteFsTimestampAwareTranslog extends RemoteFsTranslog {
         // We try to acquire 2 permits and if we can not, we return from here itself.
         if (remoteGenerationDeletionPermits.tryAcquire(REMOTE_DELETION_PERMITS) == false) {
             return;
+        }
+
+        // As in RemoteFsTranslog: remote deletions are gated on still owning the fence, so a superseded copy cannot
+        // remove files a legitimate owner is still recovering from. Index deletion is exempt - there is no owner left
+        // to protect, and the cleanup has to proceed.
+        // Checked after every local early return above (pinned timestamp staleness, the min referenced generation
+        // trigger, the deletion permits), so that a trim which would be skipped anyway does not pay for the remote
+        // listing behind this check. The permits are given back on these returns.
+        if (indexDeleted == false) {
+            try {
+                if (isRemoteStoreFenceSuperseded()) {
+                    logger.info("Skipping remote translog cleanup: a higher primary term has taken the remote store fence");
+                    remoteGenerationDeletionPermits.release(REMOTE_DELETION_PERMITS);
+                    return;
+                }
+            } catch (IOException e) {
+                logger.warn("Could not determine remote store fence ownership; skipping remote translog cleanup", e);
+                remoteGenerationDeletionPermits.release(REMOTE_DELETION_PERMITS);
+                // The trigger was consumed above. An unreadable fence is transient, so ask for this trim again;
+                // before this check moved below the trigger it returned without consuming it.
+                triggerTrimOnMinRemoteGenReferencedChange.set(true);
+                return;
+            }
         }
 
         ActionListener<List<BlobMetadata>> listMetadataFilesListener = new ActionListener<>() {
