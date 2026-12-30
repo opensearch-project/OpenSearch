@@ -10,11 +10,13 @@ package org.opensearch.rule.action;
 
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.TransportAction;
+import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.inject.Inject;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.rule.RulePersistenceService;
 import org.opensearch.rule.RulePersistenceServiceRegistry;
 import org.opensearch.rule.RuleRoutingServiceRegistry;
+import org.opensearch.rule.RuleUtils;
 import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.TransportChannel;
@@ -32,6 +34,7 @@ import static org.opensearch.rule.RuleFrameworkPlugin.RULE_THREAD_POOL_NAME;
  */
 public class TransportUpdateRuleAction extends TransportAction<UpdateRuleRequest, UpdateRuleResponse> {
     private final ThreadPool threadPool;
+    private final ClusterService clusterService;
     private final RuleRoutingServiceRegistry ruleRoutingServiceRegistry;
     private final RulePersistenceServiceRegistry rulePersistenceServiceRegistry;
 
@@ -42,6 +45,7 @@ public class TransportUpdateRuleAction extends TransportAction<UpdateRuleRequest
      * @param actionFilters - a {@link ActionFilters} object
      * @param rulePersistenceServiceRegistry - a {@link RulePersistenceServiceRegistry} object
      * @param ruleRoutingServiceRegistry - a {@link RuleRoutingServiceRegistry} object
+     * @param clusterService - a {@link ClusterService} object, for the lowest node version in the cluster
      */
     @Inject
     public TransportUpdateRuleAction(
@@ -49,12 +53,14 @@ public class TransportUpdateRuleAction extends TransportAction<UpdateRuleRequest
         ThreadPool threadPool,
         ActionFilters actionFilters,
         RulePersistenceServiceRegistry rulePersistenceServiceRegistry,
-        RuleRoutingServiceRegistry ruleRoutingServiceRegistry
+        RuleRoutingServiceRegistry ruleRoutingServiceRegistry,
+        ClusterService clusterService
     ) {
         super(UpdateRuleAction.NAME, actionFilters, transportService.getTaskManager());
         this.rulePersistenceServiceRegistry = rulePersistenceServiceRegistry;
         this.ruleRoutingServiceRegistry = ruleRoutingServiceRegistry;
         this.threadPool = threadPool;
+        this.clusterService = clusterService;
 
         transportService.registerRequestHandler(
             UpdateRuleAction.NAME,
@@ -85,6 +91,12 @@ public class TransportUpdateRuleAction extends TransportAction<UpdateRuleRequest
 
     @Override
     protected void doExecute(Task task, UpdateRuleRequest request, ActionListener<UpdateRuleResponse> listener) {
+        try {
+            RuleUtils.validateMinimumNodeVersion(request.getAttributeMap(), clusterService.state().nodes().getMinNodeVersion());
+        } catch (IllegalArgumentException e) {
+            listener.onFailure(e);
+            return;
+        }
         ruleRoutingServiceRegistry.getRuleRoutingService(request.getFeatureType()).handleUpdateRuleRequest(request, listener);
     }
 
