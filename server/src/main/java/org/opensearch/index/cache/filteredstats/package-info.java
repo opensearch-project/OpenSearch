@@ -21,7 +21,8 @@
  * key does not say which fields, documents or values a reader shows, so only readers that show the segment unchanged
  * read or fill the cache.
  *
- * <p>Cached bytes are reported to the field data circuit breaker without breaking, so the memory is visible in node
- * statistics. Eviction is currently driven only by segment close, with no size ceiling.
+ * <p>All indices share one node-level LRU, bounded in bytes by {@code indices.filtered_stats.cache.size}. Each value is
+ * charged to the field data circuit breaker when it is added. A value that the breaker refuses, or that would take an
+ * entry past half the cache, is returned uncached, so it costs a recomputation and never fails the request.
  */
 package org.opensearch.index.cache.filteredstats;
