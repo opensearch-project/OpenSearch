@@ -319,8 +319,27 @@ public class DissectParserTests extends OpenSearchTestCase {
         assertMatch("%{->},%{a->},%{b}", ",,,bar,,baz", Arrays.asList("a", "b"), Arrays.asList("bar", "baz"));
     }
 
+    public void testConsecutiveDelimitersBeforeKeyWithOtherDelimiter() {
+        // an extra delimiter that is not the next key's own delimiter is part of that key's value
+        assertMatch("%{a} %{b}", "foo  bar", Arrays.asList("a", "b"), Arrays.asList("foo", " bar"));
+        assertMatch("%{a},%{b}", "foo,,,bar", Arrays.asList("a", "b"), Arrays.asList("foo", ",,bar"));
+        assertMatch("%{a} %{b} %{c}", "foo bar  baz", Arrays.asList("a", "b", "c"), Arrays.asList("foo", "bar", " baz"));
+        assertMatch("%{a},%{b}:%{c}", "foo,,bar:baz", Arrays.asList("a", "b", "c"), Arrays.asList("foo", ",bar", "baz"));
+        assertMatch("%{a},%{b},%{c}:%{d}", "foo,,,bar:baz", Arrays.asList("a", "b", "c", "d"), Arrays.asList("foo", "", ",bar", "baz"));
+        assertMatch("%{a}::%{b}", "foo::::bar", Arrays.asList("a", "b"), Arrays.asList("foo", "::bar"));
+        assertMatch("%{a},%{b}", "foo,,", Arrays.asList("a", "b"), Arrays.asList("foo", ","));
+        assertMatch("%{a},%{?x}:%{c}", "foo,,x:baz", Arrays.asList("a", "c"), Arrays.asList("foo", "baz"));
+        // the next key's own delimiter repeated still yields an empty value
+        assertMatch("%{a}::%{b}::%{c}", "foo::::bar", Arrays.asList("a", "b", "c"), Arrays.asList("foo", "", "bar"));
+        // right padding still skips them
+        assertMatch("%{a->} %{b}", "foo  bar", Arrays.asList("a", "b"), Arrays.asList("foo", "bar"));
+        // the delimiter of a later key must still be present in the input
+        assertMiss("%{a}-%{b},%{c}", "foo--bar");
+        assertMiss("%{a} %{b}:%{c}", "foo  bar");
+    }
+
     public void testAppendWithConsecutiveDelimiters() {
-        assertMatch("%{+a/1},%{+a/3}-%{+a/2} %{b}", "foo,bar----baz lol", Arrays.asList("a", "b"), Arrays.asList("foobar", ""));
+        assertMatch("%{+a/1},%{+a/3}-%{+a/2} %{b}", "foo,bar----baz lol", Arrays.asList("a", "b"), Arrays.asList("foo---bazbar", "lol"));
         assertMatch("%{+a/1},%{+a/3->}-%{+a/2} %{b}", "foo,bar----baz lol", Arrays.asList("a", "b"), Arrays.asList("foobazbar", "lol"));
     }
 
