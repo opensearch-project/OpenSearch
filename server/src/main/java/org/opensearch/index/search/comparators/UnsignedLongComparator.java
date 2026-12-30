@@ -10,6 +10,7 @@ package org.opensearch.index.search.comparators;
 
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.sandbox.document.BigIntegerPoint;
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.LeafFieldComparator;
 import org.apache.lucene.search.Pruning;
 import org.apache.lucene.search.comparators.NumericComparator;
@@ -51,25 +52,46 @@ public class UnsignedLongComparator extends NumericComparator<BigInteger> {
         return new UnsignedLongLeafComparator(context);
     }
 
+    /**
+     * Maps an unsigned 64-bit value to a signed long with the same order and without loss of precision, so that the
+     * competitive ranges Lucene builds from these longs never drop a document whose value beats the bottom. Flipping
+     * the sign bit maps 0 to {@link Long#MIN_VALUE}, 2^63 to 0 and 2^64 - 1 to {@link Long#MAX_VALUE}. A lossy
+     * mapping (such as converting through a double) merges distinct values, and Lucene then skips documents whose
+     * exact value is greater than the bottom but whose mapped value is equal to it.
+     */
+    static long toComparableLong(BigInteger value) {
+        return value.longValue() ^ Long.MIN_VALUE;
+    }
+
     @Override
     protected long missingValueAsComparableLong() {
-        // Apache Lucene will not use unsigned comparison for long values, so we have to convert to double
-        // first (with possible lost of precision) and than to sortable long.
-        return NumericUtils.doubleToSortableLong(missingValue.doubleValue());
+        return toComparableLong(missingValue);
     }
 
     @Override
     protected long sortableBytesToLong(byte[] bytes) {
-        // Apache Lucene will not use unsigned comparison for long values, so we have to convert to double
-        // first (with possible lost of precision) and than to sortable long.
-        return NumericUtils.doubleToSortableLong(NumericUtils.sortableBytesToBigInt(bytes, 0, BigIntegerPoint.BYTES).doubleValue());
+        return toComparableLong(NumericUtils.sortableBytesToBigInt(bytes, 0, BigIntegerPoint.BYTES));
     }
 
     /** Leaf comparator for {@link UnsignedLongComparator} that provides skipping functionality */
     public class UnsignedLongLeafComparator extends NumericLeafComparator {
 
+        private final boolean hasPoints;
+
         public UnsignedLongLeafComparator(LeafReaderContext context) throws IOException {
             super(context);
+            this.hasPoints = context.reader().getPointValues(field) != null;
+        }
+
+        /**
+         * Without points (an unindexed field with a doc values skip list), Lucene prunes with the doc values skipper, which
+         * compares the stored longs, the raw 64-bit patterns, against the comparable longs of this comparator. The signed order
+         * of those patterns differs from the unsigned order of the values, so skipping would drop competitive documents.
+         * Disable skipping in that case.
+         */
+        @Override
+        public DocIdSetIterator competitiveIterator() {
+            return hasPoints ? super.competitiveIterator() : null;
         }
 
         private BigInteger getValueForDoc(int doc) throws IOException {
@@ -104,16 +126,12 @@ public class UnsignedLongComparator extends NumericComparator<BigInteger> {
 
         @Override
         protected long bottomAsComparableLong() {
-            // Apache Lucene will not use unsigned comparison for long values, so we have to convert to double
-            // first (with possible lost of precision) and than to sortable long.
-            return NumericUtils.doubleToSortableLong(bottom.doubleValue());
+            return toComparableLong(bottom);
         }
 
         @Override
         protected long topAsComparableLong() {
-            // Apache Lucene will not use unsigned comparison for long values, so we have to convert to double
-            // first (with possible lost of precision) and than to sortable long.
-            return NumericUtils.doubleToSortableLong(topValue.doubleValue());
+            return toComparableLong(topValue);
         }
     }
 }

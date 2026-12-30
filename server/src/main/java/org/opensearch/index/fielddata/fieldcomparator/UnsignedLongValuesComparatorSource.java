@@ -51,6 +51,13 @@ public class UnsignedLongValuesComparatorSource extends IndexFieldData.XFieldCom
     ) {
         super(missingValue, sortMode, nested);
         this.indexFieldData = indexFieldData;
+        if (nested != null || (sortMode != MultiValueMode.MIN && sortMode != MultiValueMode.MAX)) {
+            // The doc values of a nested sort are built from the root documents and their children and cannot be iterated, which
+            // the skipping logic of the comparator does when the field is sparse in relation to the matching documents.
+            // For the sum, average and median of the values of a document the sort key is an aggregate, but the skipping logic
+            // compares single values with the bottom of the queue, so it skips documents that belong in the page.
+            this.enableSkipping = false;
+        }
     }
 
     @Override

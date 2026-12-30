@@ -1324,6 +1324,25 @@ public enum MultiValueMode implements Writeable {
                 }
 
                 @Override
+                public int nextDoc() throws IOException {
+                    final int doc = values.docID();
+                    return doc == NO_MORE_DOCS ? NO_MORE_DOCS : advance(doc + 1);
+                }
+
+                @Override
+                public int advance(int target) throws IOException {
+                    return values.advance(target);
+                }
+
+                @Override
+                public long cost() {
+                    if (values instanceof LongToSortedNumericUnsignedLongValues longValues) {
+                        return longValues.getNumericUnsignedLongValues().cost();
+                    }
+                    return super.cost();
+                }
+
+                @Override
                 public long longValue() throws IOException {
                     return value;
                 }
