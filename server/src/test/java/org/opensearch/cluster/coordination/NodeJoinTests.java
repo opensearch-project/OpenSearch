@@ -45,6 +45,7 @@ import org.opensearch.cluster.decommission.DecommissionAttributeMetadata;
 import org.opensearch.cluster.decommission.DecommissionStatus;
 import org.opensearch.cluster.decommission.NodeDecommissionedException;
 import org.opensearch.cluster.metadata.Metadata;
+import org.opensearch.cluster.metadata.RepositoriesMetadata;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodeRole;
 import org.opensearch.cluster.node.DiscoveryNodes;
@@ -66,6 +67,7 @@ import org.opensearch.telemetry.metrics.noop.NoopMetricsRegistry;
 import org.opensearch.telemetry.tracing.noop.NoopTracer;
 import org.opensearch.test.ClusterServiceUtils;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.test.VersionUtils;
 import org.opensearch.test.transport.CapturingTransport;
 import org.opensearch.test.transport.StubbableConnectionManager;
 import org.opensearch.threadpool.TestThreadPool;
@@ -81,8 +83,11 @@ import org.junit.AfterClass;
 import org.junit.BeforeClass;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
@@ -91,6 +96,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -102,6 +108,11 @@ import static java.util.Collections.emptyMap;
 import static java.util.Collections.singleton;
 import static java.util.Collections.singletonList;
 import static org.opensearch.monitor.StatusInfo.Status.HEALTHY;
+import static org.opensearch.node.remotestore.RemoteStoreNodeAttribute.REMOTE_STORE_MODE_KEY;
+import static org.opensearch.node.remotestore.RemoteStoreNodeAttribute.REMOTE_STORE_REPOSITORY_SETTINGS_ATTRIBUTE_KEY_PREFIX;
+import static org.opensearch.node.remotestore.RemoteStoreNodeAttribute.REMOTE_STORE_REPOSITORY_TYPE_ATTRIBUTE_KEY_FORMAT;
+import static org.opensearch.node.remotestore.RemoteStoreNodeAttribute.REMOTE_STORE_SEGMENT_REPOSITORY_NAME_ATTRIBUTE_KEY;
+import static org.opensearch.node.remotestore.RemoteStoreNodeService.REMOTE_STORE_COMPATIBILITY_MODE_SETTING;
 import static org.opensearch.transport.TransportService.HANDSHAKE_ACTION_NAME;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -152,6 +163,15 @@ public class NodeJoinTests extends OpenSearchTestCase {
     }
 
     private void setupFakeClusterManagerServiceAndCoordinator(long term, ClusterState initialState, NodeHealthService nodeHealthService) {
+        setupFakeClusterManagerServiceAndCoordinator(term, initialState, nodeHealthService, emptyList());
+    }
+
+    private void setupFakeClusterManagerServiceAndCoordinator(
+        long term,
+        ClusterState initialState,
+        NodeHealthService nodeHealthService,
+        Collection<BiConsumer<DiscoveryNode, ClusterState>> onJoinValidators
+    ) {
         deterministicTaskQueue = new DeterministicTaskQueue(
             Settings.builder().put(Node.NODE_NAME_SETTING.getKey(), "test").build(),
             random()
@@ -169,7 +189,8 @@ public class NodeJoinTests extends OpenSearchTestCase {
             fakeClusterManagerService,
             fakeThreadPool,
             Randomness.get(),
-            nodeHealthService
+            nodeHealthService,
+            onJoinValidators
         );
         fakeClusterManagerService.setClusterStatePublisher((event, publishListener, ackListener) -> {
             coordinator.handlePublishRequest(new PublishRequest(event.state()));
@@ -196,7 +217,8 @@ public class NodeJoinTests extends OpenSearchTestCase {
             clusterManagerService,
             threadPool,
             new Random(Randomness.get().nextLong()),
-            () -> new StatusInfo(HEALTHY, "healthy-info")
+            () -> new StatusInfo(HEALTHY, "healthy-info"),
+            emptyList()
         );
         clusterManagerService.setClusterStateSupplier(clusterStateRef::get);
         clusterManagerService.start();
@@ -208,7 +230,8 @@ public class NodeJoinTests extends OpenSearchTestCase {
         ClusterManagerService clusterManagerService,
         ThreadPool threadPool,
         Random random,
-        NodeHealthService nodeHealthService
+        NodeHealthService nodeHealthService,
+        Collection<BiConsumer<DiscoveryNode, ClusterState>> onJoinValidators
     ) {
         if (this.clusterManagerService != null || coordinator != null) {
             throw new IllegalStateException("method setupClusterManagerServiceAndCoordinator can only be called once");
@@ -260,6 +283,10 @@ public class NodeJoinTests extends OpenSearchTestCase {
         ((StubbableConnectionManager) transportService.getConnectionManager()).setDefaultNodeConnectedBehavior((cm, node) -> true);
         final PersistedStateRegistry persistedStateRegistry = persistedStateRegistry();
         persistedStateRegistry.addPersistedState(PersistedStateType.LOCAL, new InMemoryPersistedState(term, initialState));
+        // the join executor reads the repositories of remote store nodes that are already in the cluster
+        final RemoteStoreNodeService remoteStoreNodeService = Mockito.mock(RemoteStoreNodeService.class);
+        Mockito.when(remoteStoreNodeService.updateRepositoriesMetadata(Mockito.any(), Mockito.any()))
+            .thenReturn(new RepositoriesMetadata(emptyList()));
         coordinator = new Coordinator(
             "test_node",
             Settings.EMPTY,
@@ -271,13 +298,13 @@ public class NodeJoinTests extends OpenSearchTestCase {
             () -> persistedStateRegistry.getPersistedState(PersistedStateType.LOCAL),
             r -> emptyList(),
             new NoOpClusterApplier(),
-            Collections.emptyList(),
+            onJoinValidators,
             random,
             (s, p, r) -> {},
             ElectionStrategy.DEFAULT_INSTANCE,
             nodeHealthService,
             persistedStateRegistry,
-            Mockito.mock(RemoteStoreNodeService.class),
+            remoteStoreNodeService,
             new ClusterManagerMetrics(NoopMetricsRegistry.INSTANCE),
             null
         );
@@ -498,6 +525,145 @@ public class NodeJoinTests extends OpenSearchTestCase {
         assertTrue(clusterStateHasNode(node2));
         FutureUtils.get(futNode0);
         FutureUtils.get(futNode1);
+    }
+
+    public void testJoinAccumulationRunsJoinValidators() {
+        DiscoveryNode node0 = newNode(0, true);
+        DiscoveryNode node1 = newNode(1, true);
+        DiscoveryNode node2 = newNode(2, true);
+        long initialTerm = randomLongBetween(1, 10);
+        long initialVersion = randomLongBetween(1, 10);
+        setupFakeClusterManagerServiceAndCoordinator(
+            initialTerm,
+            initialState(node0, initialTerm, initialVersion, VotingConfiguration.of(node2)),
+            () -> new StatusInfo(HEALTHY, "healthy-info"),
+            singletonList(refuseJoinOf(node1))
+        );
+        long newTerm = initialTerm + randomLongBetween(1, 10);
+        SimpleFuture futNode0 = joinNodeAsync(
+            new JoinRequest(node0, newTerm, Optional.of(new Join(node0, node0, newTerm, initialTerm, initialVersion)))
+        );
+        // the candidate accumulates this join, so the validators have not run on it yet
+        SimpleFuture futNode1 = joinNodeAsync(
+            new JoinRequest(node1, newTerm, Optional.of(new Join(node1, node0, newTerm, initialTerm, initialVersion)))
+        );
+        deterministicTaskQueue.runAllRunnableTasks();
+        assertFalse(futNode1.isDone());
+        assertFalse(isLocalNodeElectedMaster());
+        joinNodeAndRun(new JoinRequest(node2, newTerm, Optional.of(new Join(node2, node0, newTerm, initialTerm, initialVersion))));
+        assertTrue(isLocalNodeElectedMaster());
+        assertTrue(clusterStateHasNode(node2));
+        assertFalse(clusterStateHasNode(node1));
+        FutureUtils.get(futNode0);
+        assertJoinRefused(futNode1, node1);
+    }
+
+    public void testJoinBeforeFirstPublicationRunsJoinValidators() {
+        DiscoveryNode node0 = newNode(0, true);
+        DiscoveryNode node1 = newNode(1, true);
+        DiscoveryNode node2 = newNode(2, true);
+        long initialTerm = randomLongBetween(1, 10);
+        long initialVersion = randomLongBetween(1, 10);
+        setupFakeClusterManagerServiceAndCoordinator(
+            initialTerm,
+            initialState(node0, initialTerm, initialVersion, VotingConfiguration.of(node1)),
+            () -> new StatusInfo(HEALTHY, "healthy-info"),
+            singletonList(refuseJoinOf(node2))
+        );
+        long newTerm = initialTerm + randomLongBetween(1, 10);
+        SimpleFuture futNode1 = joinNodeAsync(
+            new JoinRequest(node1, newTerm, Optional.of(new Join(node1, node0, newTerm, initialTerm, initialVersion)))
+        );
+        assertEquals(Coordinator.Mode.LEADER, coordinator.getMode());
+        assertNull(coordinator.getStateForClusterManagerService().nodes().getClusterManagerNodeId());
+        // the leader has not published a state in its new term, so it accepts this join without running the validators
+        SimpleFuture futNode2 = joinNodeAsync(
+            new JoinRequest(node2, newTerm, Optional.of(new Join(node2, node0, newTerm, initialTerm, initialVersion)))
+        );
+        deterministicTaskQueue.runAllRunnableTasks();
+        assertTrue(isLocalNodeElectedMaster());
+        assertTrue(clusterStateHasNode(node1));
+        assertFalse(clusterStateHasNode(node2));
+        FutureUtils.get(futNode1);
+        assertJoinRefused(futNode2, node2);
+    }
+
+    public void testRestartedHighestVersionNodeRejoinsDuringElectionInMixedMode() {
+        // In mixed mode a remote store node cannot join if its version is higher than that of every node in the cluster. Here
+        // the only node of the highest version restarts and votes in an election. The election trims its old instance from the
+        // cluster state, so the built-in join validator would refuse it against that state. The join executor checks it
+        // against the untrimmed nodes and accepts it, and running the join validators during elections must not change that.
+        DiscoveryNode node0 = new DiscoveryNode(
+            "cluster_manager_0",
+            "0",
+            buildNewFakeTransportAddress(),
+            emptyMap(),
+            singleton(DiscoveryNodeRole.CLUSTER_MANAGER_ROLE),
+            VersionUtils.getPreviousMinorVersion()
+        );
+        String segmentRepo = "segment-repo";
+        Map<String, String> remoteStoreAttributes = Map.of(
+            REMOTE_STORE_MODE_KEY,
+            "segments_only",
+            REMOTE_STORE_SEGMENT_REPOSITORY_NAME_ATTRIBUTE_KEY,
+            segmentRepo,
+            String.format(Locale.ROOT, REMOTE_STORE_REPOSITORY_TYPE_ATTRIBUTE_KEY_FORMAT, segmentRepo),
+            "fs",
+            String.format(Locale.ROOT, REMOTE_STORE_REPOSITORY_SETTINGS_ATTRIBUTE_KEY_PREFIX, segmentRepo) + "location",
+            "segments"
+        );
+        DiscoveryNode node1 = new DiscoveryNode(
+            "cluster_manager_1",
+            "1",
+            buildNewFakeTransportAddress(),
+            remoteStoreAttributes,
+            singleton(DiscoveryNodeRole.CLUSTER_MANAGER_ROLE),
+            Version.CURRENT
+        );
+        // a restart keeps the node id and gives the node a new ephemeral id
+        DiscoveryNode restartedNode1 = new DiscoveryNode(
+            node1.getName(),
+            node1.getId(),
+            node1.getAddress(),
+            node1.getAttributes(),
+            node1.getRoles(),
+            node1.getVersion()
+        );
+        long initialTerm = randomLongBetween(1, 10);
+        long initialVersion = randomLongBetween(1, 10);
+        ClusterState initialState = initialState(node0, initialTerm, initialVersion, VotingConfiguration.of(node1));
+        initialState = ClusterState.builder(initialState)
+            .nodes(DiscoveryNodes.builder(initialState.nodes()).add(node1))
+            .metadata(
+                Metadata.builder(initialState.metadata())
+                    .persistentSettings(
+                        Settings.builder()
+                            .put(REMOTE_STORE_COMPATIBILITY_MODE_SETTING.getKey(), RemoteStoreNodeService.CompatibilityMode.MIXED)
+                            .build()
+                    )
+            )
+            .build();
+        setupFakeClusterManagerServiceAndCoordinator(initialTerm, initialState, () -> new StatusInfo(HEALTHY, "healthy-info"));
+        long newTerm = initialTerm + randomLongBetween(1, 10);
+        joinNodeAndRun(
+            new JoinRequest(restartedNode1, newTerm, Optional.of(new Join(restartedNode1, node0, newTerm, initialTerm, initialVersion)))
+        );
+        assertTrue(isLocalNodeElectedMaster());
+        assertTrue(clusterStateHasNode(restartedNode1));
+    }
+
+    private static BiConsumer<DiscoveryNode, ClusterState> refuseJoinOf(DiscoveryNode refusedNode) {
+        return (node, state) -> {
+            if (node.equals(refusedNode)) {
+                throw new IllegalStateException("join of [" + node + "] refused");
+            }
+        };
+    }
+
+    private static void assertJoinRefused(SimpleFuture future, DiscoveryNode refusedNode) {
+        assertTrue(future.isDone());
+        final Exception e = expectThrows(Exception.class, () -> FutureUtils.get(future));
+        assertThat(e.getMessage(), containsString("join of [" + refusedNode + "] refused"));
     }
 
     public void testJoinFollowerWithHigherTerm() throws Exception {

@@ -96,8 +96,9 @@ public interface DiscoveryPlugin {
     }
 
     /**
-     * Returns a consumer that validate the initial join cluster state. The validator, unless <code>null</code> is called exactly once per
-     * join attempt but might be called multiple times during the lifetime of a node. Validators are expected to throw a
+     * Returns a consumer that validates the initial join cluster state. The validator, unless <code>null</code>, might be called more than
+     * once per join attempt and multiple times during the lifetime of a node. It also runs on the elected cluster-manager's cluster
+     * state update thread, so it must be fast and must not block. Validators are expected to throw a
      * {@link IllegalStateException} if the node and the cluster-state are incompatible.
      */
     default BiConsumer<DiscoveryNode, ClusterState> getJoinValidator() {
