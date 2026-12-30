@@ -147,6 +147,18 @@ public class FeatureFlags {
     public static final Setting<Boolean> SNAPSHOT_RESILIENCE_SETTING = Setting.boolSetting(SNAPSHOT_RESILIENCE, false, Property.NodeScope);
 
     /**
+     * Gates the computation of relevance statistics over a document subset that a plugin declares with
+     * {@code VisibleSubsetQueryBuilder}. When disabled, core does not register the query and searches compute statistics
+     * over the whole shard.
+     */
+    public static final String VISIBLE_SUBSET_STATISTICS = FEATURE_FLAG_PREFIX + "visible_subset_statistics.enabled";
+    public static final Setting<Boolean> VISIBLE_SUBSET_STATISTICS_SETTING = Setting.boolSetting(
+        VISIBLE_SUBSET_STATISTICS,
+        false,
+        Property.NodeScope
+    );
+
+    /**
      * Underlying implementation for feature flags.
      * All settable feature flags are tracked here in FeatureFlagsImpl.featureFlags.
      * Contains all functionality across test and server use cases.
@@ -174,6 +186,7 @@ public class FeatureFlags {
                 put(PLUGGABLE_DATAFORMAT_EXPERIMENTAL_SETTING, PLUGGABLE_DATAFORMAT_EXPERIMENTAL_SETTING.getDefault(Settings.EMPTY));
                 put(SNAPSHOT_STRICT_VERSION_PARSING_SETTING, SNAPSHOT_STRICT_VERSION_PARSING_SETTING.getDefault(Settings.EMPTY));
                 put(SNAPSHOT_RESILIENCE_SETTING, SNAPSHOT_RESILIENCE_SETTING.getDefault(Settings.EMPTY));
+                put(VISIBLE_SUBSET_STATISTICS_SETTING, VISIBLE_SUBSET_STATISTICS_SETTING.getDefault(Settings.EMPTY));
             }
         };
 
