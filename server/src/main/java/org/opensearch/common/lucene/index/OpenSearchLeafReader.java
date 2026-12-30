@@ -42,7 +42,7 @@ import org.opensearch.core.index.shard.ShardId;
  *
  * @opensearch.internal
  */
-public final class OpenSearchLeafReader extends SequentialStoredFieldsLeafReader {
+public final class OpenSearchLeafReader extends SequentialStoredFieldsLeafReader implements ContentPreservingWrapper {
 
     private final ShardId shardId;
 
@@ -62,6 +62,11 @@ public final class OpenSearchLeafReader extends SequentialStoredFieldsLeafReader
      */
     public ShardId shardId() {
         return this.shardId;
+    }
+
+    @Override
+    public boolean preservesDelegateContent() {
+        return true;
     }
 
     @Override

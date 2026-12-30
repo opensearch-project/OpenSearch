@@ -511,7 +511,7 @@ public class IndicesAliasesRequest extends AcknowledgedRequest<IndicesAliasesReq
         public AliasActions scoringMode(String scoringMode) {
             if (scoringMode != null) {
                 // Rejected here, because a misspelled mode would otherwise be stored and silently treated as unfiltered_stats.
-                AliasFilter.ScoringMode.fromString(scoringMode);
+                AliasFilter.ScoringMode.ensureAvailable(scoringMode);
             }
             this.scoringMode = scoringMode;
             return this;
