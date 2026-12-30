@@ -159,6 +159,7 @@ public class InternalEngine extends Engine {
 
     protected final TranslogManager translogManager;
     protected final DocumentIndexWriter documentIndexWriter;
+    private final IndexWriterConfig indexWriterConfig;
     protected final LocalCheckpointTracker localCheckpointTracker;
     private final ThreadLocal<TranslogBatchScope> activeBatch = new ThreadLocal<>();
     private final Set<TranslogBatchScope> activeBatches = ConcurrentHashMap.newKeySet();
@@ -327,6 +328,7 @@ public class InternalEngine extends Engine {
                 this.localCheckpointTracker = createLocalCheckpointTracker(localCheckpointTrackerSupplier);
                 this.isContextAwareEnabled = engineConfig.getIndexSettings().isContextAwareEnabled();
                 this.nativeIndexWriterFactory = new NativeLuceneIndexWriterFactory();
+                this.indexWriterConfig = buildIndexWriterConfig();
                 writer = getDocumentIndexWriter();
                 bootstrapAppendOnlyInfoFromWriter(writer);
                 final Map<String, String> commitData = commitDataAsMap(writer);
@@ -419,14 +421,17 @@ public class InternalEngine extends Engine {
     }
 
     private DocumentIndexWriter getDocumentIndexWriter() throws IOException {
-        DocumentIndexWriter writer;
-        if (isContextAwareEnabled) {
-            writer = new CompositeIndexWriter(engineConfig, createWriter(), softDeletesPolicy, softDeletesField, nativeIndexWriterFactory);
-        } else {
-            writer = new LuceneIndexWriter(createWriter());
+        final IndexWriter writer;
+        try {
+            writer = createWriter(store.directory(), indexWriterConfig);
+        } catch (LockObtainFailedException ex) {
+            logger.warn("could not lock IndexWriter", ex);
+            throw ex;
         }
-
-        return writer;
+        if (isContextAwareEnabled) {
+            return new CompositeIndexWriter(engineConfig, writer, softDeletesPolicy, softDeletesField, nativeIndexWriterFactory);
+        }
+        return new LuceneIndexWriter(writer);
     }
 
     protected TranslogManager createTranslogManager(
@@ -2276,31 +2281,16 @@ public class InternalEngine extends Engine {
         }
     }
 
-    /**
-     * We should only take care of reopening parent writer here as we will not be concerned on child level writer which
-     * will be rollback. Since after rollback we do care about any new writes that came in and in the last commit, we would
-     * have synced files as well, we should not care about child level writer or updates map as they will belong to new
-     * write post last commit.
-     * @return
-     * @throws IOException
-     */
-    private IndexWriter createWriter() throws IOException {
-        try {
-            IndexWriterConfig iwc = NativeLuceneIndexWriterFactory.IndexWriterConfigBuilder.builder()
-                .mergeScheduler(mergeScheduler)
-                .commitOnClose(false)
-                .openMode(IndexWriterConfig.OpenMode.APPEND)
-                .deletionPolicy(combinedDeletionPolicy)
-                .softDeletesPolicy(softDeletesPolicy)
-                .engineConfig(engineConfig)
-                .logger(logger)
-                .buildIndexWriterConfig();
-
-            return createWriter(store.directory(), iwc);
-        } catch (LockObtainFailedException ex) {
-            logger.warn("could not lock IndexWriter", ex);
-            throw ex;
-        }
+    private IndexWriterConfig buildIndexWriterConfig() {
+        return NativeLuceneIndexWriterFactory.IndexWriterConfigBuilder.builder()
+            .mergeScheduler(mergeScheduler)
+            .commitOnClose(false)
+            .openMode(IndexWriterConfig.OpenMode.APPEND)
+            .deletionPolicy(combinedDeletionPolicy)
+            .softDeletesPolicy(softDeletesPolicy)
+            .engineConfig(engineConfig)
+            .logger(logger)
+            .buildIndexWriterConfig();
     }
 
     // pkg-private for testing
@@ -2530,6 +2520,7 @@ public class InternalEngine extends Engine {
 
     @Override
     public void onSettingsChanged(TimeValue translogRetentionAge, ByteSizeValue translogRetentionSize, long softDeletesRetentionOps) {
+        NativeLuceneIndexWriterFactory.updateMergeOnFlushWaitTime(indexWriterConfig, engineConfig.getIndexSettings());
         mergeScheduler.refreshConfig();
         // config().isEnableGcDeletes() or config.getGcDeletesInMillis() may have changed:
         maybePruneDeletes();
