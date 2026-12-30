@@ -236,6 +236,7 @@ public abstract class AnalysisFactoryTestCase extends OpenSearchTestCase {
 
     static final Map<String, Class<?>> KNOWN_CHARFILTERS = new MapBuilder<String, Class<?>>()
         // exposed in ES
+        .put("cjkwidth", MovedToAnalysisCommon.class)
         .put("htmlstrip", MovedToAnalysisCommon.class)
         .put("mapping", MovedToAnalysisCommon.class)
         .put("patternreplace", MovedToAnalysisCommon.class)
@@ -243,7 +244,6 @@ public abstract class AnalysisFactoryTestCase extends OpenSearchTestCase {
         // TODO: these charfilters are not yet exposed: useful?
         // handling of zwnj for persian
         .put("persian", Void.class)
-        .put("cjkwidth", Void.class)
         // https://github.com/apache/lucene/pull/16717
         .put("thai", Void.class)
         .immutableMap();
