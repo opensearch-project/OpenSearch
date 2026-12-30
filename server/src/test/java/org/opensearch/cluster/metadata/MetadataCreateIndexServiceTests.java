@@ -4566,6 +4566,40 @@ public class MetadataCreateIndexServiceTests extends OpenSearchTestCase {
         MetadataCreateIndexService.validateIngestionSourceSettings(settings, state);
     }
 
+    public void testIgnoreDynamicBeyondLimitIsRejectedWhileANodeIsOlder() {
+        final Set<DiscoveryNodeRole> roles = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList(DiscoveryNodeRole.CLUSTER_MANAGER_ROLE, DiscoveryNodeRole.DATA_ROLE))
+        );
+        DiscoveryNode oldNode = new DiscoveryNode("old_node", buildNewFakeTransportAddress(), emptyMap(), roles, Version.V_3_10_0);
+        ClusterState mixed = ClusterState.builder(ClusterName.CLUSTER_NAME_SETTING.getDefault(Settings.EMPTY))
+            .nodes(DiscoveryNodes.builder().add(newNode("node1")).add(oldNode).build())
+            .build();
+        ClusterState upgraded = ClusterState.builder(ClusterName.CLUSTER_NAME_SETTING.getDefault(Settings.EMPTY))
+            .nodes(DiscoveryNodes.builder().add(newNode("node1")).add(newNode("node2")).build())
+            .build();
+        // an explicit value is refused either way: the older node does not know the setting at all
+        Settings withSetting = Settings.builder()
+            .put(MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey(), randomBoolean())
+            .build();
+
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> MetadataCreateIndexService.validateIgnoreDynamicBeyondLimitVersion(withSetting, mixed)
+        );
+        assertEquals(
+            "[index.mapping.total_fields.ignore_dynamic_beyond_limit] requires all nodes in the cluster to be on version ["
+                + Version.V_3_11_0
+                + "] or later, but the minimum node version is ["
+                + Version.V_3_10_0
+                + "]",
+            e.getMessage()
+        );
+
+        // fine once every node is upgraded, and an index that does not use the setting is never affected
+        MetadataCreateIndexService.validateIgnoreDynamicBeyondLimitVersion(withSetting, upgraded);
+        MetadataCreateIndexService.validateIgnoreDynamicBeyondLimitVersion(Settings.EMPTY, mixed);
+    }
+
     public void testValidateIngestionSourceSettingsWithFieldMappingOnOldVersion() {
         // One node on older version — should fail
         final Set<DiscoveryNodeRole> roles = Collections.unmodifiableSet(

@@ -49,6 +49,7 @@ import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.ChannelActionListener;
 import org.opensearch.action.support.TransportIndicesResolvingAction;
 import org.opensearch.action.support.WriteRequest;
+import org.opensearch.action.support.replication.ReplicatedWriteRequest;
 import org.opensearch.action.support.replication.ReplicationMode;
 import org.opensearch.action.support.replication.ReplicationOperation;
 import org.opensearch.action.support.replication.ReplicationTask;
@@ -91,8 +92,10 @@ import org.opensearch.index.SegmentReplicationPressureService;
 import org.opensearch.index.engine.Engine;
 import org.opensearch.index.engine.VersionConflictEngineException;
 import org.opensearch.index.get.GetResult;
+import org.opensearch.index.mapper.DocumentMapper;
 import org.opensearch.index.mapper.MapperException;
 import org.opensearch.index.mapper.MapperService;
+import org.opensearch.index.mapper.Mapping;
 import org.opensearch.index.mapper.SourceToParse;
 import org.opensearch.index.remote.RemoteStorePressureService;
 import org.opensearch.index.seqno.SequenceNumbers;
@@ -624,6 +627,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
                 } else {
                     requestForResult = bulkShardRequest;
                 }
+                requestForResult.mappingVersionOnPrimary(mappingVersionForReplicas(context.getPrimary()));
 
                 ActionListener.completeWith(
                     listener,
@@ -716,6 +720,8 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
         final long version = context.getRequestToExecute().version();
         final boolean isDelete = context.getRequestToExecute().opType() == DocWriteRequest.OpType.DELETE;
         final Engine.Result result;
+        // Taken before the document is parsed, to tell later whether the mapping on this node has changed since.
+        final DocumentMapper mapperBeforeParsing = currentMapper(primary);
         if (isDelete) {
             final DeleteRequest request = context.getRequestToExecute();
             result = primary.applyDeleteOperationOnPrimary(
@@ -755,6 +761,13 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
                         MapperService.MergeReason.MAPPING_UPDATE_PREFLIGHT
                     );
             } catch (Exception e) {
+                if (lostRoomForDynamicFields(primary, mapperBeforeParsing, result.getRequiredMappingUpdate())) {
+                    // The mapping on this node gained fields while the document was being parsed, and the fields this
+                    // document adds no longer fit. Parse it again: the parser leaves out what does not fit.
+                    context.markAsRequiringMappingUpdate();
+                    context.resetForExecutionForRetry();
+                    return true;
+                }
                 logger.info(() -> new ParameterizedMessage("{} mapping update rejected by primary", primary.shardId()), e);
                 onComplete(exceptionToResult(e, primary, isDelete, version), context, updateResult);
                 return true;
@@ -796,6 +809,32 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
             onComplete(result, context, updateResult);
         }
         return true;
+    }
+
+    /**
+     * With {@link MapperService#INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING}, a document only asks for the dynamic fields
+     * that fit the mapping it was parsed with. This is {@code true} when the mapping has changed since then and the fields no
+     * longer fit, in which case the document is parsed again rather than rejected. An unchanged mapping is never a reason
+     * to parse again, so a document cannot be retried without the mapping having moved.
+     */
+    private static boolean lostRoomForDynamicFields(IndexShard primary, DocumentMapper mapperBeforeParsing, Mapping mappingUpdate) {
+        final MapperService mapperService = primary.mapperService();
+        if (mapperService == null
+            || mapperService.getIndexSettings().isMappingIgnoreDynamicBeyondLimit() == false
+            || mapperService.documentMapper() == mapperBeforeParsing) {
+            return false;
+        }
+        try {
+            return mapperService.exceedsTotalFieldsLimit(mappingUpdate);
+        } catch (Exception e) {
+            // the update cannot be merged for another reason, which the caller reports
+            return false;
+        }
+    }
+
+    private static DocumentMapper currentMapper(IndexShard primary) {
+        final MapperService mapperService = primary.mapperService();
+        return mapperService == null ? null : mapperService.documentMapper();
     }
 
     private static Engine.Result exceptionToResult(Exception e, IndexShard primary, boolean isDelete, long version) {
@@ -927,6 +966,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
     @Override
     protected void dispatchedShardOperationOnReplica(BulkShardRequest request, IndexShard replica, ActionListener<ReplicaResult> listener) {
         ActionListener.completeWith(listener, () -> {
+            ensureMappingOfPrimaryIsApplied(replica, request.mappingVersionOnPrimary());
             final Translog.Location location = performOnReplica(request, replica);
             return new WriteReplicaResult<>(request, location, null, replica, logger);
         });
@@ -939,6 +979,8 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
 
     public static Translog.Location performOnReplica(BulkShardRequest request, IndexShard replica) throws Exception {
         Translog.Location location = null;
+        // A primary that sends its mapping version has left out the dynamic fields that did not fit. The replica follows it.
+        final boolean mayAddDynamicFields = request.mappingVersionOnPrimary() == ReplicatedWriteRequest.UNSET_MAPPING_VERSION;
         for (int i = 0; i < request.items().length; i++) {
             final BulkItemRequest item = request.items()[i];
             final BulkItemResponse response = item.primaryResponse();
@@ -966,7 +1008,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
                     continue; // ignore replication as it's a noop
                 }
                 assert response.getResponse().getSeqNo() != SequenceNumbers.UNASSIGNED_SEQ_NO;
-                operationResult = performOpOnReplica(response.getResponse(), item.request(), replica);
+                operationResult = performOpOnReplica(response.getResponse(), item.request(), replica, mayAddDynamicFields);
             }
             assert operationResult != null : "operation result must never be null";
             location = syncOperationResultOrThrow(operationResult, location);
@@ -977,7 +1019,8 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
     private static Engine.Result performOpOnReplica(
         DocWriteResponse primaryResponse,
         DocWriteRequest<?> docWriteRequest,
-        IndexShard replica
+        IndexShard replica,
+        boolean mayAddDynamicFields
     ) throws Exception {
         final Engine.Result result;
         switch (docWriteRequest.opType()) {
@@ -992,7 +1035,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
                     indexRequest.getContentType(),
                     indexRequest.routing(),
                     indexRequest.extraFieldValues()
-                );
+                ).mayAddDynamicFields(mayAddDynamicFields);
                 result = replica.applyIndexOperationOnReplica(
                     primaryResponse.getId(),
                     primaryResponse.getSeqNo(),

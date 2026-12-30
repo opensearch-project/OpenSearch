@@ -117,7 +117,7 @@ public class TransportAutoPutMappingAction extends TransportClusterManagerNodeAc
         final ActionListener<AcknowledgedResponse> listener
     ) {
         final Index[] concreteIndices = new Index[] { request.getConcreteIndex() };
-        TransportPutMappingAction.performMappingUpdate(concreteIndices, request, listener, metadataMappingService);
+        TransportPutMappingAction.performMappingUpdate(concreteIndices, request, listener, metadataMappingService, true);
     }
 
     @Override

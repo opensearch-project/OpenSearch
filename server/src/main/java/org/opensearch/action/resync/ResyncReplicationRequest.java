@@ -31,6 +31,7 @@
 
 package org.opensearch.action.resync;
 
+import org.opensearch.Version;
 import org.opensearch.action.support.replication.ReplicatedWriteRequest;
 import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.common.io.stream.StreamOutput;
@@ -51,12 +52,16 @@ public final class ResyncReplicationRequest extends ReplicatedWriteRequest<Resyn
     private final long trimAboveSeqNo;
     private final Translog.Operation[] operations;
     private final long maxSeenAutoIdTimestampOnPrimary;
+    private long mappingVersionOnPrimary = UNSET_MAPPING_VERSION;
 
     ResyncReplicationRequest(StreamInput in) throws IOException {
         super(in);
         trimAboveSeqNo = in.readZLong();
         maxSeenAutoIdTimestampOnPrimary = in.readZLong();
         operations = in.readArray(Translog.Operation::readOperation, Translog.Operation[]::new);
+        if (in.getVersion().onOrAfter(Version.V_3_11_0)) {
+            mappingVersionOnPrimary = in.readZLong();
+        }
     }
 
     public ResyncReplicationRequest(
@@ -83,12 +88,27 @@ public final class ResyncReplicationRequest extends ReplicatedWriteRequest<Resyn
         return operations;
     }
 
+    /**
+     * The mapping version of the index on the primary when it sent these operations, or {@link #UNSET_MAPPING_VERSION} if
+     * the primary did not set it. See {@link org.opensearch.action.bulk.BulkShardRequest#mappingVersionOnPrimary()}.
+     */
+    public long getMappingVersionOnPrimary() {
+        return mappingVersionOnPrimary;
+    }
+
+    public void setMappingVersionOnPrimary(long mappingVersionOnPrimary) {
+        this.mappingVersionOnPrimary = mappingVersionOnPrimary;
+    }
+
     @Override
     public void writeTo(final StreamOutput out) throws IOException {
         super.writeTo(out);
         out.writeZLong(trimAboveSeqNo);
         out.writeZLong(maxSeenAutoIdTimestampOnPrimary);
         out.writeArray(Translog.Operation::writeOperation, operations);
+        if (out.getVersion().onOrAfter(Version.V_3_11_0)) {
+            out.writeZLong(mappingVersionOnPrimary);
+        }
     }
 
     @Override
@@ -98,12 +118,13 @@ public final class ResyncReplicationRequest extends ReplicatedWriteRequest<Resyn
         final ResyncReplicationRequest that = (ResyncReplicationRequest) o;
         return trimAboveSeqNo == that.trimAboveSeqNo
             && maxSeenAutoIdTimestampOnPrimary == that.maxSeenAutoIdTimestampOnPrimary
+            && mappingVersionOnPrimary == that.mappingVersionOnPrimary
             && Arrays.equals(operations, that.operations);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(trimAboveSeqNo, maxSeenAutoIdTimestampOnPrimary, Arrays.hashCode(operations));
+        return Objects.hash(trimAboveSeqNo, maxSeenAutoIdTimestampOnPrimary, mappingVersionOnPrimary, Arrays.hashCode(operations));
     }
 
     @Override
@@ -120,6 +141,8 @@ public final class ResyncReplicationRequest extends ReplicatedWriteRequest<Resyn
             + trimAboveSeqNo
             + ", maxSeenAutoIdTimestampOnPrimary="
             + maxSeenAutoIdTimestampOnPrimary
+            + ", mappingVersionOnPrimary="
+            + mappingVersionOnPrimary
             + ", ops="
             + operations.length
             + "}";

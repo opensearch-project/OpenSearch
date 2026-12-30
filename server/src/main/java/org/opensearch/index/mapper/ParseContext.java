@@ -326,6 +326,11 @@ public abstract class ParseContext implements Iterable<ParseContext.Document> {
         }
 
         @Override
+        public boolean admitDynamicMapper(Mapper mapper) {
+            return in.admitDynamicMapper(mapper);
+        }
+
+        @Override
         public List<Mapper> getDynamicMappers() {
             return in.getDynamicMappers();
         }
@@ -433,6 +438,14 @@ public abstract class ParseContext implements Iterable<ParseContext.Document> {
         private boolean docsReversed = false;
 
         private final Set<String> ignoredFields = new HashSet<>();
+
+        /** Paths of the dynamic mappers of this document that count towards the total fields limit, and how much they count. */
+        private final Set<String> admittedDynamicPaths = new HashSet<>();
+
+        private long admittedDynamicFields = 0L;
+
+        /** Paths of the dynamic mappers of this document that did not fit within the total fields limit. */
+        private final Set<String> ignoredDynamicPaths = new HashSet<>();
 
         private DocumentInput documentInput;
 
@@ -572,6 +585,34 @@ public abstract class ParseContext implements Iterable<ParseContext.Document> {
         @Override
         public void addDynamicMapper(Mapper mapper) {
             dynamicMappers.add(mapper);
+        }
+
+        @Override
+        public boolean admitDynamicMapper(Mapper mapper) {
+            if (indexSettings.isMappingIgnoreDynamicBeyondLimit() == false) {
+                return true;
+            }
+            final String path = mapper.name();
+            if (admittedDynamicPaths.contains(path)) {
+                // the same new field can appear more than once in a document, for instance in an array. It is counted once.
+                return true;
+            }
+            if (ignoredDynamicPaths.contains(path) == false) {
+                final int cost = MappingLookup.countTowardsTotalFieldsLimit(mapper);
+                // an operation that is applied again has no room at all: what it needs was mapped when it was first indexed
+                final long room = sourceToParse.mayAddDynamicFields()
+                    ? indexSettings.getMappingTotalFieldsLimit() - docMapper.mappers().totalFieldsCount() - admittedDynamicFields
+                    : 0;
+                if (cost <= room) {
+                    admittedDynamicFields += cost;
+                    admittedDynamicPaths.add(path);
+                    return true;
+                }
+                // a path that did not fit stays ignored for the rest of the document, whatever a later value would cost
+                ignoredDynamicPaths.add(path);
+                addIgnoredField(path);
+            }
+            return false;
         }
 
         @Override
@@ -864,6 +905,18 @@ public abstract class ParseContext implements Iterable<ParseContext.Document> {
      * Add a new mapper dynamically created while parsing.
      */
     public abstract void addDynamicMapper(Mapper update);
+
+    /**
+     * Asks whether a mapper that was dynamically created while parsing may be added to the mapping. Must be called before
+     * {@link #addDynamicMapper(Mapper)} and before the mapper is used to parse a value.
+     * <p>
+     * The answer is {@code false} only when {@link MapperService#INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING} is set and
+     * the mapper does not fit within {@link MapperService#INDEX_MAPPING_TOTAL_FIELDS_LIMIT_SETTING}. The caller must then skip
+     * the value. The path of the mapper has already been added to the ignored fields of the document.
+     */
+    public boolean admitDynamicMapper(Mapper mapper) {
+        return true;
+    }
 
     /**
      * Get dynamic mappers created while parsing.

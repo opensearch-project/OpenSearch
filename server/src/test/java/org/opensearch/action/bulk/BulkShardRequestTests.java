@@ -32,18 +32,22 @@
 
 package org.opensearch.action.bulk;
 
+import org.opensearch.Version;
 import org.opensearch.action.DocWriteRequest;
 import org.opensearch.action.delete.DeleteRequest;
 import org.opensearch.action.index.IndexRequest;
 import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.support.ActiveShardCount;
 import org.opensearch.action.support.WriteRequest.RefreshPolicy;
+import org.opensearch.action.support.replication.ReplicatedWriteRequest;
 import org.opensearch.action.update.UpdateRequest;
 import org.opensearch.common.io.stream.BytesStreamOutput;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.tasks.TaskId;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.test.VersionUtils;
 
 import java.io.IOException;
 
@@ -73,6 +77,9 @@ public class BulkShardRequestTests extends OpenSearchTestCase {
         final ShardId shardId = new ShardId(index, "ignored", 0);
         final RefreshPolicy refreshPolicy = randomFrom(RefreshPolicy.values());
         final BulkShardRequest expected = new BulkShardRequest(shardId, refreshPolicy, generateBulkItemRequests(count));
+        if (randomBoolean()) {
+            expected.mappingVersionOnPrimary(randomNonNegativeLong());
+        }
 
         final BytesStreamOutput out = new BytesStreamOutput();
 
@@ -90,6 +97,7 @@ public class BulkShardRequestTests extends OpenSearchTestCase {
         assertEquals(expected.routedBasedOnClusterVersion(), actual.routedBasedOnClusterVersion());
 
         assertEquals(expected.getRefreshPolicy(), actual.getRefreshPolicy());
+        assertEquals(expected.mappingVersionOnPrimary(), actual.mappingVersionOnPrimary());
 
         assertEquals(expected.items().length, actual.items().length);
         for (int i = 0; i < count; ++i) {
@@ -104,6 +112,68 @@ public class BulkShardRequestTests extends OpenSearchTestCase {
             assertEquals(expectedItem.request().index(), actualItem.request().index());
             assertEquals(expectedItem.request().opType(), actualItem.request().opType());
         }
+    }
+
+    public void testMappingVersionOnPrimaryIsNotSetByDefault() {
+        final BulkShardRequest request = new BulkShardRequest(
+            new ShardId("index", "ignored", 0),
+            RefreshPolicy.NONE,
+            new BulkItemRequest[1]
+        );
+        assertEquals(ReplicatedWriteRequest.UNSET_MAPPING_VERSION, request.mappingVersionOnPrimary());
+    }
+
+    public void testMappingVersionOnPrimaryAndNodesBeforeItWasAdded() throws IOException {
+        final int count = between(2, 20);
+        final Version before = VersionUtils.getPreviousVersion(Version.V_3_11_0);
+        final BulkShardRequest request = new BulkShardRequest(
+            new ShardId("index", "ignored", 0),
+            RefreshPolicy.NONE,
+            generateBulkItemRequests(count)
+        );
+        request.mappingVersionOnPrimary(randomNonNegativeLong());
+
+        // to an older node: the version is left out, and the rest of the request is read as before
+        final BytesStreamOutput toOlderNode = new BytesStreamOutput();
+        toOlderNode.setVersion(before);
+        request.writeTo(toOlderNode);
+        final StreamInput onOlderNode = toOlderNode.bytes().streamInput();
+        onOlderNode.setVersion(before);
+        final BulkShardRequest readByOlderNode = new BulkShardRequest(onOlderNode);
+        assertEquals(0, onOlderNode.available());
+        assertEquals(ReplicatedWriteRequest.UNSET_MAPPING_VERSION, readByOlderNode.mappingVersionOnPrimary());
+        assertEquals(count, readByOlderNode.items().length);
+
+        // from an older node: nothing more is expected on the stream than that node wrote
+        final BulkShardRequest fromOlderNode = new BulkShardRequest(
+            new ShardId("index", "ignored", 0),
+            RefreshPolicy.NONE,
+            generateBulkItemRequests(count)
+        );
+        final BytesStreamOutput written = new BytesStreamOutput();
+        written.setVersion(before);
+        fromOlderNode.writeTo(written);
+        final StreamInput in = written.bytes().streamInput();
+        in.setVersion(before);
+        assertEquals(ReplicatedWriteRequest.UNSET_MAPPING_VERSION, new BulkShardRequest(in).mappingVersionOnPrimary());
+        assertEquals(0, in.available());
+
+        // to a node that knows it
+        final BytesStreamOutput toCurrentNode = new BytesStreamOutput();
+        request.writeTo(toCurrentNode);
+        final StreamInput onCurrentNode = toCurrentNode.bytes().streamInput();
+        assertEquals(request.mappingVersionOnPrimary(), new BulkShardRequest(onCurrentNode).mappingVersionOnPrimary());
+        assertEquals(0, onCurrentNode.available());
+    }
+
+    public void testPrimaryResponsesKeepTheMappingVersionOnPrimary() {
+        final BulkShardRequest request = new BulkShardRequest(
+            new ShardId("index", "ignored", 0),
+            RefreshPolicy.NONE,
+            new BulkItemRequest[2]
+        );
+        request.mappingVersionOnPrimary(42);
+        assertEquals(42, request.setPrimaryResponses(new BulkItemResponse[2]).mappingVersionOnPrimary());
     }
 
     private BulkItemRequest[] generateBulkItemRequests(final int count) {

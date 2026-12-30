@@ -1,0 +1,123 @@
+---
+setup:
+  - skip:
+      version: " - 3.10.99"
+      reason: "index.mapping.total_fields.ignore_dynamic_beyond_limit was added in 3.11.0"
+
+  - do:
+      indices.create:
+        index: test
+        body:
+          settings:
+            index.mapping.total_fields.limit: 2
+            index.mapping.total_fields.ignore_dynamic_beyond_limit: true
+
+  # these two fields fill the mapping
+  - do:
+      index:
+        index: test
+        id:    1
+        body:  { "a": 1 }
+
+  - do:
+      index:
+        index: test
+        id:    2
+        body:  { "b": 2 }
+
+---
+"A new field that does not fit is left out and the document is indexed":
+
+  - do:
+      index:
+        index:   test
+        id:      3
+        refresh: true
+        body:    { "a": 3, "c": 4 }
+
+  - match: { result: created }
+
+  - do:
+      indices.get_mapping:
+        index: test
+
+  - is_true:  test.mappings.properties.a
+  - is_true:  test.mappings.properties.b
+  - is_false: test.mappings.properties.c
+
+  # the value is still in the source, and the document says which field was left out
+  - do:
+      search:
+        index: test
+        rest_total_hits_as_int: true
+        body: { query: { term: { "_ignored": "c" } } }
+
+  - match: { hits.total: 1 }
+  - match: { hits.hits.0._id: "3" }
+  - match: { hits.hits.0._source.c: 4 }
+  - match: { hits.hits.0._ignored: [ "c" ] }
+
+  # the field that was left out is not searchable, the mapped one is
+  - do:
+      search:
+        index: test
+        rest_total_hits_as_int: true
+        body: { query: { exists: { "field": "c" } } }
+
+  - match: { hits.total: 0 }
+
+  - do:
+      search:
+        index: test
+        rest_total_hits_as_int: true
+        body: { query: { term: { "a": 3 } } }
+
+  - match: { hits.total: 1 }
+
+---
+"Only the item with a new field loses it in a bulk request":
+
+  - do:
+      bulk:
+        refresh: true
+        body: |
+          {"index":{"_index":"test","_id":"4"}}
+          {"a":4}
+          {"index":{"_index":"test","_id":"5"}}
+          {"b":5,"d":"some text"}
+          {"index":{"_index":"test","_id":"6"}}
+          {"b":6}
+
+  - match: { errors: false }
+
+  - do:
+      search:
+        index: test
+        rest_total_hits_as_int: true
+        body: { query: { exists: { "field": "_ignored" } } }
+
+  - match: { hits.total: 1 }
+  - match: { hits.hits.0._id: "5" }
+  - match: { hits.hits.0._ignored: [ "d" ] }
+
+---
+"A field added with the put mapping API is still refused":
+
+  - do:
+      catch: /Limit of total fields \[2\] has been exceeded/
+      indices.put_mapping:
+        index: test
+        body:
+          properties:
+            c:
+              type: long
+
+---
+"The setting cannot be changed on an open index":
+
+  - do:
+      catch: /Can't update non dynamic settings \[\[index.mapping.total_fields.ignore_dynamic_beyond_limit\]\] for open indices/
+      indices.put_settings:
+        index: test
+        body:
+          index.mapping.total_fields.ignore_dynamic_beyond_limit: false

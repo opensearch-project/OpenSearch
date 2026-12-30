@@ -289,9 +289,6 @@ public class MetadataMappingService {
                 // and if we pull it from the indexService we might miss an update etc.
                 final IndexMetadata indexMetadata = currentState.getMetadata().getIndexSafe(index);
 
-                // this is paranoia... just to be sure we use the exact same metadata tuple on the update that
-                // we used for the validation, it makes this mechanism little less scary (a little)
-                updateList.add(indexMetadata);
                 // try and parse it (no need to add it here) so we can bail early in case of parsing exception
                 DocumentMapper existingMapper = mapperService.documentMapper();
                 DocumentMapper newMapper = mapperService.parse(MapperService.SINGLE_MAPPING_NAME, mappingUpdateSource);
@@ -299,7 +296,18 @@ public class MetadataMappingService {
                     // first, simulate: just call merge and ignore the result
                     existingMapper.merge(newMapper.mapping(), MergeReason.MAPPING_UPDATE);
                 }
-
+                if (request.dynamicUpdate()
+                    && mapperService.getIndexSettings().isMappingIgnoreDynamicBeyondLimit()
+                    && mapperService.exceedsTotalFieldsLimit(newMapper.mapping())) {
+                    // The shard only asks for fields that fit the mapping it parsed the document with. If they do not fit
+                    // here, this mapping is newer than the shard's: another update took the room first. Leave the mapping
+                    // as it is. The shard parses the document again once it has this mapping, and leaves the fields out.
+                    logger.debug("{} dynamic mapping update no longer fits the total fields limit, leaving the mapping as it is", index);
+                    continue;
+                }
+                // this is paranoia... just to be sure we use the exact same metadata tuple on the update that
+                // we used for the validation, it makes this mechanism little less scary (a little)
+                updateList.add(indexMetadata);
             }
             Metadata.Builder builder = Metadata.builder(metadata);
             boolean updated = false;

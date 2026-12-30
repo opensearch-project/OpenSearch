@@ -151,6 +151,20 @@ public class MapperService extends AbstractIndexComponent implements Closeable {
         Property.IndexScope
     );
     /**
+     * Decides what happens to a dynamically mapped field that does not fit within {@link #INDEX_MAPPING_TOTAL_FIELDS_LIMIT_SETTING}.
+     * When {@code false}, which is the default, the document that brings the field is rejected. When {@code true}, the document is
+     * accepted and the field is treated as it would be under {@code dynamic: false}: it stays in {@code _source}, it is not indexed,
+     * and its path is added to the {@code _ignored} field of the document.
+     * <p>
+     * The setting is not dynamic. Every copy of a shard parses a document on its own, so the setting must not change between the
+     * time the primary parses a document and the time a replica or a recovery does.
+     */
+    public static final Setting<Boolean> INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING = Setting.boolSetting(
+        "index.mapping.total_fields.ignore_dynamic_beyond_limit",
+        false,
+        Property.IndexScope
+    );
+    /**
      * Per-shard limit on the total number of Lucene fields (across all segments) that may be created by
      * {@code dynamic_properties} matching. Unlike OpenSearch mapping fields, Lucene fields are cheaper, but
      * they are still not free—especially when doc values are enabled. This setting caps growth at the Lucene
@@ -516,6 +530,21 @@ public class MapperService extends AbstractIndexComponent implements Closeable {
 
     public DocumentMapper merge(String type, CompressedXContent mappingSource, MergeReason reason) {
         return internalMerge(Collections.singletonMap(type, mappingSource), reason).values().iterator().next();
+    }
+
+    /**
+     * Whether merging {@code mappingUpdate} into the current mapping would take it past
+     * {@link #INDEX_MAPPING_TOTAL_FIELDS_LIMIT_SETTING}. The mapping is not changed.
+     * <p>
+     * With {@link #INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING} a shard only builds the dynamic fields that fit the
+     * mapping it parsed the document with. When this returns {@code true} for such an update, a newer mapping has taken the
+     * room in the meantime, and the document has to be parsed again with that mapping.
+     */
+    public boolean exceedsTotalFieldsLimit(Mapping mappingUpdate) {
+        final DocumentMapper current = this.mapper;
+        final Mapping merged = current == null ? mappingUpdate : current.mapping().merge(mappingUpdate, MergeReason.MAPPING_UPDATE);
+        final MappingLookup lookup = MappingLookup.fromMapping(merged, indexAnalyzers.getDefaultIndexAnalyzer());
+        return lookup.totalFieldsCount() > indexSettings.getMappingTotalFieldsLimit();
     }
 
     private synchronized Map<String, DocumentMapper> internalMerge(IndexMetadata indexMetadata, MergeReason reason) {

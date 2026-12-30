@@ -42,6 +42,7 @@ import org.opensearch.action.support.WriteResponse;
 import org.opensearch.cluster.action.shard.ShardStateAction;
 import org.opensearch.cluster.block.ClusterBlockLevel;
 import org.opensearch.cluster.metadata.IndexAbstraction;
+import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.Nullable;
@@ -221,6 +222,51 @@ public abstract class TransportWriteAction<
     }
 
     /** Syncs operation result to the translog or throws a shard not available failure */
+    /**
+     * The mapping version to send to the replicas with a request that {@code primary} has executed: its current one for an
+     * index with {@link org.opensearch.index.mapper.MapperService#INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING}, and
+     * {@link ReplicatedWriteRequest#UNSET_MAPPING_VERSION} for any other index.
+     * <p>
+     * A node updates the metadata of an index before it merges the new mapping, so this version is at least that of every
+     * mapping the primary has parsed a document with so far.
+     */
+    protected static long mappingVersionForReplicas(IndexShard primary) {
+        return primary.indexSettings().isMappingIgnoreDynamicBeyondLimit()
+            ? primary.indexSettings().getIndexMetadata().getMappingVersion()
+            : ReplicatedWriteRequest.UNSET_MAPPING_VERSION;
+    }
+
+    /**
+     * Makes a replica wait for the mapping that the primary executed a request with. Does nothing if the primary did not
+     * send its mapping version.
+     * <p>
+     * A replica that has this mapping knows every field the primary kept. It can then leave out the fields that are not
+     * mapped, as the primary did, and never has to ask for a mapping update of its own. The version is compared with the
+     * applied cluster state, which a node only exposes once the mapping in it has been merged.
+     *
+     * @throws RetryOnReplicaException if this node has not applied that mapping version yet. The request is then executed
+     *                                 again on the next cluster state.
+     */
+    protected void ensureMappingOfPrimaryIsApplied(IndexShard replica, long mappingVersionOnPrimary) {
+        if (mappingVersionOnPrimary == ReplicatedWriteRequest.UNSET_MAPPING_VERSION) {
+            return;
+        }
+        final IndexMetadata indexMetadata = clusterService.state().metadata().index(replica.shardId().getIndex());
+        final long mappingVersionOnReplica = indexMetadata == null
+            ? ReplicatedWriteRequest.UNSET_MAPPING_VERSION
+            : indexMetadata.getMappingVersion();
+        if (mappingVersionOnReplica < mappingVersionOnPrimary) {
+            throw new RetryOnReplicaException(
+                replica.shardId(),
+                "Mapping version ["
+                    + mappingVersionOnReplica
+                    + "] on the replica is older than ["
+                    + mappingVersionOnPrimary
+                    + "] on the primary"
+            );
+        }
+    }
+
     protected static Location syncOperationResultOrThrow(final Engine.Result operationResult, final Location currentLocation)
         throws Exception {
         final Location location;

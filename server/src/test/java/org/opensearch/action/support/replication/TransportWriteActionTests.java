@@ -95,6 +95,7 @@ import org.mockito.ArgumentCaptor;
 import static java.util.Collections.emptyMap;
 import static org.opensearch.test.ClusterServiceUtils.createClusterService;
 import static org.hamcrest.Matchers.arrayWithSize;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.Mockito.any;
@@ -253,6 +254,41 @@ public class TransportWriteActionTests extends OpenSearchTestCase {
         refreshListener.getValue().accept(forcedRefresh);
         assertNotNull(listener.response);
         assertNull(listener.failure);
+    }
+
+    public void testReplicaWaitsForTheMappingVersionOfThePrimary() {
+        final ShardId shardId = new ShardId("index", "_na_", 0);
+        ClusterServiceUtils.setState(clusterService, ClusterStateCreationUtils.state("index", true, ShardRoutingState.STARTED));
+        final ClusterState state = clusterService.state();
+        final long applied = state.metadata().index("index").getMappingVersion();
+        final IndexShard replica = mock(IndexShard.class);
+        when(replica.shardId()).thenReturn(new ShardId(state.metadata().index("index").getIndex(), 0));
+        final TestAction testAction = new TestAction();
+
+        // the replica has the mapping that the primary had, or a later one
+        testAction.ensureMappingOfPrimaryIsApplied(replica, applied);
+        testAction.ensureMappingOfPrimaryIsApplied(replica, applied - 1);
+        // a primary that did not send its mapping version
+        testAction.ensureMappingOfPrimaryIsApplied(replica, ReplicatedWriteRequest.UNSET_MAPPING_VERSION);
+
+        // the primary is ahead: the request is executed again on the next cluster state
+        TransportReplicationAction.RetryOnReplicaException e = expectThrows(
+            TransportReplicationAction.RetryOnReplicaException.class,
+            () -> testAction.ensureMappingOfPrimaryIsApplied(replica, applied + 1)
+        );
+        assertThat(
+            e.getMessage(),
+            containsString("Mapping version [" + applied + "] on the replica is older than [" + (applied + 1) + "] on the primary")
+        );
+
+        // this node has not heard of the index yet
+        final IndexShard replicaOfUnknownIndex = mock(IndexShard.class);
+        when(replicaOfUnknownIndex.shardId()).thenReturn(new ShardId("unknown", "_na_", 0));
+        expectThrows(
+            TransportReplicationAction.RetryOnReplicaException.class,
+            () -> testAction.ensureMappingOfPrimaryIsApplied(replicaOfUnknownIndex, 1)
+        );
+        testAction.ensureMappingOfPrimaryIsApplied(replicaOfUnknownIndex, ReplicatedWriteRequest.UNSET_MAPPING_VERSION);
     }
 
     public void testDocumentFailureInShardOperationOnPrimary() throws Exception {
