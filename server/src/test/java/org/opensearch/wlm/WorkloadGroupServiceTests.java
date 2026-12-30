@@ -2683,17 +2683,16 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
 
         // Valid workload group task but wlm not enabled
         when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.DISABLED);
-        activeWorkloadGroups.add(
-            new WorkloadGroup(
-                "testWorkloadGroup",
-                "testId",
-                new MutableWorkloadGroupFragment(
-                    MutableWorkloadGroupFragment.ResiliencyMode.ENFORCED,
-                    Map.of(ResourceType.CPU, 0.10, ResourceType.MEMORY, 0.10)
-                ),
-                1L
-            )
+        WorkloadGroup addedGroup = new WorkloadGroup(
+            "testWorkloadGroup",
+            "testId",
+            new MutableWorkloadGroupFragment(
+                MutableWorkloadGroupFragment.ResiliencyMode.ENFORCED,
+                Map.of(ResourceType.CPU, 0.10, ResourceType.MEMORY, 0.10)
+            ),
+            1L
         );
+        applyWorkloadGroups(Map.of(), Map.of("testId", addedGroup));
         assertTrue(workloadGroupService.shouldSBPHandle(task));
 
         mockThreadPool.shutdownNow();
@@ -2705,6 +2704,66 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         mockThreadPool.getThreadContext().putHeader(WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER, "testId");
         task.setWorkloadGroupId(mockThreadPool.getThreadContext());
         assertFalse(workloadGroupService.shouldSBPHandle(task));
+    }
+
+    public void testActiveWorkloadGroupsByIdUpdatedOnClusterChanged() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        when(mockWorkloadManagementSettings.getNodeLevelCpuRejectionThreshold()).thenReturn(0.8);
+        when(mockWorkloadManagementSettings.getNodeLevelMemoryRejectionThreshold()).thenReturn(0.8);
+
+        WorkloadGroup enforcedGroup = getWorkloadGroup(
+            "wg-enforced",
+            "wg-1",
+            MutableWorkloadGroupFragment.ResiliencyMode.ENFORCED,
+            Map.of(ResourceType.CPU, 0.5)
+        );
+        WorkloadGroup monitorGroup = getWorkloadGroup(
+            "wg-enforced",
+            "wg-1",
+            MutableWorkloadGroupFragment.ResiliencyMode.MONITOR,
+            Map.of(ResourceType.CPU, 0.5)
+        );
+
+        // Before clusterChanged, wg-1 is unknown: rejectIfNeeded is a no-op, SBP handles it, completions fall back to default.
+        workloadGroupService.rejectIfNeeded("wg-1");
+        SearchTask task = new SearchTask(1, "", "test", () -> "", null, null);
+        mockThreadPool = new TestThreadPool("workloadGroupServiceTests");
+        try {
+            mockThreadPool.getThreadContext().putHeader(WorkloadGroupTask.WORKLOAD_GROUP_ID_HEADER, "wg-1");
+            task.setWorkloadGroupId(mockThreadPool.getThreadContext());
+            assertTrue(workloadGroupService.shouldSBPHandle(task));
+
+            WorkloadGroupState defaultState = mockWorkloadGroupsStateAccessor.getWorkloadGroupState(
+                WorkloadGroupTask.DEFAULT_WORKLOAD_GROUP_ID_SUPPLIER.get()
+            );
+            workloadGroupService.onTaskCompleted(task);
+            assertEquals(1, defaultState.totalCompletions.count());
+
+            // Add wg-1 via clusterChanged: all three lookups now resolve wg-1 from the id map.
+            applyWorkloadGroups(Map.of(), Map.of("wg-1", enforcedGroup));
+            assertFalse(workloadGroupService.shouldSBPHandle(task));
+
+            WorkloadGroupState wgState = mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1");
+            wgState.getResourceState().get(ResourceType.CPU).setLastRecordedUsage(0.9);
+            assertThrows(OpenSearchRejectedExecutionException.class, () -> workloadGroupService.rejectIfNeeded("wg-1"));
+
+            workloadGroupService.onTaskCompleted(task);
+            assertEquals(1, wgState.totalCompletions.count());
+            assertEquals(1, defaultState.totalCompletions.count());
+
+            // Update wg-1 to MONITOR mode via clusterChanged: rejectIfNeeded sees the updated definition.
+            applyWorkloadGroups(Map.of("wg-1", enforcedGroup), Map.of("wg-1", monitorGroup));
+            workloadGroupService.rejectIfNeeded("wg-1");
+
+            // Delete wg-1 via clusterChanged: lookups no longer find it.
+            applyWorkloadGroups(Map.of("wg-1", monitorGroup), Map.of());
+            assertTrue(workloadGroupService.shouldSBPHandle(task));
+            workloadGroupService.rejectIfNeeded("wg-1");
+            workloadGroupService.onTaskCompleted(task);
+            assertEquals(2, defaultState.totalCompletions.count());
+        } finally {
+            mockThreadPool.shutdownNow();
+        }
     }
 
     private static Set<WorkloadGroup> getActiveWorkloadGroups(
