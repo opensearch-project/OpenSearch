@@ -55,6 +55,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 /**
  * Map values for xcontent parsing.
@@ -306,32 +307,45 @@ public class XContentMapValues {
         String[] excludes,
         boolean caseSensitive
     ) {
-        Set<String> includeSet = (includes == null || includes.length == 0) ? null : toSet(includes, caseSensitive);
-        Set<String> excludeSet = (excludes == null || excludes.length == 0) ? Collections.emptySet() : toSet(excludes, caseSensitive);
         CharacterRunAutomaton matchAllAutomaton = new CharacterRunAutomaton(Automata.makeAnyString());
-
-        CharacterRunAutomaton include;
-        if (includeSet == null || includeSet.isEmpty()) {
-            include = matchAllAutomaton;
-        } else {
-            Automaton includeA = Regex.simpleMatchToAutomaton(includeSet.toArray(new String[0]));
-            includeA = makeMatchDotsInFieldNames(includeA);
-            include = new CharacterRunAutomaton(includeA);
-        }
-
-        Automaton excludeA;
-        if (excludeSet.isEmpty()) {
-            excludeA = Automata.makeEmpty();
-        } else {
-            excludeA = Regex.simpleMatchToAutomaton(excludeSet.toArray(new String[0]));
-            excludeA = makeMatchDotsInFieldNames(excludeA);
-        }
-        CharacterRunAutomaton exclude = new CharacterRunAutomaton(excludeA);
+        CharacterRunAutomaton include = compile(includes, caseSensitive, Automata.makeAnyString());
+        CharacterRunAutomaton exclude = compile(excludes, caseSensitive, Automata.makeEmpty());
 
         // NOTE: We cannot use Operations.minus because of the special case that
         // we want all sub properties to match as soon as an object matches
 
         return (map) -> filter(map, include, 0, exclude, 0, matchAllAutomaton, caseSensitive);
+    }
+
+    /**
+     * Returns a predicate telling whether a leaf value is kept by {@link #filter(String[], String[], boolean)}
+     * called with the same arguments. The predicate takes the full path of the leaf: the names of the objects
+     * that contain it and its own name, joined with dots. It lets a caller that only knows field paths, and has
+     * no source map to filter, apply the same include and exclude rules as source filtering.
+     */
+    public static Predicate<String> leafPathFilter(String[] includes, String[] excludes, boolean caseSensitive) {
+        CharacterRunAutomaton include = compile(includes, caseSensitive, Automata.makeAnyString());
+        CharacterRunAutomaton exclude = compile(excludes, caseSensitive, Automata.makeEmpty());
+        return (path) -> {
+            String p = caseSensitive ? path : path.toLowerCase(Locale.ROOT);
+            // An object that matches a pattern selects everything inside it, so a leaf is included or excluded
+            // exactly when its full path is accepted.
+            int includeState = step(include, p, 0);
+            int excludeState = step(exclude, p, 0);
+            return includeState != -1 && include.isAccept(includeState) && (excludeState == -1 || exclude.isAccept(excludeState) == false);
+        };
+    }
+
+    /**
+     * Compiles include or exclude patterns into the automaton source filtering runs field paths through.
+     * No patterns compile to {@code defaultValue}.
+     */
+    private static CharacterRunAutomaton compile(String[] patterns, boolean caseSensitive, Automaton defaultValue) {
+        if (patterns == null || patterns.length == 0) {
+            return new CharacterRunAutomaton(defaultValue);
+        }
+        Automaton automaton = Regex.simpleMatchToAutomaton(toSet(patterns, caseSensitive).toArray(new String[0]));
+        return new CharacterRunAutomaton(makeMatchDotsInFieldNames(automaton));
     }
 
     /** Make matches on objects also match dots in field names.

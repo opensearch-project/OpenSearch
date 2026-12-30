@@ -49,11 +49,13 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.stream.IntStream;
 
 import static java.util.Collections.emptySet;
@@ -839,6 +841,79 @@ public class XContentMapValuesTests extends AbstractFilteringTestCase {
         assertThat(filtered, hasKey("MyObj"));
         assertThat(outObj, not(hasKey("FieldOne")));
         assertThat(outObj, hasKey("fieldTwo"));
+    }
+
+    public void testLeafPathFilterAgreesWithFilter() {
+        List<String> patterns = Arrays.asList("a", "b", "vec", "a.b", "a.*", "*.vec", "a*", "*", "a.b.vec", "*b*", "ab.vec", "b.a");
+        for (int iter = 0; iter < 500; iter++) {
+            Map<String, Object> doc = randomObject(3);
+            String[] includes = randomSubsetOf(randomIntBetween(0, 3), patterns).toArray(new String[0]);
+            String[] excludes = randomSubsetOf(randomIntBetween(0, 3), patterns).toArray(new String[0]);
+            boolean caseSensitive = randomBoolean();
+
+            Set<String> kept = new HashSet<>();
+            collectLeafPaths("", XContentMapValues.filter(doc, includes, excludes, caseSensitive), kept);
+            Set<String> all = new HashSet<>();
+            collectLeafPaths("", doc, all);
+
+            Predicate<String> leafPathFilter = XContentMapValues.leafPathFilter(includes, excludes, caseSensitive);
+            for (String path : all) {
+                assertEquals(
+                    path + " in " + doc + " includes=" + Arrays.toString(includes) + " excludes=" + Arrays.toString(excludes),
+                    kept.contains(path),
+                    leafPathFilter.test(path)
+                );
+            }
+        }
+    }
+
+    public void testLeafPathFilterSelectsLeafThroughParentObject() {
+        Predicate<String> parent = XContentMapValues.leafPathFilter(new String[] { "obj" }, new String[] { "obj.tag" }, true);
+        assertTrue(parent.test("obj.vec"));
+        assertTrue(parent.test("obj.inner.vec"));
+        assertFalse(parent.test("obj.tag"));
+        assertFalse(parent.test("objective.vec"));
+
+        Predicate<String> noPatterns = XContentMapValues.leafPathFilter(null, new String[0], true);
+        assertTrue(noPatterns.test("obj.vec"));
+
+        assertFalse(XContentMapValues.leafPathFilter(new String[] { "obj" }, null, true).test("Obj.vec"));
+        assertTrue(XContentMapValues.leafPathFilter(new String[] { "obj" }, null, false).test("Obj.vec"));
+    }
+
+    private static Map<String, Object> randomObject(int depth) {
+        Map<String, Object> object = new HashMap<>();
+        for (String name : randomSubsetOf(randomIntBetween(1, 3), "a", "b", "ab", "vec", "Vec")) {
+            object.put(name, randomValue(depth));
+        }
+        return object;
+    }
+
+    private static Object randomValue(int depth) {
+        switch (depth == 0 ? 0 : randomIntBetween(0, 3)) {
+            case 1:
+                return randomObject(depth - 1);
+            case 2:
+                return Arrays.asList(randomObject(depth - 1), randomObject(depth - 1));
+            case 3:
+                return Arrays.asList(1, 2);
+            default:
+                return 1;
+        }
+    }
+
+    private static void collectLeafPaths(String path, Object value, Set<String> paths) {
+        if (value instanceof Map) {
+            for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
+                collectLeafPaths(path.isEmpty() ? entry.getKey().toString() : path + "." + entry.getKey(), entry.getValue(), paths);
+            }
+        } else if (value instanceof Iterable) {
+            for (Object element : (Iterable<?>) value) {
+                collectLeafPaths(path, element, paths);
+            }
+        } else {
+            paths.add(path);
+        }
     }
 
     private static Map<String, Object> toMap(Builder test, XContentType xContentType, boolean humanReadable) throws IOException {
