@@ -96,6 +96,31 @@ public class ActionConcurrencyLimiterRegistryTests extends OpenSearchTestCase {
         assertEquals(1L, registry.getStats().getSnapshots().get(0).getTotalRejected());
     }
 
+    public void testLimitNeverExceedsConfiguredMax() {
+        int max = randomIntBetween(1, 19);
+        for (String algorithm : List.of("vegas", "gradient2", "aimd")) {
+            Settings s = Settings.builder()
+                .put(enabled("search", "indices:data/read/search"))
+                .put(ConcurrencyLimitSettings.SETTING_PREFIX + "search.algorithm", algorithm)
+                .put(ConcurrencyLimitSettings.SETTING_PREFIX + "search.limit.initial", max)
+                .put(ConcurrencyLimitSettings.SETTING_PREFIX + "search.limit.max", max)
+                .build();
+            ActionConcurrencyLimiterRegistry registry = newRegistry(s, clusterSettings(s));
+
+            // The first round gives the algorithm samples to adjust the limit; the second checks the adjusted limit.
+            for (int round = 0; round < 2; round++) {
+                List<AcquireResult> acquired = new ArrayList<>();
+                AcquireResult result;
+                while ((result = registry.tryAcquire("indices:data/read/search", null, null)).isAcquired()) {
+                    acquired.add(result);
+                    assertTrue(algorithm + " admitted " + acquired.size() + " requests with limit.max=" + max, acquired.size() <= max);
+                }
+                assertFalse(algorithm + " admitted nothing", acquired.isEmpty());
+                acquired.forEach(r -> r.token().onSuccess());
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
     // multiple independent actions
     // -------------------------------------------------------------------------
