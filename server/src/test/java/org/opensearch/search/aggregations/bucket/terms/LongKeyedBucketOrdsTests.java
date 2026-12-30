@@ -33,15 +33,23 @@
 package org.opensearch.search.aggregations.bucket.terms;
 
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.BigArrays;
 import org.opensearch.common.util.MockBigArrays;
 import org.opensearch.common.util.MockPageCacheRecycler;
+import org.opensearch.core.common.breaker.CircuitBreaker;
+import org.opensearch.core.common.breaker.CircuitBreakingException;
+import org.opensearch.core.common.breaker.NoopCircuitBreaker;
 import org.opensearch.core.indices.breaker.NoneCircuitBreakerService;
 import org.opensearch.search.aggregations.CardinalityUpperBound;
 import org.opensearch.test.OpenSearchTestCase;
 
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -187,6 +195,119 @@ public class LongKeyedBucketOrdsTests extends OpenSearchTestCase {
 
             assertThat(ords.maxOwningBucketOrd(), greaterThanOrEqualTo(maxOwningBucketOrd));
         }
+    }
+
+    public void testFromManyInterleavedAddAndOrdsEnum() {
+        try (LongKeyedBucketOrds ords = LongKeyedBucketOrds.build(bigArrays, CardinalityUpperBound.MANY)) {
+            assertThat(ords.add(0, 10), equalTo(0L));
+            assertThat(ords.add(2, 20), equalTo(1L));
+            assertThat(ords.add(0, 30), equalTo(2L));
+            assertThat(ords.add(2, 40), equalTo(3L));
+
+            // 1st non-empty ordsEnum uses linear scan; 2nd builds the lazy index
+            assertOrdsEnum(ords.ordsEnum(0), new long[][] { { 0, 10 }, { 2, 30 } });
+            assertOrdsEnum(ords.ordsEnum(2), new long[][] { { 1, 20 }, { 3, 40 } });
+            assertFalse(ords.ordsEnum(1).next());
+            assertFalse(ords.ordsEnum(-1).next());
+            assertThat(ords.bucketsInOrd(-1), equalTo(0L));
+
+            // Interleaved adds after index is built:
+            // 1) existing owner, 2) previously empty owner (< max), 3) new owner (> max), 4) duplicate
+            assertThat(ords.add(0, 50), equalTo(4L));
+            assertThat(ords.add(1, 60), equalTo(5L));
+            assertThat(ords.add(5, 70), equalTo(6L));
+            assertThat(ords.add(0, 10), equalTo(-1L)); // duplicate must not alter chain
+
+            assertOrdsEnum(ords.ordsEnum(0), new long[][] { { 0, 10 }, { 2, 30 }, { 4, 50 } });
+            assertOrdsEnum(ords.ordsEnum(1), new long[][] { { 5, 60 } });
+            assertOrdsEnum(ords.ordsEnum(2), new long[][] { { 1, 20 }, { 3, 40 } });
+            assertFalse(ords.ordsEnum(3).next());
+            assertOrdsEnum(ords.ordsEnum(5), new long[][] { { 6, 70 } });
+            assertThat(ords.bucketsInOrd(0), equalTo(3L));
+            assertThat(ords.bucketsInOrd(1), equalTo(1L));
+            assertThat(ords.bucketsInOrd(5), equalTo(1L));
+            assertThat(ords.maxOwningBucketOrd(), equalTo(5L));
+        }
+    }
+
+    public void testFromManyIndexCircuitBreakerCleanup() {
+        AtomicInteger failOnAlloc = new AtomicInteger(-1);
+        AtomicLong usedBytes = new AtomicLong();
+        NoneCircuitBreakerService trackingService = new NoneCircuitBreakerService() {
+            private final CircuitBreaker trackingBreaker = new NoopCircuitBreaker(CircuitBreaker.REQUEST) {
+                @Override
+                public double addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+                    if (bytes > 0 && failOnAlloc.get() > 0 && failOnAlloc.decrementAndGet() == 0) {
+                        throw new CircuitBreakingException(
+                            "trip on index alloc",
+                            usedBytes.get() + bytes,
+                            usedBytes.get(),
+                            CircuitBreaker.Durability.TRANSIENT
+                        );
+                    }
+                    return usedBytes.addAndGet(bytes);
+                }
+
+                @Override
+                public long addWithoutBreaking(long bytes) {
+                    return usedBytes.addAndGet(bytes);
+                }
+
+                @Override
+                public long getUsed() {
+                    return usedBytes.get();
+                }
+            };
+
+            @Override
+            public CircuitBreaker getBreaker(String name) {
+                return trackingBreaker;
+            }
+        };
+        BigArrays trackedBigArrays = new MockBigArrays(new MockPageCacheRecycler(Settings.EMPTY), trackingService).withCircuitBreaking();
+
+        // Normal path: index allocates extra bytes and close() releases everything back to 0
+        try (LongKeyedBucketOrds ords = LongKeyedBucketOrds.build(trackedBigArrays, CardinalityUpperBound.MANY)) {
+            for (int b = 0; b < 5; b++) {
+                for (int p = 0; p < 50; p++) {
+                    ords.add(p, b * 100L + p);
+                }
+            }
+            long beforeIndexUsed = usedBytes.get();
+            assertTrue(ords.ordsEnum(0).next());
+            assertThat(usedBytes.get(), equalTo(beforeIndexUsed)); // 1st enum stays linear, 0 extra bytes
+            assertTrue(ords.ordsEnum(1).next());
+            assertTrue(usedBytes.get() > beforeIndexUsed); // 2nd enum builds index
+        }
+        assertThat(usedBytes.get(), equalTo(0L));
+
+        // Failure path: breaker trips on 2nd array allocation inside buildOwningBucketIndex() -> no leaked bytes
+        try (LongKeyedBucketOrds ords = LongKeyedBucketOrds.build(trackedBigArrays, CardinalityUpperBound.MANY)) {
+            for (int b = 0; b < 2; b++) {
+                for (int p = 0; p < 2100; p++) {
+                    ords.add(p, b * 4000L + p);
+                }
+            }
+            assertTrue(ords.ordsEnum(0).next());
+            long beforeFailUsed = usedBytes.get();
+            failOnAlloc.set(2);
+            expectThrows(CircuitBreakingException.class, () -> ords.ordsEnum(1));
+            assertThat(usedBytes.get(), equalTo(beforeFailUsed));
+        }
+        assertThat(usedBytes.get(), equalTo(0L));
+    }
+
+    private static void assertOrdsEnum(LongKeyedBucketOrds.BucketOrdsEnum ordsEnum, long[][] expectedOrdAndValue) {
+        List<long[]> actual = new ArrayList<>();
+        while (ordsEnum.next()) {
+            actual.add(new long[] { ordsEnum.ord(), ordsEnum.value() });
+        }
+        assertThat(actual.size(), equalTo(expectedOrdAndValue.length));
+        for (int i = 0; i < expectedOrdAndValue.length; i++) {
+            assertThat(actual.get(i)[0], equalTo(expectedOrdAndValue[i][0]));
+            assertThat(actual.get(i)[1], equalTo(expectedOrdAndValue[i][1]));
+        }
+        assertFalse(ordsEnum.next());
     }
 
     private class OwningBucketOrdAndValue {
