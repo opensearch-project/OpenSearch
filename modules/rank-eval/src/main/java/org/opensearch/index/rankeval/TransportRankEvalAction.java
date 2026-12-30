@@ -53,7 +53,7 @@ import org.opensearch.search.SearchHit;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.tasks.Task;
 import org.opensearch.transport.TransportService;
-import org.opensearch.transport.client.Client;
+import org.opensearch.transport.client.node.NodeClient;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -80,14 +80,14 @@ import static org.opensearch.index.rankeval.RatedRequest.validateEvaluatedQuery;
  * averaged precision at n.
  */
 public class TransportRankEvalAction extends HandledTransportAction<RankEvalRequest, RankEvalResponse> {
-    private final Client client;
+    private final NodeClient client;
     private final ScriptService scriptService;
     private final NamedXContentRegistry namedXContentRegistry;
 
     @Inject
     public TransportRankEvalAction(
         ActionFilters actionFilters,
-        Client client,
+        NodeClient client,
         TransportService transportService,
         ScriptService scriptService,
         NamedXContentRegistry namedXContentRegistry
@@ -112,6 +112,12 @@ public class TransportRankEvalAction extends HandledTransportAction<RankEvalRequ
         }
 
         MultiSearchRequest msearchRequest = new MultiSearchRequest();
+        if (task != null) {
+            String localNodeId = client.getLocalNodeId();
+            if (localNodeId != null) {
+                msearchRequest.setParentTask(localNodeId, task.getId());
+            }
+        }
         msearchRequest.maxConcurrentSearchRequests(evaluationSpecification.getMaxConcurrentSearches());
         List<RatedRequest> ratedRequestsInSearch = new ArrayList<>();
         for (RatedRequest ratedRequest : ratedRequests) {

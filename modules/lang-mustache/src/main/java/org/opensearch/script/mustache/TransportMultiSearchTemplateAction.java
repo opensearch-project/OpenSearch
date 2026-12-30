@@ -121,6 +121,12 @@ public class TransportMultiSearchTemplateAction extends HandledTransportAction<M
 
         List<Integer> originalSlots = new ArrayList<>();
         MultiSearchRequest multiSearchRequest = new MultiSearchRequest();
+        if (task != null) {
+            String localNodeId = client.getLocalNodeId();
+            if (localNodeId != null) {
+                multiSearchRequest.setParentTask(localNodeId, task.getId());
+            }
+        }
         multiSearchRequest.indicesOptions(request.indicesOptions());
         if (request.maxConcurrentSearchRequests() != 0) {
             multiSearchRequest.maxConcurrentSearchRequests(request.maxConcurrentSearchRequests());
