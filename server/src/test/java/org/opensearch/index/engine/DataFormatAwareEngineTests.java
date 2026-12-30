@@ -5147,27 +5147,44 @@ public class DataFormatAwareEngineTests extends OpenSearchTestCase {
         }
     }
 
-    public void testDocumentLevelRestrictedGetFromTranslogIsRejected() throws IOException {
+    public void testDocumentLevelRestrictedGetDoesNotReturnUnfilteredTranslogSource() throws IOException {
         DocumentLookupProvider provider = mockLookupProvider();
+        try (DataFormatAwareEngine engine = createDFAEngineWithLookupProvider(store, createTempDir(), provider)) {
+            engine.index(indexOp(createParsedDocWithInput("1", null)));
+
+            Engine.GetResult result = engine.getById(documentLevelRestrictedGet(realtimeGet("1")), (source, scope) -> null);
+
+            assertFalse("a restricted get must not return the unfiltered translog source", result.exists());
+        }
+    }
+
+    public void testDocumentLevelRestrictedRealtimeGetDoesNotReturnOlderRow() throws IOException {
+        DocumentLookupProvider provider = mockLookupProvider();
+        when(provider.getById(any(), any(), any(), any())).thenReturn(
+            new DocumentLookupResult("1", 1L, true, null, 0L, 1L, Map.of(), Map.of())
+        );
+        try (DataFormatAwareEngine engine = createDFAEngineWithLookupProvider(store, createTempDir(), provider)) {
+            engine.index(indexOp(createParsedDocWithInput("1", null)));
+            engine.refresh("initial");
+            engine.index(indexOp(createParsedDocWithInput("1", null)));
+
+            Engine.GetResult result = engine.getById(documentLevelRestrictedGet(realtimeGet("1")), (source, scope) -> null);
+
+            assertFalse("a restricted get must not return a row older than the version map entry", result.exists());
+        }
+    }
+
+    private static PolicyAwareGet documentLevelRestrictedGet(Engine.Get get) {
         IndexReadAccessPolicy.DocumentLevel documentLevelPolicy = mock(IndexReadAccessPolicy.DocumentLevel.class);
         when(documentLevelPolicy.hasRestrictions()).thenReturn(true);
-        PolicyAwareGet get = PolicyAwareGet.of(
-            realtimeGet("1"),
+        return PolicyAwareGet.of(
+            get,
             IndexReadAccessPolicy.Combined.of(
                 documentLevelPolicy,
                 IndexReadAccessPolicy.FieldLevel.unrestricted(),
                 IndexReadAccessPolicy.FieldValueTransformations.unrestricted()
             )
         );
-        try (DataFormatAwareEngine engine = createDFAEngineWithLookupProvider(store, createTempDir(), provider)) {
-            engine.index(indexOp(createParsedDocWithInput("1", null)));
-
-            OpenSearchStatusException exception = expectThrows(
-                OpenSearchStatusException.class,
-                () -> engine.getById(get, (source, scope) -> null)
-            );
-            assertEquals(RestStatus.FORBIDDEN, exception.status());
-        }
     }
 
     public void testGetByIdReturnsDocFromParquetAfterRefresh() throws IOException {

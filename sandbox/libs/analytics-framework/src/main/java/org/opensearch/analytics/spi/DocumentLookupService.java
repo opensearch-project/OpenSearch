@@ -8,6 +8,8 @@
 
 package org.opensearch.analytics.spi;
 
+import org.apache.calcite.rel.RelNode;
+import org.opensearch.common.Nullable;
 import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.lucene.uid.Versions;
 import org.opensearch.common.xcontent.XContentFactory;
@@ -62,7 +64,43 @@ public class DocumentLookupService {
         if (metadata == null) {
             return DocumentLookupResult.notFound(id);
         }
-        return buildResultFromRow(id, fetchRow(metadata, reader));
+        return buildResultFromRow(id, fetchRow(metadata, reader, null));
+    }
+
+    /**
+     * Executes the second stage of a secured get-by-id lookup.
+     *
+     * <p>The caller has already used the secondary metadata index (normally Lucene) to resolve
+     * {@code id} to the exact writer generation and primary-store row ID represented by
+     * {@code metadata}. Passing that resolution into this method avoids resolving the ID again
+     * and ensures that the supplied plan is executed against the same reader snapshot and file
+     * set. The {@code securedPlan} is expected to constrain the primary-store scan to that row ID
+     * and apply the effective Document Level Security predicate before the row is returned. The
+     * backend's {@link DocumentRowReader} translates the plan into its own execution format.
+     *
+     * <p>A plan that produces no row means that the resolved document did not survive the security
+     * predicate. It is returned as {@link DocumentLookupResult#notFound(String)} so GET/MGET does
+     * not disclose the existence of a document that the caller is not authorized to read. Unlike
+     * the unrestricted lookup, a row missing because of an inconsistency between resolver and
+     * backend cannot be told apart from this and is also returned as not found. Plan
+     * translation or execution failures are not converted to an unfiltered lookup; they propagate
+     * to the caller and therefore fail closed.
+     *
+     * @param id external document ID used to construct the result
+     * @param metadata row location previously resolved for {@code id}
+     * @param reader point-in-time reader from which {@code metadata} was resolved
+     * @param securedPlan logical row-ID-constrained Document Level Security plan
+     * @return the authorized document, or a not-found result when the plan produces no row
+     * @throws IOException if the secured backend execution fails
+     */
+    public DocumentLookupResult getByResolvedMetadata(
+        String id,
+        DocumentMetadata metadata,
+        IndexReaderProvider.Reader reader,
+        RelNode securedPlan
+    ) throws IOException {
+        Map<String, Object> row = fetchRow(metadata, reader, securedPlan);
+        return row == null ? DocumentLookupResult.notFound(id) : buildResultFromRow(id, row);
     }
 
     /**
@@ -86,7 +124,7 @@ public class DocumentLookupService {
                 Map.of()
             );
         }
-        Map<String, Object> row = fetchRow(metadata, reader);
+        Map<String, Object> row = fetchRow(metadata, reader, null);
         long seqNo = extractLong(row, "_seq_no", SequenceNumbers.UNASSIGNED_SEQ_NO);
         long primaryTerm = extractLong(row, "_primary_term", SequenceNumbers.UNASSIGNED_PRIMARY_TERM);
         long version = extractLong(row, "_version", Versions.NOT_FOUND);
@@ -94,7 +132,8 @@ public class DocumentLookupService {
     }
 
     /** Fetches the raw row for an already-resolved document location. */
-    private Map<String, Object> fetchRow(DocumentMetadata metadata, IndexReaderProvider.Reader reader) throws IOException {
+    private Map<String, Object> fetchRow(DocumentMetadata metadata, IndexReaderProvider.Reader reader, @Nullable RelNode securedPlan)
+        throws IOException {
         String id = metadata.id();
         WriterFileSet fileSet = reader.catalogSnapshot().findFileSet(executor.formatName(), metadata.writerGeneration());
         if (fileSet == null) {
@@ -107,6 +146,14 @@ public class DocumentLookupService {
             );
         }
 
+        if (securedPlan != null) {
+            // Secured lookup: the plan constrains the read to the resolved row and applies the document-level
+            // restrictions. No row means that the restrictions do not allow the document; the caller reports it as
+            // not found.
+            return executor.executeSingleRowWithPlan(metadata.rowId(), fileSet, securedPlan);
+        }
+
+        // Unrestricted point lookup: the resolved row must exist, otherwise resolver and backend are inconsistent.
         Map<String, Object> row = executor.executeSingleRow(metadata.rowId(), fileSet);
         if (row == null) {
             throw new IllegalStateException(

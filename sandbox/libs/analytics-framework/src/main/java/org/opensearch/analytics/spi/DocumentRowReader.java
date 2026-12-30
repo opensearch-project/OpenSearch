@@ -8,6 +8,7 @@
 
 package org.opensearch.analytics.spi;
 
+import org.apache.calcite.rel.RelNode;
 import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.index.engine.exec.WriterFileSet;
 
@@ -39,6 +40,19 @@ public interface DocumentRowReader {
      * @return the row as a field-name → value map, or null if not found
      */
     Map<String, Object> executeSingleRow(long rowId, WriterFileSet fileSet) throws IOException;
+
+    /**
+     * Fetch a single row at the given offset from the pre-resolved file set with a logical plan, which can restrict
+     * the row further. The most important use is document-level security: the plan contains the document-level
+     * restrictions of the read, so that a row they do not allow is not returned. Implementations must execute the plan
+     * as given and must not fall back to {@link #executeSingleRow(long, WriterFileSet)}.
+     *
+     * @param rowId the resolved row offset, which the plan is constrained to
+     * @param fileSet the file set containing the resolved row
+     * @param plan the logical plan, which reads the table of the index and contains the row constraint
+     * @return the row as a field-name → value map, or null when the plan produces no row
+     */
+    Map<String, Object> executeSingleRowWithPlan(long rowId, WriterFileSet fileSet, RelNode plan) throws IOException;
 
     /**
      * Fetch all rows with {@code _seq_no > fromSeqNoExclusive} from the Core-resolved file sets

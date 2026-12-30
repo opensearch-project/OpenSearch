@@ -98,22 +98,12 @@ public class DocumentLookupSupportTests extends OpenSearchTestCase {
         assertSame(notFound, support.lookupFromReader(get(hiding("secret")), reader));
     }
 
-    public void testRejectsDocumentLevelRestrictions() throws Exception {
-        when(provider.getById(any(), any(), any(), any())).thenReturn(found("{\"secret\":\"s\"}", Map.of()));
-        IndexReadAccessPolicy.DocumentLevel documentLevelPolicy = mock(IndexReadAccessPolicy.DocumentLevel.class);
-        when(documentLevelPolicy.hasRestrictions()).thenReturn(true);
-        PolicyAwareGet get = get(
-            IndexReadAccessPolicy.Combined.of(
-                documentLevelPolicy,
-                IndexReadAccessPolicy.FieldLevel.unrestricted(),
-                IndexReadAccessPolicy.FieldValueTransformations.unrestricted()
-            )
-        );
+    public void testLeavesDocumentLevelPolicyToProvider() throws Exception {
+        DocumentLookupResult result = found("{\"secret\":\"s\"}", Map.of());
+        PolicyAwareGet get = get(documentLevelRestricted());
+        when(provider.getById(get, reader, SHARD_ID.getIndex(), DocumentMetadataResolver.NOOP)).thenReturn(result);
 
-        OpenSearchStatusException exception = expectThrows(OpenSearchStatusException.class, () -> support.lookupFromReader(get, reader));
-
-        assertEquals(RestStatus.FORBIDDEN, exception.status());
-        assertTrue(exception.getMessage(), exception.getMessage().contains("Document-level restrictions are not supported"));
+        assertSame(result, support.lookupFromReader(get, reader));
     }
 
     public void testRejectsFieldValueTransformations() throws Exception {
@@ -132,6 +122,16 @@ public class DocumentLookupSupportTests extends OpenSearchTestCase {
 
         assertEquals(RestStatus.FORBIDDEN, exception.status());
         assertTrue(exception.getMessage(), exception.getMessage().contains("Field value transformations are not supported"));
+    }
+
+    private static IndexReadAccessPolicy.Combined documentLevelRestricted() {
+        IndexReadAccessPolicy.DocumentLevel documentLevelPolicy = mock(IndexReadAccessPolicy.DocumentLevel.class);
+        when(documentLevelPolicy.hasRestrictions()).thenReturn(true);
+        return IndexReadAccessPolicy.Combined.of(
+            documentLevelPolicy,
+            IndexReadAccessPolicy.FieldLevel.unrestricted(),
+            IndexReadAccessPolicy.FieldValueTransformations.unrestricted()
+        );
     }
 
     private static DocumentLookupResult found(String source, Map<String, DocumentField> documentFields) {

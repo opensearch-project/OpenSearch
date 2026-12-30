@@ -8,6 +8,7 @@
 
 package org.opensearch.analytics.spi;
 
+import org.apache.calcite.rel.RelNode;
 import org.opensearch.common.lucene.uid.Versions;
 import org.opensearch.core.index.Index;
 import org.opensearch.index.engine.exec.DocumentMetadataResolver;
@@ -178,6 +179,35 @@ public class DocumentLookupServiceTests extends OpenSearchTestCase {
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> service.getById("doc1", reader, INDEX));
         assertTrue(e.getMessage(), e.getMessage().contains("backend returned no row"));
         assertTrue(e.getMessage(), e.getMessage().contains("doc1"));
+    }
+
+    public void testGetByResolvedMetadata_executesSecuredPlan() throws Exception {
+        DocumentMetadataResolver.DocumentMetadata metadata = metadata("doc1", 3L, 7L);
+        WriterFileSet fs = fileSet(7L, "0.parquet");
+        RelNode plan = mock(RelNode.class);
+        when(snapshot.findFileSet(FORMAT, 7L)).thenReturn(fs);
+        when(executor.executeSingleRowWithPlan(3L, fs, plan)).thenReturn(
+            row("_seq_no", 42L, "_primary_term", 2L, "_version", 5L, "name", "alice")
+        );
+
+        DocumentLookupResult result = service.getByResolvedMetadata("doc1", metadata, reader, plan);
+
+        assertTrue(result.exists());
+        assertEquals(42L, result.seqNo());
+        verify(executor).executeSingleRowWithPlan(3L, fs, plan);
+    }
+
+    public void testGetByResolvedMetadata_reportsFilteredRowAsNotFound() throws Exception {
+        DocumentMetadataResolver.DocumentMetadata metadata = metadata("doc1", 3L, 7L);
+        WriterFileSet fs = fileSet(7L, "0.parquet");
+        RelNode plan = mock(RelNode.class);
+        when(snapshot.findFileSet(FORMAT, 7L)).thenReturn(fs);
+        when(executor.executeSingleRowWithPlan(3L, fs, plan)).thenReturn(null);
+
+        DocumentLookupResult result = service.getByResolvedMetadata("doc1", metadata, reader, plan);
+
+        assertFalse(result.exists());
+        assertEquals("doc1", result.id());
     }
 
     // ---- getVersionMetadata -------------------------------------------------
