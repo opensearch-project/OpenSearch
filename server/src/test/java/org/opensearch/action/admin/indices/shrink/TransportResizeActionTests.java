@@ -38,15 +38,21 @@ import org.opensearch.action.admin.indices.create.CreateIndexAction;
 import org.opensearch.action.admin.indices.create.CreateIndexClusterStateUpdateRequest;
 import org.opensearch.action.admin.indices.stats.CommonStats;
 import org.opensearch.action.admin.indices.stats.IndexStats;
+import org.opensearch.action.admin.indices.stats.IndicesStatsAction;
+import org.opensearch.action.admin.indices.stats.IndicesStatsRequest;
+import org.opensearch.action.admin.indices.stats.IndicesStatsRequestBuilder;
+import org.opensearch.action.admin.indices.stats.IndicesStatsResponse;
 import org.opensearch.action.admin.indices.stats.ShardStats;
 import org.opensearch.action.support.ActionFilters;
 import org.opensearch.action.support.ActiveShardCount;
+import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.cluster.ClusterInfo;
 import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.DiskUsage;
 import org.opensearch.cluster.EmptyClusterInfoService;
 import org.opensearch.cluster.OpenSearchAllocationTestCase;
+import org.opensearch.cluster.ack.CreateIndexClusterStateUpdateResponse;
 import org.opensearch.cluster.block.ClusterBlocks;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
@@ -56,7 +62,9 @@ import org.opensearch.cluster.metadata.ResolvedIndices;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodeRole;
 import org.opensearch.cluster.node.DiscoveryNodes;
+import org.opensearch.cluster.routing.IndexRoutingTable;
 import org.opensearch.cluster.routing.RoutingTable;
+import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.cluster.routing.TestShardRouting;
 import org.opensearch.cluster.routing.allocation.AllocationService;
 import org.opensearch.cluster.routing.allocation.DiskThresholdSettings;
@@ -67,6 +75,7 @@ import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.util.concurrent.ThreadContext;
+import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.unit.ByteSizeValue;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.shard.DocsStats;
@@ -78,7 +87,9 @@ import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.gateway.TestGatewayAllocator;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.TransportService;
+import org.opensearch.transport.client.AdminClient;
 import org.opensearch.transport.client.Client;
+import org.opensearch.transport.client.IndicesAdminClient;
 
 import java.nio.file.Path;
 import java.util.Arrays;
@@ -90,14 +101,22 @@ import java.util.Set;
 
 import static java.util.Collections.emptyMap;
 import static org.opensearch.cluster.metadata.IndexMetadata.SETTING_REMOTE_STORE_ENABLED;
+import static org.opensearch.cluster.routing.ShardRoutingState.INITIALIZING;
+import static org.opensearch.cluster.routing.ShardRoutingState.RELOCATING;
 import static org.opensearch.cluster.routing.ShardRoutingState.STARTED;
+import static org.opensearch.cluster.routing.ShardRoutingState.UNASSIGNED;
 import static org.opensearch.common.util.FeatureFlags.REMOTE_STORE_MIGRATION_EXPERIMENTAL;
 import static org.opensearch.node.remotestore.RemoteStoreNodeService.CompatibilityMode;
 import static org.opensearch.node.remotestore.RemoteStoreNodeService.MIGRATION_DIRECTION_SETTING;
 import static org.opensearch.node.remotestore.RemoteStoreNodeService.REMOTE_STORE_COMPATIBILITY_MODE_SETTING;
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.equalTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 public class TransportResizeActionTests extends OpenSearchTestCase {
@@ -161,7 +180,7 @@ public class TransportResizeActionTests extends OpenSearchTestCase {
 
         IllegalArgumentException exception = expectThrows(
             IllegalArgumentException.class,
-            () -> action.validateSplitCanAccommodateAdditionalBytes(resizeRequest, state, "source", createIndexStats("source", 6, "node1"))
+            () -> action.validateSplitDiskSpace(resizeRequest, state, "source", createIndexStats("source", 6, "node1"))
         );
         assertThat(exception.getMessage(), containsString("does not have enough free disk space"));
         assertThat(exception.getMessage(), containsString("high watermark"));
@@ -185,7 +204,7 @@ public class TransportResizeActionTests extends OpenSearchTestCase {
         resizeRequest.setResizeType(ResizeType.SPLIT);
         resizeRequest.getTargetIndexRequest().settings(Settings.builder().put("index.number_of_shards", 2).build());
 
-        action.validateSplitCanAccommodateAdditionalBytes(resizeRequest, state, "source", createIndexStats("source", 6, "node1"));
+        action.validateSplitDiskSpace(resizeRequest, state, "source", createIndexStats("source", 6, "node1"));
     }
 
     public void testSplitAllowsUnknownDiskInfo() {
@@ -197,7 +216,257 @@ public class TransportResizeActionTests extends OpenSearchTestCase {
         resizeRequest.setResizeType(ResizeType.SPLIT);
         resizeRequest.getTargetIndexRequest().settings(Settings.builder().put("index.number_of_shards", 2).build());
 
-        action.validateSplitCanAccommodateAdditionalBytes(resizeRequest, state, "source", createIndexStats("source", 6, "node1"));
+        action.validateSplitDiskSpace(resizeRequest, state, "source", createIndexStats("source", 6, "node1"));
+    }
+
+    public void testSplitRejectsLowWatermark() {
+        assertSplitRejected(Settings.EMPTY, diskInfo(12), splitState(1), createIndexStats("source", 1, "node1"), "low watermark");
+    }
+
+    public void testSplitAllowsExactPercentageWatermarks() {
+        TransportResizeAction action = newTransportResizeAction(Settings.EMPTY, diskInfo(15));
+        ResizeRequest request = splitRequest();
+        action.validateSplitDiskSpace(request, splitState(1), "source", createIndexStats("source", 5, "node1"));
+        // The estimate is one copy of each source primary, independent of the split factor.
+        request.getTargetIndexRequest().settings(Settings.builder().put("index.number_of_shards", 4));
+        action.validateSplitDiskSpace(request, splitState(1), "source", createIndexStats("source", 5, "node1"));
+    }
+
+    public void testSplitChecksByteWatermarks() {
+        Settings settings = Settings.builder()
+            .put(DiskThresholdSettings.CLUSTER_ROUTING_ALLOCATION_LOW_DISK_WATERMARK_SETTING.getKey(), "15b")
+            .put(DiskThresholdSettings.CLUSTER_ROUTING_ALLOCATION_HIGH_DISK_WATERMARK_SETTING.getKey(), "10b")
+            .put(DiskThresholdSettings.CLUSTER_ROUTING_ALLOCATION_DISK_FLOOD_STAGE_WATERMARK_SETTING.getKey(), "5b")
+            .build();
+        assertSplitRejected(settings, diskInfo(14), splitState(1), createIndexStats("source", 1, "node1"), "low watermark");
+        assertSplitRejected(settings, diskInfo(15), splitState(1), createIndexStats("source", 6, "node1"), "high watermark");
+        newTransportResizeAction(settings, diskInfo(15)).validateSplitDiskSpace(
+            splitRequest(),
+            splitState(1),
+            "source",
+            createIndexStats("source", 5, "node1")
+        );
+    }
+
+    public void testSplitIncludesReservedSpace() {
+        ClusterInfo info = diskInfo(20, new ClusterInfo.ReservedSpace.Builder().add(new ShardId("other", "uuid", 0), 5).build());
+        assertSplitRejected(Settings.EMPTY, info, splitState(1), createIndexStats("source", 6, "node1"), "high watermark");
+    }
+
+    public void testSplitIncludesUnreservedIncomingRelocations() {
+        ShardRouting incoming = TestShardRouting.newShardRouting("incoming", 0, "node2", "node1", true, RELOCATING);
+        ClusterState state = withShard(splitState(1), incoming);
+        // The incoming shard has no data-path or reservation stats yet.
+        ClusterInfo info = relocationInfo(20, ClusterInfo.ReservedSpace.EMPTY, incoming.getTargetRelocatingShard(), 5, null);
+        assertSplitRejected(Settings.EMPTY, info, state, createIndexStats("source", 6, "node1"), "high watermark");
+    }
+
+    public void testSplitDoesNotCountReservedRelocationsTwice() {
+        ShardRouting incoming = TestShardRouting.newShardRouting("incoming", 0, "node2", "node1", true, RELOCATING);
+        ClusterInfo.ReservedSpace reserved = new ClusterInfo.ReservedSpace.Builder().add(incoming.shardId(), 5).build();
+        ClusterInfo info = relocationInfo(20, reserved, incoming.getTargetRelocatingShard(), 5, "/dev/null");
+        newTransportResizeAction(Settings.EMPTY, info).validateSplitDiskSpace(
+            splitRequest(),
+            withShard(splitState(1), incoming),
+            "source",
+            createIndexStats("source", 5, "node1")
+        );
+    }
+
+    public void testSplitIgnoresIncomingRelocationsOnOtherPaths() {
+        ShardRouting incoming = TestShardRouting.newShardRouting("incoming", 0, "node2", "node1", true, RELOCATING);
+        ClusterInfo info = relocationInfo(15, ClusterInfo.ReservedSpace.EMPTY, incoming.getTargetRelocatingShard(), 50, "/other/path");
+        newTransportResizeAction(Settings.EMPTY, info).validateSplitDiskSpace(
+            splitRequest(),
+            withShard(splitState(1), incoming),
+            "source",
+            createIndexStats("source", 5, "node1")
+        );
+    }
+
+    public void testSplitDoesNotCreditOutgoingRelocations() {
+        ShardRouting outgoing = TestShardRouting.newShardRouting("outgoing", 0, "node1", "node2", true, RELOCATING);
+        ClusterInfo info = relocationInfo(15, ClusterInfo.ReservedSpace.EMPTY, outgoing, 50, "/dev/null");
+        assertSplitRejected(
+            Settings.EMPTY,
+            info,
+            withShard(splitState(1), outgoing),
+            createIndexStats("source", 6, "node1"),
+            "high watermark"
+        );
+    }
+
+    public void testSplitIgnoresNonRelocatingInitializingShards() {
+        ShardRouting initializing = TestShardRouting.newShardRouting("initializing", 0, "node1", true, INITIALIZING);
+        ClusterInfo info = relocationInfo(15, ClusterInfo.ReservedSpace.EMPTY, initializing, 50, "/dev/null");
+        newTransportResizeAction(Settings.EMPTY, info).validateSplitDiskSpace(
+            splitRequest(),
+            withShard(splitState(1), initializing),
+            "source",
+            createIndexStats("source", 5, "node1")
+        );
+    }
+
+    public void testSplitHonorsDisabledRelocationAccounting() {
+        Settings settings = Settings.builder()
+            .put(DiskThresholdSettings.CLUSTER_ROUTING_ALLOCATION_INCLUDE_RELOCATIONS_SETTING.getKey(), false)
+            .build();
+        ShardRouting incoming = TestShardRouting.newShardRouting("incoming", 0, "node2", "node1", true, RELOCATING);
+        ClusterInfo info = relocationInfo(
+            15,
+            new ClusterInfo.ReservedSpace.Builder().add(new ShardId("other", "uuid", 0), 50).build(),
+            incoming.getTargetRelocatingShard(),
+            50,
+            null
+        );
+        newTransportResizeAction(settings, info).validateSplitDiskSpace(
+            splitRequest(),
+            withShard(splitState(1), incoming),
+            "source",
+            createIndexStats("source", 5, "node1")
+        );
+        assertWarnings(
+            "[cluster.routing.allocation.disk.include_relocations] setting was deprecated in OpenSearch and "
+                + "will be removed in a future release! See the breaking changes documentation for the next major version."
+        );
+    }
+
+    public void testSplitUsesAverageWhenNodeUsageIsMissing() {
+        Map<String, DiskUsage> usages = Map.of("node2", new DiskUsage("node2", "node2", "/dev/null", 100, 15));
+        ClusterInfo info = new ClusterInfo(usages, usages, Map.of(), Map.of(), Map.of(), Map.of(), Map.of());
+        assertSplitRejected(Settings.EMPTY, info, splitState(1), createIndexStats("source", 6, "node1"), "node [node1]");
+    }
+
+    public void testSplitAggregatesPrimariesOnSameNode() {
+        IndexStats stats = indexStats(
+            shardStats(new ShardId("source", "uuid", 0), "node1", true, 6),
+            shardStats(new ShardId("source", "uuid", 1), "node1", true, 6)
+        );
+        assertSplitRejected(Settings.EMPTY, diskInfo(20), splitState(2), stats, "high watermark");
+    }
+
+    public void testSplitChecksEachPrimaryNodeSeparately() {
+        Map<String, DiskUsage> usages = Map.of(
+            "node1",
+            new DiskUsage("node1", "node1", "/dev/null", 100, 50),
+            "node2",
+            new DiskUsage("node2", "node2", "/dev/null", 100, 15)
+        );
+        IndexStats stats = indexStats(
+            shardStats(new ShardId("source", "uuid", 0), "node1", true, 6),
+            shardStats(new ShardId("source", "uuid", 1), "node2", true, 6)
+        );
+        assertSplitRejected(
+            Settings.EMPTY,
+            new ClusterInfo(usages, usages, Map.of(), Map.of(), Map.of(), Map.of(), Map.of()),
+            splitState(2),
+            stats,
+            "node [node2]"
+        );
+    }
+
+    public void testSplitIgnoresReplicas() {
+        IndexStats stats = indexStats(
+            shardStats(new ShardId("source", "uuid", 0), "node1", true, 5),
+            shardStats(new ShardId("source", "uuid", 0), "node2", false, 50)
+        );
+        newTransportResizeAction(Settings.EMPTY, diskInfo(15)).validateSplitDiskSpace(splitRequest(), splitState(1), "source", stats);
+    }
+
+    public void testSplitSkipsUnavailableStats() {
+        ClusterState state = splitState(1);
+        TransportResizeAction action = newTransportResizeAction(Settings.EMPTY, diskInfo(1));
+        action.validateSplitDiskSpace(splitRequest(), state, "source", null);
+        action.validateSplitDiskSpace(splitRequest(), state, "source", createIndexStats("source", 6, "departed-node"));
+        action.validateSplitDiskSpace(
+            splitRequest(),
+            state,
+            "source",
+            indexStats(shardStats(new ShardId("source", "uuid", 0), null, true, 6))
+        );
+        action.validateSplitDiskSpace(
+            splitRequest(),
+            state,
+            "source",
+            indexStats(shardStats(new ShardId("source", "uuid", 0), "node1", true, -1))
+        );
+        newTransportResizeAction(Settings.EMPTY, null).validateSplitDiskSpace(
+            splitRequest(),
+            state,
+            "source",
+            createIndexStats("source", 6, "node1")
+        );
+    }
+
+    public void testSplitHonorsSingleNodeOptIn() {
+        Settings settings = Settings.builder().put(DiskThresholdSettings.ENABLE_FOR_SINGLE_DATA_NODE.getKey(), true).build();
+        ClusterState state = ClusterState.builder(splitState(1)).nodes(DiscoveryNodes.builder().add(newNode("node1"))).build();
+        assertSplitRejected(settings, diskInfo(15), state, createIndexStats("source", 6, "node1"), "high watermark");
+    }
+
+    public void testSplitHonorsDynamicDiskSettings() {
+        ClusterSettings settings = new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
+        TransportResizeAction action = newTransportResizeAction(
+            Settings.EMPTY,
+            diskInfo(15),
+            settings,
+            mock(MetadataCreateIndexService.class),
+            mock(Client.class)
+        );
+        settings.applySettings(
+            Settings.builder().put(DiskThresholdSettings.CLUSTER_ROUTING_ALLOCATION_DISK_THRESHOLD_ENABLED_SETTING.getKey(), false).build()
+        );
+        action.validateSplitDiskSpace(splitRequest(), splitState(1), "source", createIndexStats("source", 6, "node1"));
+        settings.applySettings(Settings.EMPTY);
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> action.validateSplitDiskSpace(splitRequest(), splitState(1), "source", createIndexStats("source", 6, "node1"))
+        );
+        settings.applySettings(
+            Settings.builder().put(DiskThresholdSettings.CLUSTER_ROUTING_ALLOCATION_HIGH_DISK_WATERMARK_SETTING.getKey(), "92%").build()
+        );
+        action.validateSplitDiskSpace(splitRequest(), splitState(1), "source", createIndexStats("source", 6, "node1"));
+    }
+
+    public void testSplitRejectsHugeSizesWithoutWrapping() {
+        assertSplitRejected(
+            Settings.EMPTY,
+            diskInfo(15),
+            splitState(1),
+            createIndexStats("source", Long.MAX_VALUE, "node1"),
+            "high watermark"
+        );
+        ShardRouting incoming = TestShardRouting.newShardRouting("incoming", 0, "node2", "node1", true, RELOCATING);
+        ClusterInfo info = relocationInfo(
+            15,
+            new ClusterInfo.ReservedSpace.Builder().add(new ShardId("other", "uuid", 0), Long.MAX_VALUE).build(),
+            incoming.getTargetRelocatingShard(),
+            Long.MAX_VALUE,
+            null
+        );
+        assertSplitRejected(
+            Settings.EMPTY,
+            info,
+            withShard(splitState(1), incoming),
+            createIndexStats("source", 6, "node1"),
+            "low watermark"
+        );
+    }
+
+    public void testSplitRejectsBeforeCreatingTarget() {
+        assertResizeDiskValidation(ResizeType.SPLIT, 15, true);
+    }
+
+    public void testSplitCreatesTargetWithSufficientSpace() {
+        assertResizeDiskValidation(ResizeType.SPLIT, 16, false);
+    }
+
+    public void testShrinkSkipsSplitDiskValidation() {
+        assertResizeDiskValidation(ResizeType.SHRINK, 1, false);
+    }
+
+    public void testCloneSkipsSplitDiskValidation() {
+        assertResizeDiskValidation(ResizeType.CLONE, 1, false);
     }
 
     public void testErrorCondition() {
@@ -851,10 +1120,25 @@ public class TransportResizeActionTests extends OpenSearchTestCase {
     }
 
     private TransportResizeAction newTransportResizeAction(Settings settings, ClusterInfo clusterInfo) {
+        return newTransportResizeAction(
+            settings,
+            clusterInfo,
+            new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS),
+            mock(MetadataCreateIndexService.class),
+            mock(Client.class)
+        );
+    }
+
+    private TransportResizeAction newTransportResizeAction(
+        Settings settings,
+        ClusterInfo clusterInfo,
+        ClusterSettings clusterSettings,
+        MetadataCreateIndexService createIndexService,
+        Client client
+    ) {
         ClusterService clusterService = mock(ClusterService.class);
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
         ThreadPool threadPool = mock(ThreadPool.class);
-        ClusterSettings clusterSettings = new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
         when(clusterService.getSettings()).thenReturn(settings);
         when(clusterService.getClusterSettings()).thenReturn(clusterSettings);
         when(threadPool.getThreadContext()).thenReturn(threadContext);
@@ -863,29 +1147,139 @@ public class TransportResizeActionTests extends OpenSearchTestCase {
             mock(TransportService.class),
             clusterService,
             threadPool,
-            mock(MetadataCreateIndexService.class),
+            createIndexService,
             mock(ActionFilters.class),
             new IndexNameExpressionResolver(new ThreadContext(Settings.EMPTY)),
             () -> clusterInfo,
-            mock(Client.class)
+            client
         );
     }
 
     private IndexStats createIndexStats(String indexName, long primaryStoreSize, String nodeId) {
-        final String uuid = "uuid";
-        final ShardId shardId = new ShardId(indexName, uuid, 0);
+        return indexStats(shardStats(new ShardId(indexName, "uuid", 0), nodeId, true, primaryStoreSize));
+    }
+
+    private IndexStats indexStats(ShardStats... shards) {
+        return new IndexStats(shards[0].getShardRouting().getIndexName(), "uuid", shards);
+    }
+
+    private ShardStats shardStats(ShardId shardId, String nodeId, boolean primary, long storeSize) {
         final CommonStats commonStats = new CommonStats();
-        commonStats.store = new StoreStats.Builder().sizeInBytes(primaryStoreSize).reservedSize(0).build();
-        final Path shardPath = createTempDir().resolve("indices").resolve(uuid).resolve("0");
-        return new IndexStats(
-            indexName,
-            uuid,
-            new ShardStats[] {
-                new ShardStats.Builder().shardRouting(TestShardRouting.newShardRouting(shardId, nodeId, true, STARTED))
-                    .shardPath(new ShardPath(false, shardPath, shardPath, shardId))
-                    .commonStats(commonStats)
-                    .build() }
+        if (storeSize >= 0L) {
+            commonStats.store = new StoreStats.Builder().sizeInBytes(storeSize).reservedSize(0).build();
+        }
+        final Path shardPath = createTempDir().resolve("indices")
+            .resolve(shardId.getIndex().getUUID())
+            .resolve(Integer.toString(shardId.id()));
+        return new ShardStats.Builder().shardRouting(
+            TestShardRouting.newShardRouting(shardId, nodeId, primary, nodeId == null ? UNASSIGNED : STARTED)
+        ).shardPath(new ShardPath(false, shardPath, shardPath, shardId)).commonStats(commonStats).build();
+    }
+
+    private ResizeRequest splitRequest() {
+        ResizeRequest request = new ResizeRequest("target", "source");
+        request.setResizeType(ResizeType.SPLIT);
+        request.getTargetIndexRequest().settings(Settings.builder().put("index.number_of_shards", 2));
+        return request;
+    }
+
+    private ClusterState splitState(int shards) {
+        return ClusterState.builder(createClusterState("source", shards, 0, 4, Settings.builder().put("index.blocks.write", true).build()))
+            .nodes(DiscoveryNodes.builder().add(newNode("node1")).add(newNode("node2")))
+            .build();
+    }
+
+    private ClusterState withShard(ClusterState state, ShardRouting shard) {
+        IndexMetadata metadata = IndexMetadata.builder(shard.getIndexName())
+            .settings(settings(Version.CURRENT))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .build();
+        return ClusterState.builder(state)
+            .metadata(Metadata.builder(state.metadata()).put(metadata, false))
+            .routingTable(RoutingTable.builder(state.routingTable()).add(IndexRoutingTable.builder(shard.index()).addShard(shard)).build())
+            .build();
+    }
+
+    private ClusterInfo diskInfo(long freeBytes) {
+        return diskInfo(freeBytes, ClusterInfo.ReservedSpace.EMPTY);
+    }
+
+    private ClusterInfo diskInfo(long freeBytes, ClusterInfo.ReservedSpace reserved) {
+        Map<String, DiskUsage> usages = Map.of("node1", new DiskUsage("node1", "node1", "/dev/null", 100, freeBytes));
+        return new ClusterInfo(
+            usages,
+            usages,
+            Map.of(),
+            Map.of(),
+            Map.of(new ClusterInfo.NodeAndPath("node1", "/dev/null"), reserved),
+            Map.of(),
+            Map.of()
         );
+    }
+
+    private ClusterInfo relocationInfo(long freeBytes, ClusterInfo.ReservedSpace reserved, ShardRouting shard, long size, String path) {
+        Map<String, DiskUsage> usages = diskInfo(freeBytes).getNodeMostAvailableDiskUsages();
+        return new ClusterInfo(
+            usages,
+            usages,
+            Map.of(shard.shardId() + "[p]", size),
+            path == null ? Map.of() : Map.of(shard, path),
+            Map.of(new ClusterInfo.NodeAndPath("node1", "/dev/null"), reserved),
+            Map.of(),
+            Map.of()
+        );
+    }
+
+    private void assertSplitRejected(Settings settings, ClusterInfo info, ClusterState state, IndexStats stats, String reason) {
+        TransportResizeAction action = newTransportResizeAction(settings, info);
+        IllegalArgumentException failure = expectThrows(
+            IllegalArgumentException.class,
+            () -> action.validateSplitDiskSpace(splitRequest(), state, "source", stats)
+        );
+        assertThat(failure.getMessage(), containsString("cannot split index [source]"));
+        assertThat(failure.getMessage(), containsString(reason));
+    }
+
+    private void assertResizeDiskValidation(ResizeType type, long freeBytes, boolean reject) {
+        Client client = mock(Client.class);
+        AdminClient admin = mock(AdminClient.class);
+        IndicesAdminClient indices = mock(IndicesAdminClient.class);
+        when(client.admin()).thenReturn(admin);
+        when(admin.indices()).thenReturn(indices);
+        when(indices.prepareStats("source")).thenReturn(new IndicesStatsRequestBuilder(client, IndicesStatsAction.INSTANCE));
+        IndicesStatsResponse stats = new IndicesStatsResponse(createIndexStats("source", 6, "node1").getShards(), 1, 1, 0, null);
+        doAnswer(invocation -> {
+            invocation.<ActionListener<IndicesStatsResponse>>getArgument(2).onResponse(stats);
+            return null;
+        }).when(client).execute(eq(IndicesStatsAction.INSTANCE), any(IndicesStatsRequest.class), any());
+
+        MetadataCreateIndexService createIndexService = mock(MetadataCreateIndexService.class);
+        doAnswer(invocation -> {
+            invocation.<ActionListener<CreateIndexClusterStateUpdateResponse>>getArgument(1)
+                .onResponse(new CreateIndexClusterStateUpdateResponse(true, true));
+            return null;
+        }).when(createIndexService).createIndex(any(), any());
+        TransportResizeAction action = newTransportResizeAction(
+            Settings.EMPTY,
+            diskInfo(freeBytes),
+            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS),
+            createIndexService,
+            client
+        );
+        ResizeRequest request = splitRequest();
+        request.setResizeType(type);
+        request.getTargetIndexRequest().settings(Settings.builder().put("index.number_of_shards", type == ResizeType.SPLIT ? 2 : 1));
+        PlainActionFuture<ResizeResponse> response = new PlainActionFuture<>();
+        action.clusterManagerOperation(request, splitState(type == ResizeType.SHRINK ? 2 : 1), response);
+        if (reject) {
+            IllegalArgumentException failure = expectThrows(IllegalArgumentException.class, response::actionGet);
+            assertThat(failure.getMessage(), containsString("high watermark"));
+            verifyNoInteractions(createIndexService);
+        } else {
+            assertTrue(response.actionGet().isAcknowledged());
+            verify(createIndexService).createIndex(any(), any());
+        }
     }
 
     private DiscoveryNode newNode(String nodeId) {

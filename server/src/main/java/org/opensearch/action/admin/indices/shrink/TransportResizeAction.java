@@ -45,6 +45,7 @@ import org.opensearch.action.support.clustermanager.TransportClusterManagerNodeA
 import org.opensearch.cluster.ClusterInfo;
 import org.opensearch.cluster.ClusterInfoService;
 import org.opensearch.cluster.ClusterState;
+import org.opensearch.cluster.DiskUsage;
 import org.opensearch.cluster.block.ClusterBlockException;
 import org.opensearch.cluster.block.ClusterBlockLevel;
 import org.opensearch.cluster.metadata.IndexMetadata;
@@ -53,9 +54,9 @@ import org.opensearch.cluster.metadata.MetadataCreateIndexService;
 import org.opensearch.cluster.metadata.ResolvedIndices;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.routing.RoutingNode;
+import org.opensearch.cluster.routing.ShardRouting;
+import org.opensearch.cluster.routing.ShardRoutingState;
 import org.opensearch.cluster.routing.allocation.DiskThresholdSettings;
-import org.opensearch.cluster.routing.allocation.decider.DiskThresholdDecider;
-import org.opensearch.cluster.routing.allocation.decider.DiskThresholdDecider.AdditionalBytesDecision;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.inject.Inject;
 import org.opensearch.common.settings.ClusterSettings;
@@ -237,7 +238,12 @@ public class TransportResizeAction extends TransportClusterManagerNodeAction<Res
                         IndexShardStats shard = sourceIndexStats.getIndexShards().get(i);
                         return shard == null ? null : shard.getPrimary().getDocs();
                     }, indicesStatsResponse.getPrimaries().store, clusterSettings, sourceIndex, targetIndex);
-                    validateSplitCanAccommodateAdditionalBytes(resizeRequest, state, sourceIndex, sourceIndexStats);
+                    try {
+                        validateSplitDiskSpace(resizeRequest, state, sourceIndex, sourceIndexStats);
+                    } catch (Exception e) {
+                        delegatedListener.onFailure(e);
+                        return;
+                    }
                     createIndexService.createIndex(
                         updateRequest,
                         ActionListener.map(
@@ -254,13 +260,22 @@ public class TransportResizeAction extends TransportClusterManagerNodeAction<Res
 
     }
 
-    protected void validateSplitCanAccommodateAdditionalBytes(
-        ResizeRequest resizeRequest,
-        ClusterState state,
-        String sourceIndex,
-        IndexStats sourceIndexStats
-    ) {
-        if (resizeRequest.getResizeType() != ResizeType.SPLIT || sourceIndexStats == null) {
+    /**
+     * Rejects splits that cannot accommodate one additional copy of the source primaries on their current nodes.
+     * Split recovery normally hard-links the source segments; the extra copy estimates headroom for later segment rewrites,
+     * rather than multiplying the source size by the split factor. This check uses a disk snapshot and does not reserve space
+     * or guarantee that allocation will succeed.
+     */
+    void validateSplitDiskSpace(ResizeRequest resizeRequest, ClusterState state, String sourceIndex, IndexStats sourceIndexStats) {
+        if (resizeRequest.getResizeType() != ResizeType.SPLIT
+            || sourceIndexStats == null
+            || diskThresholdSettings.isEnabled() == false
+            || (enableForSingleDataNode == false && state.nodes().getDataNodes().size() <= 1)) {
+            return;
+        }
+
+        final ClusterInfo clusterInfo = clusterInfoService.getClusterInfo();
+        if (clusterInfo == null || clusterInfo.getNodeMostAvailableDiskUsages().isEmpty()) {
             return;
         }
 
@@ -271,39 +286,96 @@ public class TransportResizeAction extends TransportClusterManagerNodeAction<Res
                     continue;
                 }
                 final String nodeId = shardStats.getShardRouting().currentNodeId();
-                if (nodeId == null) {
+                if (nodeId == null || shardStats.getStats().getStore().getSizeInBytes() < 0L) {
                     continue;
                 }
                 additionalBytesByNode.merge(nodeId, shardStats.getStats().getStore().getSizeInBytes(), Math::addExact);
             }
         }
 
-        final ClusterInfo clusterInfo = clusterInfoService.getClusterInfo();
         for (Map.Entry<String, Long> entry : additionalBytesByNode.entrySet()) {
             final String nodeId = entry.getKey();
             final RoutingNode routingNode = state.getRoutingNodes().node(nodeId);
             if (routingNode == null || routingNode.node() == null) {
                 continue;
             }
-            final AdditionalBytesDecision decision = DiskThresholdDecider.canAccommodateAdditionalBytes(
-                routingNode,
-                entry.getValue(),
-                clusterInfo,
-                state.metadata(),
-                state.routingTable(),
-                diskThresholdSettings,
-                enableForSingleDataNode,
-                state.nodes().getDataNodes().size()
-            );
-            if (decision.isAllowed() == false) {
+            DiskUsage usage = clusterInfo.getNodeMostAvailableDiskUsages().get(nodeId);
+            if (usage == null) {
+                usage = new DiskUsage(
+                    nodeId,
+                    routingNode.node().getName(),
+                    "_na_",
+                    clusterInfo.getAvgTotalBytes(),
+                    clusterInfo.getAvgFreeByte()
+                );
+            }
+            final long freeBytes = availableBytesForSplit(routingNode, usage, clusterInfo);
+            final DiskUsage availableUsage = new DiskUsage(nodeId, usage.getNodeName(), usage.getPath(), usage.getTotalBytes(), freeBytes);
+            String reason = null;
+            if (freeBytes < 0L
+                || freeBytes < diskThresholdSettings.getFreeBytesThresholdLow().getBytes()
+                || availableUsage.getFreeDiskAsPercentage() < diskThresholdSettings.getFreeDiskThresholdLow()) {
+                reason = "is above the low watermark ["
+                    + diskThresholdSettings.getLowWatermarkRaw()
+                    + "] with ["
+                    + freeBytes
+                    + "b] available after accounting for incoming shards";
+            } else {
+                // Both operands are non-negative, so this subtraction cannot underflow.
+                final long freeBytesAfterSplit = freeBytes - entry.getValue();
+                final DiskUsage usageAfterSplit = new DiskUsage(
+                    nodeId,
+                    usage.getNodeName(),
+                    usage.getPath(),
+                    usage.getTotalBytes(),
+                    freeBytesAfterSplit
+                );
+                if (freeBytesAfterSplit < diskThresholdSettings.getFreeBytesThresholdHigh().getBytes()
+                    || usageAfterSplit.getFreeDiskAsPercentage() < diskThresholdSettings.getFreeDiskThresholdHigh()) {
+                    reason = "would exceed the high watermark ["
+                        + diskThresholdSettings.getHighWatermarkRaw()
+                        + "] with ["
+                        + freeBytesAfterSplit
+                        + "b] remaining after allowing ["
+                        + new ByteSizeValue(entry.getValue())
+                        + "] for the split";
+                }
+            }
+            if (reason != null) {
                 throw new IllegalArgumentException(
                     "cannot split index ["
                         + sourceIndex
-                        + "] because the node hosting a source primary does not have enough free disk space: "
-                        + decision.getExplanation()
+                        + "] because the node hosting a source primary does not have enough free disk space: node ["
+                        + nodeId
+                        + "] "
+                        + reason
                 );
             }
         }
+    }
+
+    private long availableBytesForSplit(RoutingNode node, DiskUsage usage, ClusterInfo clusterInfo) {
+        long freeBytes = usage.getFreeBytes();
+        if (freeBytes < 0L || diskThresholdSettings.includeRelocations() == false) {
+            return freeBytes;
+        }
+        final ClusterInfo.ReservedSpace reservedSpace = clusterInfo.getReservedSpace(node.nodeId(), usage.getPath());
+        freeBytes -= reservedSpace.getTotal();
+        // Account for incoming relocations missing from the reservation snapshot, without counting any shard twice.
+        // Other initializing shards include hard-linked resize recoveries. Outgoing shards still occupy disk space.
+        for (ShardRouting shard : node.shardsWithState(ShardRoutingState.INITIALIZING)) {
+            if (freeBytes < 0L) {
+                break;
+            }
+            if (shard.relocatingNodeId() == null || reservedSpace.containsShardId(shard.shardId())) {
+                continue;
+            }
+            final String path = clusterInfo.getDataPath(shard);
+            if (path == null || path.equals(usage.getPath())) {
+                freeBytes -= Math.max(0L, clusterInfo.getShardSize(shard, 0L));
+            }
+        }
+        return freeBytes;
     }
 
     /**
