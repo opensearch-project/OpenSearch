@@ -32,7 +32,9 @@ import org.opensearch.analytics.exec.action.TransportAnalyticsShuffleDataAction;
 import org.opensearch.analytics.exec.join.MppStrategyMetrics;
 import org.opensearch.analytics.exec.shuffle.ShuffleBufferManager;
 import org.opensearch.analytics.planner.CapabilityRegistry;
+import org.opensearch.analytics.planner.DocumentLookupPlanBuilder;
 import org.opensearch.analytics.planner.FieldStorageResolver;
+import org.opensearch.analytics.planner.LogicalPlanDlsRewriter;
 import org.opensearch.analytics.query.QueryBuilderTranslationService;
 import org.opensearch.analytics.query.QueryBuilderTranslatorProvider;
 import org.opensearch.analytics.rest.RestMppStrategyStatsAction;
@@ -191,6 +193,12 @@ public class AnalyticsPlugin extends Plugin implements ExtensiblePlugin, ActionP
             .orElseThrow(() -> new IllegalStateException("ReadAccessPolicyService not available; it must be provided by the node"));
 
         CapabilityRegistry capabilityRegistry = new CapabilityRegistry(backEnds, FieldStorageResolver::new);
+        QueryBuilderTranslationService queryBuilderTranslationService = new QueryBuilderTranslationService(queryBuilderTranslatorProviders);
+        LogicalPlanDlsRewriter logicalPlanDlsRewriter = new LogicalPlanDlsRewriter(
+            queryBuilderTranslationService,
+            indexNameExpressionResolver,
+            readAccessPolicyService
+        );
 
         Map<String, AnalyticsSearchBackendPlugin> backEndsByName = new LinkedHashMap<>();
         for (AnalyticsSearchBackendPlugin be : backEnds) {
@@ -260,7 +268,9 @@ public class AnalyticsPlugin extends Plugin implements ExtensiblePlugin, ActionP
             coordinatorAllocatorHandle,
             analyticsSearchSlowLog,
             statsCollector,
-            new QueryBuilderTranslationService(queryBuilderTranslatorProviders)
+            queryBuilderTranslationService,
+            logicalPlanDlsRewriter,
+            new DocumentLookupPlanBuilder(ctx, logicalPlanDlsRewriter)
         );
     }
 

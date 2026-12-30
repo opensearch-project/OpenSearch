@@ -17,12 +17,14 @@ import org.apache.calcite.rel.type.RelDataTypeField;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.analytics.planner.CapabilityRegistry;
+import org.opensearch.analytics.planner.ConcreteIndicesTable;
 import org.opensearch.analytics.planner.FieldStorageResolver;
 import org.opensearch.analytics.planner.IndexResolution;
 import org.opensearch.analytics.planner.PlannerContext;
 import org.opensearch.analytics.planner.rel.OpenSearchTableScan;
 import org.opensearch.analytics.spi.DelegationType;
 import org.opensearch.analytics.spi.FieldStorageInfo;
+import org.opensearch.cluster.metadata.IndexMetadata;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -69,7 +71,17 @@ public class OpenSearchTableScanRule extends RelOptRule {
         // single index would spuriously fail to resolve fields it happens to omit. IndexResolution
         // has already verified fields shared by multiple indices agree on type.
         CapabilityRegistry registry = context.getCapabilityRegistry();
-        FieldStorageResolver fieldStorageResolver = registry.resolveFieldStorage(resolution.concreteIndices());
+        // A scan restricted by document-level security reads only some indices of its original table expression, but
+        // keeps the row type of the whole expression, see ConcreteIndicesTable. Like the original scan, it resolves the
+        // field storage over all indices of the expression, so that fields missing in its own indices can be resolved.
+        List<IndexMetadata> fieldStorageIndices = scan.getTable() instanceof ConcreteIndicesTable concreteIndicesTable
+            ? IndexResolution.resolve(
+                concreteIndicesTable.originalTableName(),
+                context.getClusterState(),
+                context.getIndexNameExpressionResolver()
+            ).concreteIndices()
+            : resolution.concreteIndices();
+        FieldStorageResolver fieldStorageResolver = registry.resolveFieldStorage(fieldStorageIndices);
 
         // TODO : This expects the FrontEnds to attach the row type with all fields.
         // TODO : How will they attach if we perform the index resolution

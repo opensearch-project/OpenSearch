@@ -30,12 +30,14 @@ import java.util.List;
 public interface DocumentLookupProvider {
 
     /**
-     * Resolve the document referenced by {@code get} against {@code reader}. The caller enforces the read-access policy
-     * carried by {@code get}:
+     * Resolve the document referenced by {@code get} against {@code reader}, subject to the read-access policy carried
+     * by {@code get}:
      * <ul>
-     *   <li>Gets subject to document-level restrictions or field value transformations are rejected before this method
-     *       is called; they are not supported for pluggable lookups yet.</li>
-     *   <li>The fields hidden by the field-level policy are removed from the returned source and document fields.</li>
+     *   <li>Implementations apply the document-level policy: a document that the rule of its index does not allow is
+     *       returned as not found.</li>
+     *   <li>The caller applies the other policies. Gets subject to field value transformations are rejected; they are
+     *       not supported for pluggable lookups yet. The fields hidden by the field-level policy are removed from the
+     *       returned source and document fields.</li>
      * </ul>
      *
      * @param get the get request including its effective read-access policy

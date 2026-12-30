@@ -45,7 +45,9 @@ import org.opensearch.analytics.exec.profile.QueryProfile;
 import org.opensearch.analytics.exec.profile.QueryProfileBuilder;
 import org.opensearch.analytics.exec.shuffle.ShuffleBufferManager;
 import org.opensearch.analytics.exec.task.AnalyticsQueryTask;
+import org.opensearch.analytics.planner.AccessPolicyApplicationException;
 import org.opensearch.analytics.planner.CapabilityRegistry;
+import org.opensearch.analytics.planner.LogicalPlanDlsRewriter;
 import org.opensearch.analytics.planner.PlannerContext;
 import org.opensearch.analytics.planner.PlannerImpl;
 import org.opensearch.analytics.planner.RelNodeUtils;
@@ -137,6 +139,7 @@ public class DefaultPlanExecutor extends HandledTransportAction<AnalyticsQueryRe
     private final IndexNameExpressionResolver indexNameExpressionResolver;
     private final AnalyticsSearchSlowLog analyticsSearchSlowLog;
     private final ReadAccessPolicyService readAccessPolicyService;
+    private final LogicalPlanDlsRewriter logicalPlanDlsRewriter;
 
     @Inject
     public DefaultPlanExecutor(
@@ -153,6 +156,7 @@ public class DefaultPlanExecutor extends HandledTransportAction<AnalyticsQueryRe
         AnalyticsSearchSlowLog analyticsSearchSlowLog,
         AnalyticsStatsCollector statsCollector,
         ReadAccessPolicyService readAccessPolicyService,
+        LogicalPlanDlsRewriter logicalPlanDlsRewriter,
         // Feature-branch (MPP) additions — appended last so upstream constructor extensions don't collide.
         MppStrategyMetrics mppStrategyMetrics,
         ShuffleBufferManager shuffleBufferManager
@@ -206,6 +210,7 @@ public class DefaultPlanExecutor extends HandledTransportAction<AnalyticsQueryRe
         this.indexNameExpressionResolver = indexNameExpressionResolver;
         this.analyticsSearchSlowLog = analyticsSearchSlowLog;
         this.readAccessPolicyService = readAccessPolicyService;
+        this.logicalPlanDlsRewriter = logicalPlanDlsRewriter;
     }
 
     /** Visible for testing: the live per-node concurrent-shard-request limit (reflects dynamic updates). */
@@ -907,40 +912,47 @@ public class DefaultPlanExecutor extends HandledTransportAction<AnalyticsQueryRe
         });
         ContextAwareExecutor.wrap(searchExecutor, threadPool).execute(() -> {
             try {
-                // Document-level restrictions and field value transformations are not supported yet. Reject them, so
-                // that restricted documents and values are never returned unfiltered.
-                if (readAccessPolicyService.hasAnyDocumentLevelAccessPolicyRestrictions()) {
-                    throw new OpenSearchStatusException(
-                        "Document-level restrictions are not supported by the analytics engine",
-                        RestStatus.FORBIDDEN
-                    );
-                }
+                // Field value transformations are not supported yet. Reject them, so that transformed values are never
+                // returned untransformed.
                 if (readAccessPolicyService.hasAnyFieldValueTransformationPolicyRestrictions()) {
                     throw new OpenSearchStatusException(
                         "Field value transformations are not supported by the analytics engine",
                         RestStatus.FORBIDDEN
                     );
                 }
-                executeInternal(
-                    (AnalyticsQueryTask) task,
-                    request.getPlan(),
-                    request.getQueryCtx(),
-                    request.isProfile(),
-                    ActionListener.wrap(result -> {
-                        if (result.isSuccess()) {
-                            convertingListener.onResponse(
-                                request.isProfile() ? new AnalyticsQueryResponse(result) : new AnalyticsQueryResponse(result.rows())
-                            );
-                        } else {
-                            // executeWithProfile delivers failures via onResponse with a populated
-                            // ProfiledResult.failure so the profile is always recorded; surface it
-                            // here as a true onFailure so the caller doesn't see a null-rows response.
-                            convertingListener.onFailure(
-                                result.failure() instanceof Exception ex ? ex : new RuntimeException(result.failure())
-                            );
-                        }
-                    }, convertingListener::onFailure)
-                );
+                // Resolve the table expressions with the cluster state the schema was built from. The rewriter replaces
+                // them with the concrete indices it resolved, so an index created after the schema was built is not read.
+                // TODO: require the query context and remove the fallback to the current cluster state as soon as all
+                // front-ends pass the context. DslQueryPlanExecutor.executeNext (dsl-query-executor) and
+                // SqlPlanRunner.executeRel (analytics-engine-coordinator internalClusterTest) still pass null. The
+                // same fallback exists for the planning state in executeInternal.
+                ClusterState clusterState = request.getQueryCtx() != null ? request.getQueryCtx().clusterState() : clusterService.state();
+                RelNode plan;
+                try {
+                    plan = logicalPlanDlsRewriter.rewrite(request.getPlan(), clusterState);
+                } catch (AccessPolicyApplicationException e) {
+                    // The exception can contain details of the policy, such as its rules or field names, which the
+                    // user must not see. Therefore, it is only logged and not passed on as cause.
+                    logger.warn("Cannot apply the document-level read access policy", e);
+                    throw new OpenSearchStatusException(
+                        "The document-level read access policy cannot be applied by the analytics engine",
+                        RestStatus.FORBIDDEN
+                    );
+                }
+                executeInternal((AnalyticsQueryTask) task, plan, request.getQueryCtx(), request.isProfile(), ActionListener.wrap(result -> {
+                    if (result.isSuccess()) {
+                        convertingListener.onResponse(
+                            request.isProfile() ? new AnalyticsQueryResponse(result) : new AnalyticsQueryResponse(result.rows())
+                        );
+                    } else {
+                        // executeWithProfile delivers failures via onResponse with a populated
+                        // ProfiledResult.failure so the profile is always recorded; surface it
+                        // here as a true onFailure so the caller doesn't see a null-rows response.
+                        convertingListener.onFailure(
+                            result.failure() instanceof Exception ex ? ex : new RuntimeException(result.failure())
+                        );
+                    }
+                }, convertingListener::onFailure));
             } catch (Exception e) {
                 convertingListener.onFailure(e);
             } catch (AssertionError e) {

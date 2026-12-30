@@ -8,10 +8,13 @@
 
 package org.opensearch.be.datafusion;
 
+import org.apache.calcite.rel.RelNode;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.action.ActionRequest;
+import org.opensearch.analytics.planner.DocumentLookupPlanBuilder;
 import org.opensearch.analytics.spi.AnalyticsSearchBackendPlugin;
+import org.opensearch.analytics.spi.DocumentLookupService;
 import org.opensearch.analytics.spi.QueryExecutionMetrics;
 import org.opensearch.arrow.spi.NativeAllocator;
 import org.opensearch.arrow.spi.PoolGroup;
@@ -45,10 +48,12 @@ import org.opensearch.index.IndexSortConfig;
 import org.opensearch.index.engine.dataformat.DataFormatRegistry;
 import org.opensearch.index.engine.dataformat.ReaderManagerConfig;
 import org.opensearch.index.engine.exec.DocumentMetadataResolver;
+import org.opensearch.index.engine.exec.DocumentMetadataResolver.DocumentMetadata;
 import org.opensearch.index.engine.exec.EngineReaderManager;
 import org.opensearch.index.engine.exec.IndexReaderProvider;
 import org.opensearch.index.engine.exec.PolicyAwareGet;
 import org.opensearch.index.get.DocumentLookupResult;
+import org.opensearch.index.security.IndexReadAccessPolicy;
 import org.opensearch.indices.breaker.BreakerSettings;
 import org.opensearch.nativebridge.spi.NativeMemoryFetcher;
 import org.opensearch.nativebridge.spi.RustLoggerBridge;
@@ -492,6 +497,7 @@ public class DataFusionPlugin extends Plugin
     private volatile DatafusionSettings datafusionSettings;
     // DocumentLookupProvider implementation. Construction deferred until the DataFusion service is live.
     private volatile GetService getService;
+    private volatile DocumentLookupPlanBuilder documentLookupPlanBuilder;
     private volatile CircuitBreaker datafusionBreaker;
 
     /**
@@ -514,6 +520,8 @@ public class DataFusionPlugin extends Plugin
         Supplier<RepositoriesService> repositoriesServiceSupplier,
         PluginComponentRegistry pluginComponentRegistry
     ) {
+        this.documentLookupPlanBuilder = pluginComponentRegistry.getComponent(DocumentLookupPlanBuilder.class)
+            .orElseThrow(() -> new IllegalStateException("DocumentLookupPlanBuilder not available; analytics-engine must be installed"));
         DataFormatRegistry dataFormatRegistry = pluginComponentRegistry.getComponent(DataFormatRegistry.class)
             .orElseThrow(() -> new IllegalStateException("DataFormatRegistry is not available during DataFusion initialization"));
         NativeAllocator nativeAllocator = pluginComponentRegistry.getComponent(NativeAllocator.class)
@@ -1042,6 +1050,10 @@ public class DataFusionPlugin extends Plugin
 
     /**
      * Get-by-id entry point. Delegates to {@link GetService}, which fetches the row through the native runtime.
+     *
+     * <p>Applies the document-level policy of {@code get}: the document ID is resolved to its row through the
+     * {@code resolver}, normally Lucene, and the row is read with a plan that also filters by the rule of the index,
+     * see {@link DocumentLookupPlanBuilder}. A row that the rule does not allow is returned as not found.
      */
     @Override
     public DocumentLookupResult getById(
@@ -1050,8 +1062,17 @@ public class DataFusionPlugin extends Plugin
         Index index,
         DocumentMetadataResolver resolver
     ) throws IOException {
-        GetService getService = getServiceOrThrow();
-        return getService.documentLookupService(resolver).getById(get.id(), reader, index);
+        DocumentLookupService lookupService = getServiceOrThrow().documentLookupService(resolver);
+        IndexReadAccessPolicy.DocumentLevel documentLevelPolicy = get.readAccessPolicy().documentLevel();
+        if (documentLevelPolicy.hasRestrictions() == false) {
+            return lookupService.getById(get.id(), reader, index);
+        }
+        DocumentMetadata metadata = resolver.resolveMetadata(reader, get.id());
+        if (metadata == null) {
+            return DocumentLookupResult.notFound(get.id());
+        }
+        RelNode plan = documentLookupPlanBuilder.build(index, metadata.rowId(), documentLevelPolicy);
+        return lookupService.getByResolvedMetadata(get.id(), metadata, reader, plan);
     }
 
     @Override

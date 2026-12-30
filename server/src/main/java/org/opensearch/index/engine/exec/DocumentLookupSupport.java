@@ -51,13 +51,13 @@ public final class DocumentLookupSupport {
 
     /**
      * Resolves {@code get} against {@code reader} through the installed provider, subject to the read-access policy
-     * carried by {@code get}, see {@link #applyReadAccessPolicy}.
+     * carried by {@code get}. The provider applies the document-level policy, see {@link DocumentLookupProvider#getById};
+     * the other policies are applied to its result, see {@link #applyReadAccessPolicy}.
      *
      * <p>Returns {@link DocumentLookupResult#notFound} when the reader snapshot has no segments.
      *
      * @throws UnsupportedOperationException if no {@link DocumentLookupProvider} is installed
-     * @throws OpenSearchStatusException if {@code get} is subject to document-level restrictions or field value
-     *         transformations
+     * @throws OpenSearchStatusException if {@code get} is subject to field value transformations
      */
     public DocumentLookupResult lookupFromReader(PolicyAwareGet get, IndexReaderProvider.Reader reader) throws IOException {
         if (provider == null) {
@@ -70,27 +70,26 @@ public final class DocumentLookupSupport {
     }
 
     /**
-     * Applies the read-access policy of {@code get} to {@code result}, which was read without restrictions, for example
-     * from the translog or by the lookup provider:
+     * Applies the field-level read-access policies of {@code get} to {@code result}:
      * <ul>
-     *   <li>Document-level restrictions and field value transformations are not supported yet. Gets subject to them are
-     *       rejected, so that restricted documents and values are never returned unfiltered.</li>
+     *   <li>Field value transformations are not supported yet. Gets subject to them are rejected, so that transformed
+     *       values are never returned untransformed.</li>
      *   <li>The fields hidden by the field-level policy are removed from the source and the document fields of the
      *       result, as the field-level security of a Lucene reader does for the source and the stored fields. Metadata
      *       fields are not subject to field-level restrictions.</li>
      * </ul>
      *
-     * @throws OpenSearchStatusException if {@code get} is subject to document-level restrictions or field value
-     *         transformations
+     * <p>The document-level policy is not applied here. {@code result} must already be restricted by it, as the results
+     * of the {@link DocumentLookupProvider} are; results read without restrictions, for example from the translog, must
+     * only be passed for gets without document-level restrictions.
+     *
+     * @throws OpenSearchStatusException if {@code get} is subject to field value transformations
      */
     public DocumentLookupResult applyReadAccessPolicy(PolicyAwareGet get, DocumentLookupResult result) throws IOException {
+        // DLS does not need to be checked here, because both callers take care of it:
+        // - lookupFromReader() passes the result of the DocumentLookupProvider, which already applies DLS.
+        // - DataFormatAwareEngine reads from the translog only for gets without DLS.
         IndexReadAccessPolicy.Combined readAccessPolicy = get.readAccessPolicy();
-        if (readAccessPolicy.documentLevel().hasRestrictions()) {
-            throw new OpenSearchStatusException(
-                "Document-level restrictions are not supported for get-by-id on index [" + shardId.getIndexName() + "]",
-                RestStatus.FORBIDDEN
-            );
-        }
         if (readAccessPolicy.fieldValueTransformations().hasRestrictions()) {
             throw new OpenSearchStatusException(
                 "Field value transformations are not supported for get-by-id on index [" + shardId.getIndexName() + "]",

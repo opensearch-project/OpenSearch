@@ -10,10 +10,15 @@ package org.opensearch.analytics.planner;
 
 import org.apache.calcite.plan.RelOptTable;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.sql.type.SqlTypeName;
 import org.opensearch.action.support.IndicesOptions;
+import org.opensearch.analytics.planner.rel.OpenSearchTableScan;
 import org.opensearch.analytics.planner.rules.OpenSearchTableScanRule;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
+
+import java.util.List;
+import java.util.Map;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -59,6 +64,44 @@ public class OpenSearchTableScanRuleTests extends BasePlannerRulesTests {
             org.mockito.ArgumentMatchers.anyBoolean(),
             eq(new String[] { "test_index" })
         );
+    }
+
+    public void testDlsRestrictedScanResolvesFieldStorageOverOriginalTableExpression() {
+        // logs-public lacks the field color, which only logs-blue has. A scan that LogicalPlanDlsRewriter restricted
+        // to logs-public keeps the row type of logs-*, so it must still find the storage of color.
+        ClusterState clusterState = SqlPlannerTestFixture.clusterStateWithFieldsByIndex(
+            Map.of(
+                "logs-blue",
+                Map.of("tenant", Map.of("type", "keyword"), "color", Map.of("type", "keyword")),
+                "logs-public",
+                Map.of("tenant", Map.of("type", "keyword"))
+            )
+        );
+        PlannerContext context = new PlannerContext(
+            new CapabilityRegistry(List.of(DATAFUSION, LUCENE), FieldStorageResolver::new),
+            clusterState,
+            TEST_RESOLVER,
+            false
+        );
+        RelOptTable logsTable = mockTable(
+            "logs-*",
+            new String[] { "tenant", "color" },
+            new SqlTypeName[] { SqlTypeName.VARCHAR, SqlTypeName.VARCHAR }
+        );
+
+        RelNode result = runPlanner(stubScan(new ConcreteIndicesTable(logsTable, "logs-public")), context);
+
+        OpenSearchTableScan scan = findScan(result);
+        assertEquals(List.of("logs-public"), scan.getTable().getQualifiedName());
+        assertEquals(List.of("tenant", "color"), scan.getRowType().getFieldNames());
+    }
+
+    private static OpenSearchTableScan findScan(RelNode node) {
+        if (node instanceof OpenSearchTableScan scan) {
+            return scan;
+        }
+        assertEquals(1, node.getInputs().size());
+        return findScan(node.getInputs().getFirst());
     }
 
     /**
