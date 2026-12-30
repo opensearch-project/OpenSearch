@@ -884,6 +884,90 @@ public class RangeAggregatorTests extends AggregatorTestCase {
         }
     }
 
+    public void testDateNanosMaxValueDocument() throws IOException {
+        // Long.MAX_VALUE nanos is 2262-04-11T23:47:16.854775807Z, the max date_nanos value, used in practice
+        // as a "never expires" marker. An upper bound clamped down to it must count it, as doc-by-doc does.
+        long[] docs = new long[] { nanos(millis(2024, 1, 15), 123_456_789), Long.MAX_VALUE };
+        assertDateNanosDocCounts(new RangeAggregationBuilder("range").field(DATE_FIELD_NAME).addUnboundedFrom(millis(2024, 1, 1)), docs, 2);
+        assertDateNanosDocCounts(
+            new RangeAggregationBuilder("range").field(DATE_FIELD_NAME).addRange(millis(2024, 1, 1), millis(2300, 1, 1)),
+            docs,
+            2
+        );
+        // A range entirely past the max date matches nothing on either path
+        assertDateNanosDocCounts(
+            new RangeAggregationBuilder("range").field(DATE_FIELD_NAME).addRange(millis(2300, 1, 1), millis(2400, 1, 1)),
+            docs,
+            0
+        );
+        // An upper bound at exactly the max millisecond does not clamp and stays exclusive on both paths
+        assertDateNanosDocCounts(
+            new RangeAggregationBuilder("range").field(DATE_FIELD_NAME).addUnboundedTo(Long.MAX_VALUE / 1_000_000),
+            docs,
+            1
+        );
+    }
+
+    public void testDateNanosSegmentOfOnlyMaxValueDocuments() throws IOException {
+        // Exercises Ranges#firstRangeIndex when the segment minimum already equals the clamped upper bound
+        assertDateNanosDocCounts(
+            new RangeAggregationBuilder("range").field(DATE_FIELD_NAME).addUnboundedFrom(millis(2024, 1, 1)),
+            new long[] { Long.MAX_VALUE },
+            1
+        );
+    }
+
+    /**
+     * Like {@link #testDateNanosMatchesDocByDocPath}, but with values and bounds around the max date_nanos
+     * value, where upper bounds clamp.
+     */
+    public void testDateNanosMaxRegionMatchesDocByDocPath() throws IOException {
+        long maxMillis = Long.MAX_VALUE / 1_000_000;
+        long[] values = new long[randomIntBetween(1, 100)];
+        values[0] = Long.MAX_VALUE; // always index at least one document at the max value
+        for (int i = 1; i < values.length; i++) {
+            if (randomBoolean()) {
+                values[i] = Long.MAX_VALUE;
+            } else if (randomBoolean()) {
+                values[i] = nanos(maxMillis, randomLongBetween(0, Long.MAX_VALUE % 1_000_000));
+            } else {
+                values[i] = nanos(maxMillis - randomLongBetween(1, 10), randomLongBetween(0, 999_999));
+            }
+        }
+        double[] edges = new double[randomIntBetween(2, 5)];
+        for (int i = 0; i < edges.length; i++) {
+            edges[i] = maxMillis + randomDoubleBetween(-12, 5, true);
+        }
+        Arrays.sort(edges);
+        RangeAggregationBuilder aggregationBuilder = new RangeAggregationBuilder("range").field(DATE_FIELD_NAME);
+        for (int i = 0; i + 1 < edges.length; i++) {
+            aggregationBuilder.addRange(edges[i], edges[i + 1]);
+        }
+        if (randomBoolean()) {
+            aggregationBuilder.addUnboundedFrom(edges[edges.length - 1]);
+        }
+
+        Query query = new MatchAllDocsQuery();
+        InternalRange<? extends InternalRange.Bucket, ? extends InternalRange> fastPath = executeRangeAggregation(
+            aggregationBuilder,
+            dateNanosFieldType(),
+            query,
+            dateNanosDocs(true, values),
+            true
+        );
+        InternalRange<? extends InternalRange.Bucket, ? extends InternalRange> docByDoc = executeRangeAggregation(
+            aggregationBuilder,
+            dateNanosFieldType(),
+            query,
+            dateNanosDocs(false, values),
+            false
+        );
+        assertEquals(docByDoc.getBuckets().size(), fastPath.getBuckets().size());
+        for (int i = 0; i < docByDoc.getBuckets().size(); i++) {
+            assertEquals("bucket " + i, docByDoc.getBuckets().get(i).getDocCount(), fastPath.getBuckets().get(i).getDocCount());
+        }
+    }
+
     private void assertDateNanosDocCounts(AggregationBuilder aggregationBuilder, long[] nanosValues, long... expectedDocCounts)
         throws IOException {
         InternalRange<? extends InternalRange.Bucket, ? extends InternalRange> range = executeRangeAggregation(
