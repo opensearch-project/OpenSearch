@@ -190,6 +190,20 @@ public class Netty4HttpClient implements Closeable {
         );
     }
 
+    QuicChannel connectHttp3(SocketAddress remoteAddress) throws InterruptedException {
+        final Channel datagram = clientBootstrap.clone()
+            .handler(CountDownLatchHandlerHttp3.newClientCodec())
+            .connect(remoteAddress)
+            .sync()
+            .channel();
+        try {
+            return CountDownLatchHandlerHttp3.connect(datagram);
+        } catch (Exception e) {
+            datagram.close().awaitUninterruptibly();
+            throw e;
+        }
+    }
+
     public Netty4HttpClient withLogger(Logger logger) {
         this.logger = logger;
         return this;
@@ -515,12 +529,16 @@ public class Netty4HttpClient implements Closeable {
 
         @Override
         protected void initChannel(DatagramChannel ch) {
+            ch.pipeline().addLast(newClientCodec());
+        }
+
+        private static ChannelHandler newClientCodec() {
             final QuicSslContext context = QuicSslContextBuilder.forClient()
                 .trustManager(InsecureTrustManagerFactory.INSTANCE)
                 .applicationProtocols(Http3.supportedApplicationProtocols())
                 .build();
 
-            final ChannelHandler quicClientCodec = Http3.newQuicClientCodecBuilder()
+            return Http3.newQuicClientCodecBuilder()
                 .sslContext(context)
                 .maxIdleTimeout(60, TimeUnit.SECONDS)
                 .initialMaxData(SETTING_HTTP_MAX_CONTENT_LENGTH.get(Settings.EMPTY).getBytes())
@@ -528,24 +546,13 @@ public class Netty4HttpClient implements Closeable {
                 .initialMaxStreamDataBidirectionalRemote(SETTING_H3_MAX_STREAM_REMOTE_LENGTH.get(Settings.EMPTY).getBytes())
                 .initialMaxStreamsBidirectional(SETTING_H3_MAX_STREAMS.get(Settings.EMPTY).longValue())
                 .build();
-
-            ch.pipeline().addLast(quicClientCodec);
         }
 
         @Override
         Channel prepare(Bootstrap clientBootstrap, Channel channel) throws InterruptedException {
             log(Level.INFO, "[QuicChannel] Connecting to: {}", channel.remoteAddress());
 
-            final QuicChannel quicChannel = QuicChannel.newBootstrap(channel)
-                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 30000) // 30 seconds
-                .handler(new Http3ClientConnectionHandler())
-                .remoteAddress(channel.remoteAddress())
-                .connect()
-                .sync()
-                .getNow();
-            quicChannel.closeFuture().addListener(f -> channel.close());
-
-            return Http3.newRequestStream(quicChannel, new Http3RequestStreamInitializer() {
+            return Http3.newRequestStream(connect(channel), new Http3RequestStreamInitializer() {
                 @Override
                 protected void initRequestStream(QuicStreamChannel ch) {
                     final int maxContentLength = new ByteSizeValue(100, ByteSizeUnit.MB).bytesAsInt();
@@ -572,6 +579,18 @@ public class Netty4HttpClient implements Closeable {
                     });
                 }
             }).sync().getNow();
+        }
+
+        private static QuicChannel connect(Channel channel) throws InterruptedException {
+            final QuicChannel quicChannel = QuicChannel.newBootstrap(channel)
+                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, 30000) // 30 seconds
+                .handler(new Http3ClientConnectionHandler())
+                .remoteAddress(channel.remoteAddress())
+                .connect()
+                .sync()
+                .getNow();
+            quicChannel.closeFuture().addListener(f -> channel.close());
+            return quicChannel;
         }
 
         @Override
