@@ -1058,6 +1058,37 @@ public class DataFusionFragmentConvertorTests extends OpenSearchTestCase {
     }
 
     /**
+     * LIST-valued APPROX_COUNT_DISTINCT input is intentionally passed through unexpanded:
+     * the DataFusion backend's approx_distinct implementation flattens string-list elements
+     * inside the accumulator, preserving mixed-aggregate row cardinality and the regular
+     * HLL partial-state contract.
+     */
+    public void testApproxCountDistinctOverListInputPassesThroughUnexpanded() throws Exception {
+        RelNode scan = buildListTableScan("test_index");
+        AggregateCall approxCall = AggregateCall.create(
+            SqlStdOperatorTable.APPROX_COUNT_DISTINCT,
+            false,
+            List.of(0),
+            -1,
+            typeFactory.createSqlType(SqlTypeName.BIGINT),
+            "distinct_tags"
+        );
+        LogicalAggregate agg = LogicalAggregate.create(scan, List.of(), ImmutableBitSet.of(), null, List.of(approxCall));
+
+        Plan plan = decodeSubstrait(newConvertor().convertFragment(agg));
+        Rel root = rootRel(plan);
+        assertTrue("dc(tags) must remain a direct aggregate over the LIST input", root.hasAggregate());
+        Rel input = root.getAggregate().getInput();
+        assertTrue("the backend must not insert a multi-value expansion", input.hasRead());
+        Expression arg = root.getAggregate().getMeasures(0).getMeasure().getArguments(0).getValue();
+        assertEquals(
+            "the measure argument must reference the original LIST column",
+            0,
+            arg.getSelection().getDirectReference().getStructField().getField()
+        );
+    }
+
+    /**
      * SUM aggregate is not affected by the rename map — its extension function
      * name remains unchanged.
      */
