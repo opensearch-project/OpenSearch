@@ -39,6 +39,7 @@ import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexReader.CacheKey;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.util.Accountable;
+import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.common.cache.Cache;
@@ -51,6 +52,7 @@ import org.opensearch.common.lucene.index.OpenSearchDirectoryReader;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Setting.Property;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.unit.RatioValue;
 import org.opensearch.core.common.unit.ByteSizeValue;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
@@ -58,6 +60,7 @@ import org.opensearch.index.fielddata.IndexFieldData;
 import org.opensearch.index.fielddata.IndexFieldDataCache;
 import org.opensearch.index.fielddata.LeafFieldData;
 import org.opensearch.index.shard.ShardUtils;
+import org.opensearch.threadpool.ThreadPool;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -76,22 +79,57 @@ public class IndicesFieldDataCache implements RemovalListener<IndicesFieldDataCa
 
     private static final Logger logger = LogManager.getLogger(IndicesFieldDataCache.class);
 
+    public static final RatioValue MAX_SIZE_PERCENTAGE = new RatioValue(35);
+    /**
+     * The size after which the cache will begin to evict entries.
+     */
     public static final Setting<ByteSizeValue> INDICES_FIELDDATA_CACHE_SIZE_KEY = Setting.memorySizeSetting(
         "indices.fielddata.cache.size",
-        new ByteSizeValue(-1),
-        Property.NodeScope
+        MAX_SIZE_PERCENTAGE.toString(),
+        Property.NodeScope,
+        Property.Dynamic
     );
     private final IndexFieldDataCache.Listener indicesFieldDataCacheListener;
     private final Cache<Key, Accountable> cache;
+    private final ThreadPool threadPool;
 
+    /**
+     * Deprecated ctor. Use the ctor with the clusterService argument.
+     */
+    @Deprecated
     public IndicesFieldDataCache(Settings settings, IndexFieldDataCache.Listener indicesFieldDataCacheListener) {
+        this(settings, indicesFieldDataCacheListener, null, null);
+    }
+
+    public IndicesFieldDataCache(
+        Settings settings,
+        IndexFieldDataCache.Listener indicesFieldDataCacheListener,
+        ClusterService clusterService,
+        ThreadPool threadPool
+    ) {
         this.indicesFieldDataCacheListener = indicesFieldDataCacheListener;
         final long sizeInBytes = INDICES_FIELDDATA_CACHE_SIZE_KEY.get(settings).getBytes();
         CacheBuilder<Key, Accountable> cacheBuilder = CacheBuilder.<Key, Accountable>builder().removalListener(this);
+        // Install the weigher unconditionally so that a dynamic cache size update has an effect even when
+        // the node started with an unbounded cache (size <= 0). Without it the default weigher counts each
+        // entry as 1 and a later byte-based limit would be compared against the entry count.
+        cacheBuilder.weigher(new FieldDataWeigher());
+        // A size <= 0 (e.g. -1) means unbounded: leave maximumWeight at its default ("no limit").
         if (sizeInBytes > 0) {
-            cacheBuilder.setMaximumWeight(sizeInBytes).weigher(new FieldDataWeigher());
+            cacheBuilder.setMaximumWeight(sizeInBytes);
         }
         cache = cacheBuilder.build();
+        if (clusterService != null) {
+            clusterService.getClusterSettings().addSettingsUpdateConsumer(INDICES_FIELDDATA_CACHE_SIZE_KEY, this::updateMaximumWeight);
+        } else {
+            logger.warn(
+                "IndicesFieldDataCache ctor got null clusterService argument! Cluster setting updates for cache size will not work!"
+            );
+        }
+        this.threadPool = threadPool;
+        if (threadPool == null) {
+            logger.warn("IndicesFieldDataCache ctor got null threadPool! Evictions on cache resize will happen on cluster applier thread!");
+        }
     }
 
     @Override
@@ -306,6 +344,25 @@ public class IndicesFieldDataCache implements RemovalListener<IndicesFieldDataCa
             // rarely and probably means the user wants to see memory returned as
             // soon as possible
             cache.refresh();
+        }
+    }
+
+    private void updateMaximumWeight(ByteSizeValue newMaximumWeight) {
+        long oldMaximumWeight = cache.getMaximumWeight();
+        long newLimit = newMaximumWeight.getBytes();
+        // Non-positive values (e.g. -1) mean unbounded, both at startup and on update, so a dynamic -1
+        // restores the old unbounded behaviour instead of throwing IllegalArgumentException from
+        // Cache#setMaximumWeight and failing the cluster state update on every node.
+        cache.setMaximumWeight(newLimit > 0 ? newLimit : -1);
+        if (newLimit > 0 && (oldMaximumWeight <= 0 || newLimit < oldMaximumWeight)) {
+            // Evict entries if needed, if the new size is smaller than the old (or if the cache was
+            // previously unbounded and the new limit is already exceeded).
+            // Do it asynchronously to avoid blocking cluster applier thread
+            if (threadPool != null) {
+                threadPool.executor(ThreadPool.Names.GENERIC).execute(cache::refresh);
+            } else {
+                cache.refresh();
+            }
         }
     }
 

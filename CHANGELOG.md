@@ -33,8 +33,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Fix null field name passed to leaf readers when sorting by geo distance ([#18843](https://github.com/opensearch-project/OpenSearch/pull/18843))
 - Disable pruning in the custom geo distance sort comparator ([#23802](https://github.com/opensearch-project/OpenSearch/pull/23802))
 - Preserve metadata updates during node joins so a replica promoted during cluster-manager election keeps the bumped primary term and enters primary mode ([#23261](https://github.com/opensearch-project/OpenSearch/pull/23261), [#23993](https://github.com/opensearch-project/OpenSearch/pull/23993))
+- Prevent global ordinals from bypassing the fielddata circuit breaker ([#22129](https://github.com/opensearch-project/OpenSearch/pull/22129))
+- Fix duplicate registration of FieldDataCache dynamic setting ([#20140](https://github.com/opensearch-project/OpenSearch/pull/20140))
 
 ### Security
 - Block ptrace and process memory access syscalls in the system call filter ([#23491](https://github.com/opensearch-project/OpenSearch/pull/23491))
 
 ### Changed
+- Make field data cache size setting dynamic and add a default limit ([#19152](https://github.com/opensearch-project/OpenSearch/pull/19152))
