@@ -20,6 +20,7 @@ import org.opensearch.action.support.WriteRequest;
 import org.opensearch.action.support.clustermanager.AcknowledgedResponse;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.Metadata;
+import org.opensearch.cluster.routing.Preference;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.ClusterSettings;
@@ -359,6 +360,7 @@ public class IndexStoredRulePersistenceServiceTests extends OpenSearchTestCase {
         when(clusterState.metadata()).thenReturn(metadata);
 
         when(client.prepareSearch(TEST_INDEX_NAME)).thenReturn(searchRequestBuilder);
+        when(searchRequestBuilder.setPreference(anyString())).thenReturn(searchRequestBuilder);
         when(searchRequestBuilder.setQuery(any(QueryBuilder.class))).thenReturn(searchRequestBuilder);
         when(searchRequestBuilder.setSize(anyInt())).thenReturn(searchRequestBuilder);
 
@@ -575,5 +577,38 @@ public class IndexStoredRulePersistenceServiceTests extends OpenSearchTestCase {
 
         assertNotNull(failure.get());
         assertTrue(failure.get().getMessage().contains("Invalid JSON"));
+    }
+
+    public void testGetRuleUsesPrimaryFirstPreference() {
+        GetRuleRequest getRuleRequest = mock(GetRuleRequest.class);
+        when(getRuleRequest.getFeatureType()).thenReturn(RuleTestUtils.MockRuleFeatureType.INSTANCE);
+
+        SearchResponse searchResponse = mock(SearchResponse.class);
+        when(searchResponse.getHits()).thenReturn(new SearchHits(new SearchHit[] {}, new TotalHits(0, TotalHits.Relation.EQUAL_TO), 1.0f));
+        when(searchRequestBuilder.get()).thenReturn(searchResponse);
+
+        rulePersistenceService.getRule(getRuleRequest, mock(ActionListener.class));
+
+        verify(searchRequestBuilder).setPreference(Preference.PRIMARY_FIRST.type());
+    }
+
+    public void testCreateRuleCardinalityAndDuplicateChecksUsePrimaryFirstPreference() throws Exception {
+        CreateRuleRequest createRuleRequest = mock(CreateRuleRequest.class);
+        when(createRuleRequest.getRule()).thenReturn(rule);
+        when(rule.toXContent(any(), any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+        SearchResponse searchResponse = mock(SearchResponse.class);
+        when(searchResponse.getHits()).thenReturn(new SearchHits(new SearchHit[] {}, new TotalHits(0, TotalHits.Relation.EQUAL_TO), 1.0f));
+        when(searchRequestBuilder.get()).thenReturn(searchResponse);
+
+        IndexResponse indexResponse = mock(IndexResponse.class);
+        when(indexResponse.getId()).thenReturn(_ID_ONE);
+        ActionFuture<IndexResponse> future = mock(ActionFuture.class);
+        when(future.get()).thenReturn(indexResponse);
+        when(client.index(any(IndexRequest.class))).thenReturn(future);
+
+        rulePersistenceService.createRule(createRuleRequest, mock(ActionListener.class));
+
+        verify(searchRequestBuilder, org.mockito.Mockito.times(2)).setPreference(Preference.PRIMARY_FIRST.type());
     }
 }

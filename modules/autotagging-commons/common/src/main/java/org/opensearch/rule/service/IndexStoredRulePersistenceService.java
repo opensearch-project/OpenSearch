@@ -19,6 +19,7 @@ import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.support.WriteRequest;
 import org.opensearch.action.support.clustermanager.AcknowledgedResponse;
 import org.opensearch.action.update.UpdateRequest;
+import org.opensearch.cluster.routing.Preference;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.util.concurrent.ThreadContext;
@@ -142,7 +143,10 @@ public class IndexStoredRulePersistenceService implements RulePersistenceService
     }
 
     private void performCardinalityCheck(ActionListener<CreateRuleResponse> listener) {
-        SearchResponse searchResponse = client.prepareSearch(indexName).setQuery(queryBuilder.getCardinalityQuery()).get();
+        SearchResponse searchResponse = client.prepareSearch(indexName)
+            .setPreference(Preference.PRIMARY_FIRST.type())
+            .setQuery(queryBuilder.getCardinalityQuery())
+            .get();
         if (searchResponse.getHits().getTotalHits() != null && searchResponse.getHits().getTotalHits().value() >= maxAllowedRulesCount) {
             listener.onFailure(
                 new OpenSearchRejectedExecutionException(
@@ -226,7 +230,10 @@ public class IndexStoredRulePersistenceService implements RulePersistenceService
             return;
         }
         try {
-            SearchRequestBuilder searchRequest = client.prepareSearch(indexName).setQuery(queryBuilder).setSize(maxRulesPerPage);
+            SearchRequestBuilder searchRequest = client.prepareSearch(indexName)
+                .setPreference(Preference.PRIMARY_FIRST.type())
+                .setQuery(queryBuilder)
+                .setSize(maxRulesPerPage);
             if (searchAfter != null) {
                 searchRequest.addSort("_id", SortOrder.ASC).searchAfter(new Object[] { searchAfter });
             }
