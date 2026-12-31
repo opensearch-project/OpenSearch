@@ -13,7 +13,6 @@ import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.message.ParameterizedMessage;
 import org.opensearch.OpenSearchException;
 import org.opensearch.action.StepListener;
-import org.opensearch.action.support.GroupedActionListener;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.ResolvedIndices;
 import org.opensearch.cluster.node.DiscoveryNode;
@@ -30,14 +29,13 @@ import org.opensearch.search.SearchShardTarget;
 import org.opensearch.tasks.Task;
 import org.opensearch.transport.Transport;
 
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 
@@ -55,7 +53,6 @@ public class CreatePitController {
     private final ClusterService clusterService;
     private final TransportSearchAction transportSearchAction;
     private final NamedWriteableRegistry namedWriteableRegistry;
-    private final PitService pitService;
     private static final Logger logger = LogManager.getLogger(CreatePitController.class);
     public static final Setting<TimeValue> PIT_INIT_KEEP_ALIVE = Setting.positiveTimeSetting(
         "point_in_time.init.keep_alive",
@@ -68,14 +65,12 @@ public class CreatePitController {
         SearchTransportService searchTransportService,
         ClusterService clusterService,
         TransportSearchAction transportSearchAction,
-        NamedWriteableRegistry namedWriteableRegistry,
-        PitService pitService
+        NamedWriteableRegistry namedWriteableRegistry
     ) {
         this.searchTransportService = searchTransportService;
         this.clusterService = clusterService;
         this.transportSearchAction = transportSearchAction;
         this.namedWriteableRegistry = namedWriteableRegistry;
-        this.pitService = pitService;
     }
 
     /**
@@ -186,69 +181,10 @@ public class CreatePitController {
         );
         SearchContextId contextId = SearchContextId.decode(namedWriteableRegistry, createPITResponse.getId());
         final StepListener<BiFunction<String, String, DiscoveryNode>> lookupListener = getConnectionLookupListener(contextId);
-        lookupListener.whenComplete(nodelookup -> {
-            final ActionListener<UpdatePitContextResponse> groupedActionListener = getGroupedListener(
-                updatePitIdListener,
-                createPITResponse,
-                contextId.shards().size(),
-                contextId.shards().values()
-            );
-            for (Map.Entry<ShardId, SearchContextIdForNode> entry : contextId.shards().entrySet()) {
-                DiscoveryNode node = nodelookup.apply(entry.getValue().getClusterAlias(), entry.getValue().getNode());
-                if (node == null) {
-                    node = this.clusterService.state().getNodes().get(entry.getValue().getNode());
-                }
-                if (node == null) {
-                    logger.error(
-                        () -> new ParameterizedMessage(
-                            "Create pit update phase for PIT ID [{}] failed " + "because node [{}] not found",
-                            searchResponse.pointInTimeId(),
-                            entry.getValue().getNode()
-                        )
-                    );
-                    groupedActionListener.onFailure(
-                        new OpenSearchException(
-                            "Create pit update phase for PIT ID ["
-                                + searchResponse.pointInTimeId()
-                                + "] failed because node["
-                                + entry.getValue().getNode()
-                                + "] "
-                                + "not found"
-                        )
-                    );
-                    return;
-                }
-                try {
-                    final Transport.Connection connection = searchTransportService.getConnection(entry.getValue().getClusterAlias(), node);
-                    searchTransportService.updatePitContext(
-                        connection,
-                        new UpdatePitContextRequest(
-                            entry.getValue().getSearchContextId(),
-                            createPITResponse.getId(),
-                            request.getKeepAlive().millis(),
-                            creationTime
-                        ),
-                        groupedActionListener
-                    );
-                } catch (Exception e) {
-                    String nodeName = node.getName();
-                    logger.error(
-                        () -> new ParameterizedMessage(
-                            "Create pit update phase failed for PIT ID [{}] on node [{}]",
-                            searchResponse.pointInTimeId(),
-                            nodeName
-                        ),
-                        e
-                    );
-                    groupedActionListener.onFailure(
-                        new OpenSearchException(
-                            "Create pit update phase for PIT ID [" + searchResponse.pointInTimeId() + "] failed on node[" + node + "]",
-                            e
-                        )
-                    );
-                }
-            }
-        }, updatePitIdListener::onFailure);
+        lookupListener.whenComplete(
+            nodeLookup -> new UpdatePitIdPhase(request, createPITResponse, contextId, updatePitIdListener).run(nodeLookup),
+            updatePitIdListener::onFailure
+        );
     }
 
     private StepListener<BiFunction<String, String, DiscoveryNode>> getConnectionLookupListener(SearchContextId contextId) {
@@ -266,62 +202,157 @@ public class CreatePitController {
         );
     }
 
-    private ActionListener<UpdatePitContextResponse> getGroupedListener(
-        ActionListener<CreatePitResponse> updatePitIdListener,
-        CreatePitResponse createPITResponse,
-        int size,
-        Collection<SearchContextIdForNode> contexts
-    ) {
-        return new GroupedActionListener<>(new ActionListener<>() {
-            @Override
-            public void onResponse(final Collection<UpdatePitContextResponse> responses) {
-                updatePitIdListener.onResponse(createPITResponse);
-            }
+    /**
+     * Phase 2 of create PIT. Sends the PIT id to every reader context that phase 1 created. Any failed update fails the
+     * whole request, so the phase stops sending once an update fails, and then frees every context. Replies are counted,
+     * not kept, because replies from nodes on earlier versions echo the full PIT id, whose size grows with the shard count.
+     */
+    private final class UpdatePitIdPhase {
+        private final CreatePitRequest request;
+        private final CreatePitResponse createPitResponse;
+        private final Map<ShardId, SearchContextIdForNode> shards;
+        private final ActionListener<CreatePitResponse> listener;
+        /*
+          One count per shard context, plus one that the send loop holds until it ends, so that replies can't complete
+          the phase while the loop is still sending. The loop also releases the count of every context it didn't send to.
+         */
+        private final AtomicInteger pendingCount;
+        private final AtomicReference<Exception> failure = new AtomicReference<>();
 
-            @Override
-            public void onFailure(final Exception e) {
-                cleanupContexts(contexts, createPITResponse.getId());
-                updatePitIdListener.onFailure(e);
+        UpdatePitIdPhase(
+            CreatePitRequest request,
+            CreatePitResponse createPitResponse,
+            SearchContextId contextId,
+            ActionListener<CreatePitResponse> listener
+        ) {
+            this.request = request;
+            this.createPitResponse = createPitResponse;
+            this.shards = contextId.shards();
+            this.listener = listener;
+            this.pendingCount = new AtomicInteger(shards.size() + 1);
+        }
+
+        void run(BiFunction<String, String, DiscoveryNode> nodeLookup) {
+            int sent = 0;
+            try {
+                for (Map.Entry<ShardId, SearchContextIdForNode> entry : shards.entrySet()) {
+                    if (failure.get() != null) {
+                        break;
+                    }
+                    final ShardId shardId = entry.getKey();
+                    final SearchContextIdForNode context = entry.getValue();
+                    DiscoveryNode node = nodeLookup.apply(context.getClusterAlias(), context.getNode());
+                    if (node == null) {
+                        node = clusterService.state().getNodes().get(context.getNode());
+                    }
+                    if (node == null) {
+                        logger.error(
+                            "Create PIT update phase failed for shard [{}] because node [{}] was not found",
+                            shardId,
+                            context.getNode()
+                        );
+                        recordFailure(
+                            new OpenSearchException("Create PIT update phase failed because node [" + context.getNode() + "] was not found")
+                        );
+                        break;
+                    }
+                    final Transport.Connection connection;
+                    try {
+                        connection = searchTransportService.getConnection(context.getClusterAlias(), node);
+                    } catch (Exception e) {
+                        logger.error(
+                            () -> new ParameterizedMessage(
+                                "Create PIT update phase failed for shard [{}] on node [{}]",
+                                shardId,
+                                context.getNode()
+                            ),
+                            e
+                        );
+                        recordFailure(new OpenSearchException("Create PIT update phase failed on node [" + context.getNode() + "]", e));
+                        break;
+                    }
+                    // notifyOnce keeps the count right if a send notifies the listener and then throws into the catch below
+                    final ActionListener<UpdatePitContextResponse> shardListener = ActionListener.notifyOnce(new ActionListener<>() {
+                        @Override
+                        public void onResponse(UpdatePitContextResponse response) {
+                            countDown(1);
+                        }
+
+                        @Override
+                        public void onFailure(Exception e) {
+                            logger.debug(
+                                () -> new ParameterizedMessage(
+                                    "Create PIT update phase failed for shard [{}] on node [{}]",
+                                    shardId,
+                                    context.getNode()
+                                ),
+                                e
+                            );
+                            recordFailure(e);
+                            countDown(1);
+                        }
+                    });
+                    // Counted before the send, because a send that throws releases its count through shardListener, not the finally block
+                    sent++;
+                    try {
+                        searchTransportService.updatePitContext(
+                            connection,
+                            new UpdatePitContextRequest(
+                                context.getSearchContextId(),
+                                createPitResponse.getId(),
+                                request.getKeepAlive().millis(),
+                                createPitResponse.getCreationTime()
+                            ),
+                            shardListener
+                        );
+                    } catch (Exception e) {
+                        shardListener.onFailure(e);
+                    }
+                }
+            } catch (Exception e) {
+                // An unexpected exception must fail the phase. Otherwise the finally block below could complete it as a success.
+                recordFailure(e);
+            } finally {
+                countDown(1 + shards.size() - sent);
             }
-        }, size);
+        }
+
+        /**
+         * Keeps only the first failure, which fails the request. Later failures add nothing the caller can act on.
+         */
+        private void recordFailure(Exception e) {
+            failure.compareAndSet(null, e);
+        }
+
+        private void countDown(int count) {
+            final int remaining = pendingCount.addAndGet(-count);
+            assert remaining >= 0 : "create PIT update phase counted down below zero: " + remaining;
+            if (remaining == 0) {
+                final Exception e = failure.get();
+                if (e == null) {
+                    listener.onResponse(createPitResponse);
+                } else {
+                    cleanupContexts(shards.values());
+                    listener.onFailure(e);
+                }
+            }
+        }
     }
 
     /**
-     * Cleanup all created PIT contexts in case of failure
+     * Frees the reader contexts that phase 1 created, after the update phase failed. This sends only the context ids,
+     * so the cost grows with the shard count rather than with the shard count times the size of the PIT id.
      */
-    private void cleanupContexts(Collection<SearchContextIdForNode> contexts, String pitId) {
-        ActionListener<DeletePitResponse> deleteListener = new ActionListener<>() {
-            @Override
-            public void onResponse(DeletePitResponse response) {
-                // this is invoke and forget call
-                final StringBuilder failedPitsStringBuilder = new StringBuilder();
-                response.getDeletePitResults()
-                    .stream()
-                    .filter(r -> !r.isSuccessful())
-                    .forEach(r -> failedPitsStringBuilder.append(r.getPitId()).append(","));
-                logger.warn(() -> new ParameterizedMessage("Failed to delete PIT IDs {}", failedPitsStringBuilder.toString()));
-                if (logger.isDebugEnabled()) {
-                    final StringBuilder successfulPitsStringBuilder = new StringBuilder();
-                    response.getDeletePitResults()
-                        .stream()
-                        .filter(r -> r.isSuccessful())
-                        .forEach(r -> successfulPitsStringBuilder.append(r.getPitId()).append(","));
-                    logger.debug(() -> new ParameterizedMessage("Deleted PIT with IDs {}", successfulPitsStringBuilder.toString()));
-                }
-            }
-
-            @Override
-            public void onFailure(Exception e) {
-                logger.error("Cleaning up PIT contexts failed ", e);
-            }
-        };
-        Map<String, List<PitSearchContextIdForNode>> nodeToContextsMap = new HashMap<>();
-        for (SearchContextIdForNode context : contexts) {
-            List<PitSearchContextIdForNode> contextIdsForNode = nodeToContextsMap.getOrDefault(context.getNode(), new ArrayList<>());
-            contextIdsForNode.add(new PitSearchContextIdForNode(pitId, context));
-            nodeToContextsMap.put(context.getNode(), contextIdsForNode);
-        }
-        pitService.deletePitContexts(nodeToContextsMap, deleteListener);
+    private void cleanupContexts(Collection<SearchContextIdForNode> contexts) {
+        ClearScrollController.closeContexts(
+            clusterService.state().getNodes(),
+            searchTransportService,
+            contexts,
+            ActionListener.wrap(
+                freed -> logger.debug("Freed [{}] of [{}] PIT contexts after the create PIT update phase failed", freed, contexts.size()),
+                e -> logger.warn("Failed to free PIT contexts after the create PIT update phase failed", e)
+            )
+        );
     }
 
     ResolvedIndices resolveIndices(CreatePitRequest request) {
