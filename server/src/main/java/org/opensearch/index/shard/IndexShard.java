@@ -871,17 +871,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                         // No primary-origin operation can have run yet, so this is safe without blocking operations.
                         getIndexer().refreshPrimaryOperationPolicy();
                         // the cluster-manager started a recovering primary, activate primary mode.
-                        replicationTracker.activatePrimaryMode(getLocalCheckpoint());
-                        // DFA warm primaries: skip postActivatePrimaryMode (no remote translog upload
-                        // needed) but still ensure peer recovery retention leases exist for replicas.
-                        // Reset hasAllPeerRecoveryRetentionLeases to false first to prevent assertion
-                        // failures in renewPeerRecoveryRetentionLeases() during the async window.
-                        if (getIndexer() instanceof DataFormatAwareReadOnlyEngine == false) {
-                            postActivatePrimaryMode();
-                        } else {
-                            replicationTracker.resetHasAllPeerRecoveryRetentionLeases();
-                            ensurePeerRecoveryRetentionLeasesExist();
-                        }
+                        becomePrimary(() -> replicationTracker.activatePrimaryMode(getLocalCheckpoint()), () -> {});
                     }
                 } else {
                     assert currentRouting.primary() == false : "term is only increased as part of primary promotion";
@@ -957,22 +947,13 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                             // This shard is about to start serving primary-origin operations, so the primary operation
                             // policy has to match the index settings as they are now so refresh the policy.
                             getIndexer().refreshPrimaryOperationPolicy();
-                            replicationTracker.activatePrimaryMode(getLocalCheckpoint());
-                            if (indexSettings.isSegRepEnabledOrRemoteNode()) {
-                                // force publish a checkpoint once in primary mode so that replicas not caught up to previous primary
-                                // are brought up to date.
-                                checkpointPublisher.publish(this, getLatestReplicationCheckpoint());
-                            }
-                            // DFA warm primaries: activate primary mode (needed for initiateTracking
-                            // during replica recovery) but skip postActivatePrimaryMode (no remote
-                            // translog upload). Reset hasAllPeerRecoveryRetentionLeases and ensure
-                            // retention leases exist for replicas.
-                            if (getIndexer() instanceof DataFormatAwareReadOnlyEngine == false) {
-                                postActivatePrimaryMode();
-                            } else {
-                                replicationTracker.resetHasAllPeerRecoveryRetentionLeases();
-                                ensurePeerRecoveryRetentionLeasesExist();
-                            }
+                            becomePrimary(() -> replicationTracker.activatePrimaryMode(getLocalCheckpoint()), () -> {
+                                if (indexSettings.isSegRepEnabledOrRemoteNode()) {
+                                    // force publish a checkpoint once in primary mode so that replicas not caught up to previous primary
+                                    // are brought up to date.
+                                    checkpointPublisher.publish(this, getLatestReplicationCheckpoint());
+                                }
+                            });
                             /*
                              * If this shard was serving as a replica shard when another shard was promoted to primary then
                              * its Lucene index was reset during the primary term transition. In particular, the Lucene index
@@ -4823,11 +4804,25 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         // The target's engine was built at the start of the recovery; refresh so the relocated primary uses the
         // policy matching the settings as they are now
         getIndexer().refreshPrimaryOperationPolicy();
-        synchronized (mutex) {
-            replicationTracker.activateWithPrimaryContext(primaryContext); // make changes to primaryMode flag only under mutex
-        }
-        // DFA warm primaries: skip postActivatePrimaryMode (no remote translog upload needed).
-        // Reset hasAllPeerRecoveryRetentionLeases and ensure retention leases exist for replicas.
+        becomePrimary(() -> {
+            synchronized (mutex) {
+                replicationTracker.activateWithPrimaryContext(primaryContext); // make changes to primaryMode flag only under mutex
+            }
+        }, () -> {});
+    }
+
+    /**
+     * Activates primary mode and then runs the follow-up work. Every path that turns this shard into a primary goes through here.
+     *
+     * @param activate     switches the replication tracker to primary mode, taking any lock that the switch needs
+     * @param beforeChores work that must run after the switch but before the potentially slow remote translog sync
+     */
+    private void becomePrimary(Runnable activate, Runnable beforeChores) {
+        activate.run();
+        beforeChores.run();
+        // DFA warm primaries skip the remote translog upload but still need peer recovery retention leases for replicas.
+        // Reset hasAllPeerRecoveryRetentionLeases first to prevent assertion failures in
+        // renewPeerRecoveryRetentionLeases() during the async window.
         if (getIndexer() instanceof DataFormatAwareReadOnlyEngine == false) {
             postActivatePrimaryMode();
         } else {
