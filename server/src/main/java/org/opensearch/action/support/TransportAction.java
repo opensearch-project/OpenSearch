@@ -45,10 +45,10 @@ import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.action.ActionResponse;
 import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.core.tasks.TaskId;
+import org.opensearch.tasks.ActionCompletionDispatcher;
 import org.opensearch.tasks.Task;
 import org.opensearch.tasks.TaskListener;
 import org.opensearch.tasks.TaskManager;
-import org.opensearch.tasks.TaskOutcome;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -106,6 +106,7 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
             unregisterChildNode.close();
             throw e;
         }
+        final ActionCompletionDispatcher.Tracker tracker = taskManager.actionCompletions().start(task);
 
         ThreadContext.StoredContext storedContext = taskManager.taskExecutionStarted(task);
         try {
@@ -118,7 +119,7 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
                 @Override
                 public void onResponse(Response response) {
                     try {
-                        unregisterOnce(taskEventsFired, unregisterChildNode, task, null);
+                        unregisterOnce(taskEventsFired, unregisterChildNode, task, tracker, null);
                     } finally {
                         listener.onResponse(response);
                     }
@@ -127,7 +128,7 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
                 @Override
                 public void onFailure(Exception e) {
                     try {
-                        unregisterOnce(taskEventsFired, unregisterChildNode, task, e);
+                        unregisterOnce(taskEventsFired, unregisterChildNode, task, tracker, e);
                     } finally {
                         listener.onFailure(e);
                     }
@@ -153,6 +154,7 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
             unregisterChildNode.close();
             throw e;
         }
+        final ActionCompletionDispatcher.Tracker tracker = taskManager.actionCompletions().start(task);
         ThreadContext.StoredContext storedContext = taskManager.taskExecutionStarted(task);
         try {
             execute(task, request, new ActionListener<Response>() {
@@ -161,7 +163,7 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
                 @Override
                 public void onResponse(Response response) {
                     try {
-                        unregisterOnce(taskEventsFired, unregisterChildNode, task, null);
+                        unregisterOnce(taskEventsFired, unregisterChildNode, task, tracker, null);
                     } finally {
                         listener.onResponse(task, response);
                     }
@@ -170,7 +172,7 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
                 @Override
                 public void onFailure(Exception e) {
                     try {
-                        unregisterOnce(taskEventsFired, unregisterChildNode, task, e);
+                        unregisterOnce(taskEventsFired, unregisterChildNode, task, tracker, e);
                     } finally {
                         listener.onFailure(task, e);
                     }
@@ -182,12 +184,23 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
         return task;
     }
 
-    private void unregisterOnce(AtomicBoolean taskEventsFired, Releasable unregisterChildNode, Task task, @Nullable Exception failure) {
-        if (taskEventsFired.compareAndSet(false, true)) {
-            Releasables.close(
-                unregisterChildNode,
-                () -> taskManager.unregister(task, failure == null ? TaskOutcome.SUCCESS : TaskOutcome.failure(failure))
-            );
+    private void unregisterOnce(
+        AtomicBoolean taskEventsFired,
+        Releasable unregisterChildNode,
+        Task task,
+        @Nullable ActionCompletionDispatcher.Tracker tracker,
+        @Nullable Exception failure
+    ) {
+        if (taskEventsFired.compareAndSet(false, true) == false) {
+            return;
+        }
+        try {
+            Releasables.close(unregisterChildNode, () -> taskManager.unregister(task));
+        } finally {
+            // After unregister, so a failing listener cannot skip the cleanup.
+            if (tracker != null) {
+                tracker.complete(task, failure);
+            }
         }
     }
 

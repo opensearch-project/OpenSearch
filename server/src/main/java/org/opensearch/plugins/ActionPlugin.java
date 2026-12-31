@@ -53,7 +53,7 @@ import org.opensearch.core.common.Strings;
 import org.opensearch.rest.RestController;
 import org.opensearch.rest.RestHandler;
 import org.opensearch.rest.RestHeaderDefinition;
-import org.opensearch.tasks.TaskOutcomeListener;
+import org.opensearch.tasks.ActionCompletionListener;
 
 import java.util.Collection;
 import java.util.Collections;
@@ -115,10 +115,11 @@ public interface ActionPlugin {
     }
 
     /**
-     * Task outcome listeners added by this plugin, registered with the node's task manager at startup.
+     * Action completion listeners added by this plugin, notified when an action run on this node through
+     * {@code TransportAction#execute} starts and completes.
      */
     @ExperimentalApi
-    default List<TaskOutcomeListener> getTaskOutcomeListeners() {
+    default List<ActionCompletionListener<?>> getActionCompletionListeners() {
         return Collections.emptyList();
     }
 

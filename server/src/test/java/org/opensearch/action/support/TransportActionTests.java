@@ -11,15 +11,18 @@ package org.opensearch.action.support;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.ActionRequestValidationException;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.action.ActionResponse;
 import org.opensearch.core.common.io.stream.StreamOutput;
+import org.opensearch.core.tasks.TaskCancelledException;
 import org.opensearch.node.Node;
+import org.opensearch.tasks.ActionCompletionEvent;
+import org.opensearch.tasks.ActionCompletionListener;
 import org.opensearch.tasks.Task;
+import org.opensearch.tasks.TaskAwareRequest;
 import org.opensearch.tasks.TaskListener;
 import org.opensearch.tasks.TaskManager;
-import org.opensearch.tasks.TaskManagerTests;
-import org.opensearch.tasks.TaskOutcome;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.ThreadPool;
 import org.junit.After;
@@ -27,14 +30,21 @@ import org.junit.Before;
 
 import java.io.IOException;
 import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
+import java.util.function.Function;
 
 /**
- * Tests the task-event wiring {@link TransportAction#execute} adds: the outcome passed to
- * {@code unregister}, fired once including on the path where the delegate throws.
+ * Tests the action completion wiring {@link TransportAction#execute} adds: one start and one completion per
+ * {@code execute(Request, ...)} call, after unregister and before the caller's listener, including on the path where the
+ * delegate throws.
  */
 public class TransportActionTests extends OpenSearchTestCase {
+
+    private static final String ACTION = "internal:test";
 
     private ThreadPool threadPool;
 
@@ -63,7 +73,7 @@ public class TransportActionTests extends OpenSearchTestCase {
     }
 
     private TransportAction<TestRequest, TestResponse> action(TaskManager taskManager, boolean fail) {
-        return new TransportAction<TestRequest, TestResponse>("internal:test", new ActionFilters(Collections.emptySet()), taskManager) {
+        return new TransportAction<TestRequest, TestResponse>(ACTION, new ActionFilters(Collections.emptySet()), taskManager) {
             @Override
             protected void doExecute(Task task, TestRequest request, ActionListener<TestResponse> listener) {
                 if (fail) {
@@ -75,56 +85,222 @@ public class TransportActionTests extends OpenSearchTestCase {
         };
     }
 
-    public void testSuccessOutcomeIsCarriedToCompletion() {
-        TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
-        AtomicReference<TaskOutcome> outcome = new AtomicReference<>();
-        taskManager.addTaskOutcomeListener(TaskManagerTests.outcomeListener((task, o) -> { outcome.set(o); }, "internal:test"));
-
-        action(taskManager, false).execute(new TestRequest(), new ActionListener<>() {
-            @Override
-            public void onResponse(TestResponse response) {}
-
-            @Override
-            public void onFailure(Exception e) {}
-        });
-
-        assertNotNull(outcome.get());
-        assertTrue("success outcome is carried to completion", outcome.get().isSuccess());
+    private TaskManager taskManager() {
+        return new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
     }
 
-    public void testFailureOutcomeIsCarriedToCompletion() {
-        TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
-        AtomicReference<TaskOutcome> outcome = new AtomicReference<>();
-        taskManager.addTaskOutcomeListener(TaskManagerTests.outcomeListener((task, o) -> { outcome.set(o); }, "internal:test"));
-
-        action(taskManager, true).execute(new TestRequest(), new ActionListener<>() {
+    private static <S> ActionCompletionListener<S> listener(
+        Function<String, S> onStarted,
+        BiConsumer<ActionCompletionEvent, S> onCompleted
+    ) {
+        return new ActionCompletionListener<>() {
             @Override
-            public void onResponse(TestResponse response) {}
+            public S onActionStarted(String action) {
+                return onStarted.apply(action);
+            }
 
             @Override
-            public void onFailure(Exception e) {}
-        });
-
-        assertNotNull(outcome.get());
-        assertFalse(outcome.get().isSuccess());
-        assertTrue(outcome.get().getFailure() instanceof IllegalStateException);
+            public void onActionCompleted(ActionCompletionEvent event, S state) {
+                onCompleted.accept(event, state);
+            }
+        };
     }
 
-    /** Registers a listener counting onTaskCompleted(Task, TaskOutcome). */
-    private static void register(TaskManager taskManager, AtomicInteger completed) {
-        taskManager.addTaskOutcomeListener(
-            TaskManagerTests.outcomeListener((task, o) -> { completed.incrementAndGet(); }, "internal:test")
-        );
+    private static AtomicInteger countCompletions(TaskManager taskManager) {
+        final AtomicInteger completed = new AtomicInteger();
+        taskManager.actionCompletions().addListener(listener(action -> Boolean.TRUE, (event, state) -> completed.incrementAndGet()));
+        return completed;
+    }
+
+    private static <T> ActionListener<T> noop() {
+        return ActionListener.wrap(r -> {}, e -> {});
+    }
+
+    public void testSuccessReachesListenerWithItsState() {
+        final TaskManager taskManager = taskManager();
+        final AtomicReference<ActionCompletionEvent> event = new AtomicReference<>();
+        final AtomicReference<String> state = new AtomicReference<>();
+        taskManager.actionCompletions().addListener(listener(action -> "state:" + action, (e, s) -> {
+            event.set(e);
+            state.set(s);
+        }));
+
+        action(taskManager, false).execute(new TestRequest(), noop());
+
+        assertEquals(ACTION, event.get().getAction());
+        assertTrue(event.get().getOutcome().isSuccess());
+        assertEquals("state:" + ACTION, state.get());
+    }
+
+    public void testFailureReachesListener() {
+        final TaskManager taskManager = taskManager();
+        final AtomicReference<ActionCompletionEvent> event = new AtomicReference<>();
+        taskManager.actionCompletions().addListener(listener(action -> Boolean.TRUE, (e, s) -> event.set(e)));
+
+        action(taskManager, true).execute(new TestRequest(), noop());
+
+        assertFalse(event.get().getOutcome().isSuccess());
+        assertTrue(event.get().getOutcome().getFailure() instanceof IllegalStateException);
+    }
+
+    public void testTaskListenerOverloadStartsAndCompletesOnce() {
+        final TaskManager taskManager = taskManager();
+        final AtomicInteger started = new AtomicInteger();
+        final AtomicInteger completed = new AtomicInteger();
+        taskManager.actionCompletions().addListener(listener(action -> {
+            started.incrementAndGet();
+            return Boolean.TRUE;
+        }, (e, s) -> completed.incrementAndGet()));
+
+        action(taskManager, false).execute(new TestRequest(), new TaskListener<TestResponse>() {
+            @Override
+            public void onResponse(Task task, TestResponse response) {}
+
+            @Override
+            public void onFailure(Task task, Exception e) {}
+        });
+
+        assertEquals(1, started.get());
+        assertEquals(1, completed.get());
+    }
+
+    public void testEventCarriesTheRegisteredTaskId() {
+        final TaskManager taskManager = taskManager();
+        final AtomicReference<ActionCompletionEvent> event = new AtomicReference<>();
+        taskManager.actionCompletions().addListener(listener(action -> Boolean.TRUE, (e, s) -> event.set(e)));
+
+        final Task task = action(taskManager, false).execute(new TestRequest(), noop());
+
+        assertEquals(task.getId(), event.get().getTaskId());
+    }
+
+    public void testNothingStartsWhenRegisterThrows() {
+        final TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet()) {
+            @Override
+            public Task register(String type, String action, TaskAwareRequest request) {
+                throw new TaskCancelledException("Task cancelled before it started: banned");
+            }
+        };
+        final AtomicInteger calls = new AtomicInteger();
+        taskManager.actionCompletions().addListener(listener(action -> {
+            calls.incrementAndGet();
+            return Boolean.TRUE;
+        }, (e, s) -> calls.incrementAndGet()));
+
+        expectThrows(TaskCancelledException.class, () -> action(taskManager, false).execute(new TestRequest(), noop()));
+
+        assertEquals(0, calls.get());
+    }
+
+    public void testFailureIsTheExceptionTheCallerGets() {
+        final TaskManager taskManager = taskManager();
+        final AtomicReference<ActionCompletionEvent> event = new AtomicReference<>();
+        taskManager.actionCompletions().addListener(listener(action -> Boolean.TRUE, (e, s) -> event.set(e)));
+        final AtomicReference<Exception> callerFailure = new AtomicReference<>();
+
+        action(taskManager, true).execute(new TestRequest(), ActionListener.wrap(r -> {}, callerFailure::set));
+
+        assertNotNull(callerFailure.get());
+        assertSame(callerFailure.get(), event.get().getOutcome().getFailure());
+    }
+
+    public void testValidationFailureIsRecorded() {
+        final TaskManager taskManager = taskManager();
+        final AtomicReference<ActionCompletionEvent> event = new AtomicReference<>();
+        taskManager.actionCompletions().addListener(listener(action -> Boolean.TRUE, (e, s) -> event.set(e)));
+        final ActionRequestValidationException invalid = new ActionRequestValidationException();
+        invalid.addValidationError("bad request");
+        final AtomicReference<Exception> callerFailure = new AtomicReference<>();
+
+        action(taskManager, false).execute(new TestRequest() {
+            @Override
+            public ActionRequestValidationException validate() {
+                return invalid;
+            }
+        }, ActionListener.wrap(r -> {}, callerFailure::set));
+
+        assertSame(invalid, callerFailure.get());
+        assertFalse(event.get().getOutcome().isSuccess());
+        assertSame(invalid, event.get().getOutcome().getFailure());
+    }
+
+    public void testStartedOnRequestThreadWithRequestContext() {
+        final TaskManager taskManager = taskManager();
+        final ThreadContext threadContext = threadPool.getThreadContext();
+        final AtomicReference<String> seenHeader = new AtomicReference<>();
+        taskManager.actionCompletions().addListener(listener(action -> threadContext.getHeader("caller"), (e, s) -> seenHeader.set(s)));
+
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            threadContext.putHeader("caller", "request-thread");
+            action(taskManager, false).execute(new TestRequest(), noop());
+        }
+
+        assertEquals("request-thread", seenHeader.get());
+    }
+
+    public void testCompletedAfterUnregisterAndBeforeCallerListener() {
+        for (boolean fail : new boolean[] { false, true }) {
+            final TaskManager taskManager = taskManager();
+            final List<String> order = new CopyOnWriteArrayList<>();
+            taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+                @Override
+                public void onTaskCompleted(Task task) {
+                    order.add("unregister");
+                }
+            });
+            taskManager.actionCompletions().addListener(listener(action -> Boolean.TRUE, (e, s) -> {
+                order.add(taskManager.getTask(e.getTaskId()) == null ? "completed" : "completed while registered");
+            }));
+
+            action(taskManager, fail).execute(
+                new TestRequest(),
+                ActionListener.wrap(r -> order.add("caller onResponse"), e -> order.add("caller onFailure"))
+            );
+
+            assertEquals(List.of("unregister", "completed", fail ? "caller onFailure" : "caller onResponse"), order);
+        }
+    }
+
+    public void testSkippedActionIsNotCompleted() {
+        final TaskManager taskManager = taskManager();
+        final AtomicInteger completed = new AtomicInteger();
+        taskManager.actionCompletions().addListener(listener(action -> null, (e, s) -> completed.incrementAndGet()));
+
+        action(taskManager, false).execute(new TestRequest(), noop());
+
+        assertEquals(0, completed.get());
+    }
+
+    public void testActionRunInsideAnExistingTaskIsNotTracked() {
+        final TaskManager taskManager = taskManager();
+        final AtomicInteger started = new AtomicInteger();
+        taskManager.actionCompletions().addListener(listener(action -> {
+            started.incrementAndGet();
+            return Boolean.TRUE;
+        }, (e, s) -> {}));
+        final TransportAction<TestRequest, TestResponse> action = action(taskManager, false);
+        final Task task = taskManager.register("transport", ACTION, new TestRequest());
+
+        action.execute(task, new TestRequest(), noop());
+
+        assertEquals(0, started.get());
     }
 
     /**
-     * When the delegate's onResponse throws synchronously, RequestFilterChain.proceed re-invokes
-     * the wrapper's onFailure. Completion must still fire exactly once.
+     * When the delegate's onResponse throws synchronously, RequestFilterChain.proceed re-invokes the wrapper's onFailure.
+     * The task must still be unregistered and completed exactly once.
      */
     public void testCompletionFiresOnceWhenDelegateOnResponseThrows() {
-        TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
-        AtomicInteger completed = new AtomicInteger();
-        register(taskManager, completed);
+        final TaskManager taskManager = taskManager();
+        final AtomicInteger completed = countCompletions(taskManager);
+        final AtomicInteger unregistered = new AtomicInteger();
+        final AtomicInteger forwarded = new AtomicInteger();
+        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+            @Override
+            public void onTaskCompleted(Task task) {
+                unregistered.incrementAndGet();
+            }
+        });
 
         action(taskManager, false).execute(new TestRequest(), new ActionListener<>() {
             @Override
@@ -134,18 +310,27 @@ public class TransportActionTests extends OpenSearchTestCase {
 
             @Override
             public void onFailure(Exception e) {
-                // swallow the re-dispatched failure so execute returns normally
+                forwarded.incrementAndGet();
             }
         });
 
-        assertEquals("onTaskCompleted fires once", 1, completed.get());
+        assertEquals(1, unregistered.get());
+        assertEquals(1, completed.get());
+        assertEquals(1, forwarded.get());
     }
 
     /** Same as above for the {@link TaskListener} execute overload. */
     public void testCompletionFiresOnceWhenDelegateOnResponseThrows_taskListener() {
-        TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
-        AtomicInteger completed = new AtomicInteger();
-        register(taskManager, completed);
+        final TaskManager taskManager = taskManager();
+        final AtomicInteger completed = countCompletions(taskManager);
+        final AtomicInteger unregistered = new AtomicInteger();
+        final AtomicInteger forwarded = new AtomicInteger();
+        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+            @Override
+            public void onTaskCompleted(Task task) {
+                unregistered.incrementAndGet();
+            }
+        });
 
         action(taskManager, false).execute(new TestRequest(), new TaskListener<TestResponse>() {
             @Override
@@ -155,58 +340,41 @@ public class TransportActionTests extends OpenSearchTestCase {
 
             @Override
             public void onFailure(Task task, Exception e) {
-                // swallow the re-dispatched failure so execute returns normally
+                forwarded.incrementAndGet();
             }
         });
 
-        assertEquals("onTaskCompleted fires once", 1, completed.get());
+        assertEquals(1, unregistered.get());
+        assertEquals(1, completed.get());
+        assertEquals(1, forwarded.get());
     }
 
-    /**
-     * Symmetric variant: when the delegate's onFailure throws synchronously, the same re-entry
-     * occurs. Completion must still fire exactly once.
-     */
+    /** When the delegate's onFailure throws synchronously, the same re-entry occurs. */
     public void testCompletionFiresOnceWhenDelegateOnFailureThrows() {
-        TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
-        AtomicInteger completed = new AtomicInteger();
-        register(taskManager, completed);
+        final TaskManager taskManager = taskManager();
+        final AtomicInteger completed = countCompletions(taskManager);
 
-        try {
-            action(taskManager, true).execute(new TestRequest(), new ActionListener<>() {
-                @Override
-                public void onResponse(TestResponse response) {}
-
-                @Override
-                public void onFailure(Exception e) {
-                    throw new RuntimeException("delegate onFailure failed");
-                }
-            });
-        } catch (RuntimeException expected) {
-            // the re-dispatched delegate onFailure throw propagates out
-        }
-
-        assertEquals("onTaskCompleted fires once", 1, completed.get());
-    }
-
-    public void testCompletionListenerExceptionDoesNotReachCaller() {
-        TaskManager taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
-        taskManager.addTaskOutcomeListener(
-            TaskManagerTests.outcomeListener((task, outcome) -> { throw new RuntimeException("listener boom"); }, "internal:test")
-        );
-        AtomicInteger responses = new AtomicInteger();
-        AtomicReference<Exception> failure = new AtomicReference<>();
-
-        action(taskManager, false).execute(new TestRequest(), new ActionListener<>() {
+        expectThrows(RuntimeException.class, () -> action(taskManager, true).execute(new TestRequest(), new ActionListener<>() {
             @Override
-            public void onResponse(TestResponse response) {
-                responses.incrementAndGet();
-            }
+            public void onResponse(TestResponse response) {}
 
             @Override
             public void onFailure(Exception e) {
-                failure.set(e);
+                throw new RuntimeException("delegate onFailure failed");
             }
-        });
+        }));
+
+        assertEquals(1, completed.get());
+    }
+
+    public void testListenerExceptionsDoNotReachCaller() {
+        final TaskManager taskManager = taskManager();
+        taskManager.actionCompletions().addListener(listener(action -> { throw new RuntimeException("start boom"); }, (e, s) -> {}));
+        taskManager.actionCompletions().addListener(listener(action -> Boolean.TRUE, (e, s) -> { throw new RuntimeException("boom"); }));
+        final AtomicInteger responses = new AtomicInteger();
+        final AtomicReference<Exception> failure = new AtomicReference<>();
+
+        action(taskManager, false).execute(new TestRequest(), ActionListener.wrap(r -> responses.incrementAndGet(), failure::set));
 
         assertEquals(1, responses.get());
         assertNull(failure.get());

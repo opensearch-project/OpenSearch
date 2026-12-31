@@ -132,7 +132,7 @@ public class TaskManager implements ClusterStateApplier {
     private volatile boolean taskResourceConsumersEnabled;
     private final Set<Consumer<Task>> taskResourceConsumer;
     private final List<TaskEventListeners> taskEventListeners = new ArrayList<>();
-    private final List<TaskOutcomeListener> taskOutcomeListeners = new ArrayList<>();
+    private final ActionCompletionDispatcher actionCompletions = new ActionCompletionDispatcher(this);
     private final Set<Object> failedListeners = ConcurrentCollections.newConcurrentSet();
 
     public static TaskManager createTaskManagerWithClusterSettings(
@@ -168,11 +168,10 @@ public class TaskManager implements ClusterStateApplier {
     }
 
     /**
-     * Adds a listener notified with the {@link TaskOutcome} of each unregistered task whose action it
-     * {@linkplain TaskOutcomeListener#isEnabled(String) is enabled} for.
+     * The dispatcher that hands the start and completion of each action run through {@code TransportAction#execute} to plugins.
      */
-    public void addTaskOutcomeListener(TaskOutcomeListener taskOutcomeListener) {
-        this.taskOutcomeListeners.add(taskOutcomeListener);
+    public ActionCompletionDispatcher actionCompletions() {
+        return actionCompletions;
     }
 
     public void registerTaskResourceConsumer(Consumer<Task> consumer) {
@@ -303,31 +302,12 @@ public class TaskManager implements ClusterStateApplier {
      * Unregister the task
      */
     public Task unregister(Task task) {
-        return unregister(task, null);
-    }
-
-    /**
-     * Unregister the task, carrying its {@link TaskOutcome} to the enabled {@link TaskOutcomeListener}s. {@code outcome}
-     * is {@code null} when the caller does not know it (every caller other than the
-     * {@code TransportAction#execute(Request, ...)} wrappers). This is the method a subclass overrides to observe
-     * unregistration (see MockTaskManager).
-     */
-    public Task unregister(Task task, @Nullable TaskOutcome outcome) {
         logger.trace("unregister task for id: {}", task.getId());
         for (TaskEventListeners taskEventListener : taskEventListeners) {
             try {
                 taskEventListener.onTaskCompleted(task);
             } catch (Exception e) {
                 logListenerFailure(taskEventListener, "task completed", task, e);
-            }
-        }
-        for (TaskOutcomeListener taskOutcomeListener : taskOutcomeListeners) {
-            try {
-                if (taskOutcomeListener.isEnabled(task.getAction())) {
-                    taskOutcomeListener.onTaskCompleted(task, outcome);
-                }
-            } catch (Exception e) {
-                logListenerFailure(taskOutcomeListener, "task completed", task, e);
             }
         }
 
@@ -358,7 +338,7 @@ public class TaskManager implements ClusterStateApplier {
     }
 
     // A listener that keeps throwing would log on every task, so only its first failure is logged at ERROR.
-    private void logListenerFailure(Object listener, String event, Task task, Exception e) {
+    void logListenerFailure(Object listener, String event, Task task, Exception e) {
         if (failedListeners.add(listener)) {
             logger.error(
                 () -> new ParameterizedMessage(

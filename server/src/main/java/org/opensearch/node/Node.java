@@ -1545,7 +1545,7 @@ public class Node implements Closeable {
             TopNSearchTasksLogger taskConsumer = new TopNSearchTasksLogger(settings, settingsModule.getClusterSettings());
             transportService.getTaskManager().registerTaskResourceConsumer(taskConsumer);
             streamTransportService.ifPresent(service -> service.getTaskManager().registerTaskResourceConsumer(taskConsumer));
-            actionModule.getTaskOutcomeListeners().forEach(transportService.getTaskManager()::addTaskOutcomeListener);
+            actionModule.getActionCompletionListeners().forEach(transportService.getTaskManager().actionCompletions()::addListener);
             this.extensionsManager.initializeServicesAndRestHandler(
                 actionModule,
                 settingsModule,

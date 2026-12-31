@@ -72,13 +72,10 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Phaser;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BiConsumer;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
@@ -280,19 +277,6 @@ public class TaskManagerTests extends OpenSearchTestCase {
         assertNull(taskManager.getLocalTask(new TaskId("local", task.getId())));
     }
 
-    public void testUnregisterCarriesOutcomeToListener() {
-        final TaskManager taskManager = taskManagerOnNode("local");
-        final AtomicReference<TaskOutcome> seen = new AtomicReference<>();
-        taskManager.addTaskOutcomeListener(outcomeListener((task, outcome) -> { seen.set(outcome); }, "test"));
-        final Task task = taskManager.register("transport", "test", new CancellableRequest("1"));
-        final Exception failure = new IllegalStateException("boom");
-        taskManager.unregister(task, TaskOutcome.failure(failure));
-
-        assertNotNull(seen.get());
-        assertFalse(seen.get().isSuccess());
-        assertSame(failure, seen.get().getFailure());
-    }
-
     public void testUnregisterWithoutOutcomeNotifiesTaskEventListener() {
         final TaskManager taskManager = taskManagerOnNode("local");
         final AtomicBoolean legacyCalled = new AtomicBoolean(false);
@@ -308,21 +292,6 @@ public class TaskManagerTests extends OpenSearchTestCase {
         assertTrue(legacyCalled.get());
     }
 
-    public void testUnregisterWithOutcomeNotifiesTaskEventListener() {
-        final TaskManager taskManager = taskManagerOnNode("local");
-        final AtomicBoolean legacyCalled = new AtomicBoolean(false);
-        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
-            @Override
-            public void onTaskCompleted(Task task) {
-                legacyCalled.set(true);
-            }
-        });
-        final Task task = taskManager.register("transport", "test", new CancellableRequest("1"));
-        taskManager.unregister(task, TaskOutcome.SUCCESS);
-
-        assertTrue(legacyCalled.get());
-    }
-
     public void testCompletionListenerExceptionDoesNotSkipUnregistration() {
         final TaskManager taskManager = taskManagerOnNode("local");
         final TaskResourceTrackingService trackingService = new TaskResourceTrackingService(
@@ -334,8 +303,18 @@ public class TaskManagerTests extends OpenSearchTestCase {
         trackingService.setTaskResourceTrackingEnabled(true);
         taskManager.setTaskResourceTrackingService(trackingService);
         final AtomicBoolean secondListenerCalled = new AtomicBoolean(false);
-        taskManager.addTaskOutcomeListener(outcomeListener((task, outcome) -> { throw new RuntimeException("listener boom"); }, "test"));
-        taskManager.addTaskOutcomeListener(outcomeListener((task, outcome) -> { secondListenerCalled.set(true); }, "test"));
+        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+            @Override
+            public void onTaskCompleted(Task task) {
+                throw new RuntimeException("listener boom");
+            }
+        });
+        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+            @Override
+            public void onTaskCompleted(Task task) {
+                secondListenerCalled.set(true);
+            }
+        });
         final Task task = taskManager.register("transport", "test", new TransportRequest() {
             @Override
             public Task createTask(long id, String type, String action, TaskId parentTaskId, Map<String, String> headers) {
@@ -345,7 +324,7 @@ public class TaskManagerTests extends OpenSearchTestCase {
         trackingService.startTracking(task);
         assertTrue(trackingService.getResourceAwareTasks().containsKey(task.getId()));
 
-        assertSame(task, taskManager.unregister(task, TaskOutcome.SUCCESS));
+        assertSame(task, taskManager.unregister(task));
 
         assertTrue(secondListenerCalled.get());
         assertNull(taskManager.getTask(task.getId()));
@@ -376,16 +355,6 @@ public class TaskManagerTests extends OpenSearchTestCase {
         assertTrue(task.isCancelled());
         taskManager.unregister(task);
         assertTrue(cancellationNotified.get());
-    }
-
-    public void testUnregisterWithoutOutcomeGivesOutcomeListenerNull() {
-        final TaskManager taskManager = taskManagerOnNode("local");
-        final AtomicReference<TaskOutcome> seen = new AtomicReference<>(TaskOutcome.SUCCESS);
-        taskManager.addTaskOutcomeListener(outcomeListener((task, outcome) -> seen.set(outcome), "test"));
-        final Task task = taskManager.register("transport", "test", new CancellableRequest("1"));
-        taskManager.unregister(task);
-
-        assertNull(seen.get());
     }
 
     @TestLogging(value = "org.opensearch.tasks.TaskManager:DEBUG", reason = "checks the level of repeated listener failures")
@@ -422,129 +391,6 @@ public class TaskManagerTests extends OpenSearchTestCase {
             taskManager.unregister(task);
             appender.assertAllExpectationsMatched();
         }
-    }
-
-    public void testOutcomeListenerReceivesTaskOfEnabledAction() {
-        final TaskManager taskManager = taskManagerOnNode("local");
-        final List<String> seen = new CopyOnWriteArrayList<>();
-        taskManager.addTaskOutcomeListener(outcomeListener((task, outcome) -> seen.add(task.getAction()), "action-a"));
-        taskManager.unregister(taskManager.register("transport", "action-a", new CancellableRequest("1")), TaskOutcome.SUCCESS);
-
-        assertEquals(List.of("action-a"), seen);
-    }
-
-    public void testOutcomeListenerSkipsTaskOfOtherAction() {
-        final TaskManager taskManager = taskManagerOnNode("local");
-        final List<String> asked = new CopyOnWriteArrayList<>();
-        final AtomicBoolean completed = new AtomicBoolean();
-        taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
-            @Override
-            public boolean isEnabled(String action) {
-                asked.add(action);
-                return "action-a".equals(action);
-            }
-
-            @Override
-            public void onTaskCompleted(Task task, TaskOutcome outcome) {
-                completed.set(true);
-            }
-        });
-        final Task task = taskManager.register("transport", "action-b", new CancellableRequest("1"));
-
-        assertSame(task, taskManager.unregister(task, TaskOutcome.SUCCESS));
-        assertEquals(List.of("action-b"), asked);
-        assertFalse(completed.get());
-    }
-
-    public void testUnregisterWithoutOutcomeListenerDoesNotReadAction() {
-        final TaskManager taskManager = taskManagerOnNode("local");
-        final AtomicInteger actionReads = new AtomicInteger();
-        final Task task = new Task(1, "transport", "action-a", "", TaskId.EMPTY_TASK_ID, Collections.emptyMap()) {
-            @Override
-            public String getAction() {
-                actionReads.incrementAndGet();
-                return super.getAction();
-            }
-        };
-
-        taskManager.unregister(task, TaskOutcome.SUCCESS);
-
-        assertEquals(0, actionReads.get());
-    }
-
-    public void testOutcomeListenersReceiveOnlyTheirActions() {
-        final TaskManager taskManager = taskManagerOnNode("local");
-        final List<String> first = new CopyOnWriteArrayList<>();
-        final List<String> second = new CopyOnWriteArrayList<>();
-        taskManager.addTaskOutcomeListener(outcomeListener((task, outcome) -> first.add(task.getAction()), "action-a", "action-b"));
-        taskManager.addTaskOutcomeListener(outcomeListener((task, outcome) -> second.add(task.getAction()), "action-b"));
-        for (String action : List.of("action-a", "action-b", "action-c")) {
-            taskManager.unregister(taskManager.register("transport", action, new CancellableRequest(action)), TaskOutcome.SUCCESS);
-        }
-
-        assertEquals(List.of("action-a", "action-b"), first);
-        assertEquals(List.of("action-b"), second);
-    }
-
-    public void testOutcomeListenerFollowsActionsChangedAtRuntime() {
-        final TaskManager taskManager = taskManagerOnNode("local");
-        final AtomicReference<Set<String>> enabled = new AtomicReference<>(Set.of());
-        final List<String> seen = new CopyOnWriteArrayList<>();
-        taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
-            @Override
-            public boolean isEnabled(String action) {
-                return enabled.get().contains(action);
-            }
-
-            @Override
-            public void onTaskCompleted(Task task, TaskOutcome outcome) {
-                seen.add(task.getAction());
-            }
-        });
-
-        taskManager.unregister(taskManager.register("transport", "action-a", new CancellableRequest("1")), TaskOutcome.SUCCESS);
-        enabled.set(Set.of("action-a"));
-        taskManager.unregister(taskManager.register("transport", "action-a", new CancellableRequest("2")), TaskOutcome.SUCCESS);
-        enabled.set(Set.of());
-        taskManager.unregister(taskManager.register("transport", "action-a", new CancellableRequest("3")), TaskOutcome.SUCCESS);
-
-        assertEquals(List.of("action-a"), seen);
-    }
-
-    public void testOutcomeListenerEnabledCheckFailureDoesNotSkipOtherListeners() {
-        final TaskManager taskManager = taskManagerOnNode("local");
-        final AtomicBoolean secondCalled = new AtomicBoolean();
-        taskManager.addTaskOutcomeListener(new TaskOutcomeListener() {
-            @Override
-            public boolean isEnabled(String action) {
-                throw new RuntimeException("listener boom");
-            }
-
-            @Override
-            public void onTaskCompleted(Task task, TaskOutcome outcome) {}
-        });
-        taskManager.addTaskOutcomeListener(outcomeListener((task, outcome) -> secondCalled.set(true), "test"));
-        final Task task = taskManager.register("transport", "test", new CancellableRequest("1"));
-
-        assertSame(task, taskManager.unregister(task, TaskOutcome.SUCCESS));
-        assertTrue(secondCalled.get());
-        assertNull(taskManager.getTask(task.getId()));
-    }
-
-    /** A {@link TaskOutcomeListener} enabled for {@code actions} that hands each completion to {@code onCompleted}. */
-    public static TaskOutcomeListener outcomeListener(BiConsumer<Task, TaskOutcome> onCompleted, String... actions) {
-        final Set<String> enabled = Set.of(actions);
-        return new TaskOutcomeListener() {
-            @Override
-            public boolean isEnabled(String action) {
-                return enabled.contains(action);
-            }
-
-            @Override
-            public void onTaskCompleted(Task task, TaskOutcome outcome) {
-                onCompleted.accept(task, outcome);
-            }
-        };
     }
 
     /** A task manager on a node with id {@code nodeId}, as it is once the node has applied a cluster state. */

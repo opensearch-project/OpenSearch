@@ -11,18 +11,16 @@ package org.opensearch.transport;
 import org.opensearch.action.support.ChannelActionListener;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.transport.TransportResponse;
+import org.opensearch.tasks.ActionCompletionEvent;
+import org.opensearch.tasks.ActionCompletionListener;
+import org.opensearch.tasks.Task;
 import org.opensearch.tasks.TaskManager;
-import org.opensearch.tasks.TaskManagerTests;
-import org.opensearch.tasks.TaskOutcome;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.TestThreadPool;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.io.IOException;
 import java.util.Collections;
-import java.util.List;
-import java.util.Optional;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -35,17 +33,31 @@ public class RequestHandlerRegistryTests extends OpenSearchTestCase {
     private ThreadPool threadPool;
     private TaskManager taskManager;
     private final AtomicInteger completed = new AtomicInteger();
-    private final List<Optional<TaskOutcome>> outcomes = new CopyOnWriteArrayList<>();
+    private final AtomicInteger actionCompletionCalls = new AtomicInteger();
 
     @Override
     public void setUp() throws Exception {
         super.setUp();
         threadPool = new TestThreadPool(getTestName());
         taskManager = new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet());
-        taskManager.addTaskOutcomeListener(TaskManagerTests.outcomeListener((task, outcome) -> {
-            completed.incrementAndGet();
-            outcomes.add(Optional.ofNullable(outcome));
-        }, "internal:test"));
+        taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
+            @Override
+            public void onTaskCompleted(Task task) {
+                completed.incrementAndGet();
+            }
+        });
+        taskManager.actionCompletions().addListener(new ActionCompletionListener<Boolean>() {
+            @Override
+            public Boolean onActionStarted(String action) {
+                actionCompletionCalls.incrementAndGet();
+                return Boolean.TRUE;
+            }
+
+            @Override
+            public void onActionCompleted(ActionCompletionEvent event, Boolean state) {
+                actionCompletionCalls.incrementAndGet();
+            }
+        });
     }
 
     @Override
@@ -92,7 +104,7 @@ public class RequestHandlerRegistryTests extends OpenSearchTestCase {
         assertTrue(taskManager.getTasks().isEmpty());
     }
 
-    public void testInboundTaskCompletesWithoutOutcome() throws Exception {
+    public void testInboundTaskDoesNotReachActionCompletionListeners() throws Exception {
         TransportRequest request = new TransportRequest() {
         };
         boolean fail = randomBoolean();
@@ -105,7 +117,8 @@ public class RequestHandlerRegistryTests extends OpenSearchTestCase {
             }
         }).processMessageReceived(request, channel());
 
-        assertEquals(List.of(Optional.empty()), outcomes);
+        assertEquals(1, completed.get());
+        assertEquals(0, actionCompletionCalls.get());
         assertTrue(taskManager.getTasks().isEmpty());
     }
 }
