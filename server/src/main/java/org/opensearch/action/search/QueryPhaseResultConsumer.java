@@ -166,6 +166,11 @@ public class QueryPhaseResultConsumer extends ArraySearchPhaseResults<SearchPhas
     }
 
     @Override
+    public boolean hasReduceFailure() {
+        return pendingReduces.hasFailure();
+    }
+
+    @Override
     public SearchPhaseController.ReducedQueryPhase reduce() throws Exception {
         if (pendingReduces.hasPendingReduceTask()) {
             throw new AssertionError("partial reduce in-flight");

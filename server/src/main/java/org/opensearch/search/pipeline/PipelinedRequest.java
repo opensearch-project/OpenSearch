@@ -115,6 +115,10 @@ public final class PipelinedRequest extends SearchRequest {
         final String currentPhase,
         final String nextPhase
     ) {
+        // Failed reductions may have already released top docs. Let reduce() report the original failure.
+        if (searchPhaseResult.hasReduceFailure()) {
+            return;
+        }
         List<Pipeline> pipelines = getPipelines();
 
         // Run forward chain

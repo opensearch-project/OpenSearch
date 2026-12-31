@@ -25,18 +25,25 @@ import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.AliasMetadata;
 import org.opensearch.cluster.metadata.Metadata;
+import org.opensearch.common.breaker.TestCircuitBreaker;
+import org.opensearch.common.lucene.Lucene;
 import org.opensearch.common.lucene.search.TopDocsAndMaxScore;
 import org.opensearch.common.util.concurrent.AtomicArray;
 import org.opensearch.common.util.concurrent.OpenSearchExecutors;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.breaker.CircuitBreaker;
+import org.opensearch.core.common.breaker.CircuitBreakingException;
 import org.opensearch.core.common.breaker.NoopCircuitBreaker;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.xcontent.MediaTypeRegistry;
 import org.opensearch.index.query.TermQueryBuilder;
+import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
 import org.opensearch.search.SearchPhaseResult;
+import org.opensearch.search.aggregations.AggregationBuilders;
+import org.opensearch.search.aggregations.InternalAggregations;
+import org.opensearch.search.aggregations.metrics.InternalMax;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.search.query.QuerySearchResult;
 import org.opensearch.test.InternalAggregationTestCase;
@@ -44,6 +51,7 @@ import org.opensearch.test.InternalAggregationTestCase;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class PipelinedRequestTests extends SearchPipelineTestCase {
     public void testTransformRequest() throws Exception {
@@ -357,6 +365,55 @@ public class PipelinedRequestTests extends SearchPipelineTestCase {
         );
 
         assertSame(searchPhaseResults.getAtomicArray(), notTransformedSearchPhaseResult);
+    }
+
+    public void testPhaseProcessorDoesNotMaskCircuitBreakerFailure() throws Exception {
+        assertPhaseProcessorPreservesFailure(1);
+    }
+
+    public void testPhaseProcessorDoesNotMaskFailureWithLateShardResult() throws Exception {
+        assertPhaseProcessorPreservesFailure(2);
+    }
+
+    private void assertPhaseProcessorPreservesFailure(int shards) throws Exception {
+        SearchRequest request = new SearchRequest("index").source(
+            new SearchSourceBuilder().aggregation(AggregationBuilders.max("max").field("test"))
+                .searchPipelineSource(Map.of("phase_results_processors", List.of(Map.of("max_score", Map.of()))))
+        );
+        PipelinedRequest pipeline = createWithProcessors().resolvePipeline(request, null, indexNameExpressionResolver);
+        TestCircuitBreaker breaker = new TestCircuitBreaker();
+        breaker.startBreaking();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        try (
+            QueryPhaseResultConsumer results = new QueryPhaseResultConsumer(
+                pipeline,
+                OpenSearchExecutors.newDirectExecutorService(),
+                breaker,
+                new SearchPhaseController(writableRegistry(), s -> InternalAggregationTestCase.emptyReduceContextBuilder()),
+                SearchProgressListener.NOOP,
+                writableRegistry(),
+                shards,
+                failure::set
+            )
+        ) {
+            for (int i = 0; i < shards; i++) {
+                QuerySearchResult result = new QuerySearchResult();
+                result.setShardIndex(i);
+                result.topDocs(new TopDocsAndMaxScore(Lucene.EMPTY_TOP_DOCS, Float.NaN), new DocValueFormat[0]);
+                result.aggregations(InternalAggregations.from(List.of(new InternalMax("max", 23, DocValueFormat.RAW, null))));
+                results.consumeResult(result, () -> {});
+                assertTrue(result.hasConsumedTopDocs());
+            }
+
+            // The max_score processor reads topDocs, which were released when the breaker tripped.
+            pipeline.transformSearchPhaseResults(
+                results,
+                new MockSearchPhaseContext(shards),
+                SearchPhaseName.QUERY.getName(),
+                SearchPhaseName.FETCH.getName()
+            );
+            assertSame(failure.get(), expectThrows(CircuitBreakingException.class, results::reduce));
+        }
     }
 
     public void testTransformSearchPhaseWithSystemGeneratedPipeline() throws Exception {
