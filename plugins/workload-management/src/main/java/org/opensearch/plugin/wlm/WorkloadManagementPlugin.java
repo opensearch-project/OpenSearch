@@ -169,7 +169,8 @@ public class WorkloadManagementPlugin extends Plugin
             threadPool,
             attributeExtractorExtensions,
             wlmClusterSettingValuesProvider,
-            featureType
+            featureType,
+            clusterService
         );
         return List.of(refreshMechanism, featureType, rulePersistenceService);
     }
