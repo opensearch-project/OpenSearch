@@ -105,14 +105,29 @@ public class LagDetector {
         appliedStateTrackersByNode.clear();
     }
 
-    public void setAppliedVersion(final DiscoveryNode discoveryNode, final long appliedVersion) {
+    /**
+     * Records that {@code discoveryNode} applied {@code appliedVersion}.
+     *
+     * @return {@code true} if this is the first state version applied by {@code discoveryNode} under the current leader
+     */
+    public boolean setAppliedVersion(final DiscoveryNode discoveryNode, final long appliedVersion) {
         final NodeAppliedStateTracker nodeAppliedStateTracker = appliedStateTrackersByNode.get(discoveryNode);
         if (nodeAppliedStateTracker == null) {
             // Received an ack from a node that a later publication has removed (or we are no longer cluster-manager). No big deal.
             logger.trace("node {} applied version {} but this node's version is not being tracked", discoveryNode, appliedVersion);
+            return false;
         } else {
-            nodeAppliedStateTracker.increaseAppliedVersion(appliedVersion);
+            return nodeAppliedStateTracker.increaseAppliedVersion(appliedVersion);
         }
+    }
+
+    /**
+     * Returns {@code true} if {@code discoveryNode} is currently tracked and has applied at least one cluster state
+     * published by the current leader.
+     */
+    public boolean hasAppliedState(final DiscoveryNode discoveryNode) {
+        final NodeAppliedStateTracker nodeAppliedStateTracker = appliedStateTrackersByNode.get(discoveryNode);
+        return nodeAppliedStateTracker != null && nodeAppliedStateTracker.hasAppliedState();
     }
 
     public void startLagDetector(final long version) {
@@ -172,9 +187,15 @@ public class LagDetector {
             this.discoveryNode = discoveryNode;
         }
 
-        void increaseAppliedVersion(long appliedVersion) {
-            long maxAppliedVersion = this.appliedVersion.updateAndGet(v -> Math.max(v, appliedVersion));
+        boolean increaseAppliedVersion(long appliedVersion) {
+            long prevVersion = this.appliedVersion.getAndAccumulate(appliedVersion, Math::max);
+            long maxAppliedVersion = Math.max(prevVersion, appliedVersion);
             logger.trace("{} applied version {}, max now {}", this, appliedVersion, maxAppliedVersion);
+            return prevVersion == 0 && maxAppliedVersion > 0;
+        }
+
+        boolean hasAppliedState() {
+            return appliedVersion.get() > 0;
         }
 
         boolean appliedVersionLessThan(final long version) {

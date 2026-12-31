@@ -1844,6 +1844,120 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
         }
     }
 
+    /**
+     * Regression test for #24128: nodes that join during an election skip the joining-node validate-join check and may
+     * fail every published cluster state (e.g. missing a plugin for a {@code Metadata.Custom}). Such nodes must not be
+     * added to the voting configuration before they apply a state from the current leader; otherwise losing one good
+     * node leaves the cluster unable to commit any state.
+     */
+    public void testNodeFailingToApplyClusterStateDuringElectionIsNotAddedToVotingConfig() {
+        try (Cluster cluster = new Cluster(4)) {
+            cluster.runRandomly();
+            cluster.stabilise();
+
+            final ClusterNode originalLeader = cluster.getAnyLeader();
+
+            // Add two cluster-manager-eligible nodes that reject join validation and fail to apply any cluster state
+            // (simulating nodes lacking a plugin needed to deserialize a Metadata.Custom in cluster state).
+            final List<ClusterNode> brokenNodes = cluster.addNodes(2);
+            final Set<String> brokenNodeIds = brokenNodes.stream().map(ClusterNode::getId).collect(Collectors.toSet());
+            for (ClusterNode broken : brokenNodes) {
+                broken.allowClusterStateApplicationFailure();
+                broken.setClusterStateApplyResponse(ClusterStateApplyResponse.FAIL);
+                broken.extraJoinValidators.add((discoveryNode, clusterState) -> {
+                    throw new IllegalArgumentException("unable to deserialize Metadata.Custom");
+                });
+            }
+
+            // While the elected leader is active, it refuses their joins via validate-join.
+            cluster.runFor(10_000, "elected leader rejects broken nodes");
+            assertTrue(brokenNodes.stream().allMatch(ClusterNode::isCandidate));
+
+            // Disconnect the leader to trigger an election while the broken nodes are trying to join.
+            originalLeader.disconnect();
+            cluster.getAllNodesExcept(originalLeader).forEach(cn -> cn.onDisconnectEventFrom(originalLeader));
+            cluster.getAllNodesExcept(originalLeader).forEach(originalLeader::onDisconnectEventFrom);
+
+            cluster.runFor(
+                DEFAULT_DELAY_VARIABILITY + DEFAULT_ELECTION_DELAY + 3 * DEFAULT_CLUSTER_STATE_UPDATE_DELAY,
+                "election with broken joining nodes"
+            );
+
+            final List<ClusterNode> healthyRemaining = cluster.clusterNodes.stream()
+                .filter(cn -> cn != originalLeader && brokenNodes.contains(cn) == false)
+                .collect(Collectors.toList());
+            assertEquals(3, healthyRemaining.size());
+
+            final ClusterNode newLeader = healthyRemaining.stream()
+                .filter(ClusterNode::isLeader)
+                .findFirst()
+                .orElseThrow(() -> new AssertionError("expected one of the healthy nodes to be elected leader"));
+
+            final ClusterState leaderState = newLeader.getLastAppliedClusterState();
+            for (String brokenId : brokenNodeIds) {
+                assertFalse(
+                    "broken node ["
+                        + brokenId
+                        + "] must not enter lastAcceptedConfiguration: "
+                        + leaderState.getLastAcceptedConfiguration(),
+                    leaderState.getLastAcceptedConfiguration().getNodeIds().contains(brokenId)
+                );
+                assertFalse(
+                    "broken node ["
+                        + brokenId
+                        + "] must not enter lastCommittedConfiguration: "
+                        + leaderState.getLastCommittedConfiguration(),
+                    leaderState.getLastCommittedConfiguration().getNodeIds().contains(brokenId)
+                );
+            }
+
+            // Disconnect one more healthy node; the remaining two healthy nodes must still hold a voting quorum
+            // and be able to commit a new cluster state value.
+            final ClusterNode disconnectedFollower = healthyRemaining.stream().filter(cn -> cn != newLeader).findFirst().orElseThrow();
+            disconnectedFollower.disconnect();
+            cluster.getAllNodesExcept(disconnectedFollower).forEach(cn -> cn.onDisconnectEventFrom(disconnectedFollower));
+            cluster.getAllNodesExcept(disconnectedFollower).forEach(disconnectedFollower::onDisconnectEventFrom);
+
+            final long newValue = randomLong();
+            final AckCollector ackCollector = newLeader.submitValue(newValue);
+            cluster.runFor(2 * DEFAULT_CLUSTER_STATE_UPDATE_DELAY, "committing state with remaining healthy quorum");
+            assertTrue("expected leader to commit state after losing one healthy node", ackCollector.hasAckedSuccessfully(newLeader));
+            assertEquals(newValue, value(newLeader.getLastAppliedClusterState()));
+        }
+    }
+
+    public void testNodeAddedToVotingConfigOnceItAppliesStateAfterLateAck() {
+        try (Cluster cluster = new Cluster(3)) {
+            cluster.runRandomly();
+            cluster.stabilise();
+
+            // Add 2 more cluster-manager-eligible nodes; delay application on one until after initial publication completes.
+            final List<ClusterNode> addedNodes = cluster.addNodes(2);
+            final ClusterNode slowNode = addedNodes.get(0);
+            slowNode.setClusterStateApplyResponse(ClusterStateApplyResponse.HANG);
+
+            cluster.runFor(
+                defaultMillis(PUBLISH_TIMEOUT_SETTING) + 2 * DEFAULT_CLUSTER_STATE_UPDATE_DELAY,
+                "slow node hangs initial apply"
+            );
+
+            final ClusterNode leader = cluster.getAnyLeader();
+            assertFalse(
+                "slow node must not be added to voting config before applying a state",
+                leader.getLastAppliedClusterState().getLastAcceptedConfiguration().getNodeIds().contains(slowNode.getId())
+            );
+
+            // Allow the slow node to apply states; it should now enter the voting configuration (expanding 3 -> 5).
+            slowNode.setClusterStateApplyResponse(ClusterStateApplyResponse.SUCCEED);
+            cluster.stabilise();
+
+            assertEquals(5, cluster.getAnyLeader().getLastAppliedClusterState().getLastCommittedConfiguration().getNodeIds().size());
+            assertTrue(
+                cluster.getAnyLeader().getLastAppliedClusterState().getLastCommittedConfiguration().getNodeIds().contains(slowNode.getId())
+            );
+        }
+    }
+
     private ClusterState buildNewClusterStateWithVotingConfigExclusion(
         ClusterState currentState,
         Set<CoordinationMetadata.VotingConfigExclusion> newVotingConfigExclusion

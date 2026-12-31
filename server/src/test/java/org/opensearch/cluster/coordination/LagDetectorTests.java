@@ -264,4 +264,26 @@ public class LagDetectorTests extends OpenSearchTestCase {
         deterministicTaskQueue.runAllTasksInTimeOrder();
         assertThat(failedNodes, empty()); // nodes added after a lag detector was started are also ignored
     }
+
+    public void testHasAppliedStateAndFirstAppliedTransition() {
+        assertFalse(lagDetector.hasAppliedState(node1));
+        assertFalse(lagDetector.setAppliedVersion(node1, 1));
+
+        lagDetector.setTrackedNodes(Arrays.asList(node1, node2));
+        assertFalse(lagDetector.hasAppliedState(node1));
+        assertFalse(lagDetector.hasAppliedState(node2));
+
+        assertTrue(lagDetector.setAppliedVersion(node1, 5));
+        assertTrue(lagDetector.hasAppliedState(node1));
+        assertFalse(lagDetector.hasAppliedState(node2));
+
+        // Subsequent versions do not report first-applied transition again.
+        assertFalse(lagDetector.setAppliedVersion(node1, 6));
+        assertFalse(lagDetector.setAppliedVersion(node1, 4));
+        assertTrue(lagDetector.hasAppliedState(node1));
+
+        // Clearing tracked nodes resets applied-state tracking for a new leader term.
+        lagDetector.clearTrackedNodes();
+        assertFalse(lagDetector.hasAppliedState(node1));
+    }
 }
