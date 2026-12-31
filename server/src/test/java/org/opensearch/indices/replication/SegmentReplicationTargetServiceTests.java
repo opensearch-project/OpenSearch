@@ -19,6 +19,7 @@ import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.node.DiscoveryNode;
 import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.cluster.routing.IndexRoutingTable;
+import org.opensearch.cluster.routing.IndexShardRoutingTable;
 import org.opensearch.cluster.routing.RecoverySource;
 import org.opensearch.cluster.routing.RoutingTable;
 import org.opensearch.cluster.routing.ShardRouting;
@@ -27,11 +28,15 @@ import org.opensearch.cluster.routing.UnassignedInfo;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.CancellableThreads;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.common.breaker.CircuitBreaker;
+import org.opensearch.core.common.breaker.CircuitBreakingException;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.transport.TransportResponse;
 import org.opensearch.index.IndexService;
+import org.opensearch.index.IndexSettings;
 import org.opensearch.index.engine.NRTReplicationEngineFactory;
 import org.opensearch.index.engine.exec.EngineBackedIndexerFactory;
 import org.opensearch.index.engine.exec.coord.CatalogSnapshot;
@@ -49,6 +54,7 @@ import org.opensearch.indices.replication.common.ReplicationCollection;
 import org.opensearch.indices.replication.common.ReplicationFailedException;
 import org.opensearch.indices.replication.common.ReplicationLuceneIndex;
 import org.opensearch.indices.replication.common.ReplicationType;
+import org.opensearch.node.remotestore.RemoteStoreNodeAttribute;
 import org.opensearch.telemetry.tracing.noop.NoopTracer;
 import org.opensearch.test.junit.annotations.TestLogging;
 import org.opensearch.test.transport.CapturingTransport;
@@ -66,6 +72,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
@@ -937,6 +944,352 @@ public class SegmentReplicationTargetServiceTests extends IndexShardTestCase {
         SegmentReplicationTargetService spy = spy(sut);
         spy.clusterChanged(new ClusterChangedEvent("ignored", oldState, newState));
         verify(spy, times(1)).processLatestReceivedCheckpoint(eq(replicaShard), any());
+    }
+
+    public void testUpdateVisibleCheckpointRetriesAfterCircuitBreakerExhaustion() throws Exception {
+        final AtomicBoolean rejectWithBreaker = new AtomicBoolean(true);
+        final AtomicInteger rejectedAttempts = new AtomicInteger(0);
+        final AtomicReference<ReplicationCheckpoint> reportedCheckpoint = new AtomicReference<>();
+        final CountDownLatch acceptedLatch = new CountDownLatch(1);
+        final TransportService testTransportService = createFreshTransportService();
+
+        testTransportService.registerRequestHandler(
+            SegmentReplicationSourceService.Actions.UPDATE_VISIBLE_CHECKPOINT,
+            ThreadPool.Names.GENERIC,
+            UpdateVisibleCheckpointRequest::new,
+            (request, channel, task) -> {
+                if (rejectWithBreaker.get()) {
+                    rejectedAttempts.incrementAndGet();
+                    channel.sendResponse(
+                        new CircuitBreakingException("[parent] Data too large", 100, 50, CircuitBreaker.Durability.TRANSIENT)
+                    );
+                } else {
+                    reportedCheckpoint.set(request.getCheckpoint());
+                    channel.sendResponse(TransportResponse.Empty.INSTANCE);
+                    acceptedLatch.countDown();
+                }
+            }
+        );
+
+        final IndexShard remoteReplica = spyRemoteReplicaShard();
+        final ClusterService remoteClusterService = mockClusterServiceWithPrimary(remoteReplica.shardId(), localNode);
+        final RecoverySettings shortRetryRecoverySettings = new RecoverySettings(
+            Settings.builder()
+                .put(RecoverySettings.INDICES_RECOVERY_INTERNAL_ACTION_RETRY_TIMEOUT_SETTING.getKey(), TimeValue.timeValueMillis(250))
+                .build(),
+            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+        );
+        final SegmentReplicationTargetService targetService = new SegmentReplicationTargetService(
+            testThreadPool,
+            shortRetryRecoverySettings,
+            testTransportService,
+            mock(SegmentReplicationSourceFactory.class),
+            indicesService,
+            remoteClusterService,
+            new SegmentReplicator(testThreadPool)
+        );
+
+        try {
+            targetService.updateVisibleCheckpoint(1L, remoteReplica);
+
+            // Wait until initial RetryableTransportClient window has been exhausted and rescheduling kicks in.
+            assertBusy(() -> assertTrue(rejectedAttempts.get() >= 3), 10, TimeUnit.SECONDS);
+            assertEquals(1, targetService.pendingVisibleCheckpointUpdateCount());
+
+            // Clear circuit breaker without issuing any new write or checkpoint notification.
+            rejectWithBreaker.set(false);
+
+            assertTrue("Expected visible checkpoint retry to succeed after breaker cleared", acceptedLatch.await(10, TimeUnit.SECONDS));
+            assertEquals(remoteReplica.getLatestReplicationCheckpoint(), reportedCheckpoint.get());
+            assertBusy(() -> assertEquals(0, targetService.pendingVisibleCheckpointUpdateCount()));
+        } finally {
+            targetService.doStop();
+            testTransportService.close();
+        }
+    }
+
+    public void testUpdateVisibleCheckpointCoalescesPendingRetriesPerShard() throws Exception {
+        final AtomicBoolean rejectWithBreaker = new AtomicBoolean(true);
+        final CountDownLatch acceptedLatch = new CountDownLatch(1);
+        final AtomicReference<ReplicationCheckpoint> reportedCheckpoint = new AtomicReference<>();
+        final TransportService testTransportService = createFreshTransportService();
+
+        testTransportService.registerRequestHandler(
+            SegmentReplicationSourceService.Actions.UPDATE_VISIBLE_CHECKPOINT,
+            ThreadPool.Names.GENERIC,
+            UpdateVisibleCheckpointRequest::new,
+            (request, channel, task) -> {
+                if (rejectWithBreaker.get()) {
+                    channel.sendResponse(
+                        new CircuitBreakingException("[parent] Data too large", 100, 50, CircuitBreaker.Durability.TRANSIENT)
+                    );
+                } else {
+                    reportedCheckpoint.set(request.getCheckpoint());
+                    channel.sendResponse(TransportResponse.Empty.INSTANCE);
+                    acceptedLatch.countDown();
+                }
+            }
+        );
+
+        final IndexShard remoteReplica = spyRemoteReplicaShard();
+        final AtomicReference<ReplicationCheckpoint> currentCheckpoint = new AtomicReference<>(
+            remoteReplica.getLatestReplicationCheckpoint()
+        );
+        doAnswer(i -> currentCheckpoint.get()).when(remoteReplica).getLatestReplicationCheckpoint();
+        final ClusterService remoteClusterService = mockClusterServiceWithPrimary(remoteReplica.shardId(), localNode);
+        final RecoverySettings shortRetryRecoverySettings = new RecoverySettings(
+            Settings.builder()
+                .put(RecoverySettings.INDICES_RECOVERY_INTERNAL_ACTION_RETRY_TIMEOUT_SETTING.getKey(), TimeValue.timeValueMillis(250))
+                .build(),
+            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+        );
+        final SegmentReplicationTargetService targetService = new SegmentReplicationTargetService(
+            testThreadPool,
+            shortRetryRecoverySettings,
+            testTransportService,
+            mock(SegmentReplicationSourceFactory.class),
+            indicesService,
+            remoteClusterService,
+            new SegmentReplicator(testThreadPool)
+        );
+
+        try {
+            targetService.updateVisibleCheckpoint(1L, remoteReplica);
+            targetService.updateVisibleCheckpoint(2L, remoteReplica);
+            currentCheckpoint.set(aheadCheckpoint);
+            targetService.updateVisibleCheckpoint(3L, remoteReplica);
+
+            // Strictly bounded to a single pending entry per shard.
+            assertEquals(1, targetService.pendingVisibleCheckpointUpdateCount());
+
+            rejectWithBreaker.set(false);
+            assertTrue(acceptedLatch.await(10, TimeUnit.SECONDS));
+            assertEquals(aheadCheckpoint, reportedCheckpoint.get());
+            assertBusy(() -> assertEquals(0, targetService.pendingVisibleCheckpointUpdateCount()));
+        } finally {
+            targetService.doStop();
+            testTransportService.close();
+        }
+    }
+
+    public void testUpdateVisibleCheckpointCancelledOnShardClosePromotionAndStop() throws Exception {
+        final TransportService testTransportService = createFreshTransportService();
+        testTransportService.registerRequestHandler(
+            SegmentReplicationSourceService.Actions.UPDATE_VISIBLE_CHECKPOINT,
+            ThreadPool.Names.GENERIC,
+            UpdateVisibleCheckpointRequest::new,
+            (request, channel, task) -> channel.sendResponse(
+                new CircuitBreakingException("[parent] Data too large", 100, 50, CircuitBreaker.Durability.TRANSIENT)
+            )
+        );
+
+        final IndexShard remoteReplica = spyRemoteReplicaShard();
+        final ClusterService remoteClusterService = mockClusterServiceWithPrimary(remoteReplica.shardId(), localNode);
+        final RecoverySettings shortRetryRecoverySettings = new RecoverySettings(
+            Settings.builder()
+                .put(RecoverySettings.INDICES_RECOVERY_INTERNAL_ACTION_RETRY_TIMEOUT_SETTING.getKey(), TimeValue.timeValueMillis(250))
+                .build(),
+            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+        );
+        final SegmentReplicationTargetService targetService = new SegmentReplicationTargetService(
+            testThreadPool,
+            shortRetryRecoverySettings,
+            testTransportService,
+            mock(SegmentReplicationSourceFactory.class),
+            indicesService,
+            remoteClusterService,
+            new SegmentReplicator(testThreadPool)
+        );
+
+        try {
+            targetService.updateVisibleCheckpoint(1L, remoteReplica);
+            assertEquals(1, targetService.pendingVisibleCheckpointUpdateCount());
+            targetService.beforeIndexShardClosed(remoteReplica.shardId(), remoteReplica, remoteReplica.indexSettings().getSettings());
+            assertEquals(0, targetService.pendingVisibleCheckpointUpdateCount());
+
+            targetService.updateVisibleCheckpoint(2L, remoteReplica);
+            assertEquals(1, targetService.pendingVisibleCheckpointUpdateCount());
+            targetService.shardRoutingChanged(remoteReplica, remoteReplica.routingEntry(), primaryShard.routingEntry());
+            assertEquals(0, targetService.pendingVisibleCheckpointUpdateCount());
+
+            targetService.updateVisibleCheckpoint(3L, remoteReplica);
+            assertEquals(1, targetService.pendingVisibleCheckpointUpdateCount());
+            targetService.doStop();
+            assertEquals(0, targetService.pendingVisibleCheckpointUpdateCount());
+        } finally {
+            targetService.doStop();
+            testTransportService.close();
+        }
+    }
+
+    public void testUpdateVisibleCheckpointRetriesWhenPrimaryNodeTemporarilyUnavailable() throws Exception {
+        final CountDownLatch acceptedLatch = new CountDownLatch(1);
+        final TransportService testTransportService = createFreshTransportService();
+        testTransportService.registerRequestHandler(
+            SegmentReplicationSourceService.Actions.UPDATE_VISIBLE_CHECKPOINT,
+            ThreadPool.Names.GENERIC,
+            UpdateVisibleCheckpointRequest::new,
+            (request, channel, task) -> {
+                channel.sendResponse(TransportResponse.Empty.INSTANCE);
+                acceptedLatch.countDown();
+            }
+        );
+
+        final IndexShard remoteReplica = spyRemoteReplicaShard();
+        final AtomicReference<DiscoveryNode> primaryNodeRef = new AtomicReference<>(null);
+        final ClusterService dynamicClusterService = mock(ClusterService.class);
+        when(dynamicClusterService.getSettings()).thenReturn(Settings.EMPTY);
+        when(dynamicClusterService.state()).thenAnswer(invocation -> {
+            final DiscoveryNode node = primaryNodeRef.get();
+            final ShardRouting primaryRouting;
+            final DiscoveryNodes.Builder nodesBuilder = DiscoveryNodes.builder();
+            if (node == null) {
+                primaryRouting = ShardRouting.newUnassigned(
+                    remoteReplica.shardId(),
+                    true,
+                    RecoverySource.PeerRecoverySource.INSTANCE,
+                    new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, "unassigned")
+                );
+            } else {
+                nodesBuilder.add(node);
+                primaryRouting = ShardRouting.newUnassigned(
+                    remoteReplica.shardId(),
+                    true,
+                    RecoverySource.PeerRecoverySource.INSTANCE,
+                    new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, "started")
+                ).initialize(node.getId(), "primary-alloc", 0L).moveToStarted();
+            }
+            return ClusterState.builder(ClusterName.DEFAULT)
+                .nodes(nodesBuilder)
+                .routingTable(
+                    RoutingTable.builder()
+                        .add(IndexRoutingTable.builder(remoteReplica.shardId().getIndex()).addShard(primaryRouting).build())
+                        .build()
+                )
+                .build();
+        });
+
+        final RecoverySettings shortRetryRecoverySettings = new RecoverySettings(
+            Settings.builder()
+                .put(RecoverySettings.INDICES_RECOVERY_INTERNAL_ACTION_RETRY_TIMEOUT_SETTING.getKey(), TimeValue.timeValueMillis(200))
+                .build(),
+            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+        );
+        final SegmentReplicationTargetService targetService = new SegmentReplicationTargetService(
+            testThreadPool,
+            shortRetryRecoverySettings,
+            testTransportService,
+            mock(SegmentReplicationSourceFactory.class),
+            indicesService,
+            dynamicClusterService,
+            new SegmentReplicator(testThreadPool)
+        );
+
+        try {
+            targetService.updateVisibleCheckpoint(1L, remoteReplica);
+            assertEquals(1, targetService.pendingVisibleCheckpointUpdateCount());
+
+            primaryNodeRef.set(localNode);
+            assertTrue(acceptedLatch.await(10, TimeUnit.SECONDS));
+            assertBusy(() -> assertEquals(0, targetService.pendingVisibleCheckpointUpdateCount()));
+        } finally {
+            targetService.doStop();
+            testTransportService.close();
+        }
+    }
+
+    public void testUpdateVisibleCheckpointDoesNotRetryNonRetryableFailure() throws Exception {
+        final AtomicInteger attempts = new AtomicInteger(0);
+        final TransportService testTransportService = createFreshTransportService();
+        testTransportService.registerRequestHandler(
+            SegmentReplicationSourceService.Actions.UPDATE_VISIBLE_CHECKPOINT,
+            ThreadPool.Names.GENERIC,
+            UpdateVisibleCheckpointRequest::new,
+            (request, channel, task) -> {
+                attempts.incrementAndGet();
+                channel.sendResponse(new IllegalArgumentException("non-retryable"));
+            }
+        );
+
+        final IndexShard remoteReplica = spyRemoteReplicaShard();
+        final ClusterService remoteClusterService = mockClusterServiceWithPrimary(remoteReplica.shardId(), localNode);
+        final RecoverySettings shortRetryRecoverySettings = new RecoverySettings(
+            Settings.builder()
+                .put(RecoverySettings.INDICES_RECOVERY_INTERNAL_ACTION_RETRY_TIMEOUT_SETTING.getKey(), TimeValue.timeValueMillis(200))
+                .build(),
+            new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+        );
+        final SegmentReplicationTargetService targetService = new SegmentReplicationTargetService(
+            testThreadPool,
+            shortRetryRecoverySettings,
+            testTransportService,
+            mock(SegmentReplicationSourceFactory.class),
+            indicesService,
+            remoteClusterService,
+            new SegmentReplicator(testThreadPool)
+        );
+
+        try {
+            targetService.updateVisibleCheckpoint(1L, remoteReplica);
+            assertBusy(() -> assertEquals(0, targetService.pendingVisibleCheckpointUpdateCount()));
+            assertEquals(1, attempts.get());
+        } finally {
+            targetService.doStop();
+            testTransportService.close();
+        }
+    }
+
+    private TransportService createFreshTransportService() {
+        CapturingTransport transport = new CapturingTransport();
+        TransportService service = transport.createTransportService(
+            Settings.EMPTY,
+            testThreadPool,
+            TransportService.NOOP_TRANSPORT_INTERCEPTOR,
+            boundAddress -> localNode,
+            null,
+            Collections.emptySet(),
+            NoopTracer.INSTANCE
+        );
+        service.start();
+        service.acceptIncomingRequests();
+        return service;
+    }
+
+    private IndexShard spyRemoteReplicaShard() {
+        final IndexShard remoteReplica = spy(replicaShard);
+        final IndexSettings remoteIndexSettings = new IndexSettings(
+            replicaShard.indexSettings().getIndexMetadata(),
+            Settings.builder()
+                .put("node.attr." + RemoteStoreNodeAttribute.REMOTE_STORE_SEGMENT_REPOSITORY_NAME_ATTRIBUTE_KEY, "remote-repo")
+                .build()
+        );
+        assertTrue(remoteIndexSettings.isAssignedOnRemoteNode());
+        doReturn(remoteIndexSettings).when(remoteReplica).indexSettings();
+        return remoteReplica;
+    }
+
+    private ClusterService mockClusterServiceWithPrimary(ShardId shardId, DiscoveryNode primaryNode) {
+        final ClusterService mockClusterService = mock(ClusterService.class);
+        when(mockClusterService.getSettings()).thenReturn(Settings.EMPTY);
+        final ShardRouting primaryRouting = ShardRouting.newUnassigned(
+            shardId,
+            true,
+            RecoverySource.PeerRecoverySource.INSTANCE,
+            new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, "started")
+        ).initialize(primaryNode.getId(), "primary-alloc", 0L).moveToStarted();
+        final IndexShardRoutingTable shardRoutingTable = IndexRoutingTable.builder(shardId.getIndex())
+            .addShard(primaryRouting)
+            .build()
+            .shard(shardId.id());
+        final ClusterState mockClusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(DiscoveryNodes.builder().add(primaryNode))
+            .routingTable(
+                RoutingTable.builder().add(IndexRoutingTable.builder(shardId.getIndex()).addShard(primaryRouting).build()).build()
+            )
+            .build();
+        assertNotNull(shardRoutingTable);
+        when(mockClusterService.state()).thenReturn(mockClusterState);
+        return mockClusterService;
     }
 
     private MergedSegmentCheckpoint mockMergedSegmentCheckpoint(ReplicationCheckpoint checkpoint) {

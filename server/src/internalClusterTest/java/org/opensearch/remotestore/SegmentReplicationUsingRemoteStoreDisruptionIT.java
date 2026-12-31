@@ -15,21 +15,36 @@ import org.opensearch.cluster.routing.allocation.command.MoveAllocationCommand;
 import org.opensearch.common.Priority;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.core.common.breaker.CircuitBreaker;
+import org.opensearch.core.common.breaker.CircuitBreakingException;
 import org.opensearch.core.index.Index;
 import org.opensearch.index.IndexService;
+import org.opensearch.index.IndexSettings;
 import org.opensearch.index.ReplicationStats;
+import org.opensearch.index.SegmentReplicationShardStats;
 import org.opensearch.index.shard.IndexShard;
 import org.opensearch.indices.IndicesService;
+import org.opensearch.indices.recovery.RecoverySettings;
+import org.opensearch.indices.replication.SegmentReplicationSourceService;
 import org.opensearch.indices.replication.SegmentReplicationState;
 import org.opensearch.indices.replication.SegmentReplicationTarget;
 import org.opensearch.indices.replication.SegmentReplicationTargetService;
+import org.opensearch.plugins.Plugin;
 import org.opensearch.test.OpenSearchIntegTestCase;
 import org.opensearch.test.disruption.SlowClusterStateProcessing;
+import org.opensearch.test.transport.MockTransportService;
+import org.opensearch.transport.TransportService;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertAcked;
 
@@ -38,6 +53,13 @@ import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertAcked;
  */
 @OpenSearchIntegTestCase.ClusterScope(scope = OpenSearchIntegTestCase.Scope.TEST, numDataNodes = 0)
 public class SegmentReplicationUsingRemoteStoreDisruptionIT extends AbstractRemoteStoreMockRepositoryIntegTestCase {
+
+    @Override
+    protected Collection<Class<? extends Plugin>> nodePlugins() {
+        List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
+        plugins.add(MockTransportService.TestPlugin.class);
+        return plugins;
+    }
 
     @Override
     public Settings indexSettings() {
@@ -172,6 +194,97 @@ public class SegmentReplicationUsingRemoteStoreDisruptionIT extends AbstractRemo
         disruption.stopDisrupting();
         disableRepoConsistencyCheck("Remote Store Creates System Repository");
         cleanupRepo();
+    }
+
+    public void testUpdateVisibleCheckpointRecoversAfterCircuitBreakerRejection() throws Exception {
+        disableRepoConsistencyCheck("Remote Store Creates System Repository");
+        Path location = randomRepoPath().toAbsolutePath();
+        Settings nodeSettings = Settings.builder()
+            .put(buildRemoteStoreNodeAttributes(location, 0d, "metadata", Long.MAX_VALUE))
+            .put(RecoverySettings.INDICES_RECOVERY_INTERNAL_ACTION_RETRY_TIMEOUT_SETTING.getKey(), TimeValue.timeValueSeconds(1))
+            .build();
+        internalCluster().startClusterManagerOnlyNode(nodeSettings);
+        internalCluster().startDataOnlyNodes(2, nodeSettings);
+        final Settings idxSettings = Settings.builder()
+            .put(indexSettings())
+            .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 1)
+            .put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), -1)
+            .build();
+        createIndex(INDEX_NAME, idxSettings);
+        ensureGreen(INDEX_NAME);
+
+        final Set<String> dataNodeNames = internalCluster().getDataNodeNames();
+        final String primaryNode = getNode(dataNodeNames, true);
+        final String replicaNode = getNode(dataNodeNames, false);
+        final IndexShard primaryShard = getIndexShard(primaryNode, INDEX_NAME);
+        final IndexShard replicaShard = getIndexShard(replicaNode, INDEX_NAME);
+        final SegmentReplicationTargetService targetService = internalCluster().getInstance(
+            SegmentReplicationTargetService.class,
+            replicaNode
+        );
+
+        final MockTransportService primaryTransportService = (MockTransportService) internalCluster().getInstance(
+            TransportService.class,
+            primaryNode
+        );
+        final AtomicBoolean rejectReports = new AtomicBoolean(true);
+        final AtomicInteger rejectedCount = new AtomicInteger(0);
+        final AtomicInteger acceptedCount = new AtomicInteger(0);
+        final AtomicLong firstRejectionNanos = new AtomicLong(-1L);
+
+        primaryTransportService.addRequestHandlingBehavior(
+            SegmentReplicationSourceService.Actions.UPDATE_VISIBLE_CHECKPOINT,
+            (handler, request, channel, task) -> {
+                if (rejectReports.get()) {
+                    firstRejectionNanos.compareAndSet(-1L, System.nanoTime());
+                    rejectedCount.incrementAndGet();
+                    throw new CircuitBreakingException("[parent] Data too large", 100, 50, CircuitBreaker.Durability.TRANSIENT);
+                }
+                acceptedCount.incrementAndGet();
+                handler.messageReceived(request, channel, task);
+            }
+        );
+
+        try {
+            client().prepareIndex(INDEX_NAME).setId("1").setSource("foo", "bar").get();
+            refresh(INDEX_NAME);
+
+            // Wait until the replica downloads the new segments and initial report retries have been exhausted (> 1s).
+            assertBusy(() -> {
+                assertEquals(
+                    primaryShard.getLatestReplicationCheckpoint().getSegmentInfosVersion(),
+                    replicaShard.getLatestReplicationCheckpoint().getSegmentInfosVersion()
+                );
+                assertTrue(rejectedCount.get() >= 2);
+                assertTrue(firstRejectionNanos.get() > 0);
+                assertTrue(System.nanoTime() - firstRejectionNanos.get() > TimeUnit.SECONDS.toNanos(2));
+            }, 30, TimeUnit.SECONDS);
+
+            // Primary still reports checkpoint and byte lag while circuit breaker rejects checkpoint reports.
+            Set<SegmentReplicationShardStats> laggingReplicaStats = primaryShard.getReplicationStatsForTrackedReplicas();
+            assertEquals(1, laggingReplicaStats.size());
+            SegmentReplicationShardStats laggingStat = laggingReplicaStats.iterator().next();
+            assertTrue("Expected primary to report checkpoints behind > 0", laggingStat.getCheckpointsBehindCount() > 0L);
+            assertTrue("Expected primary to report bytes behind > 0", laggingStat.getBytesBehindCount() > 0L);
+            assertEquals(1, targetService.pendingVisibleCheckpointUpdateCount());
+
+            // Clear circuit breaker pressure without issuing another write, refresh, or checkpoint publish.
+            rejectReports.set(false);
+
+            assertBusy(() -> {
+                assertTrue(acceptedCount.get() >= 1);
+                Set<SegmentReplicationShardStats> recoveredReplicaStats = primaryShard.getReplicationStatsForTrackedReplicas();
+                assertEquals(1, recoveredReplicaStats.size());
+                SegmentReplicationShardStats recoveredStat = recoveredReplicaStats.iterator().next();
+                assertEquals(0L, recoveredStat.getCheckpointsBehindCount());
+                assertEquals(0L, recoveredStat.getBytesBehindCount());
+                assertEquals(0, targetService.pendingVisibleCheckpointUpdateCount());
+            }, 30, TimeUnit.SECONDS);
+        } finally {
+            primaryTransportService.clearAllRules();
+            disableRepoConsistencyCheck("Remote Store Creates System Repository");
+            cleanupRepo();
+        }
     }
 
     private String getNode(Set<String> dataNodeNames, boolean primary) {
