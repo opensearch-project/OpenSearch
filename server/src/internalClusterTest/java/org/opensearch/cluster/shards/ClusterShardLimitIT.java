@@ -314,24 +314,24 @@ public class ClusterShardLimitIT extends ParameterizedStaticSettingsOpenSearchIn
     }
 
     public void testCreateIndexWithMaxClusterShardSetting() {
-        int maxAllowedShardsPerNode = startTestNodes(3);
-        setMaxShardLimit(maxAllowedShardsPerNode, getShardsPerNodeKey());
-
-        // Always keep
-        int maxAllowedShardsPerCluster = maxAllowedShardsPerNode * 1000;
-        int extraShardCount = 1;
-        // Getting total active shards in the cluster.
+        assumeFalse("The test exercises the local shard limits", WRITABLE_WARM_INDEX_SETTING.get(settings));
+        startTestNodes(3);
         int currentActiveShards = client().admin().cluster().prepareHealth().get().getActiveShards();
-        try {
-            setMaxShardLimit(maxAllowedShardsPerCluster, SETTING_MAX_SHARDS_PER_CLUSTER_KEY);
-            prepareCreate("test_index_with_cluster_shard_limit").setSettings(
-                Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, extraShardCount).put(SETTING_NUMBER_OF_REPLICAS, 0).build()
-            ).get();
-        } catch (final IllegalArgumentException ex) {
-            verifyException(maxAllowedShardsPerCluster, currentActiveShards, extraShardCount, ex);
-        } finally {
-            setMaxShardLimit(-1, SETTING_MAX_SHARDS_PER_CLUSTER_KEY);
-        }
+        int clusterLimit = currentActiveShards + 1;
+        setMaxShardLimit(clusterLimit + 1, getShardsPerNodeKey());
+        setMaxShardLimit(clusterLimit, SETTING_MAX_SHARDS_PER_CLUSTER_KEY);
+
+        Settings singleShard = Settings.builder()
+            .put(indexSettings())
+            .put(SETTING_NUMBER_OF_SHARDS, 1)
+            .put(SETTING_NUMBER_OF_REPLICAS, 0)
+            .build();
+        prepareCreate("at_cluster_shard_limit").setSettings(singleShard).get();
+        IllegalArgumentException error = expectThrows(
+            IllegalArgumentException.class,
+            () -> prepareCreate("over_cluster_shard_limit").setSettings(singleShard).get()
+        );
+        verifyException(clusterLimit, clusterLimit, 1, error);
     }
 
     /**
