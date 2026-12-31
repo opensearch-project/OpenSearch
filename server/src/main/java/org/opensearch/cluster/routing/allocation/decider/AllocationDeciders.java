@@ -183,6 +183,15 @@ public class AllocationDeciders extends AllocationDecider {
     }
 
     @Override
+    public int maxAutoExpandCopies(IndexMetadata indexMetadata, Collection<DiscoveryNode> eligibleNodes, RoutingAllocation allocation) {
+        int maxCopies = eligibleNodes.size();
+        for (AllocationDecider allocationDecider : allocations) {
+            maxCopies = Math.min(maxCopies, allocationDecider.maxAutoExpandCopies(indexMetadata, eligibleNodes, allocation));
+        }
+        return maxCopies;
+    }
+
+    @Override
     public Decision canAllocate(ShardRouting shardRouting, RoutingAllocation allocation) {
         Decision.Multi ret = new Decision.Multi();
         for (AllocationDecider allocationDecider : allocations) {

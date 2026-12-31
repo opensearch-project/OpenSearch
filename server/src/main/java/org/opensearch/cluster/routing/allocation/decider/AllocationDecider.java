@@ -40,6 +40,8 @@ import org.opensearch.cluster.routing.allocation.RoutingAllocation;
 import org.opensearch.cluster.routing.allocation.decider.Decision.Type;
 import org.opensearch.common.annotation.PublicApi;
 
+import java.util.Collection;
+
 /**
  * {@link AllocationDecider} is an abstract base class that allows to make
  * dynamic cluster- or index-wide shard allocation decisions on a per-node
@@ -96,6 +98,14 @@ public abstract class AllocationDecider {
      */
     public Decision shouldAutoExpandToNode(IndexMetadata indexMetadata, DiscoveryNode node, RoutingAllocation allocation) {
         return Decision.ALWAYS;
+    }
+
+    /**
+     * Returns the maximum number of shard copies that can be auto-expanded across the given eligible data nodes
+     * at this state of the {@link RoutingAllocation}. The default is {@code eligibleNodes.size()}.
+     */
+    public int maxAutoExpandCopies(IndexMetadata indexMetadata, Collection<DiscoveryNode> eligibleNodes, RoutingAllocation allocation) {
+        return eligibleNodes.size();
     }
 
     /**
