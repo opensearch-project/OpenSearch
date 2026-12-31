@@ -11,24 +11,31 @@ package org.opensearch.indices.replication;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.message.ParameterizedMessage;
+import org.apache.lucene.store.AlreadyClosedException;
 import org.opensearch.ExceptionsHelper;
 import org.opensearch.action.support.ChannelActionListener;
 import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterStateListener;
 import org.opensearch.cluster.node.DiscoveryNode;
+import org.opensearch.cluster.routing.IndexShardRoutingTable;
 import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.lifecycle.AbstractLifecycleComponent;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.unit.TimeValue;
 import org.opensearch.common.util.CancellableThreads;
 import org.opensearch.core.action.ActionListener;
+import org.opensearch.core.common.breaker.CircuitBreakingException;
+import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.transport.TransportResponse;
+import org.opensearch.index.IndexNotFoundException;
 import org.opensearch.index.IndexService;
 import org.opensearch.index.shard.IndexEventListener;
 import org.opensearch.index.shard.IndexShard;
 import org.opensearch.index.shard.IndexShardState;
+import org.opensearch.index.shard.ShardNotFoundException;
 import org.opensearch.indices.IndicesService;
 import org.opensearch.indices.recovery.FileChunkRequest;
 import org.opensearch.indices.recovery.ForceSyncRequest;
@@ -42,7 +49,13 @@ import org.opensearch.indices.replication.common.ReplicationFailedException;
 import org.opensearch.indices.replication.common.ReplicationListener;
 import org.opensearch.indices.replication.common.ReplicationState;
 import org.opensearch.tasks.Task;
+import org.opensearch.threadpool.Scheduler;
 import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.transport.ConnectTransportException;
+import org.opensearch.transport.NodeDisconnectedException;
+import org.opensearch.transport.NodeNotConnectedException;
+import org.opensearch.transport.ReceiveTimeoutTransportException;
+import org.opensearch.transport.SendRequestTransportException;
 import org.opensearch.transport.TransportChannel;
 import org.opensearch.transport.TransportRequestHandler;
 import org.opensearch.transport.TransportRequestOptions;
@@ -50,8 +63,10 @@ import org.opensearch.transport.TransportService;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -67,6 +82,11 @@ public class SegmentReplicationTargetService extends AbstractLifecycleComponent 
 
     private static final Logger logger = LogManager.getLogger(SegmentReplicationTargetService.class);
 
+    private static final long MIN_VISIBLE_CHECKPOINT_RETRY_DELAY_MS = 100L;
+    private static final long INITIAL_VISIBLE_CHECKPOINT_RETRY_DELAY_MS = 1000L;
+    private static final long MAX_VISIBLE_CHECKPOINT_RETRY_DELAY_MS = 30_000L;
+    private static final int MAX_VISIBLE_CHECKPOINT_BACKOFF_SHIFT = 10;
+
     private final ThreadPool threadPool;
     private final RecoverySettings recoverySettings;
 
@@ -76,6 +96,8 @@ public class SegmentReplicationTargetService extends AbstractLifecycleComponent 
     private final ClusterService clusterService;
     private final TransportService transportService;
     private final SegmentReplicator replicator;
+    private final Map<ShardId, PendingVisibleCheckpointUpdate> pendingVisibleCheckpointUpdates = new ConcurrentHashMap<>();
+    private volatile boolean stopped = false;
 
     /**
      * The internal actions
@@ -169,6 +191,7 @@ public class SegmentReplicationTargetService extends AbstractLifecycleComponent 
 
     @Override
     protected void doStart() {
+        stopped = false;
         if (DiscoveryNode.isDataNode(clusterService.getSettings())) {
             clusterService.addListener(this);
         }
@@ -176,6 +199,8 @@ public class SegmentReplicationTargetService extends AbstractLifecycleComponent 
 
     @Override
     protected void doStop() {
+        stopped = true;
+        cancelAllPendingVisibleCheckpointUpdates();
         if (DiscoveryNode.isDataNode(clusterService.getSettings())) {
             assert replicator.size() == 0 : "Replication collection should be empty on shutdown";
             clusterService.removeListener(this);
@@ -206,8 +231,11 @@ public class SegmentReplicationTargetService extends AbstractLifecycleComponent 
                                 .shardRoutingTable(shard.shardId())
                                 .primaryShard()
                                 .currentNodeId();
-                            if (previousNode.equals(currentNode) == false) {
-                                processLatestReceivedCheckpoint(shard, Thread.currentThread());
+                            if (Objects.equals(previousNode, currentNode) == false && currentNode != null) {
+                                if (processLatestReceivedCheckpoint(shard, Thread.currentThread()) == false
+                                    && pendingVisibleCheckpointUpdates.containsKey(shard.shardId())) {
+                                    updateVisibleCheckpoint(NO_OPS_PERFORMED, shard);
+                                }
                             }
                         }
                     }
@@ -222,6 +250,7 @@ public class SegmentReplicationTargetService extends AbstractLifecycleComponent 
     @Override
     public void beforeIndexShardClosed(ShardId shardId, @Nullable IndexShard indexShard, Settings indexSettings) {
         if (indexShard != null && indexShard.indexSettings().isSegRepEnabledOrRemoteNode()) {
+            cancelPendingVisibleCheckpointUpdate(shardId);
             replicator.cancel(indexShard.shardId(), "Shard closing");
         }
     }
@@ -233,6 +262,7 @@ public class SegmentReplicationTargetService extends AbstractLifecycleComponent 
     @Override
     public void afterIndexShardClosed(ShardId shardId, @Nullable IndexShard indexShard, Settings indexSettings) {
         if (indexShard != null) {
+            cancelPendingVisibleCheckpointUpdate(shardId);
             replicator.cancel(shardId, "Shard closed");
         }
     }
@@ -258,6 +288,7 @@ public class SegmentReplicationTargetService extends AbstractLifecycleComponent 
             && indexShard.indexSettings().isSegRepEnabledOrRemoteNode()
             && oldRouting.primary() == false
             && newRouting.primary()) {
+            cancelPendingVisibleCheckpointUpdate(indexShard.shardId());
             replicator.cancel(indexShard.shardId(), "Shard has been promoted to primary");
         }
     }
@@ -449,14 +480,70 @@ public class SegmentReplicationTargetService extends AbstractLifecycleComponent 
         if (replicaShard.indexSettings().isAssignedOnRemoteNode() == false) {
             return;
         }
-        ShardRouting primaryShard = clusterService.state().routingTable().shardRoutingTable(replicaShard.shardId()).primaryShard();
+        final ShardId shardId = replicaShard.shardId();
+        if (stopped || isReplicaEligibleForCheckpointUpdate(replicaShard) == false) {
+            cancelPendingVisibleCheckpointUpdate(shardId);
+            return;
+        }
+        final PendingVisibleCheckpointUpdate pending = new PendingVisibleCheckpointUpdate(replicaShard, replicationId, 0);
+        final PendingVisibleCheckpointUpdate previous = pendingVisibleCheckpointUpdates.put(shardId, pending);
+        if (previous != null) {
+            previous.cancel();
+        }
+        if (isActivePending(pending) == false) {
+            pendingVisibleCheckpointUpdates.remove(shardId, pending);
+            pending.cancel();
+            return;
+        }
+        sendVisibleCheckpointUpdate(pending);
+    }
 
+    private void sendVisibleCheckpointUpdate(PendingVisibleCheckpointUpdate pending) {
+        final ShardId shardId = pending.shardId;
+        final IndexShard replicaShard = pending.replicaShard;
+        if (isActivePending(pending) == false) {
+            pendingVisibleCheckpointUpdates.remove(shardId, pending);
+            return;
+        }
+        final IndexShardRoutingTable shardRoutingTable;
+        try {
+            shardRoutingTable = clusterService.state().routingTable().shardRoutingTable(shardId);
+        } catch (IndexNotFoundException | ShardNotFoundException e) {
+            logger.debug(
+                () -> new ParameterizedMessage(
+                    "Stopping visible checkpoint updates for replica {} as routing entry no longer exists",
+                    shardId
+                ),
+                e
+            );
+            pendingVisibleCheckpointUpdates.remove(shardId, pending);
+            return;
+        }
+        final ShardRouting primaryShard = shardRoutingTable == null ? null : shardRoutingTable.primaryShard();
+        final DiscoveryNode primaryNode = primaryShard == null || primaryShard.currentNodeId() == null
+            ? null
+            : getPrimaryNode(primaryShard);
+        if (primaryNode == null) {
+            logger.debug(
+                () -> new ParameterizedMessage("Primary node unavailable for replica {}, scheduling visible checkpoint retry", shardId)
+            );
+            scheduleVisibleCheckpointRetry(pending);
+            return;
+        }
+
+        final ReplicationCheckpoint checkpoint;
+        try {
+            checkpoint = replicaShard.getLatestReplicationCheckpoint();
+        } catch (AlreadyClosedException e) {
+            pendingVisibleCheckpointUpdates.remove(shardId, pending);
+            return;
+        }
         final UpdateVisibleCheckpointRequest request = new UpdateVisibleCheckpointRequest(
-            replicationId,
+            pending.replicationId,
             replicaShard.routingEntry().allocationId().getId(),
             primaryShard.shardId(),
-            getPrimaryNode(primaryShard),
-            replicaShard.getLatestReplicationCheckpoint()
+            primaryNode,
+            checkpoint
         );
 
         final TransportRequestOptions options = TransportRequestOptions.builder()
@@ -465,24 +552,31 @@ public class SegmentReplicationTargetService extends AbstractLifecycleComponent 
         logger.trace(
             () -> new ParameterizedMessage(
                 "Updating Primary shard that replica {}-{} is synced to checkpoint {}",
-                replicaShard.shardId(),
+                shardId,
                 replicaShard.routingEntry().allocationId(),
                 request.getCheckpoint()
             )
         );
-        RetryableTransportClient transportClient = new RetryableTransportClient(
+        final RetryableTransportClient transportClient = new RetryableTransportClient(
             transportService,
-            getPrimaryNode(primaryShard),
+            primaryNode,
             recoverySettings.internalActionRetryTimeout(),
             logger
         );
+        pending.transportClient = transportClient;
+        if (isActivePending(pending) == false) {
+            transportClient.cancel();
+            pendingVisibleCheckpointUpdates.remove(shardId, pending);
+            return;
+        }
         final ActionListener<Void> listener = new ActionListener<>() {
             @Override
             public void onResponse(Void unused) {
+                pendingVisibleCheckpointUpdates.remove(shardId, pending);
                 logger.trace(
                     () -> new ParameterizedMessage(
                         "Successfully updated replication checkpoint {} for replica {}",
-                        replicaShard.shardId(),
+                        shardId,
                         request.getCheckpoint()
                     )
                 );
@@ -490,14 +584,39 @@ public class SegmentReplicationTargetService extends AbstractLifecycleComponent 
 
             @Override
             public void onFailure(Exception e) {
-                logger.error(
-                    () -> new ParameterizedMessage(
-                        "Failed to update visible checkpoint for replica {}, {}:",
-                        replicaShard.shardId(),
-                        request.getCheckpoint()
-                    ),
-                    e
-                );
+                if (isActivePending(pending) == false) {
+                    pendingVisibleCheckpointUpdates.remove(shardId, pending);
+                    logger.debug(
+                        () -> new ParameterizedMessage(
+                            "Cancelled visible checkpoint update for replica {}, {}",
+                            shardId,
+                            request.getCheckpoint()
+                        ),
+                        e
+                    );
+                    return;
+                }
+                if (isRetryableVisibleCheckpointFailure(e)) {
+                    logger.warn(
+                        () -> new ParameterizedMessage(
+                            "Failed to update visible checkpoint for replica {}, {}; scheduling retry",
+                            shardId,
+                            request.getCheckpoint()
+                        ),
+                        e
+                    );
+                    scheduleVisibleCheckpointRetry(pending);
+                } else {
+                    pendingVisibleCheckpointUpdates.remove(shardId, pending);
+                    logger.error(
+                        () -> new ParameterizedMessage(
+                            "Failed to update visible checkpoint for replica {}, {}:",
+                            shardId,
+                            request.getCheckpoint()
+                        ),
+                        e
+                    );
+                }
             }
         };
 
@@ -508,6 +627,128 @@ public class SegmentReplicationTargetService extends AbstractLifecycleComponent 
             ActionListener.map(listener, r -> null),
             in -> TransportResponse.Empty.INSTANCE
         );
+    }
+
+    private void scheduleVisibleCheckpointRetry(PendingVisibleCheckpointUpdate pending) {
+        final ShardId shardId = pending.shardId;
+        if (isActivePending(pending) == false) {
+            pendingVisibleCheckpointUpdates.remove(shardId, pending);
+            return;
+        }
+        final TimeValue delay = computeVisibleCheckpointRetryDelay(pending.retryAttempt);
+        try {
+            final Scheduler.Cancellable cancellable = threadPool.schedule(() -> {
+                if (isActivePending(pending) == false) {
+                    pendingVisibleCheckpointUpdates.remove(shardId, pending);
+                    return;
+                }
+                final PendingVisibleCheckpointUpdate next = new PendingVisibleCheckpointUpdate(
+                    pending.replicaShard,
+                    pending.replicationId,
+                    Math.min(pending.retryAttempt + 1, MAX_VISIBLE_CHECKPOINT_BACKOFF_SHIFT)
+                );
+                if (pendingVisibleCheckpointUpdates.replace(shardId, pending, next) == false) {
+                    return;
+                }
+                sendVisibleCheckpointUpdate(next);
+            }, delay, ThreadPool.Names.GENERIC);
+            pending.scheduledRetry = cancellable;
+            if (isActivePending(pending) == false) {
+                cancellable.cancel();
+                pendingVisibleCheckpointUpdates.remove(shardId, pending);
+            }
+        } catch (OpenSearchRejectedExecutionException | IllegalStateException e) {
+            logger.debug(() -> new ParameterizedMessage("Unable to schedule visible checkpoint retry for shard {}", shardId), e);
+            pendingVisibleCheckpointUpdates.remove(shardId, pending);
+        }
+    }
+
+    private boolean isActivePending(PendingVisibleCheckpointUpdate pending) {
+        return pending.cancelled == false
+            && stopped == false
+            && isReplicaEligibleForCheckpointUpdate(pending.replicaShard)
+            && pendingVisibleCheckpointUpdates.get(pending.shardId) == pending;
+    }
+
+    private TimeValue computeVisibleCheckpointRetryDelay(int retryAttempt) {
+        final long baseDelayMs = Math.max(
+            MIN_VISIBLE_CHECKPOINT_RETRY_DELAY_MS,
+            Math.min(recoverySettings.internalActionRetryTimeout().millis(), INITIAL_VISIBLE_CHECKPOINT_RETRY_DELAY_MS)
+        );
+        final int shift = Math.min(retryAttempt, MAX_VISIBLE_CHECKPOINT_BACKOFF_SHIFT);
+        final long delayMs = Math.min(baseDelayMs << shift, MAX_VISIBLE_CHECKPOINT_RETRY_DELAY_MS);
+        return TimeValue.timeValueMillis(delayMs);
+    }
+
+    private static boolean isReplicaEligibleForCheckpointUpdate(IndexShard replicaShard) {
+        return replicaShard != null && replicaShard.state() != IndexShardState.CLOSED && replicaShard.routingEntry().primary() == false;
+    }
+
+    static boolean isRetryableVisibleCheckpointFailure(Exception e) {
+        if (ExceptionsHelper.unwrap(e, CancellableThreads.ExecutionCancelledException.class) != null) {
+            return false;
+        }
+        final Throwable cause = ExceptionsHelper.unwrapCause(e);
+        return cause instanceof CircuitBreakingException
+            || cause instanceof OpenSearchRejectedExecutionException
+            || cause instanceof ConnectTransportException
+            || cause instanceof ReceiveTimeoutTransportException
+            || cause instanceof NodeDisconnectedException
+            || cause instanceof NodeNotConnectedException
+            || cause instanceof IndexNotFoundException
+            || cause instanceof ShardNotFoundException
+            || e instanceof SendRequestTransportException;
+    }
+
+    private void cancelPendingVisibleCheckpointUpdate(ShardId shardId) {
+        final PendingVisibleCheckpointUpdate pending = pendingVisibleCheckpointUpdates.remove(shardId);
+        if (pending != null) {
+            pending.cancel();
+        }
+    }
+
+    private void cancelAllPendingVisibleCheckpointUpdates() {
+        for (ShardId shardId : pendingVisibleCheckpointUpdates.keySet()) {
+            cancelPendingVisibleCheckpointUpdate(shardId);
+        }
+    }
+
+    // visible for testing
+    public int pendingVisibleCheckpointUpdateCount() {
+        return pendingVisibleCheckpointUpdates.size();
+    }
+
+    private static final class PendingVisibleCheckpointUpdate {
+        private final ShardId shardId;
+        private final IndexShard replicaShard;
+        private final long replicationId;
+        private final int retryAttempt;
+        private volatile RetryableTransportClient transportClient;
+        private volatile Scheduler.Cancellable scheduledRetry;
+        private volatile boolean cancelled;
+
+        private PendingVisibleCheckpointUpdate(IndexShard replicaShard, long replicationId, int retryAttempt) {
+            this.shardId = replicaShard.shardId();
+            this.replicaShard = replicaShard;
+            this.replicationId = replicationId;
+            this.retryAttempt = retryAttempt;
+        }
+
+        private void cancel() {
+            cancelled = true;
+            final Scheduler.Cancellable retry = scheduledRetry;
+            if (retry != null) {
+                retry.cancel();
+            }
+            final RetryableTransportClient client = transportClient;
+            if (client != null) {
+                try {
+                    client.cancel();
+                } catch (OpenSearchRejectedExecutionException e) {
+                    logger.debug("Unable to cancel in-flight visible checkpoint transport client during shutdown", e);
+                }
+            }
+        }
     }
 
     private DiscoveryNode getPrimaryNode(ShardRouting primaryShard) {
