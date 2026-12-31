@@ -39,6 +39,7 @@ import org.opensearch.common.inject.Inject;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.io.stream.Writeable;
 import org.opensearch.tasks.Task;
+import org.opensearch.tasks.TaskResourceTrackingService;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.TransportService;
 import org.opensearch.wlm.WorkloadGroupTask;
@@ -83,7 +84,15 @@ public class TransportSearchScrollAction extends HandledTransportAction<SearchSc
         searchExecutionGate.execute(task, request, listener, admittedListener -> executeScroll(task, request, admittedListener));
     }
 
-    private void executeScroll(Task task, SearchScrollRequest request, ActionListener<SearchResponse> listener) {
+    private void executeScroll(Task task, SearchScrollRequest request, ActionListener<SearchResponse> originalListener) {
+        // Shard-level resource usages are piggybacked on the response headers of every scroll phase. Unlike the search
+        // action, nothing consumes them here, so drop them before completing the request. Otherwise they are returned to
+        // the caller, and a caller that preserves its thread context across pages (e.g. reindex, update-by-query and
+        // delete-by-query) accumulates them without bound and re-sends them with every subsequent transport request.
+        final ActionListener<SearchResponse> listener = ActionListener.runBefore(
+            originalListener,
+            () -> threadPool.getThreadContext().removeResponseHeader(TaskResourceTrackingService.TASK_RESOURCE_USAGE)
+        );
         try {
             ParsedScrollId scrollId = request.parseScrollId();
             Runnable action;

@@ -22,10 +22,13 @@ import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.TransportService;
 
 import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.opensearch.tasks.TaskResourceTrackingService.TASK_RESOURCE_USAGE;
 import static org.mockito.Mockito.mock;
 
 public class TransportSearchScrollActionTests extends OpenSearchTestCase {
@@ -61,32 +64,59 @@ public class TransportSearchScrollActionTests extends OpenSearchTestCase {
         assertTrue(failure instanceof IllegalArgumentException);
     }
 
+    public void testShardResourceUsageHeaderIsRemovedBeforeCompletion() {
+        ThreadPool threadPool = new TestThreadPool(getTestName());
+        try {
+            threadPool.getThreadContext().addResponseHeader(TASK_RESOURCE_USAGE, "shard-usage-1");
+            threadPool.getThreadContext().addResponseHeader(TASK_RESOURCE_USAGE, "shard-usage-2");
+            threadPool.getThreadContext().addResponseHeader("other", "kept");
+            AtomicReference<Map<String, List<String>>> headersAtCompletion = new AtomicReference<>();
+            executeScroll(
+                threadPool,
+                SearchExecutionGate.NOOP,
+                ActionListener.wrap(
+                    r -> fail("must not succeed"),
+                    e -> headersAtCompletion.set(threadPool.getThreadContext().getResponseHeaders())
+                )
+            );
+            assertNotNull("the listener must be completed", headersAtCompletion.get());
+            assertFalse(headersAtCompletion.get().containsKey(TASK_RESOURCE_USAGE));
+            assertEquals(List.of("kept"), headersAtCompletion.get().get("other"));
+        } finally {
+            ThreadPool.terminate(threadPool, 10, TimeUnit.SECONDS);
+        }
+    }
+
     // Runs one scroll page with an invalid scroll id and returns the failure it completes with.
     private Exception executeScroll(SearchExecutionGate searchExecutionGate) {
         ThreadPool threadPool = new TestThreadPool(getTestName());
         try {
-            TransportSearchScrollAction action = new TransportSearchScrollAction(
-                mock(TransportService.class),
-                mock(ClusterService.class),
-                new ActionFilters(Collections.emptySet()),
-                mock(SearchTransportService.class),
-                new SearchPhaseController(new NamedWriteableRegistry(Collections.emptyList()), (searchSourceBuilder) -> null),
-                threadPool,
-                searchExecutionGate
-            );
-            SearchTask task = new SearchTask(
-                1,
-                "transport",
-                SearchScrollAction.NAME,
-                () -> "test",
-                TaskId.EMPTY_TASK_ID,
-                Collections.emptyMap()
-            );
             AtomicReference<Exception> failure = new AtomicReference<>();
-            action.doExecute(task, new SearchScrollRequest("scroll-id"), ActionListener.wrap(r -> fail("must not succeed"), failure::set));
+            executeScroll(threadPool, searchExecutionGate, ActionListener.wrap(r -> fail("must not succeed"), failure::set));
             return failure.get();
         } finally {
             ThreadPool.terminate(threadPool, 10, TimeUnit.SECONDS);
         }
+    }
+
+    private void executeScroll(ThreadPool threadPool, SearchExecutionGate searchExecutionGate, ActionListener<SearchResponse> listener) {
+        TransportSearchScrollAction action = new TransportSearchScrollAction(
+            mock(TransportService.class),
+            mock(ClusterService.class),
+            new ActionFilters(Collections.emptySet()),
+            mock(SearchTransportService.class),
+            new SearchPhaseController(new NamedWriteableRegistry(Collections.emptyList()), (searchSourceBuilder) -> null),
+            threadPool,
+            searchExecutionGate
+        );
+        SearchTask task = new SearchTask(
+            1,
+            "transport",
+            SearchScrollAction.NAME,
+            () -> "test",
+            TaskId.EMPTY_TASK_ID,
+            Collections.emptyMap()
+        );
+        action.doExecute(task, new SearchScrollRequest("scroll-id"), listener);
     }
 }
