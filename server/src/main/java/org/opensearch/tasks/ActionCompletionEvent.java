@@ -107,7 +107,10 @@ public final class ActionCompletionEvent {
         return cancellationReason;
     }
 
-    /** The task's total resource usage across its threads, as a snapshot when the event was built; threads still tracked for the task may add to it later. */
+    /**
+     * The task's total resource usage across its threads, as a snapshot when the event was built; threads still tracked for
+     * the task may add to it later.
+     */
     public TaskResourceUsage getResourceUsage() {
         return resourceUsage;
     }

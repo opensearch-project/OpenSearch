@@ -164,6 +164,33 @@ public class TransportActionTests extends OpenSearchTestCase {
         assertEquals(1, completed.get());
     }
 
+    public void testNestedActionAlsoStarts() {
+        final TaskManager taskManager = taskManager();
+        final List<String> started = new CopyOnWriteArrayList<>();
+        final List<String> completed = new CopyOnWriteArrayList<>();
+        taskManager.actionCompletions().addListener(listener(action -> {
+            started.add(action);
+            return action;
+        }, (e, s) -> completed.add(s)));
+        final TransportAction<TestRequest, TestResponse> inner = action(taskManager, false);
+        final TransportAction<TestRequest, TestResponse> outer = new TransportAction<TestRequest, TestResponse>(
+            "internal:outer",
+            new ActionFilters(Collections.emptySet()),
+            taskManager
+        ) {
+            @Override
+            protected void doExecute(Task task, TestRequest request, ActionListener<TestResponse> listener) {
+                // What a NodeClient call from inside an action does: a new execute(Request, ...) on the same node.
+                inner.execute(new TestRequest(), listener);
+            }
+        };
+
+        outer.execute(new TestRequest(), noop());
+
+        assertEquals(List.of("internal:outer", ACTION), started);
+        assertEquals(List.of(ACTION, "internal:outer"), completed);
+    }
+
     public void testEventCarriesTheRegisteredTaskId() {
         final TaskManager taskManager = taskManager();
         final AtomicReference<ActionCompletionEvent> event = new AtomicReference<>();

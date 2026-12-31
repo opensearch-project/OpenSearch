@@ -277,7 +277,7 @@ public class TaskManagerTests extends OpenSearchTestCase {
         assertNull(taskManager.getLocalTask(new TaskId("local", task.getId())));
     }
 
-    public void testUnregisterWithoutOutcomeNotifiesTaskEventListener() {
+    public void testUnregisterNotifiesTaskEventListener() {
         final TaskManager taskManager = taskManagerOnNode("local");
         final AtomicBoolean legacyCalled = new AtomicBoolean(false);
         taskManager.addTaskEventListeners(new TaskManager.TaskEventListeners() {
