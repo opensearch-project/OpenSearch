@@ -168,7 +168,7 @@ public class CreatePitRequest extends ActionRequest implements IndicesRequest.Re
 
     @Override
     public Task createTask(long id, String type, String action, TaskId parentTaskId, Map<String, String> headers) {
-        return new Task(id, type, action, this.buildDescription(), parentTaskId, headers);
+        return new SearchTask(id, type, action, this::buildDescription, parentTaskId, headers);
     }
 
     private void validateIndices(String... indices) {

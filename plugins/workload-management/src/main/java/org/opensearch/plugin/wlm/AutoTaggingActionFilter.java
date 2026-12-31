@@ -10,6 +10,7 @@ package org.opensearch.plugin.wlm;
 
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.IndicesRequest;
+import org.opensearch.action.search.CreatePitRequest;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchScrollRequest;
 import org.opensearch.action.support.ActionFilter;
@@ -86,14 +87,15 @@ public class AutoTaggingActionFilter implements ActionFilter {
     ) {
         final boolean isSearchRequest = request instanceof SearchRequest;
         final boolean isSearchScrollRequest = request instanceof SearchScrollRequest;
-        final boolean isValidRequest = isSearchRequest || isSearchScrollRequest;
+        final boolean isCreatePitRequest = request instanceof CreatePitRequest;
+        final boolean isValidRequest = isSearchRequest || isSearchScrollRequest || isCreatePitRequest;
 
         if (!isValidRequest || wlmClusterSettingValuesProvider.getWlmMode() == WlmMode.DISABLED) {
             chain.proceed(task, action, request, listener);
             return;
         }
         List<AttributeExtractor<String>> attributeExtractors = new ArrayList<>();
-        if (isSearchRequest) {
+        if (isSearchRequest || isCreatePitRequest) {
             attributeExtractors.add(new IndicesExtractor((IndicesRequest) request));
         } else {
             // Scroll: recover the original user-provided indices from ParsedScrollId

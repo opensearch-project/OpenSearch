@@ -19,6 +19,11 @@ import org.opensearch.action.admin.cluster.wlm.WlmStatsAction;
 import org.opensearch.action.admin.cluster.wlm.WlmStatsRequest;
 import org.opensearch.action.admin.cluster.wlm.WlmStatsResponse;
 import org.opensearch.action.index.IndexResponse;
+import org.opensearch.action.search.CreatePitAction;
+import org.opensearch.action.search.CreatePitRequest;
+import org.opensearch.action.search.CreatePitResponse;
+import org.opensearch.action.search.DeletePitAction;
+import org.opensearch.action.search.DeletePitRequest;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.support.ActionFilter;
 import org.opensearch.action.support.ActionFilters;
@@ -220,6 +225,28 @@ public class WlmAutoTaggingIT extends ParameterizedStaticSettingsOpenSearchInteg
             client().admin().indices().prepareRefresh(indexName).get();
 
             // Step 6: Get post-query completions
+            int completionsAfter = getCompletions(workloadGroupId);
+            assertTrue("Expected completions to increase", completionsAfter > completionsBefore);
+        });
+    }
+
+    public void testCreatePitIsTagged() throws Exception {
+        String workloadGroupId = "wlm_auto_tag_create_pit";
+        String ruleId = "wlm_auto_tag_create_pit_rule";
+        String indexName = "logs-tagged-pit-index";
+
+        setWlmMode("enabled");
+        WorkloadGroup workloadGroup = createWorkloadGroup("tagging_create_pit_group", workloadGroupId);
+        updateWorkloadGroupInClusterState(PUT, workloadGroup);
+        FeatureType featureType = AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME);
+        createRule(ruleId, "create pit tagging test", indexName, featureType, workloadGroupId);
+        indexDocument(indexName);
+
+        assertBusy(() -> {
+            int completionsBefore = getCompletions(workloadGroupId);
+            CreatePitRequest request = new CreatePitRequest(TimeValue.timeValueMinutes(1), true, indexName);
+            CreatePitResponse response = client().execute(CreatePitAction.INSTANCE, request).get();
+            client().execute(DeletePitAction.INSTANCE, new DeletePitRequest(response.getId())).get();
             int completionsAfter = getCompletions(workloadGroupId);
             assertTrue("Expected completions to increase", completionsAfter > completionsBefore);
         });

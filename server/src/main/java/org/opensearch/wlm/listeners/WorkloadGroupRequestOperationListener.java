@@ -10,9 +10,11 @@ package org.opensearch.wlm.listeners;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.opensearch.action.search.CreatePitAction;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchRequestContext;
 import org.opensearch.action.search.SearchRequestOperationsListener;
+import org.opensearch.action.search.SearchTask;
 import org.opensearch.cluster.metadata.WorkloadGroup;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
@@ -42,6 +44,13 @@ public class WorkloadGroupRequestOperationListener extends SearchRequestOperatio
     @Override
     protected void onRequestStart(SearchRequestContext searchRequestContext) {
         // Rejection happens in WorkloadGroupSearchAdmission: CompositeListener swallows exceptions thrown here.
+        // Creating a PIT runs no query, so search.max_concurrent_shard_requests is the only group search setting that would
+        // take effect. A low value could make opening the reader contexts take longer than point_in_time.init.keep_alive.
+        // The contexts opened first could then expire before the PIT is created.
+        final SearchTask task = searchRequestContext.getTask();
+        if (task != null && CreatePitAction.NAME.equals(task.getAction())) {
+            return;
+        }
         WorkloadGroup workloadGroup = workloadGroupService.getCurrentWorkloadGroup();
         applyWorkloadGroupSearchSettings(workloadGroup, searchRequestContext.getRequest());
     }

@@ -8,12 +8,14 @@
 
 package org.opensearch.rest.action.search;
 
+import org.opensearch.action.search.CreatePitAction;
 import org.opensearch.action.search.CreatePitRequest;
 import org.opensearch.action.support.IndicesOptions;
 import org.opensearch.common.unit.TimeValue;
 import org.opensearch.core.common.Strings;
 import org.opensearch.rest.BaseRestHandler;
 import org.opensearch.rest.RestRequest;
+import org.opensearch.rest.action.RestCancellableNodeClient;
 import org.opensearch.rest.action.RestStatusToXContentListener;
 import org.opensearch.transport.client.node.NodeClient;
 
@@ -46,7 +48,10 @@ public class RestCreatePitAction extends BaseRestHandler {
         createPitRequest.setPreference(request.param("preference"));
         createPitRequest.setRouting(request.param("routing"));
 
-        return channel -> client.createPit(createPitRequest, new RestStatusToXContentListener<>(channel));
+        return channel -> {
+            RestCancellableNodeClient cancelClient = new RestCancellableNodeClient(client, request.getHttpChannel());
+            cancelClient.execute(CreatePitAction.INSTANCE, createPitRequest, new RestStatusToXContentListener<>(channel));
+        };
     }
 
     @Override

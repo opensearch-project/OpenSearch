@@ -16,6 +16,7 @@ import org.opensearch.action.admin.cluster.wlm.WlmStatsRequest;
 import org.opensearch.action.index.IndexResponse;
 import org.opensearch.action.search.CreatePitAction;
 import org.opensearch.action.search.CreatePitRequest;
+import org.opensearch.action.search.CreatePitResponse;
 import org.opensearch.action.search.DeletePitAction;
 import org.opensearch.action.search.DeletePitRequest;
 import org.opensearch.action.search.MultiSearchRequest;
@@ -25,11 +26,13 @@ import org.opensearch.action.search.SearchResponse;
 import org.opensearch.action.search.SearchScrollAction;
 import org.opensearch.action.search.SearchShardTask;
 import org.opensearch.action.search.SearchTask;
+import org.opensearch.action.search.SearchTransportService;
 import org.opensearch.action.support.WriteRequest;
 import org.opensearch.cluster.metadata.WorkloadGroup;
 import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.util.concurrent.AbstractRunnable;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.tasks.TaskCancelledException;
@@ -62,6 +65,8 @@ import org.opensearch.tasks.TaskManager;
 import org.opensearch.tasks.TaskResourceTrackingService;
 import org.opensearch.test.OpenSearchIntegTestCase;
 import org.opensearch.test.rest.FakeRestRequest;
+import org.opensearch.test.transport.MockTransportService;
+import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
 import org.opensearch.wlm.MutableWorkloadGroupFragment;
@@ -83,7 +88,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.opensearch.index.query.QueryBuilders.scriptQuery;
@@ -105,6 +112,7 @@ public class WlmSearchSettingsIT extends OpenSearchIntegTestCase {
     private static final String LOOKUP_INDEX_NAME = "lookup_index";
     private static final String CANCEL_AFTER_TIME_INTERVAL = WorkloadGroupSearchSettings.WLM_CANCEL_AFTER_TIME_INTERVAL.getKey();
     private static final String OVERRIDE_REQUEST_VALUES = WorkloadGroupSearchSettings.WLM_OVERRIDE_REQUEST_VALUES.getKey();
+    private static final String MAX_CONCURRENT_SHARD_REQUESTS = WorkloadGroupSearchSettings.WLM_MAX_CONCURRENT_SHARD_REQUESTS.getKey();
     private static final TimeValue GROUP_CANCEL_AFTER = TimeValue.timeValueSeconds(1);
 
     @Override
@@ -113,6 +121,7 @@ public class WlmSearchSettingsIT extends OpenSearchIntegTestCase {
         plugins.add(WlmAutoTaggingIT.TestWorkloadManagementPlugin.class);
         plugins.add(RuleFrameworkPlugin.class);
         plugins.add(ScriptedBlockPlugin.class);
+        plugins.add(MockTransportService.TestPlugin.class);
         return plugins;
     }
 
@@ -320,6 +329,32 @@ public class WlmSearchSettingsIT extends OpenSearchIntegTestCase {
         } finally {
             client().execute(DeletePitAction.INSTANCE, new DeletePitRequest(pitId)).actionGet(TIMEOUT);
         }
+    }
+
+    public void testCreatePitTaggedByARuleDoesNotGetTheGroupsSearchSettings() throws Exception {
+        String indexName = "create_pit_index";
+        // By default a request sends up to 5 shard requests to a node at once, and the group lowers that to one.
+        int shards = 3;
+        setWlmMode("enabled");
+        createWorkloadGroup(WORKLOAD_GROUP_ID, Settings.builder().put(MAX_CONCURRENT_SHARD_REQUESTS, 1).build());
+        createIndex(indexName, Settings.builder().put("index.number_of_shards", shards).put("index.number_of_replicas", 0).build());
+        ensureGreen(indexName);
+        createRuleAndAwaitTagging("wlm_create_pit_rule", indexName, WORKLOAD_GROUP_ID);
+
+        AtomicInteger heldCreates = new AtomicInteger();
+        CountDownLatch release = new CountDownLatch(1);
+        holdCreateReaderContextRequests(heldCreates, release);
+        ActionFuture<CreatePitResponse> response;
+        try {
+            response = client().execute(CreatePitAction.INSTANCE, new CreatePitRequest(TIMEOUT, false, indexName));
+            // Had the group's setting applied, each request would wait for the one before it, so only one would arrive.
+            assertBusy(() -> assertEquals("the create PIT must send every shard's request at once", shards, heldCreates.get()));
+            assertEquals("the rule must tag the create PIT to the group", WORKLOAD_GROUP_ID, runningCreatePitTask().getWorkloadGroupId());
+        } finally {
+            release.countDown();
+        }
+        String pitId = response.actionGet(TIMEOUT).getId();
+        client().execute(DeletePitAction.INSTANCE, new DeletePitRequest(pitId)).actionGet(TIMEOUT);
     }
 
     public void testNestedRewriteSearchIsCancelledByItsOwnTimer() throws Exception {
@@ -585,6 +620,46 @@ public class WlmSearchSettingsIT extends OpenSearchIntegTestCase {
             assertNotNull("the scroll page has not reached its shard yet", blocked.get());
         });
         return blocked.get();
+    }
+
+    /** The task of the create PIT request on the node, which must be the only one. */
+    private SearchTask runningCreatePitTask() {
+        Collection<Task> tasks = internalCluster().getInstance(TransportService.class).getTaskManager().getTasks().values();
+        List<Task> createPitTasks = tasks.stream().filter(task -> CreatePitAction.NAME.equals(task.getAction())).toList();
+        assertEquals("expected one create PIT task", 1, createPitTasks.size());
+        return (SearchTask) createPitTasks.get(0);
+    }
+
+    /**
+     * Makes the node hold each request that opens a PIT reader context until {@code release} is counted down, and counts the held
+     * requests in {@code held}. A held request waits on a generic thread, so the sender is free to send the next one.
+     */
+    private void holdCreateReaderContextRequests(AtomicInteger held, CountDownLatch release) {
+        MockTransportService transportService = (MockTransportService) internalCluster().getInstance(TransportService.class);
+        ThreadPool threadPool = internalCluster().getInstance(ThreadPool.class);
+        transportService.addRequestHandlingBehavior(
+            SearchTransportService.CREATE_READER_CONTEXT_ACTION_NAME,
+            (handler, request, channel, task) -> {
+                held.incrementAndGet();
+                threadPool.generic().execute(new AbstractRunnable() {
+                    @Override
+                    protected void doRun() throws Exception {
+                        assertTrue("the held request was not released", release.await(TIMEOUT.getSeconds(), TimeUnit.SECONDS));
+                        handler.messageReceived(request, channel, task);
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        try {
+                            channel.sendResponse(e);
+                        } catch (Exception inner) {
+                            inner.addSuppressed(e);
+                            throw new AssertionError(inner);
+                        }
+                    }
+                });
+            }
+        );
     }
 
     private List<ScriptedBlockPlugin> enableBlocks() {

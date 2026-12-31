@@ -1349,7 +1349,9 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         Releasable updatePit = null;
         try {
             updatePit = readerContext.updatePitIdAndKeepAlive(request.getKeepAlive(), request.getPitId(), request.getCreationTime());
-            listener.onResponse(new UpdatePitContextResponse(request.getPitId(), request.getCreationTime(), request.getKeepAlive()));
+            // Coordinating nodes on this version and earlier ones never read the PIT id in these replies, so a reply leaves it empty
+            // instead of repeating an id that grows with the shard count. The field stays so that the wire format doesn't change.
+            listener.onResponse(new UpdatePitContextResponse("", request.getCreationTime(), request.getKeepAlive()));
         } catch (Exception e) {
             freeReaderContext(readerContext.id());
             listener.onFailure(e);
