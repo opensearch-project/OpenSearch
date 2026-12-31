@@ -1,0 +1,241 @@
+setup:
+  - skip:
+      version: " - 3.10.99"
+      reason: "Aggregation *_as_string fields and unsigned_long significant_terms keys were fixed in 3.11.0"
+
+  - do:
+      indices.create:
+        index: probe
+        body:
+          settings:
+            number_of_shards: 1
+            number_of_replicas: 0
+          mappings:
+            properties:
+              b:
+                type: boolean
+              u:
+                type: unsigned_long
+
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index:
+              _index: probe
+              _id: 1
+          - b: true
+            u: 1
+          - index:
+              _index: probe
+              _id: 2
+          - b: false
+            u: 4
+          - index:
+              _index: probe
+              _id: 3
+          - b: true
+            u: 10
+
+---
+"Range and date_range *_as_string fields on boolean and unsigned_long":
+  - do:
+      search:
+        index: probe
+        body:
+          size: 0
+          aggs:
+            r_bool:
+              range:
+                field: b
+                ranges:
+                  - from: 0
+                    to: 1
+                  - from: 1
+            r_ulong:
+              range:
+                field: u
+                ranges:
+                  - to: 5
+                  - from: 5
+                    to: 10
+                  - from: 10
+            dr_bool:
+              date_range:
+                field: b
+                ranges:
+                  - from: "false"
+                    to: "true"
+                  - from: "true"
+
+  - match: { aggregations.r_bool.buckets.0.from_as_string: "false" }
+  - match: { aggregations.r_bool.buckets.0.to_as_string: "true" }
+  - match: { aggregations.r_bool.buckets.1.from_as_string: "true" }
+  - match: { aggregations.r_ulong.buckets.0.to_as_string: "5.0" }
+  - match: { aggregations.r_ulong.buckets.1.from_as_string: "5.0" }
+  - match: { aggregations.r_ulong.buckets.1.to_as_string: "10.0" }
+  - match: { aggregations.r_ulong.buckets.2.from_as_string: "10.0" }
+  - match: { aggregations.dr_bool.buckets.0.from_as_string: "false" }
+  - match: { aggregations.dr_bool.buckets.0.to_as_string: "true" }
+  - match: { aggregations.dr_bool.buckets.1.from_as_string: "true" }
+
+---
+"Stats and extended_stats *_as_string fields on boolean and unsigned_long":
+  - do:
+      search:
+        index: probe
+        body:
+          size: 0
+          aggs:
+            stats_bool:
+              stats:
+                field: b
+            stats_ulong:
+              stats:
+                field: u
+            ext_stats_ulong:
+              extended_stats:
+                field: u
+
+  - match: { aggregations.stats_bool.min_as_string: "false" }
+  - match: { aggregations.stats_bool.max_as_string: "true" }
+  - match: { aggregations.stats_bool.avg_as_string: "true" }
+  - match: { aggregations.stats_bool.sum_as_string: "true" }
+
+  - match: { aggregations.stats_ulong.min_as_string: "1.0" }
+  - match: { aggregations.stats_ulong.max_as_string: "10.0" }
+  - match: { aggregations.stats_ulong.avg_as_string: "5.0" }
+  - match: { aggregations.stats_ulong.sum_as_string: "15.0" }
+
+  - match: { aggregations.ext_stats_ulong.min_as_string: "1.0" }
+  - match: { aggregations.ext_stats_ulong.max_as_string: "10.0" }
+  - match: { aggregations.ext_stats_ulong.avg_as_string: "5.0" }
+  - match: { aggregations.ext_stats_ulong.sum_as_string: "15.0" }
+  - match: { aggregations.ext_stats_ulong.sum_of_squares_as_string: "117.0" }
+  - match: { aggregations.ext_stats_ulong.variance_as_string: "14.0" }
+  - match: { aggregations.ext_stats_ulong.variance_population_as_string: "14.0" }
+  - match: { aggregations.ext_stats_ulong.variance_sampling_as_string: "21.0" }
+
+---
+"Weighted avg and variable_width_histogram *_as_string fields":
+  - do:
+      search:
+        index: probe
+        body:
+          size: 0
+          aggs:
+            w_ulong:
+              weighted_avg:
+                value:
+                  field: u
+                weight:
+                  field: u
+                value_type: unsigned_long
+            vwh_ulong:
+              variable_width_histogram:
+                field: u
+                buckets: 2
+
+  - match: { aggregations.w_ulong.value_as_string: "7.8" }
+  - match: { aggregations.vwh_ulong.buckets.0.min_as_string: "1.0" }
+  - match: { aggregations.vwh_ulong.buckets.0.key_as_string: "2.5" }
+  - match: { aggregations.vwh_ulong.buckets.0.max_as_string: "4.0" }
+  - match: { aggregations.vwh_ulong.buckets.1.min_as_string: "10.0" }
+  - match: { aggregations.vwh_ulong.buckets.1.key_as_string: "10.0" }
+  - match: { aggregations.vwh_ulong.buckets.1.max_as_string: "10.0" }
+
+---
+"Significant terms on boolean and unsigned_long":
+  - do:
+      search:
+        index: probe
+        body:
+          size: 0
+          query:
+            term:
+              b: true
+          aggs:
+            t:
+              significant_terms:
+                field: b
+                min_doc_count: 1
+
+  - length: { aggregations.t.buckets: 1 }
+  - match: { aggregations.t.buckets.0.key: 1 }
+  - match: { aggregations.t.buckets.0.key_as_string: "true" }
+
+  - do:
+      indices.create:
+        index: probe2
+        body:
+          settings:
+            number_of_shards: 1
+            number_of_replicas: 0
+          mappings:
+            properties:
+              u:
+                type: unsigned_long
+              t:
+                type: keyword
+
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - index:
+              _index: probe2
+              _id: 1
+          - u: 18446744073709551615
+            t: a
+          - index:
+              _index: probe2
+              _id: 2
+          - u: 18446744073709551615
+            t: a
+          - index:
+              _index: probe2
+              _id: 3
+          - u: 18446744073709551615
+            t: a
+          - index:
+              _index: probe2
+              _id: 4
+          - u: 9223372036854775808
+            t: a
+          - index:
+              _index: probe2
+              _id: 5
+          - u: 9223372036854775808
+            t: a
+          - index:
+              _index: probe2
+              _id: 6
+          - u: 9223372036854775807
+            t: a
+          - index:
+              _index: probe2
+              _id: 7
+          - u: 5
+            t: b
+
+  - do:
+      search:
+        index: probe2
+        body:
+          size: 0
+          query:
+            term:
+              t: a
+          aggs:
+            s:
+              significant_terms:
+                field: u
+                min_doc_count: 1
+
+  - length: { aggregations.s.buckets: 3 }
+  - match: { aggregations.s.buckets.0.key: 18446744073709551615 }
+  - is_false: aggregations.s.buckets.0.key_as_string
+  - match: { aggregations.s.buckets.1.key: 9223372036854775808 }
+  - is_false: aggregations.s.buckets.1.key_as_string
+  - match: { aggregations.s.buckets.2.key: 9223372036854775807 }
+  - is_false: aggregations.s.buckets.2.key_as_string

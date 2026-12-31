@@ -200,7 +200,7 @@ public class InternalVariableWidthHistogram extends InternalMultiBucketAggregati
 
             builder.field(CommonFields.MIN.getPreferredName(), min());
             if (format != DocValueFormat.RAW) {
-                builder.field(CommonFields.MIN_AS_STRING.getPreferredName(), format.format(min()));
+                builder.field(CommonFields.MIN_AS_STRING.getPreferredName(), format.format(min()).toString());
             }
 
             builder.field(CommonFields.KEY.getPreferredName(), getKey());
@@ -210,7 +210,7 @@ public class InternalVariableWidthHistogram extends InternalMultiBucketAggregati
 
             builder.field(CommonFields.MAX.getPreferredName(), max());
             if (format != DocValueFormat.RAW) {
-                builder.field(CommonFields.MAX_AS_STRING.getPreferredName(), format.format(max()));
+                builder.field(CommonFields.MAX_AS_STRING.getPreferredName(), format.format(max()).toString());
             }
 
             builder.field(CommonFields.DOC_COUNT.getPreferredName(), docCount);
