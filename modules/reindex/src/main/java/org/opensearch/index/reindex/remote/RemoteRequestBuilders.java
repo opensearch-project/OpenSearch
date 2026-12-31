@@ -92,6 +92,10 @@ final class RemoteRequestBuilders {
             request.addParameter("scroll", keepAlive.getStringRep());
         }
         request.addParameter("size", Integer.toString(searchRequest.source().size()));
+        if (searchRequest.preference() != null) {
+            // The remote cluster applies the preference or rejects a value it does not support.
+            request.addParameter("preference", searchRequest.preference());
+        }
 
         if (searchRequest.source().version() == null || searchRequest.source().version() == false) {
             request.addParameter("version", Boolean.FALSE.toString());

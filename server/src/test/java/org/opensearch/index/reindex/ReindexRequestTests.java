@@ -131,6 +131,9 @@ public class ReindexRequestTests extends AbstractBulkByScrollRequestTestCase<Rei
         if (reindexRequest.getRemoteInfo() == null && randomBoolean()) {
             reindexRequest.setSourceQuery(new TermQueryBuilder("foo", "fooval"));
         }
+        if (randomBoolean()) {
+            reindexRequest.getSearchRequest().preference(randomFrom("_primary", "_primary_first", "_local", randomAlphaOfLength(5)));
+        }
 
         return reindexRequest;
     }
@@ -403,6 +406,38 @@ public class ReindexRequestTests extends AbstractBulkByScrollRequestTestCase<Rei
             Collections.singletonList("use _all if you really want to copy from all existing indexes"),
             validationException.validationErrors()
         );
+    }
+
+    // A preference in the source routes the reindex scroll, for example to primary shards with "_primary".
+    public void testSourcePreference() throws IOException {
+        BytesReference request;
+        try (XContentBuilder b = JsonXContent.contentBuilder()) {
+            b.startObject();
+            {
+                b.startObject("source");
+                {
+                    b.field("index", "source");
+                    b.field("preference", "_primary");
+                }
+                b.endObject();
+                b.startObject("dest");
+                {
+                    b.field("index", "dest");
+                }
+                b.endObject();
+            }
+            b.endObject();
+            request = BytesReference.bytes(b);
+        }
+        try (XContentParser p = createParser(JsonXContent.jsonXContent, request)) {
+            ReindexRequest r = ReindexRequest.fromXContent(p);
+            assertEquals("_primary", r.getSearchRequest().preference());
+        }
+    }
+
+    // Without a preference in the source the reindex scroll keeps the default shard copy selection.
+    public void testNoSourcePreference() throws IOException {
+        assertNull(parseRequestWithSourceIndices("source").getSearchRequest().preference());
     }
 
     private ReindexRequest parseRequestWithSourceIndices(Object sourceIndices) throws IOException {
