@@ -148,6 +148,14 @@ public class AllocateEmptyPrimaryAllocationCommand extends BasePrimaryAllocation
             return explainOrThrowRejectedCommand(explain, allocation, "primary [" + index + "][" + shardId + "] is already assigned");
         }
 
+        if (allocation.metadata().getIndexSafe(shardRouting.index()).isRemoteSnapshot()) {
+            return explainOrThrowRejectedCommand(
+                explain,
+                allocation,
+                "cannot allocate an empty primary for searchable snapshot index [" + index + "]"
+            );
+        }
+
         if (shardRouting.recoverySource().getType() != RecoverySource.Type.EMPTY_STORE && acceptDataLoss == false) {
             String dataLossWarning = "allocating an empty primary for ["
                 + index

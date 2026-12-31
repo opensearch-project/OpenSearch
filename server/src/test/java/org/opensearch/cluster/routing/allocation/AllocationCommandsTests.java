@@ -57,6 +57,7 @@ import org.opensearch.cluster.routing.allocation.command.AllocationCommands;
 import org.opensearch.cluster.routing.allocation.command.CancelAllocationCommand;
 import org.opensearch.cluster.routing.allocation.command.MoveAllocationCommand;
 import org.opensearch.cluster.routing.allocation.decider.AllocationDeciders;
+import org.opensearch.cluster.routing.allocation.decider.Decision;
 import org.opensearch.cluster.routing.allocation.decider.EnableAllocationDecider;
 import org.opensearch.common.io.stream.BytesStreamOutput;
 import org.opensearch.common.network.NetworkModule;
@@ -69,8 +70,11 @@ import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.xcontent.NamedXContentRegistry;
 import org.opensearch.core.xcontent.XContentParser;
+import org.opensearch.index.IndexModule;
 import org.opensearch.index.IndexNotFoundException;
+import org.opensearch.index.IndexSettings;
 import org.opensearch.index.shard.ShardNotFoundException;
+import org.opensearch.snapshots.EmptySnapshotsInfoService;
 import org.opensearch.snapshots.SnapshotShardSizeInfo;
 
 import java.util.Arrays;
@@ -954,5 +958,46 @@ public class AllocationCommandsTests extends OpenSearchAllocationTestCase {
                 false
             );
         }).getMessage(), containsString("all copies of [" + index3 + "][0] are already assigned. Use the move allocation command instead"));
+    }
+
+    public void testAllocateEmptyPrimaryRejectedForRemoteSnapshot() {
+        AllocationService allocation = createAllocationService(Settings.EMPTY, EmptySnapshotsInfoService.INSTANCE);
+        String index = "remote-snap-index";
+        Settings remoteSnapshotSettings = Settings.builder()
+            .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
+            .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+            .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+            .put(IndexModule.INDEX_STORE_TYPE_SETTING.getKey(), IndexModule.Type.REMOTE_SNAPSHOT.getSettingsKey())
+            .put(IndexSettings.SEARCHABLE_SNAPSHOT_REPOSITORY.getKey(), "snap-repo")
+            .put(IndexSettings.SEARCHABLE_SNAPSHOT_ID_NAME.getKey(), "snap-1")
+            .put(IndexSettings.SEARCHABLE_SNAPSHOT_ID_UUID.getKey(), "snap-uuid-1")
+            .put(IndexSettings.SEARCHABLE_SNAPSHOT_INDEX_ID.getKey(), "snap-idx-id-1")
+            .build();
+        IndexMetadata indexMetadata = IndexMetadata.builder(index).settings(remoteSnapshotSettings).build();
+        ClusterState clusterState = ClusterState.builder(org.opensearch.cluster.ClusterName.CLUSTER_NAME_SETTING.getDefault(Settings.EMPTY))
+            .nodes(DiscoveryNodes.builder().add(newSearchNode("node1")))
+            .metadata(Metadata.builder().put(indexMetadata, false))
+            .routingTable(RoutingTable.builder().addAsRecovery(indexMetadata).build())
+            .build();
+
+        IllegalArgumentException ex = expectThrows(
+            IllegalArgumentException.class,
+            () -> allocation.reroute(
+                clusterState,
+                new AllocationCommands(new AllocateEmptyPrimaryAllocationCommand(index, 0, "node1", true)),
+                false,
+                false
+            )
+        );
+        assertThat(ex.getMessage(), containsString("cannot allocate an empty primary for searchable snapshot index [" + index + "]"));
+
+        RoutingExplanations explainResult = allocation.reroute(
+            clusterState,
+            new AllocationCommands(new AllocateEmptyPrimaryAllocationCommand(index, 0, "node1", true)),
+            true,
+            false
+        ).explanations();
+        assertEquals(1, explainResult.explanations().size());
+        assertEquals(Decision.Type.NO, explainResult.explanations().get(0).decisions().type());
     }
 }
