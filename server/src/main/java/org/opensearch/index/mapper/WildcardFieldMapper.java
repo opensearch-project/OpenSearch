@@ -38,6 +38,8 @@ import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.search.WildcardQuery;
+import org.apache.lucene.search.join.BitSetProducer;
+import org.apache.lucene.util.BitSet;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
@@ -46,7 +48,9 @@ import org.apache.lucene.util.automaton.RegExp;
 import org.opensearch.common.lucene.BytesRefs;
 import org.opensearch.common.lucene.Lucene;
 import org.opensearch.common.lucene.search.AutomatonQueries;
+import org.opensearch.common.lucene.search.Queries;
 import org.opensearch.common.unit.Fuzziness;
+import org.opensearch.common.xcontent.support.XContentMapValues;
 import org.opensearch.core.xcontent.XContentParser;
 import org.opensearch.index.analysis.IndexAnalyzers;
 import org.opensearch.index.analysis.NamedAnalyzer;
@@ -373,6 +377,55 @@ public class WildcardFieldMapper extends ParametrizedFieldMapper {
             final int ignoreAbove = this.ignoreAbove;
             final NamedAnalyzer normalizer = normalizer();
             final String fieldName = name();
+            ObjectMapper nested = context.nestedScope() == null ? null : context.nestedScope().getObjectMapper();
+            if (nested != null) {
+                final String nestedPath = nested.name();
+                final BitSetProducer roots = context.bitsetFilter(Queries.newNonNestedFilter());
+                final BitSetProducer children = context.bitsetFilter(nested.nestedTypeFilter());
+                return () -> new ValueFetcher() {
+                    private final ValueFetcher fetcher = sourceValueFetcher(sourcePaths, nullValue, ignoreAbove, normalizer, fieldName);
+                    private final SourceLookup rootSource = new SourceLookup();
+                    private LeafReaderContext leaf;
+
+                    @Override
+                    public void setNextReader(LeafReaderContext reader) {
+                        leaf = reader;
+                        fetcher.setNextReader(reader);
+                    }
+
+                    @Override
+                    public List<Object> fetchValues(SourceLookup lookup) throws IOException {
+                        BitSet rootBits = roots.getBitSet(leaf);
+                        BitSet childBits = children.getBitSet(leaf);
+                        if (rootBits == null || childBits == null) {
+                            return List.of();
+                        }
+                        int docId = lookup.docId();
+                        int rootDoc = rootBits.nextSetBit(docId);
+                        if (rootDoc == DocIdSetIterator.NO_MORE_DOCS) {
+                            return List.of();
+                        }
+                        int offset = 0;
+                        for (int child = childBits.nextSetBit(rootBits.prevSetBit(docId) + 1); child < docId; child = childBits.nextSetBit(
+                            child + 1
+                        )) {
+                            offset++;
+                        }
+                        // Nested documents have no _source; verify only this child's value from the root.
+                        rootSource.setSegmentAndDocument(leaf, rootDoc);
+                        Object source = XContentMapValues.extractValue(nestedPath, rootSource.loadSourceIfNeeded());
+                        if (source instanceof List) {
+                            List<?> values = (List<?>) source;
+                            source = offset < values.size() ? values.get(offset) : null;
+                        }
+                        if (source instanceof Map == false) {
+                            return List.of();
+                        }
+                        lookup.setSource(Collections.singletonMap(nestedPath, source));
+                        return fetcher.fetchValues(lookup);
+                    }
+                };
+            }
             return () -> sourceValueFetcher(sourcePaths, nullValue, ignoreAbove, normalizer, fieldName);
         }
 
