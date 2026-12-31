@@ -22,6 +22,7 @@ import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.sandbox.document.BigIntegerPoint;
 import org.apache.lucene.sandbox.document.HalfFloatPoint;
 import org.apache.lucene.search.DocIdSetIterator;
@@ -530,6 +531,68 @@ public class ApproximatePointRangeQueryTests extends OpenSearchTestCase {
             "collected " + collected + " docs, expected traversal to stop within about one leaf",
             collected <= 2 * BKDConfig.DEFAULT_MAX_POINTS_IN_LEAF_NODE
         );
+    }
+
+    public void testApproximateRangeWithDeletedDocs() throws IOException {
+        try (Directory directory = newDirectory()) {
+            final int numPoints = RandomNumbers.randomIntBetween(random(), 1500, 2000);
+            final int numDeleted = RandomNumbers.randomIntBetween(random(), 1000, numPoints - 100);
+            // Keep a single segment that still holds the deleted docs
+            IndexWriterConfig config = new IndexWriterConfig().setCodec(TestUtil.getDefaultCodec()).setMergePolicy(NoMergePolicy.INSTANCE);
+            try (IndexWriter iw = new IndexWriter(directory, config)) {
+                for (int i = 0; i < numPoints; i++) {
+                    Document doc = new Document();
+                    numericType.addField(doc, numericType.fieldName, i);
+                    numericType.addDocValuesField(doc, numericType.fieldName, i);
+                    iw.addDocument(doc);
+                }
+                iw.commit();
+                // Delete the docs with the lowest values, which an ascending traversal visits first
+                iw.deleteDocuments(numericType.rangeQuery(numericType.fieldName, 0, numDeleted - 1));
+                iw.commit();
+            }
+            try (IndexReader reader = DirectoryReader.open(directory)) {
+                assertEquals(1, reader.leaves().size());
+                assertEquals(numDeleted, reader.numDeletedDocs());
+                for (SortOrder sortOrder : new SortOrder[] { null, SortOrder.ASC, SortOrder.DESC }) {
+                    assertApproximateRangeMatchesExactRange(reader, numPoints - 1, sortOrder);
+                }
+            }
+        }
+    }
+
+    private void assertApproximateRangeMatchesExactRange(IndexReader reader, long upper, SortOrder sortOrder) throws IOException {
+        final int size = 11;
+        ApproximatePointRangeQuery approximateQuery = new ApproximatePointRangeQuery(
+            numericType.fieldName,
+            numericType.encode(0),
+            numericType.encode(upper),
+            1,
+            size,
+            sortOrder,
+            numericType.format
+        );
+        Query exactQuery = numericType.rangeQuery(numericType.fieldName, 0, upper);
+        IndexSearcher searcher = new IndexSearcher(reader);
+        TopDocs approximateTopDocs;
+        TopDocs exactTopDocs;
+        if (sortOrder == null) {
+            approximateTopDocs = searcher.search(approximateQuery, size);
+            exactTopDocs = searcher.search(exactQuery, size);
+        } else {
+            Sort sort = new Sort(
+                new SortField(numericType.getSortFieldName(), numericType.getSortFieldType(), sortOrder == SortOrder.DESC)
+            );
+            approximateTopDocs = searcher.search(approximateQuery, size, sort);
+            exactTopDocs = searcher.search(exactQuery, size, sort);
+        }
+        assertEquals("sortOrder=" + sortOrder, size, exactTopDocs.scoreDocs.length);
+        assertEquals("sortOrder=" + sortOrder, exactTopDocs.scoreDocs.length, approximateTopDocs.scoreDocs.length);
+        for (int i = 0; i < exactTopDocs.scoreDocs.length; i++) {
+            assertEquals("sortOrder=" + sortOrder + ", doc index " + i, exactTopDocs.scoreDocs[i].doc, approximateTopDocs.scoreDocs[i].doc);
+        }
+        // The per-segment allowance for deleted docs must not leak into the query's size
+        assertEquals(size, approximateQuery.getSize());
     }
 
     public void testApproximateRangeWithSizeDefault() throws IOException {
