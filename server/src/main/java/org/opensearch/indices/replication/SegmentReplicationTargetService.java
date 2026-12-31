@@ -51,9 +51,12 @@ import org.opensearch.indices.replication.common.ReplicationState;
 import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.Scheduler;
 import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.transport.ConnectTransportException;
+import org.opensearch.transport.NodeDisconnectedException;
+import org.opensearch.transport.NodeNotConnectedException;
+import org.opensearch.transport.ReceiveTimeoutTransportException;
 import org.opensearch.transport.SendRequestTransportException;
 import org.opensearch.transport.TransportChannel;
-import org.opensearch.transport.TransportException;
 import org.opensearch.transport.TransportRequestHandler;
 import org.opensearch.transport.TransportRequestOptions;
 import org.opensearch.transport.TransportService;
@@ -487,10 +490,9 @@ public class SegmentReplicationTargetService extends AbstractLifecycleComponent 
         if (previous != null) {
             previous.cancel();
         }
-        if (stopped || isReplicaEligibleForCheckpointUpdate(replicaShard) == false) {
-            if (pendingVisibleCheckpointUpdates.remove(shardId, pending)) {
-                pending.cancel();
-            }
+        if (isActivePending(pending) == false) {
+            pendingVisibleCheckpointUpdates.remove(shardId, pending);
+            pending.cancel();
             return;
         }
         sendVisibleCheckpointUpdate(pending);
@@ -499,7 +501,7 @@ public class SegmentReplicationTargetService extends AbstractLifecycleComponent 
     private void sendVisibleCheckpointUpdate(PendingVisibleCheckpointUpdate pending) {
         final ShardId shardId = pending.shardId;
         final IndexShard replicaShard = pending.replicaShard;
-        if (pending.cancelled || stopped || isReplicaEligibleForCheckpointUpdate(replicaShard) == false) {
+        if (isActivePending(pending) == false) {
             pendingVisibleCheckpointUpdates.remove(shardId, pending);
             return;
         }
@@ -517,11 +519,7 @@ public class SegmentReplicationTargetService extends AbstractLifecycleComponent 
             pendingVisibleCheckpointUpdates.remove(shardId, pending);
             return;
         }
-        if (shardRoutingTable == null) {
-            pendingVisibleCheckpointUpdates.remove(shardId, pending);
-            return;
-        }
-        final ShardRouting primaryShard = shardRoutingTable.primaryShard();
+        final ShardRouting primaryShard = shardRoutingTable == null ? null : shardRoutingTable.primaryShard();
         final DiscoveryNode primaryNode = primaryShard == null || primaryShard.currentNodeId() == null
             ? null
             : getPrimaryNode(primaryShard);
@@ -566,7 +564,7 @@ public class SegmentReplicationTargetService extends AbstractLifecycleComponent 
             logger
         );
         pending.transportClient = transportClient;
-        if (pending.cancelled || stopped || pendingVisibleCheckpointUpdates.get(shardId) != pending) {
+        if (isActivePending(pending) == false) {
             transportClient.cancel();
             pendingVisibleCheckpointUpdates.remove(shardId, pending);
             return;
@@ -586,7 +584,7 @@ public class SegmentReplicationTargetService extends AbstractLifecycleComponent 
 
             @Override
             public void onFailure(Exception e) {
-                if (pending.cancelled || stopped || isReplicaEligibleForCheckpointUpdate(replicaShard) == false) {
+                if (isActivePending(pending) == false) {
                     pendingVisibleCheckpointUpdates.remove(shardId, pending);
                     logger.debug(
                         () -> new ParameterizedMessage(
@@ -633,17 +631,14 @@ public class SegmentReplicationTargetService extends AbstractLifecycleComponent 
 
     private void scheduleVisibleCheckpointRetry(PendingVisibleCheckpointUpdate pending) {
         final ShardId shardId = pending.shardId;
-        if (pending.cancelled
-            || stopped
-            || isReplicaEligibleForCheckpointUpdate(pending.replicaShard) == false
-            || pendingVisibleCheckpointUpdates.get(shardId) != pending) {
+        if (isActivePending(pending) == false) {
             pendingVisibleCheckpointUpdates.remove(shardId, pending);
             return;
         }
         final TimeValue delay = computeVisibleCheckpointRetryDelay(pending.retryAttempt);
         try {
             final Scheduler.Cancellable cancellable = threadPool.schedule(() -> {
-                if (pending.cancelled || stopped || isReplicaEligibleForCheckpointUpdate(pending.replicaShard) == false) {
+                if (isActivePending(pending) == false) {
                     pendingVisibleCheckpointUpdates.remove(shardId, pending);
                     return;
                 }
@@ -655,16 +650,10 @@ public class SegmentReplicationTargetService extends AbstractLifecycleComponent 
                 if (pendingVisibleCheckpointUpdates.replace(shardId, pending, next) == false) {
                     return;
                 }
-                if (stopped || isReplicaEligibleForCheckpointUpdate(pending.replicaShard) == false) {
-                    if (pendingVisibleCheckpointUpdates.remove(shardId, next)) {
-                        next.cancel();
-                    }
-                    return;
-                }
                 sendVisibleCheckpointUpdate(next);
             }, delay, ThreadPool.Names.GENERIC);
             pending.scheduledRetry = cancellable;
-            if (pending.cancelled || stopped || pendingVisibleCheckpointUpdates.get(shardId) != pending) {
+            if (isActivePending(pending) == false) {
                 cancellable.cancel();
                 pendingVisibleCheckpointUpdates.remove(shardId, pending);
             }
@@ -672,6 +661,13 @@ public class SegmentReplicationTargetService extends AbstractLifecycleComponent 
             logger.debug(() -> new ParameterizedMessage("Unable to schedule visible checkpoint retry for shard {}", shardId), e);
             pendingVisibleCheckpointUpdates.remove(shardId, pending);
         }
+    }
+
+    private boolean isActivePending(PendingVisibleCheckpointUpdate pending) {
+        return pending.cancelled == false
+            && stopped == false
+            && isReplicaEligibleForCheckpointUpdate(pending.replicaShard)
+            && pendingVisibleCheckpointUpdates.get(pending.shardId) == pending;
     }
 
     private TimeValue computeVisibleCheckpointRetryDelay(int retryAttempt) {
@@ -695,7 +691,10 @@ public class SegmentReplicationTargetService extends AbstractLifecycleComponent 
         final Throwable cause = ExceptionsHelper.unwrapCause(e);
         return cause instanceof CircuitBreakingException
             || cause instanceof OpenSearchRejectedExecutionException
-            || cause instanceof TransportException
+            || cause instanceof ConnectTransportException
+            || cause instanceof ReceiveTimeoutTransportException
+            || cause instanceof NodeDisconnectedException
+            || cause instanceof NodeNotConnectedException
             || cause instanceof IndexNotFoundException
             || cause instanceof ShardNotFoundException
             || e instanceof SendRequestTransportException;
