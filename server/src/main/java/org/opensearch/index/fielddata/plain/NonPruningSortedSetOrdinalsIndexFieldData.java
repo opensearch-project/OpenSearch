@@ -110,7 +110,7 @@ public class NonPruningSortedSetOrdinalsIndexFieldData extends SortedSetOrdinals
         protected final SortField delegate;
 
         protected FilteredSortField(SortField sortField) {
-            super(sortField.getField(), sortField.getType());
+            super(sortField.getField(), sortField.getType(), sortField.getReverse());
             this.delegate = sortField;
         }
 
