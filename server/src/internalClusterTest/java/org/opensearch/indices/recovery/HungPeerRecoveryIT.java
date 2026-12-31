@@ -52,8 +52,8 @@ import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 @OpenSearchIntegTestCase.ClusterScope(scope = OpenSearchIntegTestCase.Scope.TEST, numDataNodes = 0)
 public class HungPeerRecoveryIT extends OpenSearchIntegTestCase {
 
-    private static final String HUNG_INDEX = "hung";
-    private static final String WAITING_INDEX = "waiting";
+    protected static final String HUNG_INDEX = "hung";
+    protected static final String WAITING_INDEX = "waiting";
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
@@ -167,7 +167,7 @@ public class HungPeerRecoveryIT extends OpenSearchIntegTestCase {
         ensureGreen(WAITING_INDEX);
     }
 
-    private void addReplica(String index) {
+    protected void addReplica(String index) {
         assertAcked(
             client().admin()
                 .indices()
@@ -176,17 +176,17 @@ public class HungPeerRecoveryIT extends OpenSearchIntegTestCase {
         );
     }
 
-    private ClusterState clusterState() {
+    protected ClusterState clusterState() {
         return client().admin().cluster().prepareState().get().getState();
     }
 
-    private static ShardRouting replica(ClusterState state, String index) {
+    protected static ShardRouting replica(ClusterState state, String index) {
         final List<ShardRouting> replicas = state.routingTable().index(index).shard(0).replicaShards();
         assertThat(replicas.size(), equalTo(1));
         return replicas.get(0);
     }
 
-    private AllocationDecision replicaAllocationDecision(String index) {
+    protected AllocationDecision replicaAllocationDecision(String index) {
         final AllocateUnassignedDecision decision = client().admin()
             .cluster()
             .prepareAllocationExplain()
