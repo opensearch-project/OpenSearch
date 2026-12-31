@@ -63,8 +63,7 @@ public final class WorkloadGroupSearchAdmission implements SearchAdmission {
     @Override
     public void admit(Task task, ActionRequest request, ActionListener<Releasable> listener) {
         // Creating a point in time is admitted unchecked, since it only opens a reader context on each shard and runs no query.
-        // It also runs on an unregistered task that cancellation cannot evict, so it must never wait in the queue. The
-        // searches that later use the point in time are checked and throttled.
+        // The searches that later use the point in time are checked and throttled.
         if (task instanceof WorkloadGroupTask == false || CreatePitAction.NAME.equals(task.getAction())) {
             listener.onResponse(NOOP_PERMIT);
             return;
