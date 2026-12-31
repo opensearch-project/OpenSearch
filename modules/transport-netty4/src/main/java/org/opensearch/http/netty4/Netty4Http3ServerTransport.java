@@ -45,7 +45,6 @@ import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLEngine;
 
 import java.net.InetSocketAddress;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
@@ -63,12 +62,6 @@ import io.netty.channel.FixedRecvByteBufAllocator;
 import io.netty.channel.RecvByteBufAllocator;
 import io.netty.channel.socket.nio.NioDatagramChannel;
 import io.netty.handler.codec.DecoderException;
-import io.netty.handler.codec.compression.Brotli;
-import io.netty.handler.codec.compression.CompressionOptions;
-import io.netty.handler.codec.compression.DeflateOptions;
-import io.netty.handler.codec.compression.GzipOptions;
-import io.netty.handler.codec.compression.StandardCompressionOptions;
-import io.netty.handler.codec.compression.ZstdEncoder;
 import io.netty.handler.codec.http.HttpContentCompressor;
 import io.netty.handler.codec.http.HttpContentDecompressor;
 import io.netty.handler.codec.http.HttpObjectAggregator;
@@ -96,6 +89,7 @@ import static org.opensearch.http.HttpTransportSettings.SETTING_HTTP_READ_TIMEOU
 import static org.opensearch.http.HttpTransportSettings.SETTING_PIPELINING_MAX_EVENTS;
 import static org.opensearch.http.netty4.Netty4HttpServerTransport.SETTING_HTTP_NETTY_MAX_COMPOSITE_BUFFER_COMPONENTS;
 import static org.opensearch.http.netty4.Netty4HttpServerTransport.SETTING_HTTP_NETTY_RECEIVE_PREDICTOR_SIZE;
+import static org.opensearch.http.netty4.Netty4HttpServerTransport.defaultCompressionOptions;
 
 /**
  * The HTTP/3 transport implementations based on Netty 4.
@@ -478,59 +472,4 @@ public class Netty4Http3ServerTransport extends AbstractHttpServerTransport {
     protected ChannelInboundHandlerAdapter createDecompressor() {
         return decompressorProvider.create(settings, this, ChannelInboundHandlerAdapter.class).orElseGet(HttpContentDecompressor::new);
     }
-
-    /**
-     * Copy of {@link HttpContentCompressor} default compression options with ZSTD excluded:
-     * although zstd-jni is on the classpath, {@link ZstdEncoder} requires direct buffers support
-     * which by default {@link NettyAllocator} does not provide.
-     *
-     * @param compressionLevel
-     *        {@code 1} yields the fastest compression and {@code 9} yields the
-     *        best compression.  {@code 0} means no compression.  The default
-     *        compression level is {@code 6}.
-     *
-     * @return default compression options
-     */
-    private static CompressionOptions[] defaultCompressionOptions(int compressionLevel) {
-        return defaultCompressionOptions(compressionLevel, 15, 8);
-    }
-
-    /**
-     * Copy of {@link HttpContentCompressor} default compression options with ZSTD excluded:
-     * although zstd-jni is on the classpath, {@link ZstdEncoder} requires direct buffers support
-     * which by default {@link NettyAllocator} does not provide.
-     *
-     * @param compressionLevel
-     *        {@code 1} yields the fastest compression and {@code 9} yields the
-     *        best compression.  {@code 0} means no compression.  The default
-     *        compression level is {@code 6}.
-     * @param windowBits
-     *        The base two logarithm of the size of the history buffer.  The
-     *        value should be in the range {@code 9} to {@code 15} inclusive.
-     *        Larger values result in better compression at the expense of
-     *        memory usage.  The default value is {@code 15}.
-     * @param memLevel
-     *        How much memory should be allocated for the internal compression
-     *        state.  {@code 1} uses minimum memory and {@code 9} uses maximum
-     *        memory.  Larger values result in better and faster compression
-     *        at the expense of memory usage.  The default value is {@code 8}
-     *
-     * @return default compression options
-     */
-    private static CompressionOptions[] defaultCompressionOptions(int compressionLevel, int windowBits, int memLevel) {
-        final List<CompressionOptions> options = new ArrayList<CompressionOptions>(4);
-        final GzipOptions gzipOptions = StandardCompressionOptions.gzip(compressionLevel, windowBits, memLevel);
-        final DeflateOptions deflateOptions = StandardCompressionOptions.deflate(compressionLevel, windowBits, memLevel);
-
-        options.add(gzipOptions);
-        options.add(deflateOptions);
-        options.add(StandardCompressionOptions.snappy());
-
-        if (Brotli.isAvailable()) {
-            options.add(StandardCompressionOptions.brotli());
-        }
-
-        return options.toArray(new CompressionOptions[0]);
-    }
-
 }
