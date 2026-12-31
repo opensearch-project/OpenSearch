@@ -118,6 +118,8 @@ class TopHitsAggregatorFactory extends AggregatorFactory {
         Map<String, Object> metadata
     ) throws IOException {
         SubSearchContext subSearchContext = new SubSearchContext(searchContext);
+        // Each concurrent segment search slice builds its own aggregator and fetches its top hits on its own thread.
+        subSearchContext.copyParentInnerHits();
         subSearchContext.parsedQuery(searchContext.parsedQuery());
         subSearchContext.explain(explain);
         subSearchContext.version(version);

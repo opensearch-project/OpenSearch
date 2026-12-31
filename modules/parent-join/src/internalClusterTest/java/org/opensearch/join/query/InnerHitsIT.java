@@ -39,8 +39,10 @@ import org.apache.lucene.util.ArrayUtil;
 import org.opensearch.action.index.IndexRequestBuilder;
 import org.opensearch.action.search.SearchPhaseExecutionException;
 import org.opensearch.action.search.SearchResponse;
+import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.index.IndexSettings;
+import org.opensearch.index.MergePolicyProvider;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.InnerHitBuilder;
 import org.opensearch.index.query.QueryBuilder;
@@ -51,6 +53,8 @@ import org.opensearch.script.Script;
 import org.opensearch.script.ScriptType;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
+import org.opensearch.search.aggregations.bucket.terms.Terms;
+import org.opensearch.search.aggregations.metrics.TopHits;
 import org.opensearch.search.fetch.subphase.highlight.HighlightBuilder;
 import org.opensearch.search.sort.FieldSortBuilder;
 import org.opensearch.search.sort.SortBuilders;
@@ -64,6 +68,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.function.Function;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static org.opensearch.common.xcontent.XContentFactory.jsonBuilder;
 import static org.opensearch.common.xcontent.support.XContentMapValues.extractValue;
@@ -78,6 +85,8 @@ import static org.opensearch.index.seqno.SequenceNumbers.UNASSIGNED_SEQ_NO;
 import static org.opensearch.join.query.JoinQueryBuilders.hasChildQuery;
 import static org.opensearch.join.query.JoinQueryBuilders.hasParentQuery;
 import static org.opensearch.search.SearchService.CLUSTER_CONCURRENT_SEGMENT_SEARCH_SETTING;
+import static org.opensearch.search.aggregations.AggregationBuilders.terms;
+import static org.opensearch.search.aggregations.AggregationBuilders.topHits;
 import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertAcked;
 import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertHitCount;
 import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertNoFailures;
@@ -733,5 +742,77 @@ public class InnerHitsIT extends ParentChildTestCase {
             )
             .get();
         assertNoFailures(response);
+    }
+
+    public void testChildInnerHitsInTopHitsOnConcurrentSlices() throws Exception {
+        int segments = 8;
+        int parentsPerSegment = 100;
+        int childrenPerParent = 3;
+        assertAcked(
+            prepareCreate("articles").setSettings(
+                Settings.builder()
+                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                    .put(MergePolicyProvider.INDEX_MERGE_ENABLED, false)
+                    .put(IndexSettings.INDEX_CONCURRENT_SEGMENT_SEARCH_MAX_SLICE_COUNT.getKey(), 4)
+            )
+                .setMapping(
+                    addFieldMappings(
+                        buildParentJoinFieldMappingFromSimplifiedDef("join_field", true, "article", "comment"),
+                        "owner",
+                        "keyword",
+                        "message",
+                        "text"
+                    )
+                )
+        );
+        String filler = randomAlphaOfLength(2048);
+        for (int segment = 0; segment < segments; segment++) {
+            List<IndexRequestBuilder> requests = IntStream.range(segment * parentsPerSegment, (segment + 1) * parentsPerSegment)
+                .mapToObj(parent -> "p" + parent)
+                .flatMap(
+                    parentId -> Stream.concat(
+                        Stream.of(createIndexRequest("articles", "article", parentId, null, "message", filler)),
+                        IntStream.range(0, childrenPerParent)
+                            .mapToObj(
+                                child -> createIndexRequest(
+                                    "articles",
+                                    "comment",
+                                    parentId + "_c" + child,
+                                    parentId,
+                                    "owner",
+                                    parentId,
+                                    "message",
+                                    filler
+                                )
+                            )
+                    )
+                )
+                .collect(Collectors.toList());
+            indexRandom(true, false, requests);
+        }
+        int parents = segments * parentsPerSegment;
+
+        for (int round = 0; round < 5; round++) {
+            SearchResponse response = client().prepareSearch("articles")
+                .setQuery(
+                    hasChildQuery("comment", matchAllQuery(), ScoreMode.None).innerHit(
+                        new InnerHitBuilder("comments").setSize(childrenPerParent)
+                    )
+                )
+                .setSize(0)
+                .addAggregation(terms("ids").field("id").size(parents).subAggregation(topHits("top").size(1)))
+                .get();
+            assertNoFailures(response);
+            Terms ids = response.getAggregations().get("ids");
+            assertThat(ids.getBuckets().size(), equalTo(parents));
+            ids.getBuckets().forEach(bucket -> {
+                SearchHit hit = bucket.getAggregations().<TopHits>get("top").getHits().getAt(0);
+                assertThat(hit.getId(), equalTo(bucket.getKeyAsString()));
+                SearchHits comments = hit.getInnerHits().get("comments");
+                assertThat(comments.getHits().length, equalTo(childrenPerParent));
+                comments.forEach(comment -> assertThat(comment.getSourceAsMap().get("owner"), equalTo(hit.getId())));
+            });
+        }
     }
 }

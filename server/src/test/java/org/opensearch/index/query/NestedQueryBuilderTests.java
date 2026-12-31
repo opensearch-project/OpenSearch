@@ -34,25 +34,36 @@ package org.opensearch.index.query;
 
 import com.carrotsearch.randomizedtesting.generators.RandomPicks;
 
+import org.apache.lucene.document.Document;
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.Weight;
 import org.apache.lucene.search.join.ScoreMode;
+import org.apache.lucene.store.Directory;
 import org.opensearch.OpenSearchException;
 import org.opensearch.Version;
 import org.opensearch.action.admin.indices.mapping.put.PutMappingRequest;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.compress.CompressedXContent;
+import org.opensearch.common.lucene.search.TopDocsAndMaxScore;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.index.IndexSettings;
+import org.opensearch.index.cache.bitset.BitsetFilterCache;
 import org.opensearch.index.mapper.MapperService;
+import org.opensearch.index.mapper.ObjectMapper;
 import org.opensearch.index.query.functionscore.FunctionScoreQueryBuilder;
 import org.opensearch.index.search.OpenSearchToParentBlockJoinQuery;
+import org.opensearch.indices.IndicesBitsetFilterCache;
+import org.opensearch.search.SearchHit;
 import org.opensearch.search.approximate.ApproximateMatchAllQuery;
 import org.opensearch.search.approximate.ApproximateScoreQuery;
 import org.opensearch.search.fetch.subphase.InnerHitsContext;
+import org.opensearch.search.internal.ContextIndexSearcher;
 import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.sort.FieldSortBuilder;
 import org.opensearch.search.sort.SortOrder;
@@ -73,7 +84,12 @@ import static org.opensearch.index.query.InnerHitBuilderTests.randomNestedInnerH
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.CoreMatchers.instanceOf;
+import static org.hamcrest.CoreMatchers.not;
 import static org.hamcrest.CoreMatchers.notNullValue;
+import static org.hamcrest.CoreMatchers.sameInstance;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyFloat;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
@@ -621,6 +637,52 @@ public class NestedQueryBuilderTests extends AbstractQueryTestCase<NestedQueryBu
         // Should only visit the NestedQueryBuilder itself, not recurse into children
         assertEquals(1, visitedQueries.size());
         assertThat(visitedQueries.get(0), instanceOf(NestedQueryBuilder.class));
+    }
+
+    public void testNestedInnerHitCopyFetchesWithTheOriginalObjectMappers() throws IOException {
+        try (Directory directory = newDirectory()) {
+            try (IndexWriter writer = new IndexWriter(directory, newIndexWriterConfig())) {
+                writer.addDocument(new Document());
+            }
+            IndexSettings indexSettings = new IndexSettings(newIndexMeta("index", Settings.EMPTY), Settings.EMPTY);
+            try (
+                DirectoryReader reader = DirectoryReader.open(directory);
+                BitsetFilterCache bitsetFilterCache = new BitsetFilterCache(
+                    indexSettings,
+                    mock(IndicesBitsetFilterCache.class, RETURNS_DEEP_STUBS),
+                    mock(BitsetFilterCache.Listener.class)
+                )
+            ) {
+                ContextIndexSearcher searcher = mock(ContextIndexSearcher.class);
+                when(searcher.getIndexReader()).thenReturn(reader);
+                when(searcher.rewrite(any(Query.class))).thenAnswer(invocation -> invocation.getArgument(0));
+                when(searcher.createWeight(any(Query.class), any(), anyFloat())).thenReturn(mock(Weight.class));
+                SearchContext searchContext = mock(SearchContext.class);
+                when(searchContext.searcher()).thenReturn(searcher);
+                when(searchContext.bitsetFilterCache()).thenReturn(bitsetFilterCache);
+                ObjectMapper parentObjectMapper = mock(ObjectMapper.class);
+                when(parentObjectMapper.nestedTypeFilter()).thenReturn(new MatchAllDocsQuery());
+                ObjectMapper childObjectMapper = mock(ObjectMapper.class);
+                when(childObjectMapper.nestedTypeFilter()).thenReturn(new MatchAllDocsQuery());
+                NestedQueryBuilder.NestedInnerHitSubContext original = new NestedQueryBuilder.NestedInnerHitSubContext(
+                    "comments",
+                    searchContext,
+                    parentObjectMapper,
+                    childObjectMapper
+                );
+                original.parsedQuery(new ParsedQuery(new MatchAllDocsQuery()));
+                original.size(0);
+
+                NestedQueryBuilder.NestedInnerHitSubContext copy = original.copy();
+                TopDocsAndMaxScore topDocs = copy.topDocs(new SearchHit(0));
+
+                assertThat(copy, not(sameInstance(original)));
+                assertEquals("comments", copy.getName());
+                assertEquals(0, topDocs.topDocs.totalHits.value());
+                verify(parentObjectMapper).nestedTypeFilter();
+                verify(childObjectMapper).nestedTypeFilter();
+            }
+        }
     }
 
 }

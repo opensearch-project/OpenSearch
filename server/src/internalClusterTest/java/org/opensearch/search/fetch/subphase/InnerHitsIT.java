@@ -40,9 +40,11 @@ import org.opensearch.action.index.IndexRequestBuilder;
 import org.opensearch.action.search.SearchPhaseExecutionException;
 import org.opensearch.action.search.SearchResponse;
 import org.opensearch.cluster.health.ClusterHealthStatus;
+import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.xcontent.XContentBuilder;
 import org.opensearch.index.IndexSettings;
+import org.opensearch.index.MergePolicyProvider;
 import org.opensearch.index.query.BoolQueryBuilder;
 import org.opensearch.index.query.InnerHitBuilder;
 import org.opensearch.index.query.QueryBuilder;
@@ -53,6 +55,8 @@ import org.opensearch.script.Script;
 import org.opensearch.script.ScriptType;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
+import org.opensearch.search.aggregations.bucket.terms.Terms;
+import org.opensearch.search.aggregations.metrics.TopHits;
 import org.opensearch.search.fetch.subphase.highlight.HighlightBuilder;
 import org.opensearch.search.sort.FieldSortBuilder;
 import org.opensearch.search.sort.SortOrder;
@@ -66,6 +70,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.opensearch.action.support.WriteRequest.RefreshPolicy.IMMEDIATE;
 import static org.opensearch.common.xcontent.XContentFactory.jsonBuilder;
@@ -75,6 +81,8 @@ import static org.opensearch.index.query.QueryBuilders.matchQuery;
 import static org.opensearch.index.query.QueryBuilders.nestedQuery;
 import static org.opensearch.index.query.QueryBuilders.termQuery;
 import static org.opensearch.search.SearchService.CLUSTER_CONCURRENT_SEGMENT_SEARCH_SETTING;
+import static org.opensearch.search.aggregations.AggregationBuilders.terms;
+import static org.opensearch.search.aggregations.AggregationBuilders.topHits;
 import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertAcked;
 import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertAllSuccessful;
 import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertHitCount;
@@ -1079,4 +1087,79 @@ public class InnerHitsIT extends ParameterizedStaticSettingsOpenSearchIntegTestC
         assertNoFailures(response);
     }
 
+    public void testNestedInnerHitsInTopHitsOnConcurrentSlices() throws Exception {
+        int segments = 8;
+        int docsPerSegment = 150;
+        int commentsPerDoc = 3;
+        assertAcked(
+            prepareCreate("articles").setSettings(
+                Settings.builder()
+                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                    .put(MergePolicyProvider.INDEX_MERGE_ENABLED, false)
+                    .put(IndexSettings.INDEX_CONCURRENT_SEGMENT_SEARCH_MAX_SLICE_COUNT.getKey(), 4)
+            )
+                .setMapping(
+                    jsonBuilder().startObject()
+                        .startObject("properties")
+                        .startObject("id")
+                        .field("type", "keyword")
+                        .endObject()
+                        .startObject("comments")
+                        .field("type", "nested")
+                        .startObject("properties")
+                        .startObject("owner")
+                        .field("type", "keyword")
+                        .endObject()
+                        .startObject("message")
+                        .field("type", "text")
+                        .endObject()
+                        .endObject()
+                        .endObject()
+                        .endObject()
+                        .endObject()
+                )
+        );
+        // Large sources spread the documents over many stored-field blocks, so reads interleaved across threads seek.
+        String filler = randomAlphaOfLength(2048);
+        for (int segment = 0; segment < segments; segment++) {
+            List<IndexRequestBuilder> requests = IntStream.range(segment * docsPerSegment, (segment + 1) * docsPerSegment)
+                .mapToObj(Integer::toString)
+                .map(
+                    id -> client().prepareIndex("articles")
+                        .setId(id)
+                        .setSource(
+                            Map.of("id", id, "comments", Collections.nCopies(commentsPerDoc, Map.of("owner", id, "message", filler)))
+                        )
+                )
+                .collect(Collectors.toList());
+            indexRandom(true, false, requests);
+        }
+        int docs = segments * docsPerSegment;
+
+        for (int round = 0; round < 5; round++) {
+            SearchResponse response = client().prepareSearch("articles")
+                .setQuery(
+                    nestedQuery("comments", matchAllQuery(), ScoreMode.Max).innerHit(
+                        new InnerHitBuilder("comments").setSize(commentsPerDoc)
+                    )
+                )
+                .setSize(0)
+                .addAggregation(terms("ids").field("id").size(docs).subAggregation(topHits("top").size(1)))
+                .get();
+            assertNoFailures(response);
+            Terms ids = response.getAggregations().get("ids");
+            assertThat(ids.getBuckets().size(), equalTo(docs));
+            ids.getBuckets().forEach(bucket -> {
+                SearchHit hit = bucket.getAggregations().<TopHits>get("top").getHits().getAt(0);
+                assertThat(hit.getId(), equalTo(bucket.getKeyAsString()));
+                SearchHits comments = hit.getInnerHits().get("comments");
+                assertThat(comments.getHits().length, equalTo(commentsPerDoc));
+                comments.forEach(comment -> {
+                    assertThat(comment.getId(), equalTo(hit.getId()));
+                    assertThat(comment.getSourceAsMap().get("owner"), equalTo(hit.getId()));
+                });
+            });
+        }
+    }
 }

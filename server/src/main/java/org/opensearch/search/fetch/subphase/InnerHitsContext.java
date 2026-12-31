@@ -46,6 +46,7 @@ import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.Bits;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.common.lucene.search.TopDocsAndMaxScore;
+import org.opensearch.common.util.LazyInitializable;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.internal.SubSearchContext;
@@ -57,6 +58,8 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.stream.Collectors;
 
 /**
  * Context used for inner hits retrieval
@@ -92,6 +95,16 @@ public final class InnerHitsContext {
     }
 
     /**
+     * Returns a copy whose inner hit contexts share no per-hit state with these, for a fetch that can run at the same
+     * time as another fetch over the same inner hits. See {@link InnerHitSubContext#copy()}.
+     */
+    public InnerHitsContext copy() {
+        return new InnerHitsContext(
+            innerHits.entrySet().stream().collect(Collectors.toMap(Map.Entry::getKey, innerHit -> innerHit.getValue().copy()))
+        );
+    }
+
+    /**
      * A {@link SubSearchContext} that associates {@link TopDocs} to each {@link SearchHit}
      * in the parent search context
      *
@@ -102,8 +115,8 @@ public final class InnerHitsContext {
 
         private final String name;
         protected final SearchContext context;
+        private final LazyInitializable<Weight, IOException> innerHitQueryWeight;
         private InnerHitsContext childInnerHits;
-        private Weight innerHitQueryWeight;
 
         private String id;
         private SourceLookup rootLookup;
@@ -112,6 +125,29 @@ public final class InnerHitsContext {
             super(context);
             this.name = name;
             this.context = context;
+            this.innerHitQueryWeight = new LazyInitializable<>(this::createInnerHitQueryWeight);
+        }
+
+        /**
+         * Copies {@code original}'s settings and child inner hits, with its own per-hit state and results. The copy
+         * uses the original's inner hit query weight, since a Lucene weight can be shared across threads.
+         */
+        protected InnerHitSubContext(InnerHitSubContext original) {
+            super(original.context, original);
+            this.name = original.name;
+            this.context = original.context;
+            this.innerHitQueryWeight = original.innerHitQueryWeight;
+            this.childInnerHits = Optional.ofNullable(original.childInnerHits).map(InnerHitsContext::copy).orElse(null);
+        }
+
+        /**
+         * Returns a context that a fetch can use while another fetch uses this one, such as a {@code top_hits} fetch on
+         * another concurrent segment search slice. A fetch sets per-hit state on its inner hit context, so the two must
+         * not share it. Subclasses should return a copy made with {@link #InnerHitSubContext(InnerHitSubContext)}; this
+         * default returns this context, which is only safe if its fetches never overlap.
+         */
+        public InnerHitSubContext copy() {
+            return this;
         }
 
         public abstract TopDocsAndMaxScore topDocs(SearchHit hit) throws IOException;
@@ -130,12 +166,13 @@ public final class InnerHitsContext {
         }
 
         protected Weight getInnerHitQueryWeight() throws IOException {
-            if (innerHitQueryWeight == null) {
-                final boolean needsScores = size() != 0 && (sort() == null || sort().sort.needsScores());
-                innerHitQueryWeight = context.searcher()
-                    .createWeight(context.searcher().rewrite(query()), needsScores ? ScoreMode.COMPLETE : ScoreMode.COMPLETE_NO_SCORES, 1f);
-            }
-            return innerHitQueryWeight;
+            return innerHitQueryWeight.getOrCompute();
+        }
+
+        private Weight createInnerHitQueryWeight() throws IOException {
+            final boolean needsScores = size() != 0 && (sort() == null || sort().sort.needsScores());
+            return context.searcher()
+                .createWeight(context.searcher().rewrite(query()), needsScores ? ScoreMode.COMPLETE : ScoreMode.COMPLETE_NO_SCORES, 1f);
         }
 
         public SearchContext parentSearchContext() {

@@ -449,6 +449,17 @@ public class NestedQueryBuilder extends AbstractQueryBuilder<NestedQueryBuilder>
             this.childObjectMapper = childObjectMapper;
         }
 
+        private NestedInnerHitSubContext(NestedInnerHitSubContext original) {
+            super(original);
+            this.parentObjectMapper = original.parentObjectMapper;
+            this.childObjectMapper = original.childObjectMapper;
+        }
+
+        @Override
+        public NestedInnerHitSubContext copy() {
+            return new NestedInnerHitSubContext(this);
+        }
+
         @Override
         public void seqNoAndPrimaryTerm(boolean seqNoAndPrimaryTerm) {
             assert seqNoAndPrimaryTerm() == false;
