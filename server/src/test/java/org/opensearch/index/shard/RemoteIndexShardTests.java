@@ -12,11 +12,16 @@ import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.util.Version;
 import org.opensearch.action.StepListener;
+import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.SnapshotsInProgress;
 import org.opensearch.cluster.metadata.IndexMetadata;
+import org.opensearch.cluster.routing.IndexShardRoutingTable;
+import org.opensearch.cluster.routing.ShardRouting;
+import org.opensearch.common.SetOnce;
 import org.opensearch.common.concurrent.GatedCloseable;
+import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.index.engine.DocIdSeqNoAndSource;
@@ -35,6 +40,7 @@ import org.opensearch.indices.replication.SegmentReplicationState;
 import org.opensearch.indices.replication.SegmentReplicationTarget;
 import org.opensearch.indices.replication.SegmentReplicationTargetService;
 import org.opensearch.indices.replication.checkpoint.ReplicationCheckpoint;
+import org.opensearch.indices.replication.checkpoint.SegmentReplicationCheckpointPublisher;
 import org.opensearch.indices.replication.common.ReplicationFailedException;
 import org.opensearch.indices.replication.common.ReplicationType;
 import org.opensearch.repositories.RepositoriesService;
@@ -44,15 +50,18 @@ import org.opensearch.snapshots.SnapshotId;
 import org.opensearch.snapshots.SnapshotShardsService;
 import org.opensearch.test.CorruptionUtils;
 import org.opensearch.test.junit.annotations.TestLogging;
+import org.opensearch.threadpool.ThreadPool;
 import org.hamcrest.MatcherAssert;
 import org.junit.Assert;
 
 import java.io.IOException;
 import java.nio.channels.FileChannel;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -60,6 +69,7 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.opensearch.index.engine.EngineTestCase.assertAtMostOneLuceneDocumentPerSequenceNumber;
 import static org.opensearch.index.shard.RemoteStoreRefreshListener.EXCLUDE_FILES;
@@ -88,6 +98,51 @@ public class RemoteIndexShardTests extends SegmentReplicationIndexShardTests {
 
     protected ReplicationGroup getReplicationGroup(int numberOfReplicas) throws IOException {
         return createGroup(numberOfReplicas, settings, indexMapping, new NRTReplicationEngineFactory(), createTempDir());
+    }
+
+    /**
+     * A promoted primary must publish its checkpoint before the remote translog sync, which can be slow, so that replicas are not
+     * kept waiting for it.
+     */
+    public void testPromotionPublishesCheckpointBeforeRemoteTranslogSync() throws Exception {
+        final Path remotePath = createTempDir();
+        // The "__test" suffix makes the test framework use the path before it as the remote store location
+        final Settings shardSettings = Settings.builder()
+            .put(settings)
+            .put(IndexMetadata.SETTING_REMOTE_SEGMENT_STORE_REPOSITORY, remotePath + "__test")
+            .put(IndexMetadata.SETTING_REMOTE_TRANSLOG_STORE_REPOSITORY, remotePath + "__test")
+            .build();
+        final SegmentReplicationCheckpointPublisher publisher = mock(SegmentReplicationCheckpointPublisher.class);
+        final IndexShard shard = newStartedShard(p -> newShard(false, publisher, shardSettings), false);
+        final Set<Path> metadataBeforePromotion = translogMetadataFiles(remotePath);
+        final SetOnce<Set<Path>> metadataAtPublish = new SetOnce<>();
+        doAnswer(invocation -> {
+            metadataAtPublish.trySet(translogMetadataFiles(remotePath));
+            return null;
+        }).when(publisher).publish(any(), any());
+
+        final ShardRouting replicaRouting = shard.routingEntry();
+        promoteReplica(
+            shard,
+            Collections.singleton(replicaRouting.allocationId().getId()),
+            new IndexShardRoutingTable.Builder(replicaRouting.shardId()).addShard(replicaRouting).build()
+        );
+        // the permit is granted only once the promotion has finished
+        final PlainActionFuture<Releasable> permit = PlainActionFuture.newFuture();
+        shard.acquirePrimaryOperationPermit(permit, ThreadPool.Names.GENERIC, "");
+        permit.actionGet().close();
+
+        assertEquals("translog was synced before the checkpoint was published", metadataBeforePromotion, metadataAtPublish.get());
+        assertNotEquals("promotion did not sync the translog", metadataBeforePromotion, translogMetadataFiles(remotePath));
+        closeShards(shard);
+    }
+
+    private static Set<Path> translogMetadataFiles(Path remotePath) throws IOException {
+        try (Stream<Path> paths = Files.walk(remotePath)) {
+            return paths.filter(Files::isRegularFile)
+                .filter(path -> path.toString().contains("translog") && path.getFileName().toString().startsWith("metadata"))
+                .collect(Collectors.toSet());
+        }
     }
 
     public void testNRTReplicaWithRemoteStorePromotedAsPrimaryRefreshRefresh() throws Exception {
