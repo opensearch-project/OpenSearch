@@ -12,6 +12,7 @@ import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.SortedSetDocValuesField;
 import org.apache.lucene.document.StringField;
+import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReaderContext;
@@ -27,9 +28,12 @@ import org.opensearch.core.common.breaker.CircuitBreaker;
 import org.opensearch.core.common.breaker.CircuitBreakingException;
 import org.opensearch.core.indices.breaker.NoneCircuitBreakerService;
 import org.opensearch.core.tasks.TaskCancelledException;
+import org.opensearch.index.fielddata.IndexFieldDataCache;
 import org.opensearch.index.fielddata.IndexOrdinalsFieldData;
 import org.opensearch.index.fielddata.plain.AbstractLeafOrdinalsFieldData;
+import org.opensearch.index.fielddata.plain.SortedSetOrdinalsIndexFieldData;
 import org.opensearch.indices.breaker.HierarchyCircuitBreakerService;
+import org.opensearch.search.aggregations.support.CoreValuesSourceType;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.io.IOException;
@@ -93,6 +97,48 @@ public class GlobalOrdinalsBuilderTests extends OpenSearchTestCase {
                 assertTrue(exception.getMessage(), exception.getMessage().contains("data for [field]"));
                 assertEquals(0L, breakerService.getBreaker(CircuitBreaker.FIELDDATA).getUsed());
                 assertEquals(1L, breakerService.getBreaker(CircuitBreaker.FIELDDATA).getTrippedCount());
+            }
+        }
+    }
+
+    public void testLoadGlobalDirectWithNoneCacheDoesNotChargeBreaker() throws Exception {
+        try (Directory dir = newDirectory()) {
+            RandomIndexWriter w = new RandomIndexWriter(random(), dir);
+            w.w.getConfig().setMergePolicy(NoMergePolicy.INSTANCE);
+
+            for (int seg = 0; seg < 3; seg++) {
+                for (int i = 0; i < 10; i++) {
+                    Document doc = new Document();
+                    doc.add(new SortedSetDocValuesField("field", new BytesRef("seg" + seg + "_term" + i)));
+                    w.addDocument(doc);
+                }
+                w.flush();
+            }
+
+            try (IndexReader reader = w.getReader()) {
+                w.close();
+                assertTrue("Need multiple segments for global ordinals", reader.leaves().size() > 1);
+
+                HierarchyCircuitBreakerService breakerService = new HierarchyCircuitBreakerService(
+                    Settings.builder().put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false).build(),
+                    Collections.emptyList(),
+                    new ClusterSettings(Settings.EMPTY, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+                );
+
+                SortedSetOrdinalsIndexFieldData fieldData = new SortedSetOrdinalsIndexFieldData(
+                    new IndexFieldDataCache.None(),
+                    "field",
+                    CoreValuesSourceType.BYTES,
+                    breakerService,
+                    AbstractLeafOrdinalsFieldData.DEFAULT_SCRIPT_FUNCTION
+                );
+
+                // Each uncached build used to charge bytes to the FIELDDATA breaker that are only
+                // ever released with a cache entry, so repeated builds leaked until the breaker tripped.
+                for (int i = 0; i < 3; i++) {
+                    assertNotNull(fieldData.loadGlobalDirect((DirectoryReader) reader));
+                }
+                assertEquals(0L, breakerService.getBreaker(CircuitBreaker.FIELDDATA).getUsed());
             }
         }
     }

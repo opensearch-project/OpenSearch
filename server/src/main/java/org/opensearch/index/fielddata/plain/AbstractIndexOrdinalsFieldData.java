@@ -42,6 +42,7 @@ import org.apache.lucene.index.TermsEnum;
 import org.apache.lucene.util.BytesRef;
 import org.opensearch.OpenSearchException;
 import org.opensearch.core.indices.breaker.CircuitBreakerService;
+import org.opensearch.core.indices.breaker.NoneCircuitBreakerService;
 import org.opensearch.index.fielddata.IndexFieldDataCache;
 import org.opensearch.index.fielddata.IndexOrdinalsFieldData;
 import org.opensearch.index.fielddata.LeafOrdinalsFieldData;
@@ -164,9 +165,21 @@ public abstract class AbstractIndexOrdinalsFieldData implements IndexOrdinalsFie
         }
     }
 
+    /**
+     * No-op breaker service used when global ordinals are built without a fielddata cache
+     * ({@code index.fielddata.cache: none}). The FIELDDATA breaker charge that
+     * {@link GlobalOrdinalsBuilder#build} adds is only ever released through the removal of a
+     * cache entry, so charging an uncached build would leak breaker bytes on every request
+     * until the breaker trips and every global-ordinals build on the node fails (#24169).
+     */
+    private static final CircuitBreakerService UNCACHED_BUILD_BREAKER_SERVICE = new NoneCircuitBreakerService();
+
     @Override
     public IndexOrdinalsFieldData loadGlobalDirect(DirectoryReader indexReader) throws Exception {
-        return GlobalOrdinalsBuilder.build(indexReader, this, breakerService, logger, scriptFunction);
+        final CircuitBreakerService buildBreakerService = cache instanceof IndexFieldDataCache.None
+            ? UNCACHED_BUILD_BREAKER_SERVICE
+            : breakerService;
+        return GlobalOrdinalsBuilder.build(indexReader, this, buildBreakerService, logger, scriptFunction);
     }
 
     @Override
