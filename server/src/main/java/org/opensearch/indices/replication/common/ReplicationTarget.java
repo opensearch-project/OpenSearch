@@ -116,6 +116,14 @@ public abstract class ReplicationTarget extends AbstractRefCounted {
         lastAccessTime = System.nanoTime();
     }
 
+    /**
+     * sets the lastAccessTime to the given value, based on System.nanoTime(). Used to carry the last activity of a target over to the
+     * target that replaces it on a retry.
+     */
+    public void setLastAccessTime(long lastAccessTime) {
+        this.lastAccessTime = lastAccessTime;
+    }
+
     @Nullable
     public ActionListener<Void> markRequestReceivedAndCreateListener(long requestSeqNo, ActionListener<Void> listener) {
         return requestTracker.markReceivedAndCreateListener(requestSeqNo, listener);

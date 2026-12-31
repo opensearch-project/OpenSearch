@@ -120,9 +120,15 @@ public class ReplicationCollection<T extends ReplicationTarget> {
             cancel(target.getId(), "shard closed");
             return;
         }
+        // A target created by reset() carries the last activity time of the target it replaces, so its first check is due when the
+        // activity timeout expires counted from that activity, not from now. Otherwise every reset would restart the timeout.
+        // The last access time is in the past, so this is at most the activity timeout, and zero if that deadline has passed. Only the
+        // difference of two System.nanoTime() values is meaningful, so compute the elapsed time first to avoid an overflow.
+        final long lastAccessTime = target.lastAccessTime();
+        final long untilFirstCheckNanos = Math.max(0L, activityTimeout.nanos() - (System.nanoTime() - lastAccessTime));
         threadPool.schedule(
-            new ReplicationMonitor(target.getId(), target.lastAccessTime(), activityTimeout),
-            activityTimeout,
+            new ReplicationMonitor(target.getId(), lastAccessTime, activityTimeout),
+            TimeValue.timeValueNanos(untilFirstCheckNanos),
             ThreadPool.Names.GENERIC
         );
     }
@@ -148,6 +154,9 @@ public class ReplicationCollection<T extends ReplicationTarget> {
                 }
 
                 newTarget = (T) oldTarget.retryCopy();
+                // A retry is not progress: keep the time of the last activity, so that a target retrying without ever making
+                // progress still reaches the activity timeout.
+                newTarget.setLastAccessTime(oldTarget.lastAccessTime());
                 register(newTarget);
             }
             monitorOrCancelIfShardClosed(newTarget, activityTimeout);
@@ -193,13 +202,18 @@ public class ReplicationCollection<T extends ReplicationTarget> {
         return null;
     }
 
-    /** Similar to {@link #get(long)} but throws an exception if no target is found */
+    /**
+     * Similar to {@link #get(long)} but throws an exception if no target is found. Used when handling a request sent to the target,
+     * so it also counts as activity for the activity timeout. A plain {@link #get(long)} does not, so that looking a target up, for
+     * example to retry it, cannot keep a target that makes no progress alive.
+     */
     public ReplicationRef<T> getSafe(long id, ShardId shardId) {
         ReplicationRef<T> ref = get(id);
         if (ref == null) {
             throw new IndexShardClosedException(shardId);
         }
         assert ref.get().indexShard().shardId().equals(shardId);
+        ref.get().setLastAccessTime();
         return ref;
     }
 
@@ -327,7 +341,6 @@ public class ReplicationCollection<T extends ReplicationTarget> {
          */
         public ReplicationRef(T status) {
             super(status);
-            status.setLastAccessTime();
         }
     }
 

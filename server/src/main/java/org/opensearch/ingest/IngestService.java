@@ -215,6 +215,14 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
         this.isSystemIngestPipelineEnabled = isSystemIngestPipelineEnabled;
     }
 
+    /**
+     * Without any registered system ingest processor factory every system ingest pipeline would be empty, so there is no need to
+     * resolve one, which requires parsing the mappings of the index or the matching templates.
+     */
+    private boolean shouldResolveSystemIngestPipeline() {
+        return isSystemIngestPipelineEnabled && systemIngestProcessorFactories.isEmpty() == false;
+    }
+
     private static Map<String, Processor.Factory> processorFactories(List<IngestPlugin> ingestPlugins, Processor.Parameters parameters) {
         Map<String, Processor.Factory> processorFactories = new HashMap<>();
         for (IngestPlugin ingestPlugin : ingestPlugins) {
@@ -263,7 +271,7 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
         final Metadata metadata
     ) {
         String systemIngestPipelineId = null;
-        if (indexRequest.isPipelineResolved() == false && this.isSystemIngestPipelineEnabled) {
+        if (indexRequest.isPipelineResolved() == false && shouldResolveSystemIngestPipeline()) {
             final IndexMetadata indexMetadata = getIndexMetadata(originalRequest, indexRequest, metadata);
             if (indexMetadata != null) {
                 systemIngestPipelineId = getSystemIngestPipelineForExistingIndex(indexMetadata, indexRequest);
@@ -328,7 +336,7 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
                     finalPipeline = IndexSettings.FINAL_PIPELINE.get(indexSettings);
                 }
 
-                if (this.isSystemIngestPipelineEnabled) {
+                if (shouldResolveSystemIngestPipeline()) {
                     systemIngestPipelineId = getSystemIngestPipelineForExistingIndex(indexMetadata, indexRequest);
                 }
             } else if (indexRequest.index() != null) {
@@ -345,7 +353,7 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
                         finalPipeline = IndexSettings.FINAL_PIPELINE.get(settings);
                     }
 
-                    if (this.isSystemIngestPipelineEnabled) {
+                    if (shouldResolveSystemIngestPipeline()) {
                         systemIngestPipelineId = getSystemIngestPipelineForTemplateV2(v2Template, indexRequest, settings);
                     }
                 } else {
@@ -370,7 +378,7 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
                             break;
                         }
                     }
-                    if (this.isSystemIngestPipelineEnabled) {
+                    if (shouldResolveSystemIngestPipeline()) {
                         systemIngestPipelineId = getSystemIngestPipelineForTemplateV1(templates, indexRequest);
                     }
                 }
@@ -525,6 +533,9 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
         final String indexId = indexMetadata.getIndex().toString();
         Pipeline ingestPipeline = systemIngestPipelineCache.getSystemIngestPipeline(indexId);
         if (ingestPipeline == null) {
+            if (systemIngestPipelineCache.isKnownWithoutPipeline(indexId, indexMetadata.getVersion())) {
+                return null;
+            }
             // no cache we will try to resolve the ingest pipeline based on the index configuration
             final MappingMetadata mappingMetadata = indexMetadata.mapping();
             final Settings settings = indexMetadata.getSettings();
@@ -535,11 +546,16 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
             if (settings != null) {
                 pipelineConfig.put(INDEX_SETTINGS, settings);
             }
-            ingestPipeline = createSystemIngestPipeline(indexId, pipelineConfig);
+            ingestPipeline = Pipeline.createSystemIngestPipeline(indexId, systemIngestProcessorFactories, pipelineConfig);
+            if (ingestPipeline.getProcessors().isEmpty()) {
+                // Most indices don't need a system ingest pipeline. Don't let them compete for the limited number of cached pipelines,
+                // otherwise writing to many indices parses the index mappings again for almost every document.
+                systemIngestPipelineCache.cacheWithoutPipeline(indexId, indexMetadata.getVersion());
+                return null;
+            }
+            systemIngestPipelineCache.cachePipeline(indexId, ingestPipeline, maxIngestProcessorCount);
         }
-        // we can get an empty pipeline from the cache
-        // we only set the pipeline in request when there is a processor
-        return ingestPipeline.getProcessors().isEmpty() ? null : indexId;
+        return indexId;
     }
 
     public ClusterService getClusterService() {
