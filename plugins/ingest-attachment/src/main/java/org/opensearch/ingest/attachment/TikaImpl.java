@@ -86,6 +86,20 @@ import java.util.Set;
  */
 final class TikaImpl {
 
+    private static final String FALLBACK_FONT_RESOURCE = "/fonts/Roboto-Regular.ttf";
+
+    static TrueTypeFont loadFallbackFont(InputStream in) {
+        if (in == null) {
+            return null;
+        }
+        try (in) {
+            byte[] bytes = in.readAllBytes();
+            return new TTFParser().parse(new RandomAccessReadBuffer(bytes));
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
     static {
         /*
          * Stop PDFBox from consulting the OS for fonts at all, use classpath instead with dummy fonts because font
@@ -94,32 +108,18 @@ final class TikaImpl {
         FontMappers.set(new FontMapper() {
             @Override
             public FontMapping<TrueTypeFont> getTrueTypeFont(String baseFont, PDFontDescriptor fd) {
-                try (InputStream in = TikaImpl.class.getResourceAsStream("/fonts/Roboto-Regular.ttf")) {
-                    if (in == null) return new FontMapping<>(null, true);
-                    byte[] bytes = in.readAllBytes();
-                    TrueTypeFont ttf = new TTFParser().parse(new RandomAccessReadBuffer(bytes));
-                    return new FontMapping<>(ttf, true);
-                } catch (IOException e) {
-                    return new FontMapping<>(null, true);
-                }
+                return new FontMapping<>(loadFallbackFont(TikaImpl.class.getResourceAsStream(FALLBACK_FONT_RESOURCE)), true);
             }
 
             @Override
             public FontMapping<FontBoxFont> getFontBoxFont(String baseFont, PDFontDescriptor fd) {
-                try (InputStream in = TikaImpl.class.getResourceAsStream("/fonts/Roboto-Regular.ttf")) {
-                    if (in == null) return new FontMapping<>(null, true);
-                    byte[] bytes = in.readAllBytes();
-                    TrueTypeFont ttf = new TTFParser().parse(new RandomAccessReadBuffer(bytes));
-                    return new FontMapping<>(ttf, true);
-                } catch (IOException e) {
-                    return new FontMapping<>(null, true);
-                }
+                return new FontMapping<>(loadFallbackFont(TikaImpl.class.getResourceAsStream(FALLBACK_FONT_RESOURCE)), true);
             }
 
             @Override
             public CIDFontMapping getCIDFont(String baseFont, PDFontDescriptor fd, PDCIDSystemInfo cid) {
-                // No CID substitutions from the OS either; signal "fallback only".
-                return new CIDFontMapping(null, null, true);
+                // No CID substitutions from the OS either; fall back to bundled TrueType font.
+                return new CIDFontMapping(null, loadFallbackFont(TikaImpl.class.getResourceAsStream(FALLBACK_FONT_RESOURCE)), true);
             }
         });
     }
