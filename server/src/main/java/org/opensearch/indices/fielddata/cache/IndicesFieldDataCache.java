@@ -110,8 +110,13 @@ public class IndicesFieldDataCache implements RemovalListener<IndicesFieldDataCa
         this.indicesFieldDataCacheListener = indicesFieldDataCacheListener;
         final long sizeInBytes = INDICES_FIELDDATA_CACHE_SIZE_KEY.get(settings).getBytes();
         CacheBuilder<Key, Accountable> cacheBuilder = CacheBuilder.<Key, Accountable>builder().removalListener(this);
+        // Install the weigher unconditionally so that a dynamic cache size update has an effect even when
+        // the node started with an unbounded cache (size <= 0). Without it the default weigher counts each
+        // entry as 1 and a later byte-based limit would be compared against the entry count.
+        cacheBuilder.weigher(new FieldDataWeigher());
+        // A size <= 0 (e.g. -1) means unbounded: leave maximumWeight at its default ("no limit").
         if (sizeInBytes > 0) {
-            cacheBuilder.setMaximumWeight(sizeInBytes).weigher(new FieldDataWeigher());
+            cacheBuilder.setMaximumWeight(sizeInBytes);
         }
         cache = cacheBuilder.build();
         if (clusterService != null) {
@@ -344,9 +349,14 @@ public class IndicesFieldDataCache implements RemovalListener<IndicesFieldDataCa
 
     private void updateMaximumWeight(ByteSizeValue newMaximumWeight) {
         long oldMaximumWeight = cache.getMaximumWeight();
-        cache.setMaximumWeight(newMaximumWeight.getBytes());
-        if (newMaximumWeight.getBytes() < oldMaximumWeight) {
-            // Evict entries if needed, if the new size is smaller than the old.
+        long newLimit = newMaximumWeight.getBytes();
+        // Non-positive values (e.g. -1) mean unbounded, both at startup and on update, so a dynamic -1
+        // restores the old unbounded behaviour instead of throwing IllegalArgumentException from
+        // Cache#setMaximumWeight and failing the cluster state update on every node.
+        cache.setMaximumWeight(newLimit > 0 ? newLimit : -1);
+        if (newLimit > 0 && (oldMaximumWeight <= 0 || newLimit < oldMaximumWeight)) {
+            // Evict entries if needed, if the new size is smaller than the old (or if the cache was
+            // previously unbounded and the new limit is already exceeded).
             // Do it asynchronously to avoid blocking cluster applier thread
             if (threadPool != null) {
                 threadPool.executor(ThreadPool.Names.GENERIC).execute(cache::refresh);

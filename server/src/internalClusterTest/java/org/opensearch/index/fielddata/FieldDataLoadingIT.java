@@ -124,6 +124,50 @@ public class FieldDataLoadingIT extends OpenSearchIntegTestCase {
         });
     }
 
+    public void testUnboundedCacheSizeAtStartupThenDynamicLimit() throws Exception {
+        // Start a node with the historical default (-1, unbounded). The weigher used to be skipped in
+        // that case, which made later dynamic limits ineffective, and a dynamic -1 used to throw from
+        // Cache#setMaximumWeight on every subsequent cluster state application.
+        internalCluster().startNode(Settings.builder().put(INDICES_FIELDDATA_CACHE_SIZE_KEY.getKey(), "-1").build());
+        int numFields = 4;
+        String fieldPrefix = "field";
+        createIndex("index", numFields, fieldPrefix);
+        client().prepareSearch("index").setQuery(new MatchAllQueryBuilder()).addSort(fieldPrefix + "0", SortOrder.ASC).get();
+        long sizePerEntry = client().admin().cluster().prepareClusterStats().get().getIndicesStats().getFieldData().getMemorySizeInBytes();
+        assertTrue(sizePerEntry > 0);
+
+        // A dynamic limit must take effect even though the node started unbounded
+        // (the FieldDataWeigher has to be installed unconditionally for this to work).
+        long maxSize = sizePerEntry + 1;
+        ClusterUpdateSettingsRequest updateSettingsRequest = new ClusterUpdateSettingsRequest();
+        updateSettingsRequest.persistentSettings(Settings.builder().put(INDICES_FIELDDATA_CACHE_SIZE_KEY.getKey(), maxSize + "b"));
+        assertAcked(client().admin().cluster().updateSettings(updateSettingsRequest).actionGet());
+        assertBusy(() -> {
+            long cacheSize = client().admin().cluster().prepareClusterStats().get().getIndicesStats().getFieldData().getMemorySizeInBytes();
+            assertTrue("expected fielddata cache to be trimmed to " + maxSize + " bytes, got " + cacheSize, cacheSize <= maxSize);
+        });
+        // Load the remaining fields: each load must evict under the small limit.
+        for (int i = 1; i < numFields; i++) {
+            client().prepareSearch("index").setQuery(new MatchAllQueryBuilder()).addSort(fieldPrefix + i, SortOrder.ASC).get();
+            long cacheSize = client().admin().cluster().prepareClusterStats().get().getIndicesStats().getFieldData().getMemorySizeInBytes();
+            assertTrue("expected fielddata cache to stay within " + maxSize + " bytes, got " + cacheSize, cacheSize <= maxSize);
+        }
+
+        // Setting the size back to -1 (unbounded) must not break cluster state application.
+        updateSettingsRequest = new ClusterUpdateSettingsRequest();
+        updateSettingsRequest.persistentSettings(Settings.builder().put(INDICES_FIELDDATA_CACHE_SIZE_KEY.getKey(), "-1"));
+        assertAcked(client().admin().cluster().updateSettings(updateSettingsRequest).actionGet());
+        // A further cluster state change must still apply cleanly on the node.
+        assertAcked(
+            client().admin()
+                .indices()
+                .prepareUpdateSettings("index")
+                .setSettings(Settings.builder().put("index.refresh_interval", "10s"))
+                .get()
+        );
+        ensureGreen("index");
+    }
+
     private void createIndex(String index, int numFieldsPerIndex, String fieldPrefix) throws Exception {
         XContentBuilder req = jsonBuilder().startObject().startObject("properties");
         for (int j = 0; j < numFieldsPerIndex; j++) {

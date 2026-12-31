@@ -156,9 +156,13 @@ public class Cache<K, V> {
         return this.expireAfterWriteNanos;
     }
 
+    /**
+     * Sets the maximum weight of the cache. A value of {@code -1} means no weight-based
+     * eviction, consistent with the default for a cache built without a maximum weight.
+     */
     public void setMaximumWeight(long maximumWeight) {
-        if (maximumWeight < 0) {
-            throw new IllegalArgumentException("maximumWeight < 0");
+        if (maximumWeight < -1) {
+            throw new IllegalArgumentException("maximumWeight < -1");
         }
         this.maximumWeight = maximumWeight;
     }
