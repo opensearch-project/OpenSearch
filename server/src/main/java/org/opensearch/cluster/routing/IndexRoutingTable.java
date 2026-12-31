@@ -32,6 +32,8 @@
 
 package org.opensearch.cluster.routing;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.apache.lucene.util.CollectionUtil;
 import org.opensearch.cluster.AbstractDiffable;
 import org.opensearch.cluster.Diff;
@@ -85,6 +87,8 @@ public class IndexRoutingTable extends AbstractDiffable<IndexRoutingTable>
     implements
         Iterable<IndexShardRoutingTable>,
         VerifiableWriteable {
+
+    private static final Logger logger = LogManager.getLogger(IndexRoutingTable.class);
 
     private final Index index;
     private final ShardShuffler shuffler;
@@ -515,9 +519,30 @@ public class IndexRoutingTable extends AbstractDiffable<IndexRoutingTable>
                 }
                 IndexShardRoutingTable.Builder indexShardRoutingBuilder = new IndexShardRoutingTable.Builder(shardId);
                 IndexShardRoutingTable indexShardRoutingTable = indexShardRoutingTableMap.get(shardId);
-                if (forceRecoverAllPrimaries || indexShardRoutingTable.primaryShard().unassigned()) {
-                    // Primary shard to be recovered from remote store.
-                    indexShardRoutingBuilder.addShard(ShardRouting.newUnassigned(shardId, true, recoverySource, unassignedInfo));
+                // A primary with no in-sync copy has never started, so it never acknowledged a write: the remote store
+                // holds nothing to restore for it. Keep its original recovery source (empty store, or local shards for
+                // a resize target) instead of sending it down the remote store path, which needs uploaded data.
+                // One deliberate exception: allocate_empty_primary also clears the in-sync set. If that forced empty
+                // primary fails before it starts, the remote store still holds the earlier primary's data, and this
+                // restore skips it and starts the shard empty. The operator already chose to drop that data, so the
+                // restore keeps the choice rather than bringing the data back.
+                final boolean primaryEverStarted = indexMetadata.inSyncAllocationIds(shardNumber).isEmpty() == false;
+                final ShardRouting existingPrimary = indexShardRoutingTable.primaryShard();
+                final boolean primaryNeedsRecovery = forceRecoverAllPrimaries || existingPrimary == null || existingPrimary.unassigned();
+                if (primaryNeedsRecovery && primaryEverStarted == false) {
+                    logger.info(
+                        "{} skipping remote store restore: the primary has no in-sync copy, so it never started or was "
+                            + "force-allocated empty, and it is recovered as a fresh shard of this index instead",
+                        shardId
+                    );
+                }
+                if (primaryNeedsRecovery && (primaryEverStarted || forceRecoverAllPrimaries)) {
+                    // Primary shard to be recovered from remote store. When every primary is forced (a closed index
+                    // being reopened), a primary that never started still gets a fresh routing entry, like the others,
+                    // but with the source a fresh shard of this index gets: the closed index's entry may already be
+                    // initializing as part of the closed index, and keeping it across the reopen is not safe.
+                    final RecoverySource primarySource = primaryEverStarted ? recoverySource : initialPrimaryRecoverySource(indexMetadata);
+                    indexShardRoutingBuilder.addShard(ShardRouting.newUnassigned(shardId, true, primarySource, unassignedInfo));
                     // All the replica shards to be recovered from peer recovery.
                     for (int replicaNumber = 0; replicaNumber < indexMetadata.getNumberOfReplicas(); replicaNumber++) {
                         indexShardRoutingBuilder.addShard(
@@ -535,8 +560,15 @@ public class IndexRoutingTable extends AbstractDiffable<IndexRoutingTable>
                         }
                     }
                 } else {
-                    // Primary is either active or initializing. Do not trigger restore.
-                    indexShardRoutingBuilder.addShard(indexShardRoutingTable.primaryShard());
+                    // Primary is active or initializing, or it never started and primaries are not forced. Do not trigger restore.
+                    ShardRouting primary = existingPrimary;
+                    if (primaryNeedsRecovery
+                        && (primary == null || (primary.unassigned() && primary.recoverySource() instanceof RemoteStoreRecoverySource))) {
+                        // No primary to keep, or a remote store source left by an earlier restore: that source has
+                        // nothing to recover from. Give the primary the source a fresh shard of this index gets.
+                        primary = ShardRouting.newUnassigned(shardId, true, initialPrimaryRecoverySource(indexMetadata), unassignedInfo);
+                    }
+                    indexShardRoutingBuilder.addShard(primary);
                     // Replica, if unassigned, trigger peer recovery else no action.
                     for (ShardRouting shardRouting : indexShardRoutingTable.replicaShards()) {
                         if (shardRouting.unassigned()) {
@@ -607,6 +639,14 @@ public class IndexRoutingTable extends AbstractDiffable<IndexRoutingTable>
                 shards.put(shardNumber, indexShardRoutingBuilder.build());
             }
             return this;
+        }
+
+        /**
+         * The recovery source for a primary of this index that has never started: local shards for a resize target,
+         * otherwise an empty store. Matches what {@link #initializeEmpty} gives a shard with no in-sync copy.
+         */
+        private static RecoverySource initialPrimaryRecoverySource(IndexMetadata indexMetadata) {
+            return indexMetadata.getResizeSourceIndex() != null ? LocalShardsRecoverySource.INSTANCE : EmptyStoreRecoverySource.INSTANCE;
         }
 
         /**
