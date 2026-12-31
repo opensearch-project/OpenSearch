@@ -9,6 +9,7 @@
 package org.opensearch.indices.pollingingest;
 
 import org.opensearch.Version;
+import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
@@ -29,6 +30,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -66,8 +71,8 @@ public class IngestionWriterServiceTests extends OpenSearchTestCase {
     public void testCreatesAWriterOnceAndReusesIt() {
         try (IngestionWriterService service = service()) {
             IndexMetadata index = publish(index("test", "uuid", 1, Settings.EMPTY));
-            IngestionWriter writer = service.getWriter(index);
-            assertSame(writer, service.getWriter(index));
+            IngestionWriter writer = get(service, index);
+            assertSame(writer, get(service, index));
             assertEquals(1, factory.writers.size());
         }
     }
@@ -80,7 +85,7 @@ public class IngestionWriterServiceTests extends OpenSearchTestCase {
                 .numberOfReplicas(0)
                 .build();
             publish(pushBased);
-            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> service.getWriter(pushBased));
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> get(service, pushBased));
             assertEquals("index [push] is not a pull-based index", e.getMessage());
 
             IndexMetadata notEnabled = publish(
@@ -91,7 +96,7 @@ public class IngestionWriterServiceTests extends OpenSearchTestCase {
                     Settings.builder().put(IndexMetadata.INGESTION_SOURCE_WRITE_ENABLED_SETTING.getKey(), false).build()
                 )
             );
-            e = expectThrows(IllegalArgumentException.class, () -> service.getWriter(notEnabled));
+            e = expectThrows(IllegalArgumentException.class, () -> get(service, notEnabled));
             assertEquals(
                 "index [disabled] does not accept writes; set [index.ingestion_source.write.enabled] to true to enable them",
                 e.getMessage()
@@ -100,7 +105,7 @@ public class IngestionWriterServiceTests extends OpenSearchTestCase {
             IndexMetadata noWriter = publish(
                 index("kafka", "uuid3", 1, Settings.builder().put(IndexMetadata.INGESTION_SOURCE_TYPE_SETTING.getKey(), "kafka").build())
             );
-            e = expectThrows(IllegalArgumentException.class, () -> service.getWriter(noWriter));
+            e = expectThrows(IllegalArgumentException.class, () -> get(service, noWriter));
             assertEquals("ingestion source type [kafka] of index [kafka] does not support writes", e.getMessage());
             assertTrue(factory.writers.isEmpty());
         }
@@ -110,17 +115,17 @@ public class IngestionWriterServiceTests extends OpenSearchTestCase {
         try (IngestionWriterService service = service()) {
             IndexMetadata index = publish(index("test", "uuid", 1, Settings.EMPTY));
             factory.failNext.set(true);
-            IllegalStateException first = expectThrows(IllegalStateException.class, () -> service.getWriter(index));
+            IllegalStateException first = expectThrows(IllegalStateException.class, () -> get(service, index));
             assertEquals(1, factory.attempts.get());
 
             // requests right after it fail fast with the same error, without trying again
-            IllegalStateException again = expectThrows(IllegalStateException.class, () -> service.getWriter(index));
+            IllegalStateException again = expectThrows(IllegalStateException.class, () -> get(service, index));
             assertSame(first, again);
             assertEquals(1, factory.attempts.get());
 
             // once the delay has passed the next request tries again
             nanoTime.addAndGet(IngestionWriterService.CREATE_RETRY_DELAY.nanos());
-            assertNotNull(service.getWriter(index));
+            assertNotNull(get(service, index));
             assertEquals(2, factory.attempts.get());
             assertEquals(1, factory.writers.size());
         }
@@ -130,12 +135,12 @@ public class IngestionWriterServiceTests extends OpenSearchTestCase {
         try (IngestionWriterService service = service()) {
             IndexMetadata index = publish(index("test", "uuid", 1, Settings.EMPTY));
             factory.failNext.set(true);
-            expectThrows(IllegalStateException.class, () -> service.getWriter(index));
+            expectThrows(IllegalStateException.class, () -> get(service, index));
             // fixing the writer settings does not wait for the delay
             IndexMetadata fixed = publish(
                 index("test", "uuid", 2, Settings.builder().put("index.ingestion_source.write.param.acks", "all").build())
             );
-            assertNotNull(service.getWriter(fixed));
+            assertNotNull(get(service, fixed));
             assertEquals(2, factory.attempts.get());
         }
     }
@@ -151,7 +156,7 @@ public class IngestionWriterServiceTests extends OpenSearchTestCase {
                 Thread t = new Thread(() -> {
                     try {
                         barrier.await();
-                        seen.add(service.getWriter(index));
+                        seen.add(get(service, index));
                     } catch (Exception e) {
                         throw new AssertionError(e);
                     }
@@ -170,8 +175,9 @@ public class IngestionWriterServiceTests extends OpenSearchTestCase {
 
     public void testAWriterParamChangeCreatesANewWriterAndClosesTheOld() {
         try (IngestionWriterService service = service()) {
-            IngestionWriter first = service.getWriter(publish(index("test", "uuid", 1, Settings.EMPTY)));
-            IngestionWriter second = service.getWriter(
+            IngestionWriter first = get(service, publish(index("test", "uuid", 1, Settings.EMPTY)));
+            IngestionWriter second = get(
+                service,
                 publish(index("test", "uuid", 2, Settings.builder().put("index.ingestion_source.write.param.acks", "all").build()))
             );
             assertNotSame(first, second);
@@ -182,7 +188,7 @@ public class IngestionWriterServiceTests extends OpenSearchTestCase {
 
     public void testOtherSettingChangesKeepTheWriter() {
         try (IngestionWriterService service = service()) {
-            IngestionWriter first = service.getWriter(publish(index("test", "uuid", 1, Settings.EMPTY)));
+            IngestionWriter first = get(service, publish(index("test", "uuid", 1, Settings.EMPTY)));
             IndexMetadata changed = publish(
                 index(
                     "test",
@@ -191,10 +197,10 @@ public class IngestionWriterServiceTests extends OpenSearchTestCase {
                     Settings.builder().put(IndexMetadata.INGESTION_SOURCE_ERROR_STRATEGY_SETTING.getKey(), "block").build()
                 )
             );
-            assertSame(first, service.getWriter(changed));
+            assertSame(first, get(service, changed));
 
             apply(service, List.of(changed));
-            assertSame(first, service.getWriter(changed));
+            assertSame(first, get(service, changed));
             assertFalse(factory.writers.get(0).closed.get());
         }
     }
@@ -204,7 +210,7 @@ public class IngestionWriterServiceTests extends OpenSearchTestCase {
             IndexMetadata old = index("test", "uuid", 1, Settings.EMPTY);
             publish(index("test", "uuid", 2, Settings.builder().put("index.ingestion_source.write.param.acks", "all").build()));
             // a request holding older metadata gets a writer for the current settings
-            service.getWriter(old);
+            get(service, old);
             assertEquals(1, factory.writers.size());
             assertEquals("all", factory.lastMetadata.getIngestionSource().getWriteParams().get("acks"));
         }
@@ -214,8 +220,8 @@ public class IngestionWriterServiceTests extends OpenSearchTestCase {
         try (IngestionWriterService service = service()) {
             IndexMetadata deleted = publish(index("deleted", "uuid1", 1, Settings.EMPTY));
             IndexMetadata disabled = publish(index("disabled", "uuid2", 1, Settings.EMPTY));
-            service.getWriter(deleted);
-            service.getWriter(disabled);
+            get(service, deleted);
+            get(service, disabled);
 
             apply(
                 service,
@@ -232,8 +238,8 @@ public class IngestionWriterServiceTests extends OpenSearchTestCase {
             assertTrue(factory.writers.get(1).closed.get());
 
             // requests that read the metadata before the change do not bring the writers back
-            expectThrows(IndexNotFoundException.class, () -> service.getWriter(deleted));
-            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> service.getWriter(disabled));
+            expectThrows(IndexNotFoundException.class, () -> get(service, deleted));
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> get(service, disabled));
             assertThat(e.getMessage(), containsString("does not accept writes"));
             assertEquals(2, factory.writers.size());
         }
@@ -275,7 +281,7 @@ public class IngestionWriterServiceTests extends OpenSearchTestCase {
             AtomicReference<Throwable> failure = new AtomicReference<>();
             Thread request = new Thread(() -> {
                 try {
-                    service.getWriter(index);
+                    get(service, index);
                 } catch (Throwable t) {
                     failure.set(t);
                 }
@@ -295,7 +301,7 @@ public class IngestionWriterServiceTests extends OpenSearchTestCase {
             assertTrue("the writer built from the old state is closed", factory.writers.get(0).closed.get());
             factory.beforeCreate = metadata -> {};
             // and it is not handed out later
-            expectThrows(expected, () -> service.getWriter(index));
+            expectThrows(expected, () -> get(service, index));
             assertEquals(1, factory.writers.size());
         }
     }
@@ -309,7 +315,7 @@ public class IngestionWriterServiceTests extends OpenSearchTestCase {
         CountDownLatch creating = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         try (IngestionWriterService service = service()) {
-            service.getWriter(dropped);
+            get(service, dropped);
             factory.beforeCreate = metadata -> {
                 if (metadata.getIndex().getName().equals("slow")) {
                     creating.countDown();
@@ -320,12 +326,12 @@ public class IngestionWriterServiceTests extends OpenSearchTestCase {
                     }
                 }
             };
-            Thread request = new Thread(() -> service.getWriter(slow));
+            Thread request = new Thread(() -> get(service, slow));
             request.start();
             try {
                 assertTrue(creating.await(10, TimeUnit.SECONDS));
                 // while the slow writer is being created, a first write to another index and a cluster change do not wait
-                assertCompletes(() -> service.getWriter(other));
+                assertCompletes(() -> get(service, other));
                 assertCompletes(() -> apply(service, List.of(slow, other)));
                 assertTrue("the dropped index's writer is closed", factory.writers.get(0).closed.get());
             } finally {
@@ -353,7 +359,7 @@ public class IngestionWriterServiceTests extends OpenSearchTestCase {
             IndexMetadata unchanged = index("unchanged", "uuid5", 1, Settings.EMPTY);
             publish(deleted, recreated, disabled, paramsChanged, unchanged);
             for (IndexMetadata index : List.of(deleted, recreated, disabled, paramsChanged, unchanged)) {
-                service.getWriter(index);
+                get(service, index);
             }
 
             apply(
@@ -378,37 +384,206 @@ public class IngestionWriterServiceTests extends OpenSearchTestCase {
             assertFalse(factory.writers.get(4).closed.get());
 
             // the recreated index gets its own writer
-            IngestionWriter forRecreated = service.getWriter(index("recreated", "uuid2-new", 1, Settings.EMPTY));
+            IngestionWriter forRecreated = get(service, index("recreated", "uuid2-new", 1, Settings.EMPTY));
             assertNotSame(factory.writers.get(1), forRecreated);
         }
     }
 
     public void testCloseClosesAllWritersAndRefusesNewOnes() {
         IngestionWriterService service = service();
-        service.getWriter(publish(index("a", "uuid1", 1, Settings.EMPTY)));
-        service.getWriter(publish(index("b", "uuid2", 1, Settings.EMPTY)));
+        get(service, publish(index("a", "uuid1", 1, Settings.EMPTY)));
+        get(service, publish(index("b", "uuid2", 1, Settings.EMPTY)));
         service.close();
         assertTrue(factory.writers.stream().allMatch(w -> w.closed.get()));
         IllegalStateException e = expectThrows(
             IllegalStateException.class,
-            () -> service.getWriter(publish(index("c", "uuid3", 1, Settings.EMPTY)))
+            () -> get(service, publish(index("c", "uuid3", 1, Settings.EMPTY)))
         );
         assertEquals("ingestion writer service is closed", e.getMessage());
     }
 
-    public void testClosingRunsOnTheGivenExecutor() throws Exception {
+    public void testCreatingAndClosingRunOnTheGivenExecutor() throws Exception {
         List<Runnable> pending = new ArrayList<>();
         try (
             IngestionWriterService service = new IngestionWriterService(Map.of("FILE", factory), () -> current, pending::add, nanoTime::get)
         ) {
             IndexMetadata index = publish(index("test", "uuid", 1, Settings.EMPTY));
-            service.getWriter(index);
+            PlainActionFuture<IngestionWriter> future = new PlainActionFuture<>();
+            service.getWriter(index, future);
+            // the writer is created only when the executor runs the creation
+            assertFalse(future.isDone());
+            assertEquals(1, pending.size());
+            pending.remove(0).run();
+            assertSame(factory.writers.get(0), future.get(10, TimeUnit.SECONDS));
+
             apply(service, List.of());
             assertFalse(factory.writers.get(0).closed.get());
             assertEquals(1, pending.size());
-            pending.get(0).run();
+            pending.remove(0).run();
             assertTrue(factory.writers.get(0).closed.get());
         }
+    }
+
+    public void testRequestsWaitingForACreationShareItsWriter() throws Exception {
+        IndexMetadata index = publish(index("test", "uuid", 1, Settings.EMPTY));
+        CountDownLatch release = new CountDownLatch(1);
+        factory.beforeCreate = metadata -> await(release);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (IngestionWriterService service = new IngestionWriterService(Map.of("FILE", factory), () -> current, executor, nanoTime::get)) {
+            List<PlainActionFuture<IngestionWriter>> waiting = new ArrayList<>();
+            for (int i = 0; i < 5; i++) {
+                PlainActionFuture<IngestionWriter> future = new PlainActionFuture<>();
+                // returns at once: the creation runs on the executor
+                service.getWriter(index, future);
+                waiting.add(future);
+            }
+            assertFalse(waiting.get(0).isDone());
+            release.countDown();
+            List<IngestionWriter> received = new ArrayList<>();
+            for (PlainActionFuture<IngestionWriter> future : waiting) {
+                received.add(future.get(10, TimeUnit.SECONDS));
+            }
+            assertEquals(1, factory.writers.size());
+            for (IngestionWriter writer : received) {
+                assertSame(factory.writers.get(0), writer);
+            }
+            assertEquals(1, factory.attempts.get());
+        } finally {
+            terminate(executor);
+        }
+    }
+
+    public void testAFailedCreationFailsEveryWaitingRequest() throws Exception {
+        IndexMetadata index = publish(index("test", "uuid", 1, Settings.EMPTY));
+        CountDownLatch release = new CountDownLatch(1);
+        factory.beforeCreate = metadata -> await(release);
+        factory.failNext.set(true);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (IngestionWriterService service = new IngestionWriterService(Map.of("FILE", factory), () -> current, executor, nanoTime::get)) {
+            PlainActionFuture<IngestionWriter> first = new PlainActionFuture<>();
+            PlainActionFuture<IngestionWriter> second = new PlainActionFuture<>();
+            service.getWriter(index, first);
+            service.getWriter(index, second);
+            release.countDown();
+            Exception e1 = expectThrows(Exception.class, () -> first.get(10, TimeUnit.SECONDS));
+            Exception e2 = expectThrows(Exception.class, () -> second.get(10, TimeUnit.SECONDS));
+            assertSame(e1.getCause(), e2.getCause());
+            assertEquals("cannot create writer", e1.getCause().getMessage());
+            assertEquals(1, factory.attempts.get());
+        } finally {
+            terminate(executor);
+        }
+    }
+
+    public void testAnErrorWhileCreatingDoesNotLeaveRequestsWaiting() throws Exception {
+        IndexMetadata index = publish(index("test", "uuid", 1, Settings.EMPTY));
+        factory.beforeCreate = metadata -> { throw new NoClassDefFoundError("org/example/MissingClass"); };
+        AtomicReference<Throwable> uncaught = new AtomicReference<>();
+        // the error is rethrown on the creating thread, as before
+        Executor executor = command -> {
+            Thread thread = new Thread(command);
+            thread.setUncaughtExceptionHandler((t, e) -> uncaught.set(e));
+            thread.start();
+        };
+        try (IngestionWriterService service = new IngestionWriterService(Map.of("FILE", factory), () -> current, executor, nanoTime::get)) {
+            PlainActionFuture<IngestionWriter> future = new PlainActionFuture<>();
+            service.getWriter(index, future);
+            Exception e = expectThrows(Exception.class, () -> future.get(10, TimeUnit.SECONDS));
+            assertThat(e.getCause(), instanceOf(IllegalStateException.class));
+            assertThat(e.getCause().getCause(), instanceOf(NoClassDefFoundError.class));
+            assertBusy(() -> assertThat(uncaught.get(), instanceOf(NoClassDefFoundError.class)));
+        }
+    }
+
+    public void testARequestThatStopsWaitingIsRemoved() throws Exception {
+        IndexMetadata index = publish(index("test", "uuid", 1, Settings.EMPTY));
+        CountDownLatch release = new CountDownLatch(1);
+        factory.beforeCreate = metadata -> await(release);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (IngestionWriterService service = new IngestionWriterService(Map.of("FILE", factory), () -> current, executor, nanoTime::get)) {
+            PlainActionFuture<IngestionWriter> timedOut = new PlainActionFuture<>();
+            PlainActionFuture<IngestionWriter> alsoTimedOut = new PlainActionFuture<>();
+            PlainActionFuture<IngestionWriter> stillWaiting = new PlainActionFuture<>();
+            Runnable stop = service.getWriter(index, timedOut);
+            Runnable alsoStop = service.getWriter(index, alsoTimedOut);
+            service.getWriter(index, stillWaiting);
+            assertEquals(3, service.waitingRequests(index.getIndex()));
+
+            // as when their requests time out: they no longer hold on to their documents
+            stop.run();
+            alsoStop.run();
+            assertEquals(1, service.waitingRequests(index.getIndex()));
+
+            release.countDown();
+            IngestionWriter received = stillWaiting.get(10, TimeUnit.SECONDS);
+            assertEquals(1, factory.writers.size());
+            assertSame(factory.writers.get(0), received);
+            assertFalse("a request that stopped waiting is not answered", timedOut.isDone());
+            assertFalse(alsoTimedOut.isDone());
+            assertEquals(0, service.waitingRequests(index.getIndex()));
+            // stopping after the answer changes nothing
+            stop.run();
+        } finally {
+            terminate(executor);
+        }
+    }
+
+    public void testRequestsThatStopWaitingWhileMovingToANewHolderAreRemoved() throws Exception {
+        IndexMetadata index = publish(index("test", "uuid", 1, Settings.EMPTY));
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        CountDownLatch releaseRest = new CountDownLatch(1);
+        AtomicInteger creations = new AtomicInteger();
+        factory.beforeCreate = metadata -> await(creations.incrementAndGet() == 1 ? releaseFirst : releaseRest);
+        ThreadPoolExecutor executor = (ThreadPoolExecutor) Executors.newFixedThreadPool(2);
+        try (IngestionWriterService service = new IngestionWriterService(Map.of("FILE", factory), () -> current, executor, nanoTime::get)) {
+            List<Runnable> stops = new ArrayList<>();
+            for (int i = 0; i < 200; i++) {
+                stops.add(service.getWriter(index, new PlainActionFuture<>()));
+            }
+            assertBusy(() -> assertEquals(1, creations.get()));
+            // a writer param change drops the holder being created, so its requests move to a new one
+            apply(
+                service,
+                List.of(index("test", "uuid", 2, Settings.builder().put("index.ingestion_source.write.param.acks", "all").build()))
+            );
+            // the requests time out while the finished creation moves them, on another thread
+            CyclicBarrier start = new CyclicBarrier(2);
+            Thread stopper = new Thread(() -> {
+                try {
+                    start.await();
+                } catch (Exception e) {
+                    throw new AssertionError(e);
+                }
+                stops.forEach(Runnable::run);
+            });
+            stopper.start();
+            start.await();
+            releaseFirst.countDown();
+            stopper.join(10_000);
+            assertFalse(stopper.isAlive());
+            // the first creation task has answered and moved every request
+            assertBusy(() -> assertTrue(executor.getCompletedTaskCount() >= 1));
+            assertEquals("every request that stopped waiting is removed", 0, service.waitingRequests(index.getIndex()));
+        } finally {
+            releaseRest.countDown();
+            terminate(executor);
+        }
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    /** Gets the writer as a request does, failing with the error the listener gets. */
+    private static IngestionWriter get(IngestionWriterService service, IndexMetadata index) {
+        PlainActionFuture<IngestionWriter> future = new PlainActionFuture<>();
+        service.getWriter(index, future);
+        // bounded, so a request that is never answered fails the test instead of hanging the suite
+        return future.actionGet(10, TimeUnit.SECONDS);
     }
 
     private IngestionWriterService service() {

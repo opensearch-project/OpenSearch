@@ -67,12 +67,15 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.LongSupplier;
 
@@ -103,6 +106,8 @@ public class TransportIngestionBulkActionTests extends OpenSearchTestCase {
     private final List<ClusterStateApplier> appliers = new ArrayList<>();
     private final RecordingWriter writer = new RecordingWriter();
     private final AtomicInteger writersCreated = new AtomicInteger();
+    // runs before a writer is created, with the index's metadata
+    private volatile Consumer<IndexMetadata> beforeCreate = indexMetadata -> {};
     private IngestionWriterService writerService;
     private TransportIngestionBulkAction action;
     private ClusterState state;
@@ -121,10 +126,12 @@ public class TransportIngestionBulkActionTests extends OpenSearchTestCase {
             (Releasable) pressureReleased::incrementAndGet
         );
         IngestionWriterFactory factory = indexMetadata -> {
+            beforeCreate.accept(indexMetadata);
             writersCreated.incrementAndGet();
             return writer;
         };
-        writerService = new IngestionWriterService(Map.of("FILE", factory), () -> state, Runnable::run);
+        // writers are created on another thread, as on a node
+        writerService = new IngestionWriterService(Map.of("FILE", factory), () -> state, threadPool.generic());
         action = newAction(threadPool);
         setState(true, true, pullBasedIndex(Settings.EMPTY));
     }
@@ -546,15 +553,21 @@ public class TransportIngestionBulkActionTests extends OpenSearchTestCase {
         io.join(10_000);
 
         future.get(10, TimeUnit.SECONDS);
-        assertThat("not sent from the client's thread", respondingThread.get(), containsString("[" + ThreadPool.Names.WRITE + "]"));
+        assertThat(
+            "not sent from the client's thread",
+            respondingThread.get(),
+            containsString("[" + ThreadPool.Names.INGESTION_WRITE + "]")
+        );
         assertEquals("the request's response headers are kept", List.of("kept"), responseHeader.get());
     }
 
     public void testTheResponseIsSentEvenWhenTheHandOffIsRejected() throws Exception {
-        // the first task, the request itself, runs; handing the response off is rejected as OpenSearch executors do
+        // the writer exists, so the request's first task sends right away; handing the response off is then rejected as
+        // OpenSearch executors do
+        execute(oneDocument());
         ThreadPool rejecting = spy(threadPool);
         AtomicInteger writeTasks = new AtomicInteger();
-        ExecutorService writePool = threadPool.executor(ThreadPool.Names.WRITE);
+        ExecutorService writePool = threadPool.executor(ThreadPool.Names.INGESTION_WRITE);
         doAnswer(invocation -> {
             if (writeTasks.incrementAndGet() == 1) {
                 return writePool;
@@ -565,7 +578,8 @@ public class TransportIngestionBulkActionTests extends OpenSearchTestCase {
                 return null;
             }).when(rejectingPool).execute(any());
             return rejectingPool;
-        }).when(rejecting).executor(ThreadPool.Names.WRITE);
+        }).when(rejecting).executor(ThreadPool.Names.INGESTION_WRITE);
+        writer.writes.clear();
         writer.hold = true;
         PlainActionFuture<IngestionBulkResponse> future = new PlainActionFuture<>();
         newAction(rejecting).doExecute(null, oneDocument(), future);
@@ -612,7 +626,7 @@ public class TransportIngestionBulkActionTests extends OpenSearchTestCase {
         // the request answered at its timeout while the first send still waited; once that send returns, the loop stops
         assertBusy(() -> {
             assertEquals(1, writer.writes.size());
-            assertEquals(0, activeTasks(ThreadPool.Names.WRITE));
+            assertEquals(0, activeTasks(ThreadPool.Names.INGESTION_WRITE));
         });
         assertEquals(1, calls.get());
         for (int i = 1; i < 5; i++) {
@@ -637,6 +651,179 @@ public class TransportIngestionBulkActionTests extends OpenSearchTestCase {
         assertTrue(writer.writes.isEmpty());
     }
 
+    public void testCreatingAWriterDoesNotHoldAWriteThread() throws Exception {
+        // one thread, so a request waiting on it would hold up every other write
+        ThreadPool onePool = new TestThreadPool(
+            getTestName() + "-one",
+            Settings.builder().put("thread_pool.write.size", 1).put("thread_pool.ingestion_write.size", 1).build()
+        );
+        CountDownLatch creating = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        beforeCreate = holdCreation("orders", creating, release);
+        try {
+            setState(true, true, pullBasedIndex(Settings.EMPTY), pullBasedIndex("other", "uuid2"));
+            TransportIngestionBulkAction onePoolAction = newAction(onePool);
+            PlainActionFuture<IngestionBulkResponse> slow = new PlainActionFuture<>();
+            onePoolAction.doExecute(null, oneDocument(), slow);
+            assertTrue(creating.await(10, TimeUnit.SECONDS));
+
+            // a write to another index is not held up by the creation of this index's writer
+            PlainActionFuture<IngestionBulkResponse> other = new PlainActionFuture<>();
+            onePoolAction.doExecute(null, oneDocument("other"), other);
+            IngestionBulkResponse response = other.get(5, TimeUnit.SECONDS);
+            assertFalse(response.hasFailures());
+        } finally {
+            release.countDown();
+            ThreadPool.terminate(onePool, 10, TimeUnit.SECONDS);
+        }
+    }
+
+    public void testTheTimeoutCoversWriterCreation() throws Exception {
+        CountDownLatch creating = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        beforeCreate = holdCreation("orders", creating, release);
+        try {
+            PlainActionFuture<IngestionBulkResponse> future = new PlainActionFuture<>();
+            action.doExecute(null, oneDocument().timeout(TimeValue.timeValueSeconds(1)), future);
+            assertTrue(creating.await(10, TimeUnit.SECONDS));
+            // answered at the request's deadline, while the writer is still being created
+            IngestionBulkResponse response = future.get(5, TimeUnit.SECONDS);
+            assertFailure(response.getItems().get(0), RestStatus.GATEWAY_TIMEOUT, "did not complete within [1s]");
+        } finally {
+            release.countDown();
+        }
+        assertBusy(() -> assertEquals(1, writersCreated.get()));
+        // nothing is sent for a request that already timed out
+        assertTrue(writer.writes.isEmpty());
+    }
+
+    public void testATimedOutRequestStopsWaitingForTheWriter() throws Exception {
+        AtomicInteger stopped = new AtomicInteger();
+        IngestionWriterService counting = spy(writerService);
+        doAnswer(invocation -> {
+            Runnable stop = (Runnable) invocation.callRealMethod();
+            return (Runnable) () -> {
+                stopped.incrementAndGet();
+                stop.run();
+            };
+        }).when(counting).getWriter(any(), any());
+        TransportIngestionBulkAction countingAction = new TransportIngestionBulkAction(
+            threadPool,
+            transportService,
+            clusterService,
+            new ActionFilters(Collections.emptySet()),
+            new IndexNameExpressionResolver(new ThreadContext(Settings.EMPTY)),
+            ingestService,
+            counting,
+            indexingPressureService
+        );
+        CountDownLatch creating = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        beforeCreate = holdCreation("orders", creating, release);
+        try {
+            PlainActionFuture<IngestionBulkResponse> future = new PlainActionFuture<>();
+            countingAction.doExecute(null, oneDocument().timeout(TimeValue.timeValueSeconds(1)), future);
+            assertTrue(creating.await(10, TimeUnit.SECONDS));
+            future.get(5, TimeUnit.SECONDS);
+            // at its timeout the request stops waiting, so it no longer holds on to its documents
+            assertEquals(1, stopped.get());
+        } finally {
+            release.countDown();
+        }
+    }
+
+    public void testAFullBufferStopsTheRemainingWrites() throws Exception {
+        writer.failWith = new OpenSearchRejectedExecutionException("the buffer of partition [0] is full");
+        IngestionBulkRequest request = new IngestionBulkRequest(INDEX);
+        for (int i = 0; i < 10; i++) {
+            request.add(new IndexRequest(INDEX).id(Integer.toString(i)).source(Map.of("item", "book"), XContentType.JSON));
+        }
+        IngestionBulkResponse response = execute(request);
+        // each further send would wait for buffer space again, so the rest fail at once with the same error
+        assertEquals(1, writer.writes.size());
+        for (IngestionBulkItemResponse item : response.getItems()) {
+            assertFailure(item, RestStatus.TOO_MANY_REQUESTS, "the buffer of partition [0] is full");
+        }
+    }
+
+    public void testAWriterThatThrowsStillAnswersEveryItem() throws Exception {
+        // the first request creates the writer on another thread; the second finds it ready
+        for (boolean writerReady : new boolean[] { false, true }) {
+            writer.writes.clear();
+            int before = pressureReleased.get();
+            AtomicInteger writes = new AtomicInteger();
+            writer.beforeWrite = () -> {
+                if (writes.incrementAndGet() == 2) {
+                    throw new IllegalStateException("writer bug");
+                }
+            };
+            IngestionBulkRequest request = new IngestionBulkRequest(INDEX);
+            for (int i = 0; i < 3; i++) {
+                request.add(new IndexRequest(INDEX).id(Integer.toString(i)).source(Map.of("item", "book"), XContentType.JSON));
+            }
+            PlainActionFuture<IngestionBulkResponse> future = new PlainActionFuture<>();
+            action.doExecute(null, request, future);
+            IngestionBulkResponse response = future.get(10, TimeUnit.SECONDS);
+
+            assertFalse("writer ready: " + writerReady, response.getItems().get(0).isFailed());
+            assertFailure(response.getItems().get(1), RestStatus.INTERNAL_SERVER_ERROR, "writer bug");
+            assertFailure(response.getItems().get(2), RestStatus.INTERNAL_SERVER_ERROR, "writer bug");
+            assertEquals(before + 1, pressureReleased.get());
+            assertEquals(1, writersCreated.get());
+        }
+    }
+
+    public void testRequestsWaitingForTheWriterKeepTheirOwnContext() throws Exception {
+        ThreadContext threadContext = threadPool.getThreadContext();
+        writer.threadContext = threadContext;
+        CountDownLatch creating = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        beforeCreate = holdCreation("orders", creating, release);
+        PlainActionFuture<IngestionBulkResponse> first = new PlainActionFuture<>();
+        PlainActionFuture<IngestionBulkResponse> second = new PlainActionFuture<>();
+        try {
+            try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                threadContext.putHeader("request", "first");
+                action.doExecute(null, oneDocumentWithId("first"), first);
+            }
+            assertTrue(creating.await(10, TimeUnit.SECONDS));
+            try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                threadContext.putHeader("request", "second");
+                action.doExecute(null, oneDocumentWithId("second"), second);
+            }
+            // both requests are waiting for the writer once both tasks on this API's pool have run
+            assertBusy(() -> assertEquals(2, completedTasks(ThreadPool.Names.INGESTION_WRITE)));
+        } finally {
+            release.countDown();
+        }
+        first.get(10, TimeUnit.SECONDS);
+        second.get(10, TimeUnit.SECONDS);
+        assertEquals("first", writer.contexts.get("first"));
+        assertEquals("the second request is sent in its own context", "second", writer.contexts.get("second"));
+    }
+
+    private long completedTasks(String pool) {
+        for (ThreadPoolStats.Stats stats : threadPool.stats()) {
+            if (stats.getName().equals(pool)) {
+                return stats.getCompleted();
+            }
+        }
+        throw new AssertionError("no thread pool [" + pool + "]");
+    }
+
+    private static Consumer<IndexMetadata> holdCreation(String index, CountDownLatch creating, CountDownLatch release) {
+        return indexMetadata -> {
+            if (indexMetadata.getIndex().getName().equals(index)) {
+                creating.countDown();
+                try {
+                    assertTrue(release.await(30, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                }
+            }
+        };
+    }
+
     private TransportIngestionBulkAction newAction(ThreadPool pool) {
         return new TransportIngestionBulkAction(
             pool,
@@ -651,7 +838,16 @@ public class TransportIngestionBulkActionTests extends OpenSearchTestCase {
     }
 
     private IngestionBulkRequest oneDocument() {
-        return new IngestionBulkRequest(INDEX).add(new IndexRequest(INDEX).id("1").source(Map.of("item", "book"), XContentType.JSON));
+        return oneDocument(INDEX);
+    }
+
+    private IngestionBulkRequest oneDocument(String index) {
+        return new IngestionBulkRequest(index).add(new IndexRequest(index).id("1").source(Map.of("item", "book"), XContentType.JSON));
+    }
+
+    // a document with the given id, in the test's index
+    private IngestionBulkRequest oneDocumentWithId(String id) {
+        return new IngestionBulkRequest(INDEX).add(new IndexRequest(INDEX).id(id).source(Map.of("item", "book"), XContentType.JSON));
     }
 
     private IngestionBulkResponse execute(IngestionBulkRequest request) throws Exception {
@@ -668,6 +864,11 @@ public class TransportIngestionBulkActionTests extends OpenSearchTestCase {
 
     private static Throwable rootCause(Exception e) {
         return e instanceof ExecutionException ? e.getCause() : e;
+    }
+
+    private static IndexMetadata pullBasedIndex(String name, String uuid) {
+        IndexMetadata orders = pullBasedIndex(Settings.builder().put(IndexMetadata.SETTING_INDEX_UUID, uuid).build());
+        return IndexMetadata.builder(orders).index(name).build();
     }
 
     private static IndexMetadata pullBasedIndex(Settings extra) {
@@ -733,12 +934,18 @@ public class TransportIngestionBulkActionTests extends OpenSearchTestCase {
 
     private static class RecordingWriter implements IngestionWriter {
         final List<Write> writes = Collections.synchronizedList(new ArrayList<>());
+        // the "request" header of the thread context each key was written in
+        final Map<String, String> contexts = new ConcurrentHashMap<>();
+        volatile ThreadContext threadContext;
         volatile boolean hold;
         volatile Exception failWith;
         volatile Runnable beforeWrite = () -> {};
 
         @Override
         public void write(int partition, String key, byte[] message, ActionListener<IngestionShardPointer> listener) {
+            if (threadContext != null) {
+                contexts.put(key, String.valueOf(threadContext.getHeader("request")));
+            }
             beforeWrite.run();
             String offset = Integer.toString(writes.size());
             Write write = new Write(partition, key, message, offset, listener);

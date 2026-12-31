@@ -76,6 +76,7 @@ public class UpdateThreadPoolSettingsTests extends OpenSearchThreadPoolTestCase 
     }
 
     public void testWriteThreadPoolsMaxSize() throws InterruptedException {
+        final String name = randomFrom(Names.WRITE, Names.INGESTION_WRITE);
         final int maxSize = 1 + OpenSearchExecutors.allocatedProcessors(Settings.EMPTY);
         final int tooBig = randomIntBetween(1 + maxSize, Integer.MAX_VALUE);
 
@@ -86,7 +87,7 @@ public class UpdateThreadPoolSettingsTests extends OpenSearchThreadPoolTestCase 
                 tp = new ThreadPool(
                     Settings.builder()
                         .put("node.name", "testIndexingThreadPoolsMaxSize")
-                        .put("thread_pool." + Names.WRITE + ".size", tooBig)
+                        .put("thread_pool." + name + ".size", tooBig)
                         .build()
                 );
             } finally {
@@ -96,14 +97,12 @@ public class UpdateThreadPoolSettingsTests extends OpenSearchThreadPoolTestCase 
 
         assertThat(
             initial,
-            hasToString(
-                containsString("Failed to parse value [" + tooBig + "] for setting [thread_pool." + Names.WRITE + ".size] must be ")
-            )
+            hasToString(containsString("Failed to parse value [" + tooBig + "] for setting [thread_pool." + name + ".size] must be "))
         );
     }
 
     private static int getExpectedThreadPoolSize(Settings settings, String name, int size) {
-        if (name.equals(ThreadPool.Names.WRITE) || name.equals(Names.SYSTEM_WRITE)) {
+        if (name.equals(ThreadPool.Names.WRITE) || name.equals(Names.SYSTEM_WRITE) || name.equals(Names.INGESTION_WRITE)) {
             return Math.min(size, OpenSearchExecutors.allocatedProcessors(settings));
         } else {
             return size;
