@@ -37,11 +37,13 @@ import org.opensearch.ingest.ConfigurationUtils;
 import org.opensearch.ingest.IngestDocument;
 import org.opensearch.ingest.Processor;
 
+import java.util.List;
 import java.util.Map;
 
 public final class DotExpanderProcessor extends AbstractProcessor {
 
     static final String TYPE = "dot_expander";
+    private static final String ALL_FIELDS = "*";
 
     private final String path;
     private final String field;
@@ -55,16 +57,21 @@ public final class DotExpanderProcessor extends AbstractProcessor {
     @Override
     @SuppressWarnings("unchecked")
     public IngestDocument execute(IngestDocument ingestDocument) throws Exception {
-        String path;
-        Map<String, Object> map;
-        if (this.path != null) {
-            path = this.path + "." + field;
-            map = ingestDocument.getFieldValue(this.path, Map.class);
+        Map<String, Object> map = path == null ? ingestDocument.getSourceAndMetadata() : ingestDocument.getFieldValue(path, Map.class);
+        if (ALL_FIELDS.equals(field)) {
+            // Snapshot keys before modifying the map and expand parents before their children.
+            List<String> fields = map.keySet().stream().filter(key -> fieldValidationError(key) == null).sorted().toList();
+            for (String key : fields) {
+                expandField(ingestDocument, map, key);
+            }
         } else {
-            path = field;
-            map = ingestDocument.getSourceAndMetadata();
+            expandField(ingestDocument, map, field);
         }
+        return ingestDocument;
+    }
 
+    private void expandField(IngestDocument ingestDocument, Map<String, Object> map, String field) {
+        String path = this.path == null ? field : this.path + "." + field;
         if (map.containsKey(field)) {
             if (ingestDocument.hasField(path)) {
                 Object value = map.remove(field);
@@ -91,7 +98,19 @@ public final class DotExpanderProcessor extends AbstractProcessor {
                 ingestDocument.setFieldValue(path, value);
             }
         }
-        return ingestDocument;
+    }
+
+    private static String fieldValidationError(String field) {
+        if (field.contains(".") == false) {
+            return "field does not contain a dot";
+        }
+        if (field.startsWith(".") || field.endsWith(".")) {
+            return "Field can't start or end with a dot";
+        }
+        if (field.contains("..")) {
+            return "No space between dots";
+        }
+        return null;
     }
 
     @Override
@@ -117,18 +136,9 @@ public final class DotExpanderProcessor extends AbstractProcessor {
             Map<String, Object> config
         ) throws Exception {
             String field = ConfigurationUtils.readStringProperty(TYPE, tag, config, "field");
-            if (field.contains(".") == false) {
-                throw ConfigurationUtils.newConfigurationException(TYPE, tag, "field", "field does not contain a dot");
-            }
-            if (field.indexOf('.') == 0 || field.lastIndexOf('.') == field.length() - 1) {
-                throw ConfigurationUtils.newConfigurationException(TYPE, tag, "field", "Field can't start or end with a dot");
-            }
-            int firstIndex = -1;
-            for (int index = field.indexOf('.'); index != -1; index = field.indexOf('.', index + 1)) {
-                if (index - firstIndex == 1) {
-                    throw ConfigurationUtils.newConfigurationException(TYPE, tag, "field", "No space between dots");
-                }
-                firstIndex = index;
+            String error = ALL_FIELDS.equals(field) ? null : fieldValidationError(field);
+            if (error != null) {
+                throw ConfigurationUtils.newConfigurationException(TYPE, tag, "field", error);
             }
 
             String path = ConfigurationUtils.readOptionalStringProperty(TYPE, tag, config, "path");
