@@ -56,6 +56,7 @@ import org.opensearch.core.common.unit.ByteSizeUnit;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.discovery.AbstractDisruptionTestCase;
 import org.opensearch.plugins.Plugin;
+import org.opensearch.repositories.RepositoriesService;
 import org.opensearch.repositories.RepositoryData;
 import org.opensearch.repositories.RepositoryException;
 import org.opensearch.repositories.blobstore.BlobStoreRepository;
@@ -79,6 +80,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import static org.opensearch.cluster.metadata.IndexMetadata.SETTING_NUMBER_OF_REPLICAS;
 import static org.opensearch.cluster.metadata.IndexMetadata.SETTING_NUMBER_OF_SHARDS;
@@ -99,6 +101,89 @@ import static org.hamcrest.Matchers.not;
 
 @OpenSearchIntegTestCase.ClusterScope(scope = OpenSearchIntegTestCase.Scope.TEST, numDataNodes = 0)
 public class ConcurrentSnapshotsIT extends AbstractSnapshotIntegTestCase {
+
+    public void testShardUploadUsesResizedSnapshotPool() throws Exception {
+        String node = internalCluster().startNode(Settings.builder().put("thread_pool.snapshot.max", 1));
+        createRepository("repo", "mock");
+        // Keep postings and stored fields in separate files so the shard has multiple data blobs to upload.
+        createIndexWithContent("index", indexSettingsNoReplicas(1).put("index.compound_format", false).build());
+
+        var upload = runWithResizedPool(
+            node,
+            ThreadPool.Names.SNAPSHOT,
+            () -> clusterAdmin().prepareCreateSnapshot("repo", "snapshot").setIndices("index").setWaitForCompletion(true).execute()
+        );
+        assertEquals(SnapshotState.SUCCESS, upload.getSnapshotInfo().state());
+        assertEquals(1, upload.getSnapshotInfo().successfulShards());
+    }
+
+    public void testShardRestoreUsesResizedSnapshotPool() throws Exception {
+        assertRestoreUsesResizedPool(false);
+    }
+
+    public void testShardRestoreUsesResizedDedicatedPool() throws Exception {
+        assertRestoreUsesResizedPool(true);
+    }
+
+    private void assertRestoreUsesResizedPool(boolean dedicated) throws Exception {
+        String node = internalCluster().startNode(
+            Settings.builder()
+                .put("thread_pool.snapshot.max", 1)
+                .put("thread_pool.snapshot_restore.max", 1)
+                .put(BlobStoreRepository.USE_DEDICATED_RESTORE_POOL.getKey(), dedicated)
+        );
+        createRepository("repo", "mock");
+        createIndexWithContent("index", indexSettingsNoReplicas(1).put("index.compound_format", false).build());
+        createSnapshot("repo", "snapshot", List.of("index"));
+
+        String pool = dedicated ? ThreadPool.Names.SNAPSHOT_RESTORE : ThreadPool.Names.SNAPSHOT;
+        var restore = runWithResizedPool(
+            node,
+            pool,
+            () -> clusterAdmin().prepareRestoreSnapshot("repo", "snapshot")
+                .setIndices("index")
+                .setRenamePattern("index")
+                .setRenameReplacement("restored")
+                .setWaitForCompletion(true)
+                .execute()
+        );
+        assertEquals(1, restore.getRestoreInfo().successfulShards());
+    }
+
+    public void testStaleIndexDeletionUsesResizedPool() throws Exception {
+        String node = internalCluster().startNode(
+            Settings.builder().put("thread_pool.snapshot_deletion.max", 1).put("thread_pool.snapshot.max", 1)
+        );
+        createRepository("repo", "mock");
+        createIndexWithContent("first");
+        createIndexWithContent("second");
+        createSnapshot("repo", "snapshot", List.of("first", "second"));
+
+        // Deleting their only snapshot makes both index directories eligible for cleanup.
+        assertAcked(runWithResizedPool(node, ThreadPool.Names.SNAPSHOT_DELETION, () -> startDeleteSnapshot("repo", "snapshot")));
+    }
+
+    private <T> T runWithResizedPool(String node, String pool, Supplier<ActionFuture<T>> startOperation) throws Exception {
+        String setting = "cluster.thread_pool." + pool + ".max";
+        MockRepository repo = (MockRepository) internalCluster().getInstance(RepositoriesService.class, node).repository("repo");
+        assertAcked(clusterAdmin().prepareUpdateSettings().setPersistentSettings(Settings.builder().put(setting, 2)));
+        try {
+            ActionFuture<T> operation;
+            boolean bothWorkersBlocked;
+            repo.blockOnDataFiles(true);
+            try {
+                operation = startOperation.get();
+                bothWorkersBlocked = waitUntil(() -> repo.blockedThreads() == 2);
+            } finally {
+                repo.unblock();
+            }
+            T result = operation.get(30, TimeUnit.SECONDS);
+            assertTrue("expected two concurrent repository workers from " + pool, bothWorkersBlocked);
+            return result;
+        } finally {
+            assertAcked(clusterAdmin().prepareUpdateSettings().setPersistentSettings(Settings.builder().putNull(setting)));
+        }
+    }
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
