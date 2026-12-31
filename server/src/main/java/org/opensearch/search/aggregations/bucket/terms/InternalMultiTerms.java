@@ -373,14 +373,7 @@ public class InternalMultiTerms extends InternalTerms<InternalMultiTerms, Intern
 
     @Override
     Bucket createBucket(long docCount, InternalAggregations aggs, long docCountError, Bucket prototype) {
-        return new Bucket(
-            prototype.termValues,
-            docCount,
-            aggs,
-            prototype.showDocCountError,
-            prototype.docCountError,
-            prototype.termFormats
-        );
+        return new Bucket(prototype.termValues, docCount, aggs, prototype.showDocCountError, docCountError, prototype.termFormats);
     }
 
     @Override
