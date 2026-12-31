@@ -39,6 +39,7 @@ import org.opensearch.common.lease.Releasable;
 import org.opensearch.common.lease.Releasables;
 import org.opensearch.common.lucene.search.TopDocsAndMaxScore;
 import org.opensearch.common.util.concurrent.AbstractRunnable;
+import org.opensearch.common.util.io.IOUtils;
 import org.opensearch.core.common.breaker.CircuitBreaker;
 import org.opensearch.core.common.breaker.CircuitBreakingException;
 import org.opensearch.core.common.io.stream.NamedWriteableRegistry;
@@ -162,6 +163,11 @@ public class QueryPhaseResultConsumer extends ArraySearchPhaseResults<SearchPhas
         QuerySearchResult querySearchResult = result.queryResult();
         progressListener.notifyQueryResult(querySearchResult.getShardIndex());
         pendingReduces.consume(querySearchResult, next);
+    }
+
+    @Override
+    public boolean hasReduceFailure() {
+        return pendingReduces.hasFailure();
     }
 
     @Override
@@ -421,11 +427,13 @@ public class QueryPhaseResultConsumer extends ArraySearchPhaseResults<SearchPhas
             }
             // Check circuit breaker before consuming
             if (hasAggs) {
-                long aggsSize = ramBytesUsedQueryResult(result);
                 try {
+                    // Sizing a local shard result can fail while serializing its aggregations.
+                    long aggsSize = ramBytesUsedQueryResult(result);
                     addEstimateAndMaybeBreak(aggsSize);
                     aggsCurrentBufferSize += aggsSize;
-                } catch (CircuitBreakingException e) {
+                } catch (RuntimeException e) {
+                    IOUtils.closeWhileHandlingException(result::consumeAll);
                     onFailure(e);
                     return true;
                 }

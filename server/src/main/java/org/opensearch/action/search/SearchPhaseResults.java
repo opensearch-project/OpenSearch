@@ -76,6 +76,13 @@ public abstract class SearchPhaseResults<Result extends SearchPhaseResult> {
     void consumeShardFailure(int shardIndex) {}
 
     /**
+     * Whether a failure during result collection will be rethrown by {@link #reduce()}.
+     */
+    public boolean hasReduceFailure() {
+        return false;
+    }
+
+    /**
      * Returns an {@link AtomicArray} of {@link Result}, which are nothing but the SearchPhaseResults
      * for shards. The {@link Result} are of type {@link SearchPhaseResult}
      *
