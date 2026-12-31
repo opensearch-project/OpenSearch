@@ -45,12 +45,18 @@ import org.opensearch.cluster.routing.RecoverySource.RemoteStoreRecoverySource;
 import org.opensearch.cluster.routing.RecoverySource.SnapshotRecoverySource;
 import org.opensearch.common.Randomness;
 import org.opensearch.common.annotation.PublicApi;
+import org.opensearch.common.settings.Settings;
 import org.opensearch.core.common.io.stream.BufferedChecksumStreamOutput;
 import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.common.io.stream.StreamOutput;
 import org.opensearch.core.common.io.stream.VerifiableWriteable;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
+import org.opensearch.index.IndexSettings;
+import org.opensearch.index.remote.RemoteStoreEnums.PathType;
+import org.opensearch.repositories.IndexId;
+import org.opensearch.snapshots.Snapshot;
+import org.opensearch.snapshots.SnapshotId;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -654,6 +660,10 @@ public class IndexRoutingTable extends AbstractDiffable<IndexRoutingTable>
                 if (indexMetadata.inSyncAllocationIds(shardNumber).isEmpty() == false) {
                     // we have previous valid copies for this shard. use them for recovery
                     primaryRecoverySource = ExistingStoreRecoverySource.INSTANCE;
+                } else if (indexMetadata.isRemoteSnapshot() && hasSearchableSnapshotSettings(indexMetadata.getSettings())) {
+                    // A searchable snapshot index always recovers from its backing snapshot repository,
+                    // never from local resize source shards or an empty store.
+                    primaryRecoverySource = buildSearchableSnapshotRecoverySource(indexMetadata);
                 } else if (indexMetadata.getResizeSourceIndex() != null) {
                     // this is a new index but the initial shards should merged from another index
                     primaryRecoverySource = LocalShardsRecoverySource.INSTANCE;
@@ -681,6 +691,37 @@ public class IndexRoutingTable extends AbstractDiffable<IndexRoutingTable>
                 shards.put(shardNumber, indexShardRoutingBuilder.build());
             }
             return this;
+        }
+
+        private static boolean hasSearchableSnapshotSettings(Settings settings) {
+            return IndexSettings.SEARCHABLE_SNAPSHOT_REPOSITORY.exists(settings)
+                && IndexSettings.SEARCHABLE_SNAPSHOT_ID_NAME.exists(settings)
+                && IndexSettings.SEARCHABLE_SNAPSHOT_ID_UUID.exists(settings)
+                && IndexSettings.SEARCHABLE_SNAPSHOT_INDEX_ID.exists(settings);
+        }
+
+        private static SnapshotRecoverySource buildSearchableSnapshotRecoverySource(IndexMetadata indexMetadata) {
+            final Settings settings = indexMetadata.getSettings();
+            final String repositoryName = IndexSettings.SEARCHABLE_SNAPSHOT_REPOSITORY.get(settings);
+            final SnapshotId snapshotId = new SnapshotId(
+                IndexSettings.SEARCHABLE_SNAPSHOT_ID_NAME.get(settings),
+                IndexSettings.SEARCHABLE_SNAPSHOT_ID_UUID.get(settings)
+            );
+            final PathType pathType = IndexSettings.SEARCHABLE_SNAPSHOT_SHARD_PATH_TYPE.get(settings);
+            final IndexId snapshotIndexId = new IndexId(
+                indexMetadata.getIndex().getName(),
+                IndexSettings.SEARCHABLE_SNAPSHOT_INDEX_ID.get(settings),
+                pathType.getCode()
+            );
+            return new SnapshotRecoverySource(
+                SnapshotRecoverySource.NO_API_RESTORE_UUID,
+                new Snapshot(repositoryName, snapshotId),
+                indexMetadata.getCreationVersion(),
+                snapshotIndexId,
+                true,
+                false,
+                null
+            );
         }
 
         public Builder addReplica() {

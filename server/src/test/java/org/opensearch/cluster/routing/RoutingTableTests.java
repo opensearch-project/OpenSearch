@@ -40,14 +40,25 @@ import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.metadata.MetadataIndexStateService;
 import org.opensearch.cluster.node.DiscoveryNodes;
 import org.opensearch.cluster.node.DiscoveryNodes.Builder;
+import org.opensearch.cluster.routing.RecoverySource.ExistingStoreRecoverySource;
 import org.opensearch.cluster.routing.RecoverySource.RemoteStoreRecoverySource;
+import org.opensearch.cluster.routing.RecoverySource.SnapshotRecoverySource;
 import org.opensearch.cluster.routing.allocation.AllocationService;
+import org.opensearch.cluster.routing.allocation.RoutingAllocation;
+import org.opensearch.cluster.routing.allocation.decider.Decision;
+import org.opensearch.cluster.routing.allocation.decider.ResizeAllocationDecider;
+import org.opensearch.cluster.routing.allocation.decider.RestoreInProgressAllocationDecider;
 import org.opensearch.cluster.routing.allocation.decider.ThrottlingAllocationDecider;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
+import org.opensearch.index.IndexModule;
 import org.opensearch.index.IndexNotFoundException;
+import org.opensearch.index.IndexSettings;
+import org.opensearch.index.remote.RemoteStoreEnums.PathType;
 import org.opensearch.repositories.IndexId;
+import org.opensearch.snapshots.Snapshot;
+import org.opensearch.snapshots.SnapshotId;
 import org.junit.Before;
 
 import java.util.ArrayList;
@@ -693,6 +704,65 @@ public class RoutingTableTests extends OpenSearchAllocationTestCase {
                 false
             ).build()
         );
+    }
+
+    public void testAddAsRecoveryRemoteSnapshotWithEmptyInSyncAndResizeRelicsUsesSnapshotRecoverySource() {
+        Settings remoteSnapshotSettings = Settings.builder()
+            .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
+            .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+            .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+            .put(IndexModule.INDEX_STORE_TYPE_SETTING.getKey(), IndexModule.Type.REMOTE_SNAPSHOT.getSettingsKey())
+            .put(IndexSettings.SEARCHABLE_SNAPSHOT_REPOSITORY.getKey(), "snap-repo")
+            .put(IndexSettings.SEARCHABLE_SNAPSHOT_ID_NAME.getKey(), "snap-1")
+            .put(IndexSettings.SEARCHABLE_SNAPSHOT_ID_UUID.getKey(), "snap-uuid-1")
+            .put(IndexSettings.SEARCHABLE_SNAPSHOT_INDEX_ID.getKey(), "snap-idx-id-1")
+            .put(IndexSettings.SEARCHABLE_SNAPSHOT_SHARD_PATH_TYPE.getKey(), PathType.HASHED_PREFIX.toString())
+            .put(IndexMetadata.INDEX_RESIZE_SOURCE_NAME_KEY, "deleted-source-index")
+            .put(IndexMetadata.INDEX_RESIZE_SOURCE_UUID_KEY, "deleted-source-uuid")
+            .build();
+        IndexMetadata indexMetadata = IndexMetadata.builder("shrunken-remote")
+            .settings(remoteSnapshotSettings)
+            .putInSyncAllocationIds(0, Set.of())
+            .build();
+
+        RoutingTable routingTable = new RoutingTable.Builder().addAsRecovery(indexMetadata).build();
+        ShardRouting primary = routingTable.index("shrunken-remote").shard(0).primaryShard();
+        assertEquals(RecoverySource.Type.SNAPSHOT, primary.recoverySource().getType());
+        SnapshotRecoverySource source = (SnapshotRecoverySource) primary.recoverySource();
+        assertTrue(source.isSearchableSnapshot());
+        assertEquals(SnapshotRecoverySource.NO_API_RESTORE_UUID, source.restoreUUID());
+        assertEquals(new Snapshot("snap-repo", new SnapshotId("snap-1", "snap-uuid-1")), source.snapshot());
+        assertEquals(new IndexId("shrunken-remote", "snap-idx-id-1", PathType.HASHED_PREFIX.getCode()), source.index());
+
+        // Neither ResizeAllocationDecider nor RestoreInProgressAllocationDecider blocks allocation.
+        ClusterState state = ClusterState.builder(org.opensearch.cluster.ClusterName.DEFAULT)
+            .metadata(Metadata.builder().put(indexMetadata, false))
+            .routingTable(routingTable)
+            .build();
+        RoutingAllocation allocation = new RoutingAllocation(null, new RoutingNodes(state, false), state, null, null, 0L);
+        assertEquals(Decision.Type.YES, new ResizeAllocationDecider().canAllocate(primary, allocation).type());
+        assertEquals(Decision.Type.YES, new RestoreInProgressAllocationDecider().canAllocate(primary, allocation).type());
+    }
+
+    public void testAddAsRecoveryRemoteSnapshotWithInSyncUsesExistingStore() {
+        Settings remoteSnapshotSettings = Settings.builder()
+            .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
+            .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+            .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+            .put(IndexModule.INDEX_STORE_TYPE_SETTING.getKey(), IndexModule.Type.REMOTE_SNAPSHOT.getSettingsKey())
+            .put(IndexSettings.SEARCHABLE_SNAPSHOT_REPOSITORY.getKey(), "snap-repo")
+            .put(IndexSettings.SEARCHABLE_SNAPSHOT_ID_NAME.getKey(), "snap-1")
+            .put(IndexSettings.SEARCHABLE_SNAPSHOT_ID_UUID.getKey(), "snap-uuid-1")
+            .put(IndexSettings.SEARCHABLE_SNAPSHOT_INDEX_ID.getKey(), "snap-idx-id-1")
+            .build();
+        IndexMetadata indexMetadata = IndexMetadata.builder("healthy-remote")
+            .settings(remoteSnapshotSettings)
+            .putInSyncAllocationIds(0, Set.of("alloc-1"))
+            .build();
+
+        RoutingTable routingTable = new RoutingTable.Builder().addAsRecovery(indexMetadata).build();
+        ShardRouting primary = routingTable.index("healthy-remote").shard(0).primaryShard();
+        assertEquals(ExistingStoreRecoverySource.INSTANCE, primary.recoverySource());
     }
 
     /** reverse engineer the in sync aid based on the given indexRoutingTable **/

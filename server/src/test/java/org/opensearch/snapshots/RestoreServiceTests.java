@@ -46,10 +46,14 @@ import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexTemplateMetadata;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.metadata.Template;
+import org.opensearch.cluster.routing.RecoverySource;
+import org.opensearch.cluster.routing.ShardRouting;
+import org.opensearch.cluster.routing.UnassignedInfo;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.indices.replication.common.ReplicationType;
+import org.opensearch.repositories.IndexId;
 import org.opensearch.search.internal.AliasFilter;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.VersionUtils;
@@ -408,5 +412,48 @@ public class RestoreServiceTests extends OpenSearchTestCase {
             .put("composable", new ComposableIndexTemplate(Collections.singletonList("c-*"), withoutMode, null, null, null, null, null))
             .build();
         RestoreService.ensureTemplateScoringModesSupported(noModes, () -> older);
+    }
+
+    public void testRestoreInProgressUpdaterIgnoresNoApiRestoreUuid() {
+        ShardId shardId = new ShardId(new Index("remote-snap", "uuid"), 0);
+        RecoverySource.SnapshotRecoverySource recoverySource = new RecoverySource.SnapshotRecoverySource(
+            RecoverySource.SnapshotRecoverySource.NO_API_RESTORE_UUID,
+            new Snapshot("repo", new SnapshotId("snap", "snap-uuid")),
+            Version.CURRENT,
+            new IndexId("remote-snap", "snap-idx-id"),
+            true,
+            false,
+            null
+        );
+        ShardRouting unassigned = ShardRouting.newUnassigned(
+            shardId,
+            true,
+            recoverySource,
+            new UnassignedInfo(UnassignedInfo.Reason.CLUSTER_RECOVERED, null)
+        );
+        ShardRouting initializing = unassigned.initialize("node-1", null, 0L);
+        ShardRouting started = initializing.moveToStarted();
+
+        RestoreService.RestoreInProgressUpdater updater = new RestoreService.RestoreInProgressUpdater();
+        updater.shardStarted(initializing, started);
+        updater.shardFailed(initializing, new UnassignedInfo(UnassignedInfo.Reason.ALLOCATION_FAILED, "failed"));
+        updater.unassignedInfoUpdated(
+            unassigned,
+            new UnassignedInfo(
+                UnassignedInfo.Reason.CLUSTER_RECOVERED,
+                null,
+                null,
+                0,
+                0L,
+                0L,
+                false,
+                UnassignedInfo.AllocationStatus.DECIDERS_NO,
+                Collections.emptySet()
+            )
+        );
+
+        assertNull(updater.applyChanges(null));
+        RestoreInProgress existing = RestoreInProgress.EMPTY;
+        assertSame(existing, updater.applyChanges(existing));
     }
 }

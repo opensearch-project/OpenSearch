@@ -173,6 +173,16 @@ public abstract class PrimaryShardAllocator extends BaseGatewayShardAllocator {
         final IndexMetadata indexMetadata = allocation.metadata().getIndexSafe(unassignedShard.index());
         final Set<String> inSyncAllocationIds = indexMetadata.inSyncAllocationIds(unassignedShard.id());
         final boolean snapshotRestore = unassignedShard.recoverySource().getType() == RecoverySource.Type.SNAPSHOT;
+        if (snapshotRestore && inSyncAllocationIds.isEmpty()) {
+            // let BalancedShardsAllocator / RemoteShardsBalancer allocate this shard directly from the snapshot
+            logger.debug(
+                "[{}][{}]: no in-sync allocation ids, will restore from [{}]",
+                unassignedShard.index(),
+                unassignedShard.id(),
+                unassignedShard.recoverySource()
+            );
+            return AllocateUnassignedDecision.NOT_TAKEN;
+        }
 
         assert inSyncAllocationIds.isEmpty() == false;
         // use in-sync allocation ids to select nodes

@@ -1058,6 +1058,8 @@ public class RestoreService implements ClusterStateApplier {
                             settingsBuilder.put(overrideSettingsInternal).normalizePrefix(IndexMetadata.INDEX_SETTING_PREFIX);
                         }
                         settingsBuilder.remove(MetadataIndexStateService.VERIFIED_BEFORE_CLOSE_SETTING.getKey());
+                        settingsBuilder.remove(IndexMetadata.INDEX_RESIZE_SOURCE_NAME_KEY);
+                        settingsBuilder.remove(IndexMetadata.INDEX_RESIZE_SOURCE_UUID_KEY);
                         return builder.settings(settingsBuilder).build();
                     }
 
@@ -1260,12 +1262,17 @@ public class RestoreService implements ClusterStateApplier {
         // Map of RestoreUUID to a of changes to the shards' restore statuses
         private final Map<String, Map<ShardId, ShardRestoreStatus>> shardChanges = new HashMap<>();
 
+        private static boolean isApiSnapshotRestore(RecoverySource recoverySource) {
+            return recoverySource.getType() == RecoverySource.Type.SNAPSHOT
+                && SnapshotRecoverySource.NO_API_RESTORE_UUID.equals(((SnapshotRecoverySource) recoverySource).restoreUUID()) == false;
+        }
+
         @Override
         public void shardStarted(ShardRouting initializingShard, ShardRouting startedShard) {
             // mark snapshot as completed
             if (initializingShard.primary()) {
                 RecoverySource recoverySource = initializingShard.recoverySource();
-                if (recoverySource.getType() == RecoverySource.Type.SNAPSHOT) {
+                if (isApiSnapshotRestore(recoverySource)) {
                     changes(recoverySource).put(
                         initializingShard.shardId(),
                         new ShardRestoreStatus(initializingShard.currentNodeId(), RestoreInProgress.State.SUCCESS)
@@ -1278,7 +1285,7 @@ public class RestoreService implements ClusterStateApplier {
         public void shardFailed(ShardRouting failedShard, UnassignedInfo unassignedInfo) {
             if (failedShard.primary() && failedShard.initializing()) {
                 RecoverySource recoverySource = failedShard.recoverySource();
-                if (recoverySource.getType() == RecoverySource.Type.SNAPSHOT) {
+                if (isApiSnapshotRestore(recoverySource)) {
                     // mark restore entry for this shard as failed when it's due to a file corruption. There is no need wait on retries
                     // to restore this shard on another node if the snapshot files are corrupt. In case where a node just left or crashed,
                     // however, we only want to acknowledge the restore operation once it has been successfully restored on another node.
@@ -1299,7 +1306,7 @@ public class RestoreService implements ClusterStateApplier {
         @Override
         public void shardInitialized(ShardRouting unassignedShard, ShardRouting initializedShard) {
             // if we force an empty primary, we should also fail the restore entry
-            if (unassignedShard.recoverySource().getType() == RecoverySource.Type.SNAPSHOT
+            if (isApiSnapshotRestore(unassignedShard.recoverySource())
                 && initializedShard.recoverySource().getType() != RecoverySource.Type.SNAPSHOT) {
                 changes(unassignedShard.recoverySource()).put(
                     unassignedShard.shardId(),
@@ -1315,7 +1322,7 @@ public class RestoreService implements ClusterStateApplier {
         @Override
         public void unassignedInfoUpdated(ShardRouting unassignedShard, UnassignedInfo newUnassignedInfo) {
             RecoverySource recoverySource = unassignedShard.recoverySource();
-            if (recoverySource.getType() == RecoverySource.Type.SNAPSHOT) {
+            if (isApiSnapshotRestore(recoverySource)) {
                 if (newUnassignedInfo.getLastAllocationStatus() == UnassignedInfo.AllocationStatus.DECIDERS_NO) {
                     String reason = "shard could not be allocated to any of the nodes";
                     changes(recoverySource).put(
@@ -1336,7 +1343,7 @@ public class RestoreService implements ClusterStateApplier {
         }
 
         public RestoreInProgress applyChanges(final RestoreInProgress oldRestore) {
-            if (shardChanges.isEmpty() == false) {
+            if (oldRestore != null && shardChanges.isEmpty() == false) {
                 RestoreInProgress.Builder builder = new RestoreInProgress.Builder();
                 for (RestoreInProgress.Entry entry : oldRestore) {
                     Map<ShardId, ShardRestoreStatus> updates = shardChanges.get(entry.uuid());
