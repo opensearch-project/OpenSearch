@@ -133,19 +133,19 @@ public class TransportDeleteWorkloadGroupAction extends TransportClusterManagerN
             new ActionListener<GetRuleResponse>() {
                 @Override
                 public void onResponse(GetRuleResponse getRuleResponse) {
-                    List<Rule> associatedRules = getRuleResponse.getRules()
+                    List<String> associatedRuleIds = getRuleResponse.getRules()
                         .stream()
                         .filter(rule -> rule.getFeatureValue().equals(workloadGroup.get_id()))
+                        .map(Rule::getId)
                         .toList();
 
-                    if (!associatedRules.isEmpty()) {
+                    if (!associatedRuleIds.isEmpty()) {
                         listener.onFailure(
-                            new IllegalStateException(
+                            new IllegalArgumentException(
                                 workloadGroup.getName()
                                     + " workload group has rules with ids: "
-                                    + associatedRules
-                                    + " ."
-                                    + "Please delete them first otherwise system will be an inconsistent state."
+                                    + associatedRuleIds
+                                    + ". Please delete them first otherwise system will be in an inconsistent state."
                             )
                         );
                         return;
