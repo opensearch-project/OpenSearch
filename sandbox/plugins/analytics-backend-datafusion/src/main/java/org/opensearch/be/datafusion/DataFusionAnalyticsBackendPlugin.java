@@ -59,6 +59,7 @@ import org.opensearch.be.datafusion.planner.adapter.NumericConversionFunctionAda
 import org.opensearch.be.datafusion.planner.adapter.TimeConversionFunctionAdapter;
 import org.opensearch.index.engine.dataformat.DataFormatRegistry;
 import org.opensearch.index.engine.exec.IndexReaderProvider.Reader;
+import org.opensearch.index.security.FieldValueTransformation;
 import org.opensearch.index.shard.IndexShard;
 
 import java.util.HashSet;
@@ -1072,11 +1073,19 @@ public class DataFusionAnalyticsBackendPlugin implements AnalyticsSearchBackendP
         return plugin.getTopQueriesByMemory();
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The transformations are resolved on this data node and encoded for the local Rust FFM
+     * call by {@link FieldMaskingFfmCodec}; the descriptor bytes do not cross node-to-node
+     * transport.
+     */
     @Override
     public EngineResultStream fetchByRowIds(
         Reader reader,
         BigIntVector rowIdVector,
         String[] columns,
+        Map<String, FieldValueTransformation> fieldValueTransformations,
         BufferAllocator allocator,
         long contextId,
         BufferAllocator importStagingAllocator
@@ -1109,7 +1118,8 @@ public class DataFusionAnalyticsBackendPlugin implements AnalyticsSearchBackendP
                 count,
                 columns,
                 dataFusionService.getNativeRuntime().get(),
-                contextId
+                contextId,
+                FieldMaskingFfmCodec.encode(fieldValueTransformations)
             );
         } else {
             throw new IllegalStateException("BigIntVector buffer address is 0 or count is 0");

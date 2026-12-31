@@ -9,14 +9,18 @@
 package org.opensearch.index.engine.exec;
 
 import org.opensearch.common.Nullable;
+import org.opensearch.common.document.DocumentField;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.engine.Engine;
 import org.opensearch.index.engine.VersionConflictEngineException;
 import org.opensearch.index.get.DocumentLookupResult;
+import org.opensearch.index.security.IndexReadAccessPolicy;
 import org.opensearch.index.seqno.SequenceNumbers;
 import org.opensearch.plugins.DocumentLookupProvider;
 
 import java.io.IOException;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * Shared get-by-id helper for the {@code DataFormatAware*} engines. Centralizes the pluggable lookup
@@ -44,19 +48,59 @@ public final class DocumentLookupSupport {
     }
 
     /**
-     * Resolves {@code get} against {@code reader} through the installed provider.
-     * Returns {@link DocumentLookupResult#notFound} when the reader snapshot has no segments.
+     * Resolves {@code get} against {@code reader} through the installed provider, subject to the read-access policy
+     * carried by {@code get}. The provider applies the document-level policy and the field value transformations, see
+     * {@link DocumentLookupProvider#getById}; the field-level policy is applied to its result, see
+     * {@link #applyReadAccessPolicy}.
+     *
+     * <p>Returns {@link DocumentLookupResult#notFound} when the reader snapshot has no segments.
      *
      * @throws UnsupportedOperationException if no {@link DocumentLookupProvider} is installed
      */
-    public DocumentLookupResult lookupFromReader(Engine.Get get, IndexReaderProvider.Reader reader) throws IOException {
+    public DocumentLookupResult lookupFromReader(PolicyAwareGet get, IndexReaderProvider.Reader reader) throws IOException {
         if (provider == null) {
             throw new UnsupportedOperationException("getById not supported: no DocumentLookupProvider installed");
         }
         if (reader.catalogSnapshot().getSegments().isEmpty()) {
-            return DocumentLookupResult.notFound(get.id());
+            return applyReadAccessPolicy(get, DocumentLookupResult.notFound(get.id()));
         }
-        return provider.getById(get, reader, shardId.getIndex(), resolver);
+        return applyReadAccessPolicy(get, provider.getById(get, reader, shardId.getIndex(), resolver));
+    }
+
+    /**
+     * Applies the field-level policy of {@code get} to {@code result}: the fields hidden by it are removed from the
+     * source and the document fields of the result, as the field-level security of a Lucene reader does for the source
+     * and the stored fields. Metadata fields are not subject to field-level restrictions.
+     *
+     * <p>The document-level policy and the field value transformations are not applied here. {@code result} must
+     * already be subject to them, as the results of the {@link DocumentLookupProvider} are; results read without them,
+     * for example from the translog, must only be passed for gets without document-level restrictions and field value
+     * transformations.
+     */
+    public DocumentLookupResult applyReadAccessPolicy(PolicyAwareGet get, DocumentLookupResult result) throws IOException {
+        // DLS and field value transformations do not need to be applied here, because both callers take care of them:
+        // - lookupFromReader() passes the result of the DocumentLookupProvider, which already applies them.
+        // - DataFormatAwareEngine reads from the translog only for gets without them.
+        IndexReadAccessPolicy.FieldLevel.Rule fieldLevelRule = get.readAccessPolicy().fieldLevel().ruleForIndex(shardId.getIndexName());
+        if (result.exists() == false || fieldLevelRule.hasRestrictions() == false) {
+            return result;
+        }
+        Map<String, DocumentField> documentFields = new LinkedHashMap<>();
+        for (Map.Entry<String, DocumentField> entry : result.documentFields().entrySet()) {
+            if (fieldLevelRule.isFieldAllowed(entry.getKey())) {
+                documentFields.put(entry.getKey(), entry.getValue());
+            }
+        }
+        return new DocumentLookupResult(
+            result.id(),
+            result.version(),
+            true,
+            result.source() == null ? null : FieldLevelSourceFilter.filter(result.source(), fieldLevelRule),
+            result.seqNo(),
+            result.primaryTerm(),
+            documentFields,
+            result.metadataFields()
+        );
     }
 
     /**
@@ -95,7 +139,7 @@ public final class DocumentLookupSupport {
      * Used by the read-only and NRT replica engines, which read directly from the segment
      * snapshot without a live version map.
      */
-    public DocumentLookupResult getById(Engine.Get get, IndexReaderProvider.Reader reader) throws IOException {
+    public DocumentLookupResult getById(PolicyAwareGet get, IndexReaderProvider.Reader reader) throws IOException {
         DocumentLookupResult result = lookupFromReader(get, reader);
         applyReadVersionConflicts(get, result);
         return result;

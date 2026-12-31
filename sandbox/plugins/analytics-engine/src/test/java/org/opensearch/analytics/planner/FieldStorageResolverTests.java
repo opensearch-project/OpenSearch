@@ -13,10 +13,14 @@ import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.MappingMetadata;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.index.Index;
+import org.opensearch.index.security.FieldValueTransformation;
+import org.opensearch.index.security.IndexReadAccessPolicy;
 import org.opensearch.test.OpenSearchTestCase;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -125,7 +129,85 @@ public class FieldStorageResolverTests extends OpenSearchTestCase {
         return new FieldStorageResolver(indexMetadata);
     }
 
+    public void testTextAndKeywordTransformationsMarkFieldsMasked() {
+        for (String mappingType : List.of("text", "keyword")) {
+            FieldStorageResolver resolver = new FieldStorageResolver(
+                indexMetadata("parquet", Map.of("secret", Map.of("type", mappingType), "visible", Map.of("type", mappingType))),
+                hashRule("secret")
+            );
+
+            assertTrue(mappingType, resolver.resolve(List.of("secret")).getFirst().isMasked());
+            assertFalse(mappingType, resolver.resolve(List.of("visible")).getFirst().isMasked());
+        }
+    }
+
+    public void testFieldValueTransformationsContainOnlyTransformedFields() {
+        IndexMetadata indexMetadata = indexMetadata(
+            "parquet",
+            Map.of("secret", Map.of("type", "keyword"), "visible", Map.of("type", "keyword"))
+        );
+
+        assertEquals(Map.of("secret", HASH), FieldStorageResolver.fieldValueTransformations(indexMetadata, hashRule("secret")));
+        assertEquals(
+            Map.of(),
+            FieldStorageResolver.fieldValueTransformations(
+                indexMetadata,
+                IndexReadAccessPolicy.FieldValueTransformations.Rule.unrestricted()
+            )
+        );
+    }
+
+    public void testFieldValueTransformationsOfOtherFieldTypesFail() {
+        for (String mappingType : List.of("long", "constant_keyword", "wildcard", "match_only_text")) {
+            IllegalArgumentException exception = expectThrows(
+                IllegalArgumentException.class,
+                () -> FieldStorageResolver.fieldValueTransformations(
+                    indexMetadata("parquet", Map.of("secret", Map.of("type", mappingType))),
+                    hashRule("secret")
+                )
+            );
+
+            assertEquals(
+                "Field value transformations are only supported for keyword and text fields, but field [secret] of index [test_index] "
+                    + "has type ["
+                    + mappingType
+                    + "]",
+                exception.getMessage()
+            );
+        }
+    }
+
+    private static final FieldValueTransformation HASH = new FieldValueTransformation.Hash(
+        FieldValueTransformation.HashAlgorithm.SHA_256,
+        new byte[0]
+    );
+
+    private static IndexReadAccessPolicy.FieldValueTransformations.Rule hashRule(String transformedField) {
+        return new IndexReadAccessPolicy.FieldValueTransformations.Rule() {
+            @Override
+            public boolean hasRestrictions() {
+                return true;
+            }
+
+            @Override
+            public FieldValueTransformation resolve(String mappedLeafField) {
+                return mappedLeafField.equals(transformedField) ? HASH : FieldValueTransformation.none();
+            }
+
+            @Override
+            public Map<String, FieldValueTransformation> resolve(Set<String> mappedLeafFields) {
+                Map<String, FieldValueTransformation> resolved = new HashMap<>();
+                mappedLeafFields.forEach(field -> resolved.put(field, resolve(field)));
+                return resolved;
+            }
+        };
+    }
+
     private static FieldStorageResolver newResolver(String primaryFormat, Map<String, Map<String, Object>> fieldMappings) {
+        return new FieldStorageResolver(indexMetadata(primaryFormat, fieldMappings));
+    }
+
+    private static IndexMetadata indexMetadata(String primaryFormat, Map<String, Map<String, Object>> fieldMappings) {
         Map<String, Object> mappingSource = Map.of("properties", fieldMappings);
 
         MappingMetadata mappingMetadata = mock(MappingMetadata.class);
@@ -140,7 +222,6 @@ public class FieldStorageResolverTests extends OpenSearchTestCase {
                 .build()
         );
         when(indexMetadata.mapping()).thenReturn(mappingMetadata);
-
-        return new FieldStorageResolver(indexMetadata);
+        return indexMetadata;
     }
 }

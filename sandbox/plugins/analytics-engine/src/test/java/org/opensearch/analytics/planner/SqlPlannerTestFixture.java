@@ -120,11 +120,24 @@ public final class SqlPlannerTestFixture {
      * @return a cluster state containing all of them, parquet-primary with one shard each
      */
     public static ClusterState clusterStateWith(java.util.List<String> indexNames, Map<String, Map<String, Object>> fields) {
+        Map<String, Map<String, Map<String, Object>>> fieldsByIndex = new java.util.LinkedHashMap<>();
+        indexNames.forEach(indexName -> fieldsByIndex.put(indexName, fields));
+        return clusterStateWithFieldsByIndex(fieldsByIndex);
+    }
+
+    /**
+     * Builds a {@link ClusterState} holding several indices, each with its own fields.
+     *
+     * @param fieldsByIndex the field mappings of each index to create
+     * @return a cluster state containing all of them, parquet-primary with one shard each
+     */
+    public static ClusterState clusterStateWithFieldsByIndex(Map<String, Map<String, Map<String, Object>>> fieldsByIndex) {
         try {
             Metadata.Builder metadata = Metadata.builder();
-            for (String indexName : indexNames) {
+            for (Map.Entry<String, Map<String, Map<String, Object>>> entry : fieldsByIndex.entrySet()) {
+                String indexName = entry.getKey();
                 try (XContentBuilder mapping = XContentBuilder.builder(MediaTypeRegistry.JSON.xContent())) {
-                    mapping.startObject().field("properties", fields).endObject();
+                    mapping.startObject().field("properties", entry.getValue()).endObject();
                     metadata.put(
                         IndexMetadata.builder(indexName)
                             .settings(
@@ -143,7 +156,7 @@ public final class SqlPlannerTestFixture {
             }
             return ClusterState.builder(new ClusterName("test")).metadata(metadata.build()).build();
         } catch (Exception e) {
-            throw new AssertionError("Failed to build ClusterState for indices: " + indexNames, e);
+            throw new AssertionError("Failed to build ClusterState for indices: " + fieldsByIndex.keySet(), e);
         }
     }
 

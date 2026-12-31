@@ -36,6 +36,7 @@ import org.opensearch.test.OpenSearchTestCase;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -119,6 +120,7 @@ public class LateMaterializationStageExecutionTests extends OpenSearchTestCase {
         when(config.operationListeners()).thenReturn(List.of());
         when(config.parentTask()).thenReturn(mock(AnalyticsQueryTask.class));
         when(config.localTaskExecutor()).thenReturn(inlineExecutor());
+        when(config.preserveRequestContext(any())).thenAnswer(invocation -> invocation.getArgument(0));
 
         return new LateMaterializationStageExecution(
             stage,

@@ -25,6 +25,7 @@ import org.opensearch.analytics.planner.rel.AnnotatedProjectExpression;
 import org.opensearch.analytics.planner.rel.OpenSearchProject;
 import org.opensearch.analytics.planner.rel.OpenSearchRelNode;
 import org.opensearch.analytics.spi.DelegationType;
+import org.opensearch.analytics.spi.FieldStorageInfo;
 import org.opensearch.analytics.spi.FieldType;
 import org.opensearch.analytics.spi.ScalarFunction;
 import org.opensearch.analytics.spi.WindowCapability;
@@ -66,6 +67,19 @@ public class OpenSearchProjectRule extends RelOptRule {
         }
 
         List<String> childViableBackends = openSearchChild.getViableBackends();
+
+        // Field masking: window functions on masked values are not supported. Some PPL commands, such as streamstats
+        // and dedup, are executed as window functions.
+        for (RexNode expr : project.getProjects()) {
+            FieldStorageInfo maskedField = RexOver.containsOver(expr)
+                ? FieldStorageInfo.maskedFieldReferencedBy(expr, openSearchChild.getOutputFieldStorage())
+                : null;
+            if (maskedField != null) {
+                throw new IllegalArgumentException(
+                    "Window functions are not supported for masked field [" + maskedField.getFieldName() + "]"
+                );
+            }
+        }
 
         // Note: if JMH benchmarks show this as a hotspot, consider (a) precomputing a
         // SqlKind → viable backends map once per onMatch() call, and (b) returning

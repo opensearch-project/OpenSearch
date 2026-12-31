@@ -17,6 +17,7 @@ import org.opensearch.analytics.planner.dag.QueryDAG;
 import org.opensearch.analytics.planner.dag.ShardExecutionTarget;
 import org.opensearch.analytics.settings.AnalyticsQuerySettings;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.threadpool.ThreadPool;
 
 import java.util.List;
@@ -25,6 +26,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Supplier;
 
 /**
  * Per-query context — immutable config (DAG, executor, parent task) + lazy per-query
@@ -88,8 +90,18 @@ public class QueryContext {
     private final Map<Integer, Map<Integer, ShardExecutionTarget>> resolvedTargetsByStage = new ConcurrentHashMap<>();
 
     private static final class SharedState {
+        /**
+         * The thread context of the request, with its authentication and authorization headers, see
+         * {@link QueryContext#preserveRequestContext(Runnable)}. {@code null} only for test contexts without a
+         * {@link ThreadPool}.
+         */
+        final Supplier<ThreadContext.StoredContext> requestContext;
         volatile ExecutorService localTaskExecutor;
         boolean executorClosed;  // guarded by synchronized(this)
+
+        SharedState(ThreadPool threadPool) {
+            requestContext = threadPool == null ? null : threadPool.getThreadContext().newRestorableContext(false);
+        }
     }
 
     public QueryContext(
@@ -111,7 +123,7 @@ public class QueryContext {
             allocator,
             ownsAllocator,
             /* profile */ false,
-            new SharedState()
+            new SharedState(threadPool)
         );
     }
 
@@ -135,7 +147,7 @@ public class QueryContext {
             allocator,
             ownsAllocator,
             /* profile */ false,
-            new SharedState()
+            new SharedState(threadPool)
         );
     }
 
@@ -165,7 +177,7 @@ public class QueryContext {
             allocator,
             ownsAllocator,
             profile,
-            new SharedState()
+            new SharedState(threadPool)
         );
     }
 
@@ -352,6 +364,23 @@ public class QueryContext {
         return exec;
     }
 
+    /**
+     * Wraps {@code command} so that it runs with the thread context of the request. Needed for work on executors that do
+     * not preserve the thread context, such as {@link #localTaskExecutor()}, if it sends transport requests whose
+     * receivers depend on the user of the request, for example to apply field masking.
+     */
+    public Runnable preserveRequestContext(Runnable command) {
+        Supplier<ThreadContext.StoredContext> requestContext = sharedState.requestContext;
+        if (requestContext == null) {
+            return command;
+        }
+        return () -> {
+            try (ThreadContext.StoredContext ignored = requestContext.get()) {
+                command.run();
+            }
+        };
+    }
+
     boolean ownsAllocator() {
         return ownsAllocator;
     }
@@ -424,7 +453,7 @@ public class QueryContext {
             testAllocator,
             true,
             /* profile */ false,
-            new SharedState()
+            new SharedState(null)
         );
     }
 }

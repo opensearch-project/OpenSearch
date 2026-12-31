@@ -82,7 +82,8 @@ public class OpenSearchUnion extends Union implements OpenSearchRelNode {
                     if (other.isDerived()
                         || other.getFieldType() != first.getFieldType()
                         || !other.getDocValueFormats().equals(first.getDocValueFormats())
-                        || !other.getIndexFormats().equals(first.getIndexFormats())) {
+                        || !other.getIndexFormats().equals(first.getIndexFormats())
+                        || other.isMasked() != first.isMasked()) {
                         allMatch = false;
                         break;
                     }

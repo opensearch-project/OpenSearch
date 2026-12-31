@@ -8,6 +8,7 @@
 
 package org.opensearch.analytics.exec;
 
+import org.opensearch.analytics.backend.ShardScanExecutionContext;
 import org.opensearch.analytics.spi.InstructionNode;
 import org.opensearch.analytics.spi.ShardScanInstructionNode;
 import org.opensearch.common.concurrent.GatedCloseable;
@@ -76,6 +77,25 @@ public class FragmentResourcesTests extends OpenSearchTestCase {
         new FragmentResources(store, ctx, null, null, null, false).close();
         assertTrue("Reader closed once the terminal fetch frees it", closed.get());
         assertEquals(0, store.activeCount());
+    }
+
+    /** The readers wrapped for the fragment are closed while the reader of the shard is still open. */
+    public void testClosesExecutionContextBeforeReleasingReader() throws Exception {
+        AtomicBoolean readerClosed = new AtomicBoolean(false);
+        AtomicBoolean readerClosedWhenContextClosed = new AtomicBoolean(true);
+        ReaderContextStore store = new ReaderContextStore(threadPool);
+        ReaderContext ctx = store.createContext("q1", SHARD_0, mockGatedReader(readerClosed));
+        ShardScanExecutionContext executionContext = new ShardScanExecutionContext("idx", null, null) {
+            @Override
+            public synchronized void close() {
+                readerClosedWhenContextClosed.set(readerClosed.get());
+            }
+        };
+
+        new FragmentResources(store, ctx, null, null, null, null, false, null, executionContext).close();
+
+        assertFalse("The execution context must be closed before the reader", readerClosedWhenContextClosed.get());
+        assertTrue(readerClosed.get());
     }
 
     public void testNonQtfQueryErrorClosesReader() throws Exception {

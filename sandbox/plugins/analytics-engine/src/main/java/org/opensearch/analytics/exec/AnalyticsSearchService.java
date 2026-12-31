@@ -29,6 +29,7 @@ import org.opensearch.analytics.exec.action.WorkerFragmentRequest;
 import org.opensearch.analytics.exec.canmatch.AnalyticsCanMatchResponse;
 import org.opensearch.analytics.exec.shuffle.ShuffleSenderImpl;
 import org.opensearch.analytics.exec.task.AnalyticsShardTask;
+import org.opensearch.analytics.planner.FieldStorageResolver;
 import org.opensearch.analytics.spi.AnalyticsSearchBackendPlugin;
 import org.opensearch.analytics.spi.BackendExecutionContext;
 import org.opensearch.analytics.spi.DelegationDescriptor;
@@ -754,6 +755,10 @@ public class AnalyticsSearchService implements AutoCloseable {
                 readerContext.getReader(),
                 rowIdVector,
                 columns,
+                FieldStorageResolver.fieldValueTransformations(
+                    shard.indexSettings().getIndexMetadata(),
+                    shard.getReadAccessPolicy().fieldValueTransformations().ruleForIndex(shard.shardId().getIndexName())
+                ),
                 allocator,
                 task.getNativeTaskId(),
                 importStagingAllocator
@@ -834,8 +839,9 @@ public class AnalyticsSearchService implements AutoCloseable {
         EngineResultStream stream = null;
         BackendExecutionContext backendContext = null;
         Runnable trackerCleanup = null;
+        ShardScanExecutionContext ctx = null;
         try {
-            ShardScanExecutionContext ctx = buildContext(request, readerContext.getReader(), resolved.plan, shard, task);
+            ctx = buildContext(request, readerContext.getReader(), resolved.plan, shard, task);
             ctx.setHasPartialAggregate(
                 resolved.plan.getInstructions()
                     .stream()
@@ -919,7 +925,7 @@ public class AnalyticsSearchService implements AutoCloseable {
             );
             try {
                 // Query phase failed: no fetch will follow, so free the reader eagerly (requiresTopDocs=false).
-                new FragmentResources(readerContextStore, readerContext, engine, stream, trackerCleanup, false).close();
+                new FragmentResources(readerContextStore, readerContext, engine, stream, trackerCleanup, null, false, null, ctx).close();
             } catch (Exception suppressed) {
                 e.addSuppressed(suppressed);
             }
@@ -1152,6 +1158,16 @@ public class AnalyticsSearchService implements AutoCloseable {
         ctx.setShuffleBufferRegistry(shuffleBufferRegistry);
         ctx.setQueryCache(shard.getQueryCache());
         ctx.setQueryCachingPolicy(shard.getQueryCachingPolicy());
+        ctx.setDirectoryReaderWrapper(shard::wrapReader);
+        // Decided here, on the thread of the request, where the read-access policy of its user is available.
+        ctx.setQueryCacheAllowed(shard.getReadAccessPolicy().hasRestrictions() == false);
+        // Resolved here, on the thread of the request, where the read-access policy of its user is available.
+        ctx.setFieldValueTransformations(
+            FieldStorageResolver.fieldValueTransformations(
+                shard.indexSettings().getIndexMetadata(),
+                shard.getReadAccessPolicy().fieldValueTransformations().ruleForIndex(shard.shardId().getIndexName())
+            )
+        );
         ctx.setShardId(shard.shardId());
         return ctx;
     }

@@ -8,13 +8,18 @@
 
 package org.opensearch.analytics.planner.rules;
 
+import org.apache.calcite.plan.RelOptPredicateList;
 import org.apache.calcite.plan.RelOptRule;
 import org.apache.calcite.plan.RelOptRuleCall;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Filter;
+import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexShuttle;
+import org.apache.calcite.rex.RexSimplify;
+import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -86,8 +91,42 @@ public class OpenSearchFilterRule extends RelOptRule {
         // Guard: reject excessively complex filter conditions early, before annotation.
         FilterPredicateGuard.validate(filter.getCondition(), context.getMaxFilterPredicateCount());
 
+        // Field masking: a condition on a masked field, also within an expression, matches no documents, and its
+        // negation matches all documents, as with Security's Lucene field masking, which hides the inverted index of
+        // masked fields. Whether a masked field has a value is not hidden. Columns computed by other operators, such as
+        // aggregation results, are not masked, see FieldStorageInfo#isMasked().
+        RexBuilder rexBuilder = filter.getCluster().getRexBuilder();
+        RexNode condition = filter.getCondition().accept(new RexShuttle() {
+            @Override
+            public RexNode visitCall(RexCall call) {
+                if (call.getKind() == SqlKind.AND || call.getKind() == SqlKind.OR || call.getKind() == SqlKind.NOT) {
+                    return super.visitCall(call);
+                }
+                if ((call.getKind() == SqlKind.IS_NULL || call.getKind() == SqlKind.IS_NOT_NULL)
+                    && call.getOperands().getFirst() instanceof RexInputRef) {
+                    return call;
+                }
+                if (FieldStorageInfo.maskedFieldReferencedBy(call, childFieldStorage) == null) {
+                    return call;
+                }
+                // a <> b is the negation of a = b, like a must_not of a term query in Lucene.
+                return rexBuilder.makeLiteral(call.getKind() == SqlKind.NOT_EQUALS);
+            }
+
+            @Override
+            public RexNode visitInputRef(RexInputRef inputRef) {
+                return FieldStorageInfo.maskedFieldReferencedBy(inputRef, childFieldStorage) != null
+                    ? rexBuilder.makeLiteral(false)
+                    : inputRef;
+            }
+        });
+        if (condition != filter.getCondition()) {
+            // Removes the false literals from the condition, which the backends do not expect as operands.
+            condition = new RexSimplify(rexBuilder, RelOptPredicateList.EMPTY, RexUtil.EXECUTOR).simplifyUnknownAsFalse(condition);
+        }
+
         // Annotate every leaf predicate with viable backends.
-        RexNode annotatedCondition = annotateCondition(filter.getCondition(), childFieldStorage, childViableBackends);
+        RexNode annotatedCondition = annotateCondition(condition, childFieldStorage, childViableBackends);
 
         // Compute operator-level viable backends: must be viable for child AND handle predicates
         List<String> viableBackends = computeFilterViableBackends(annotatedCondition, childViableBackends);
@@ -121,16 +160,25 @@ public class OpenSearchFilterRule extends RelOptRule {
      * {@link AnnotatedPredicate} with viable backends resolved from child's field storage.
      */
     private RexNode annotateCondition(RexNode condition, List<FieldStorageInfo> fieldStorageInfos, List<String> childViableBackends) {
+        if (condition instanceof RexCall connective
+            && (connective.getKind() == SqlKind.AND || connective.getKind() == SqlKind.OR || connective.getKind() == SqlKind.NOT)) {
+            List<RexNode> annotatedOperands = new ArrayList<>();
+            for (RexNode operand : connective.getOperands()) {
+                annotatedOperands.add(annotateCondition(operand, fieldStorageInfos, childViableBackends));
+            }
+            return connective.clone(connective.getType(), annotatedOperands);
+        }
         if (!(condition instanceof RexCall rexCall)) {
             return condition;
         }
-        if (rexCall.getKind() == SqlKind.AND || rexCall.getKind() == SqlKind.OR || rexCall.getKind() == SqlKind.NOT) {
-            List<RexNode> annotatedOperands = new ArrayList<>();
-            for (RexNode operand : rexCall.getOperands()) {
-                annotatedOperands.add(annotateCondition(operand, fieldStorageInfos, childViableBackends));
-            }
-            return rexCall.clone(rexCall.getType(), annotatedOperands);
-        }
+        // Field-level security: fieldStorageInfos only contains the visible fields, so explicit references to hidden
+        // fields fail as unknown fields. Full-text predicates can also select fields implicitly, by field patterns,
+        // default fields or field names inside a query string, which the backend expands against the unrestricted
+        // mapping. These are deliberately not resolved against the visible fields here: full-text predicates are
+        // evaluated by Lucene, on readers wrapped with the index reader wrapper of the shard (see
+        // ShardScanExecutionContext#readerForRequest). With field-level security, that wrapper hides the
+        // restricted fields, so they match no documents, as for regular searches. A backend that evaluates
+        // full-text predicates without such a reader must resolve these fields against the visible fields first.
         List<String> viableBackends = resolveViableBackends(rexCall, fieldStorageInfos, childViableBackends);
         // TODO: viableBackends here is computed from each backend's declared FilterCapability
         // (see resolveViableBackends below). Today a backend can advertise a function as

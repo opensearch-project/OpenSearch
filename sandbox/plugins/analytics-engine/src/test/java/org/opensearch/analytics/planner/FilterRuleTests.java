@@ -36,10 +36,12 @@ import org.opensearch.analytics.spi.DelegationType;
 import org.opensearch.analytics.spi.EngineCapability;
 import org.opensearch.analytics.spi.FieldReferences;
 import org.opensearch.analytics.spi.FieldStorageInfo;
+import org.opensearch.analytics.spi.FieldType;
 import org.opensearch.analytics.spi.ScalarFunction;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -982,6 +984,72 @@ public class FilterRuleTests extends BasePlannerRulesTests {
         assertTrue(
             "Message must name the unrecognized scalar function",
             exception.getMessage().contains("Unrecognized scalar function [FAKE_UDF]")
+        );
+    }
+
+    // ---- Field masking ----
+
+    public void testConditionOnMaskedFieldMatchesNothing() {
+        OpenSearchFilter result = runMaskedFilter(makeEquals(0, SqlTypeName.INTEGER, 200));
+
+        assertTrue(result.getCondition().isAlwaysFalse());
+    }
+
+    /** The masked predicate is removed from a disjunction, the backends do not get a false literal as operand. */
+    public void testConditionOnMaskedFieldIsRemovedFromDisjunction() {
+        OpenSearchFilter result = runMaskedFilter(
+            makeCall(SqlStdOperatorTable.OR, makeEquals(0, SqlTypeName.INTEGER, 200), makeEquals(1, SqlTypeName.INTEGER, 5))
+        );
+
+        AnnotatedPredicate annotated = (AnnotatedPredicate) result.getCondition();
+        assertEquals("=($1, 5)", annotated.getOperands().getFirst().toString());
+    }
+
+    public void testNegatedConditionOnMaskedFieldMatchesAll() {
+        OpenSearchFilter result = runMaskedFilter(makeCall(SqlStdOperatorTable.NOT, makeEquals(0, SqlTypeName.INTEGER, 200)));
+
+        assertTrue(result.getCondition().toString(), result.getCondition().isAlwaysTrue());
+    }
+
+    /** Whether a masked field has a value is not hidden. */
+    public void testNullCheckOnMaskedFieldIsKept() {
+        RexNode isNotNull = makeCall(
+            SqlStdOperatorTable.IS_NOT_NULL,
+            rexBuilder.makeInputRef(typeFactory.createTypeWithNullability(typeFactory.createSqlType(SqlTypeName.INTEGER), true), 0)
+        );
+
+        OpenSearchFilter result = runMaskedFilter(isNotNull, mockNullableTable("test_index", "status", "size"));
+
+        assertEquals("IS NOT NULL($0)", ((AnnotatedPredicate) result.getCondition()).getOperands().getFirst().toString());
+    }
+
+    private OpenSearchFilter runMaskedFilter(RexNode condition) {
+        return runMaskedFilter(condition, mockTable("test_index", "status", "size"));
+    }
+
+    /** Runs {@code condition} on {@code table}, whose field status ($0) is masked and whose field size ($1) is not. */
+    private OpenSearchFilter runMaskedFilter(RexNode condition, RelOptTable table) {
+        PlannerContext context = buildContextWithExplicitStorage(
+            1,
+            Map.of("status", integerField("status", true), "size", integerField("size", false)),
+            List.of(DATAFUSION, LUCENE)
+        );
+        RelNode result = runPlanner(makeFilter(stubScan(table), condition), context);
+        return (OpenSearchFilter) unwrapExchange(result);
+    }
+
+    private static FieldStorageInfo integerField(String name, boolean masked) {
+        return new FieldStorageInfo(
+            name,
+            "integer",
+            FieldType.INTEGER,
+            List.of(MockDataFusionBackend.PARQUET_DATA_FORMAT),
+            List.of(MockLuceneBackend.LUCENE_DATA_FORMAT),
+            List.of(),
+            false,
+            new LinkedHashSet<>(),
+            null,
+            masked
         );
     }
 

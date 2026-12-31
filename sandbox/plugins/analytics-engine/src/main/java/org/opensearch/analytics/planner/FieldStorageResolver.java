@@ -12,9 +12,12 @@ import org.opensearch.analytics.spi.FieldStorageInfo;
 import org.opensearch.analytics.spi.FieldType;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.MappingMetadata;
+import org.opensearch.index.security.FieldValueTransformation;
+import org.opensearch.index.security.IndexReadAccessPolicy;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 
@@ -56,6 +59,18 @@ public class FieldStorageResolver {
 
     @SuppressWarnings("unchecked")
     public FieldStorageResolver(IndexMetadata indexMetadata) {
+        this(indexMetadata, IndexReadAccessPolicy.FieldValueTransformations.Rule.unrestricted());
+    }
+
+    /**
+     * Resolves the field storage of an index and marks the fields whose values {@code fieldValueTransformations}
+     * transforms as masked, see {@link FieldStorageInfo#isMasked()}.
+     */
+    @SuppressWarnings("unchecked")
+    public FieldStorageResolver(
+        IndexMetadata indexMetadata,
+        IndexReadAccessPolicy.FieldValueTransformations.Rule fieldValueTransformations
+    ) {
         String indexName = indexMetadata.getIndex().getName();
         String primaryFormat = indexMetadata.getSettings().get(PRIMARY_DATA_FORMAT_SETTING, LUCENE_FORMAT);
         // Lucene is index-viable only when it's the primary or in the secondary list.
@@ -73,12 +88,18 @@ public class FieldStorageResolver {
 
         this.fieldStorage = new HashMap<>();
         if (properties != null) {
-            populateFromProperties(properties, "", primaryFormat, luceneAvailable);
+            populateFromProperties(properties, "", primaryFormat, luceneAvailable, fieldValueTransformations);
         }
     }
 
     @SuppressWarnings("unchecked")
-    private void populateFromProperties(Map<String, Object> properties, String pathPrefix, String primaryFormat, boolean luceneAvailable) {
+    private void populateFromProperties(
+        Map<String, Object> properties,
+        String pathPrefix,
+        String primaryFormat,
+        boolean luceneAvailable,
+        IndexReadAccessPolicy.FieldValueTransformations.Rule transformations
+    ) {
         for (Map.Entry<String, Object> entry : properties.entrySet()) {
             String fieldName = pathPrefix.isEmpty() ? entry.getKey() : pathPrefix + "." + entry.getKey();
             Map<String, Object> fieldProps = (Map<String, Object>) entry.getValue();
@@ -88,12 +109,22 @@ public class FieldStorageResolver {
                 // Recurse into the sub-mapping; object fields themselves have no storage.
                 Map<String, Object> nested = (Map<String, Object>) fieldProps.get("properties");
                 if (nested != null) {
-                    populateFromProperties(nested, fieldName, primaryFormat, luceneAvailable);
+                    populateFromProperties(nested, fieldName, primaryFormat, luceneAvailable, transformations);
                     continue;
                 }
                 throw new IllegalStateException("Field [" + fieldName + "] has no type in mapping");
             }
-            this.fieldStorage.put(fieldName, resolveField(fieldName, fieldType, fieldProps, primaryFormat, luceneAvailable));
+            this.fieldStorage.put(
+                fieldName,
+                resolveField(
+                    fieldName,
+                    fieldType,
+                    fieldProps,
+                    primaryFormat,
+                    luceneAvailable,
+                    transformations.resolve(fieldName).isPresent()
+                )
+            );
         }
     }
 
@@ -110,10 +141,54 @@ public class FieldStorageResolver {
         Map<String, FieldStorageInfo> union = new HashMap<>();
         for (FieldStorageResolver resolver : perIndex) {
             for (Map.Entry<String, FieldStorageInfo> entry : resolver.fieldStorage.entrySet()) {
-                union.putIfAbsent(entry.getKey(), entry.getValue());
+                FieldStorageInfo existing = union.get(entry.getKey());
+                if (existing == null || (existing.isMasked() == false && entry.getValue().isMasked())) {
+                    // A table expression spanning several concrete indices is treated as masked
+                    // when any backing masks the field. This is the transformation equivalent of
+                    // the schema builder's fail-closed FLS intersection.
+                    union.put(entry.getKey(), entry.getValue());
+                }
             }
         }
         return new FieldStorageResolver(union);
+    }
+
+    /**
+     * Returns the transformations, such as field masking, that {@code rule} defines for the mapped fields of an index,
+     * keyed by field name. Only transformed fields are included. The backends apply them to the values they read.
+     *
+     * <p>Only keyword and text fields can be transformed: hashing and regex replacement are defined on their string
+     * values, and the backends apply them to single and multi-valued strings. Other field types, such as dates, IP
+     * addresses or geo fields, have a textual representation that differs from the stored value.
+     *
+     * @throws IllegalArgumentException if {@code rule} transforms a field that is neither a keyword nor a text field
+     */
+    public static Map<String, FieldValueTransformation> fieldValueTransformations(
+        IndexMetadata indexMetadata,
+        IndexReadAccessPolicy.FieldValueTransformations.Rule rule
+    ) {
+        if (rule.hasRestrictions() == false) {
+            return Map.of();
+        }
+        Map<String, FieldValueTransformation> transformations = new HashMap<>();
+        for (FieldStorageInfo field : new FieldStorageResolver(indexMetadata, rule).fieldStorage.values()) {
+            if (field.isMasked() == false) {
+                continue;
+            }
+            if ("keyword".equals(field.getMappingType()) == false && "text".equals(field.getMappingType()) == false) {
+                throw new IllegalArgumentException(
+                    "Field value transformations are only supported for keyword and text fields, but field ["
+                        + field.getFieldName()
+                        + "] of index ["
+                        + indexMetadata.getIndex().getName()
+                        + "] has type ["
+                        + field.getMappingType()
+                        + "]"
+                );
+            }
+            transformations.put(field.getFieldName(), rule.resolve(field.getFieldName()));
+        }
+        return transformations;
     }
 
     /** Resolves storage info for the requested fields in order. */
@@ -134,7 +209,8 @@ public class FieldStorageResolver {
         String fieldType,
         Map<String, Object> fieldProps,
         String primaryFormat,
-        boolean luceneAvailable
+        boolean luceneAvailable,
+        boolean masked
     ) {
         // Doc values: present for all types unless explicitly disabled
         boolean hasDocValues = !Boolean.FALSE.equals(fieldProps.get("doc_values"));
@@ -162,7 +238,9 @@ public class FieldStorageResolver {
             indexFormats,
             storedFieldFormats,
             false,
-            exactMatchSubfieldOf(fieldType, fieldProps)
+            new LinkedHashSet<>(),
+            exactMatchSubfieldOf(fieldType, fieldProps),
+            masked
         );
     }
 

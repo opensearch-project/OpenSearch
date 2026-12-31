@@ -280,7 +280,9 @@ public final class NativeBridge {
                 ValueLayout.JAVA_LONG,   // context_id
                 ValueLayout.JAVA_LONG,   // query_config_ptr
                 ValueLayout.JAVA_LONG,   // internal_search_mode
-                ValueLayout.JAVA_LONG    // internal_search_bound
+                ValueLayout.JAVA_LONG,   // internal_search_bound
+                ValueLayout.ADDRESS,     // field masking descriptors
+                ValueLayout.JAVA_LONG    // field masking descriptors length
             )
         );
 
@@ -522,6 +524,8 @@ public final class NativeBridge {
                 ValueLayout.JAVA_BYTE,   // deletedDocFilteringRequired (0/1)
                 ValueLayout.JAVA_BYTE,   // hasPartialAggregate (0/1)
                 ValueLayout.ADDRESS,
+                ValueLayout.JAVA_LONG,
+                ValueLayout.ADDRESS,     // field masking descriptors
                 ValueLayout.JAVA_LONG
             )
         );
@@ -542,7 +546,9 @@ public final class NativeBridge {
                 ValueLayout.JAVA_BYTE,   // hasPartialAggregate (0/1)
                 ValueLayout.JAVA_LONG,   // queryConfigPtr
                 ValueLayout.ADDRESS,     // planBytes (multi-index schema widening)
-                ValueLayout.JAVA_LONG    // planLen
+                ValueLayout.JAVA_LONG,   // planLen
+                ValueLayout.ADDRESS,     // field masking descriptors
+                ValueLayout.JAVA_LONG
             )
         );
 
@@ -720,6 +726,8 @@ public final class NativeBridge {
                 ValueLayout.ADDRESS,
                 ValueLayout.JAVA_LONG,
                 ValueLayout.JAVA_LONG,
+                ValueLayout.JAVA_LONG,
+                ValueLayout.ADDRESS,
                 ValueLayout.JAVA_LONG
             )
         );
@@ -1094,6 +1102,8 @@ public final class NativeBridge {
     public static final long INTERNAL_SEARCH_BY_ROW_ID = 1L;
     /** {@code internal_search_mode}: seq-no scan — native plan filters {@code _seq_no > bound}, {@code substraitPlan} ignored. */
     public static final long INTERNAL_SEARCH_SEQ_NO_ABOVE = 2L;
+    /** {@code internal_search_mode}: decode the supplied secured lookup plan on the ListingTable path. */
+    public static final long INTERNAL_SEARCH_PLANNED_DOCUMENT_LOOKUP = 3L;
 
     public static void executeQueryAsync(
         long readerPtr,
@@ -1104,7 +1114,18 @@ public final class NativeBridge {
         long queryConfigPtr,
         ActionListener<Long> listener
     ) {
-        executeQueryAsync(readerPtr, tableName, substraitPlan, runtimePtr, contextId, queryConfigPtr, INTERNAL_SEARCH_OFF, 0L, listener);
+        executeQueryAsync(
+            readerPtr,
+            tableName,
+            substraitPlan,
+            runtimePtr,
+            contextId,
+            queryConfigPtr,
+            INTERNAL_SEARCH_OFF,
+            0L,
+            new byte[0],
+            listener
+        );
     }
 
     /**
@@ -1115,7 +1136,13 @@ public final class NativeBridge {
      * or {@link #INTERNAL_SEARCH_SEQ_NO_ABOVE}, the native side ignores {@code substraitPlan} and
      * builds a single pushed-down filter plan via the DataFusion DataFrame API, using
      * {@code internalSearchBound} as the {@code __row_id__} value or the {@code _seq_no} floor.
+     * When it is {@link #INTERNAL_SEARCH_PLANNED_DOCUMENT_LOOKUP}, {@code substraitPlan} is the
+     * plan of a GET with document-level restrictions or field masking, which filters by the row id
+     * and the DLS rule. It is decoded like a normal query, and {@code internalSearchBound} is ignored.
      * The returned stream is drained identically in all modes.
+     *
+     * @param fieldMaskingBytes field value transformations encoded by {@code FieldMaskingFfmCodec}, which are applied to
+     *                          the values read from the table; empty for none
      */
     public static void executeQueryAsync(
         long readerPtr,
@@ -1126,6 +1153,7 @@ public final class NativeBridge {
         long queryConfigPtr,
         long internalSearchMode,
         long internalSearchBound,
+        byte[] fieldMaskingBytes,
         ActionListener<Long> listener
     ) {
         try {
@@ -1148,7 +1176,9 @@ public final class NativeBridge {
                 contextId,
                 queryConfigPtr,
                 internalSearchMode,
-                internalSearchBound
+                internalSearchBound,
+                fieldMaskingBytes.length > 0 ? call.bytes(fieldMaskingBytes) : MemorySegment.NULL,
+                (long) fieldMaskingBytes.length
             );
             listener.onResponse(result);
         } catch (Throwable t) {
@@ -1708,6 +1738,8 @@ public final class NativeBridge {
      *                            exclude the CombinePartialFinalAggregate optimizer rule
      * @param planBytes Substrait plan bytes — used to widen the registered schema for multi-index
      *                  queries (null-filling columns this shard omits). Empty = skip widening.
+     * @param fieldMaskingBytes descriptors encoded by {@code FieldMaskingFfmCodec}; consumed only
+     *                          by the local Rust FFM call, never by node-to-node transport
      */
     public static SessionContextHandle createSessionContext(
         long readerPtr,
@@ -1717,7 +1749,8 @@ public final class NativeBridge {
         boolean deletedDocFilteringRequired,
         boolean hasPartialAggregate,
         long queryConfigPtr,
-        byte[] planBytes
+        byte[] planBytes,
+        byte[] fieldMaskingBytes
     ) {
         NativeHandle.validatePointer(readerPtr, "reader");
         NativeHandle.validatePointer(runtimePtr, "runtime");
@@ -1726,6 +1759,9 @@ public final class NativeBridge {
             boolean hasPlan = planBytes != null && planBytes.length > 0;
             MemorySegment planSegment = hasPlan ? call.bytes(planBytes) : MemorySegment.NULL;
             long planLen = hasPlan ? planBytes.length : 0L;
+            boolean hasMasking = fieldMaskingBytes != null && fieldMaskingBytes.length > 0;
+            MemorySegment maskingSegment = hasMasking ? call.bytes(fieldMaskingBytes) : MemorySegment.NULL;
+            long maskingLen = hasMasking ? fieldMaskingBytes.length : 0L;
             long ptr = call.invoke(
                 CREATE_SESSION_CONTEXT,
                 readerPtr,
@@ -1737,7 +1773,9 @@ public final class NativeBridge {
                 (byte) (deletedDocFilteringRequired ? 1 : 0),
                 (byte) (hasPartialAggregate ? 1 : 0),
                 planSegment,
-                planLen
+                planLen,
+                maskingSegment,
+                maskingLen
             );
             return new SessionContextHandle(ptr);
         }
@@ -1768,6 +1806,8 @@ public final class NativeBridge {
      *                            exclude the CombinePartialFinalAggregate optimizer rule
      * @param queryConfigPtr pointer to a WireDatafusionQueryConfig struct, or 0 for fallback defaults
      * @param planBytes Substrait plan bytes for multi-index schema widening (empty = skip)
+     * @param fieldMaskingBytes descriptors encoded by {@code FieldMaskingFfmCodec}; consumed only
+     *                          by the local Rust FFM call, never by node-to-node transport
      */
     public static SessionContextHandle createSessionContextForIndexedExecution(
         long readerPtr,
@@ -1780,7 +1820,8 @@ public final class NativeBridge {
         boolean deletedDocFilteringRequired,
         boolean hasPartialAggregate,
         long queryConfigPtr,
-        byte[] planBytes
+        byte[] planBytes,
+        byte[] fieldMaskingBytes
     ) {
         NativeHandle.validatePointer(readerPtr, "reader");
         NativeHandle.validatePointer(runtimePtr, "runtime");
@@ -1789,6 +1830,9 @@ public final class NativeBridge {
             boolean hasPlan = planBytes != null && planBytes.length > 0;
             MemorySegment planSegment = hasPlan ? call.bytes(planBytes) : MemorySegment.NULL;
             long planLen = hasPlan ? planBytes.length : 0L;
+            boolean hasMasking = fieldMaskingBytes != null && fieldMaskingBytes.length > 0;
+            MemorySegment maskingSegment = hasMasking ? call.bytes(fieldMaskingBytes) : MemorySegment.NULL;
+            long maskingLen = hasMasking ? fieldMaskingBytes.length : 0L;
             long ptr = call.invoke(
                 CREATE_SESSION_CONTEXT_INDEXED,
                 readerPtr,
@@ -1803,7 +1847,9 @@ public final class NativeBridge {
                 (byte) (hasPartialAggregate ? 1 : 0),
                 queryConfigPtr,
                 planSegment,
-                planLen
+                planLen,
+                maskingSegment,
+                maskingLen
             );
             return new SessionContextHandle(ptr);
         }
@@ -1918,6 +1964,8 @@ public final class NativeBridge {
      * @param rowIdsCount number of row IDs
      * @param columns column names to read
      * @param runtimePtr pointer to the DataFusion runtime
+     * @param fieldMaskingBytes descriptors encoded by {@code FieldMaskingFfmCodec}; consumed only
+     *                          by the local Rust FFM call, never by node-to-node transport
      * @return opaque stream pointer
      */
     public static long fetchByRowIds(
@@ -1926,7 +1974,8 @@ public final class NativeBridge {
         int rowIdsCount,
         String[] columns,
         long runtimePtr,
-        long contextId
+        long contextId,
+        byte[] fieldMaskingBytes
     ) {
         NativeHandle.validatePointer(readerPtr, "reader");
         NativeHandle.validatePointer(runtimePtr, "runtime");
@@ -1935,6 +1984,9 @@ public final class NativeBridge {
         }
         try (var call = new NativeCall()) {
             var colNames = call.strArray(columns);
+            boolean hasMasking = fieldMaskingBytes != null && fieldMaskingBytes.length > 0;
+            MemorySegment maskingSegment = hasMasking ? call.bytes(fieldMaskingBytes) : MemorySegment.NULL;
+            long maskingLen = hasMasking ? fieldMaskingBytes.length : 0L;
             return call.invoke(
                 FETCH_BY_ROW_IDS,
                 readerPtr,
@@ -1944,7 +1996,9 @@ public final class NativeBridge {
                 colNames.lens(),
                 colNames.count(),
                 runtimePtr,
-                contextId
+                contextId,
+                maskingSegment,
+                maskingLen
             );
         } catch (RuntimeException e) {
             throw rethrowConverted(e);

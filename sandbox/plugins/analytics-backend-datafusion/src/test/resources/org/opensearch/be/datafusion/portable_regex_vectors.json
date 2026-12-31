@@ -1,0 +1,310 @@
+{
+  "vectors": [
+    {
+      "name": "z-anchor-at-end",
+      "pattern": "^[a-z]+\\z",
+      "replacement": "MASK",
+      "canonical_pattern": "^[\\x{61}-\\x{7a}]+\\z",
+      "canonical_replacement": "MASK",
+      "input": "alice",
+      "expected": "MASK"
+    },
+    {
+      "name": "z-anchor-not-before-final-lf",
+      "pattern": "^[a-z]+\\z",
+      "replacement": "MASK",
+      "canonical_pattern": "^[\\x{61}-\\x{7a}]+\\z",
+      "canonical_replacement": "MASK",
+      "input": "alice\u000a",
+      "expected": "alice\u000a"
+    },
+    {
+      "name": "z-anchor-not-before-final-crlf",
+      "pattern": "^[a-z]+\\z",
+      "replacement": "MASK",
+      "canonical_pattern": "^[\\x{61}-\\x{7a}]+\\z",
+      "canonical_replacement": "MASK",
+      "input": "alice\u000d\u000a",
+      "expected": "alice\u000d\u000a"
+    },
+    {
+      "name": "z-anchor-not-before-final-line-separator",
+      "pattern": "^[a-z]+\\z",
+      "replacement": "MASK",
+      "canonical_pattern": "^[\\x{61}-\\x{7a}]+\\z",
+      "canonical_replacement": "MASK",
+      "input": "alice\u2028",
+      "expected": "alice\u2028"
+    },
+    {
+      "name": "z-anchor-not-before-inner-lf",
+      "pattern": "^[a-z]+\\z",
+      "replacement": "MASK",
+      "canonical_pattern": "^[\\x{61}-\\x{7a}]+\\z",
+      "canonical_replacement": "MASK",
+      "input": "alice\u000abob",
+      "expected": "alice\u000abob"
+    },
+    {
+      "name": "z-anchor-matches-final-lf",
+      "pattern": "\\n\\z",
+      "replacement": "X",
+      "canonical_pattern": "\\x{a}\\z",
+      "canonical_replacement": "X",
+      "input": "a\u000d\u000a",
+      "expected": "a\u000dX"
+    },
+    {
+      "name": "a-anchor-at-start",
+      "pattern": "\\A[a-z]+",
+      "replacement": "MASK",
+      "canonical_pattern": "\\A[\\x{61}-\\x{7a}]+",
+      "canonical_replacement": "MASK",
+      "input": "alice bob",
+      "expected": "MASK bob"
+    },
+    {
+      "name": "caret-not-after-inner-lf",
+      "pattern": "^[a-z]+",
+      "replacement": "MASK",
+      "canonical_pattern": "^[\\x{61}-\\x{7a}]+",
+      "canonical_replacement": "MASK",
+      "input": "\u000aalice",
+      "expected": "\u000aalice"
+    },
+    {
+      "name": "dot-excludes-java-line-terminators",
+      "pattern": ".",
+      "replacement": "x",
+      "canonical_pattern": "[^\\x{a}\\x{d}\\x{85}\\x{2028}\\x{2029}]",
+      "canonical_replacement": "x",
+      "input": "a\u000db\u0085c\u2028d\u2029e\u000af",
+      "expected": "x\u000dx\u0085x\u2028x\u2029x\u000ax"
+    },
+    {
+      "name": "negated-class-includes-line-terminators",
+      "pattern": "[^a]",
+      "replacement": "x",
+      "canonical_pattern": "[^\\x{61}]",
+      "canonical_replacement": "x",
+      "input": "a\u000a\u000d",
+      "expected": "axx"
+    },
+    {
+      "name": "escaped-angle-brackets-are-literals",
+      "pattern": "\\<a\\>",
+      "replacement": "X",
+      "canonical_pattern": "\\x{3c}\\x{61}\\x{3e}",
+      "canonical_replacement": "X",
+      "input": "<a> a",
+      "expected": "X a"
+    },
+    {
+      "name": "trailing-dash-in-class-is-literal",
+      "pattern": "[a-c-]+",
+      "replacement": "X",
+      "canonical_pattern": "[\\x{61}-\\x{63}\\x{2d}]+",
+      "canonical_replacement": "X",
+      "input": "b-c-d",
+      "expected": "Xd"
+    },
+    {
+      "name": "class-metacharacters-are-literals",
+      "pattern": "[.$^|()*+?{}]",
+      "replacement": "_",
+      "canonical_pattern": "[\\x{2e}\\x{24}\\x{5e}\\x{7c}\\x{28}\\x{29}\\x{2a}\\x{2b}\\x{3f}\\x{7b}\\x{7d}]",
+      "canonical_replacement": "_",
+      "input": "a.b$c^d|e(f)g*h+i?j{k}",
+      "expected": "a_b_c_d_e_f_g_h_i_j_k_"
+    },
+    {
+      "name": "escaped-dollar-is-literal",
+      "pattern": "\\$[0-9]+",
+      "replacement": "\\$\\$",
+      "canonical_pattern": "\\x{24}[\\x{30}-\\x{39}]+",
+      "canonical_replacement": "$$$$",
+      "input": "cost $42",
+      "expected": "cost $$"
+    },
+    {
+      "name": "escaped-braces-are-literals",
+      "pattern": "x\\{2\\}",
+      "replacement": "Z",
+      "canonical_pattern": "\\x{78}\\x{7b}\\x{32}\\x{7d}",
+      "canonical_replacement": "Z",
+      "input": "x{2}xx",
+      "expected": "Zxx"
+    },
+    {
+      "name": "ascii-digit-shorthand",
+      "pattern": "\\d+",
+      "replacement": "#",
+      "canonical_pattern": "[\\x{30}-\\x{39}]+",
+      "canonical_replacement": "#",
+      "input": "12\u0663\u0664x",
+      "expected": "#\u0663\u0664x"
+    },
+    {
+      "name": "ascii-word-shorthand",
+      "pattern": "\\w+",
+      "replacement": "W",
+      "canonical_pattern": "[\\x{30}-\\x{39}\\x{41}-\\x{5a}\\x{5f}\\x{61}-\\x{7a}]+",
+      "canonical_replacement": "W",
+      "input": "\u00e9t\u00e9_9 x",
+      "expected": "\u00e9W\u00e9W W"
+    },
+    {
+      "name": "ascii-space-shorthand",
+      "pattern": "\\s",
+      "replacement": "_",
+      "canonical_pattern": "[\\x{9}-\\x{d}\\x{20}]",
+      "canonical_replacement": "_",
+      "input": "a b\u0009c\u000bd\u00a0e\u2003f",
+      "expected": "a_b_c_d\u00a0e\u2003f"
+    },
+    {
+      "name": "negated-digit-shorthand",
+      "pattern": "\\D+",
+      "replacement": "-",
+      "canonical_pattern": "[^\\x{30}-\\x{39}]+",
+      "canonical_replacement": "-",
+      "input": "12ab\u066334",
+      "expected": "12-34"
+    },
+    {
+      "name": "shorthand-inside-class",
+      "pattern": "[\\d_]+",
+      "replacement": "N",
+      "canonical_pattern": "[\\x{30}-\\x{39}\\x{5f}]+",
+      "canonical_replacement": "N",
+      "input": "a1_2b",
+      "expected": "aNb"
+    },
+    {
+      "name": "control-and-hex-escapes",
+      "pattern": "\\t\\x41\\x{1F600}",
+      "replacement": "H",
+      "canonical_pattern": "\\x{9}\\x{41}\\x{1f600}",
+      "canonical_replacement": "H",
+      "input": "\u0009A\ud83d\ude00",
+      "expected": "H"
+    },
+    {
+      "name": "supplementary-literal",
+      "pattern": "\ud83d\ude00.",
+      "replacement": "E",
+      "canonical_pattern": "\\x{1f600}[^\\x{a}\\x{d}\\x{85}\\x{2028}\\x{2029}]",
+      "canonical_replacement": "E",
+      "input": "\ud83d\ude00a\ud83d\ude00",
+      "expected": "E\ud83d\ude00"
+    },
+    {
+      "name": "dot-consumes-supplementary-code-point",
+      "pattern": "a.c",
+      "replacement": "X",
+      "canonical_pattern": "\\x{61}[^\\x{a}\\x{d}\\x{85}\\x{2028}\\x{2029}]\\x{63}",
+      "canonical_replacement": "X",
+      "input": "a\ud83d\ude00c",
+      "expected": "X"
+    },
+    {
+      "name": "capture-followed-by-letter",
+      "pattern": "(b)",
+      "replacement": "$1a",
+      "canonical_pattern": "(\\x{62})",
+      "canonical_replacement": "${1}a",
+      "input": "abc",
+      "expected": "abac"
+    },
+    {
+      "name": "capture-number-is-longest-valid",
+      "pattern": "(b)",
+      "replacement": "$12",
+      "canonical_pattern": "(\\x{62})",
+      "canonical_replacement": "${1}2",
+      "input": "abc",
+      "expected": "ab2c"
+    },
+    {
+      "name": "two-digit-capture-number",
+      "pattern": "(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)",
+      "replacement": "$11$10$1",
+      "canonical_pattern": "(\\x{61})(\\x{62})(\\x{63})(\\x{64})(\\x{65})(\\x{66})(\\x{67})(\\x{68})(\\x{69})(\\x{6a})(\\x{6b})",
+      "canonical_replacement": "${11}${10}${1}",
+      "input": "abcdefghijk",
+      "expected": "kja"
+    },
+    {
+      "name": "capture-zero-and-escaped-dollar",
+      "pattern": "b+",
+      "replacement": "\\$0=$0",
+      "canonical_pattern": "\\x{62}+",
+      "canonical_replacement": "$$0=${0}",
+      "input": "abbc",
+      "expected": "a$0=bbc"
+    },
+    {
+      "name": "escaped-backslash-in-replacement",
+      "pattern": "b",
+      "replacement": "\\\\",
+      "canonical_pattern": "\\x{62}",
+      "canonical_replacement": "\\",
+      "input": "abc",
+      "expected": "a\\c"
+    },
+    {
+      "name": "unmatched-optional-capture-is-empty",
+      "pattern": "(x)?b",
+      "replacement": "[$1]",
+      "canonical_pattern": "(\\x{78})?\\x{62}",
+      "canonical_replacement": "[${1}]",
+      "input": "ab",
+      "expected": "a[]"
+    },
+    {
+      "name": "alternation-and-repetition",
+      "pattern": "(?:ab|cd){2}",
+      "replacement": "Y",
+      "canonical_pattern": "(?:\\x{61}\\x{62}|\\x{63}\\x{64}){2}",
+      "canonical_replacement": "Y",
+      "input": "abcdabab",
+      "expected": "YY"
+    },
+    {
+      "name": "bounded-repetition-ip-mask",
+      "pattern": "[0-9]{1,3}\\z",
+      "replacement": "XXX",
+      "canonical_pattern": "[\\x{30}-\\x{39}]{1,3}\\z",
+      "canonical_replacement": "XXX",
+      "input": "192.168.0.17",
+      "expected": "192.168.0.XXX"
+    },
+    {
+      "name": "anchored-prefix",
+      "pattern": "^[0-9]{1,3}",
+      "replacement": "YYY",
+      "canonical_pattern": "^[\\x{30}-\\x{39}]{1,3}",
+      "canonical_replacement": "YYY",
+      "input": "192.168.0.17",
+      "expected": "YYY.168.0.17"
+    },
+    {
+      "name": "captures-reordered",
+      "pattern": "^([a-z]+)-([0-9]+)\\z",
+      "replacement": "$2:$1",
+      "canonical_pattern": "^([\\x{61}-\\x{7a}]+)\\x{2d}([\\x{30}-\\x{39}]+)\\z",
+      "canonical_replacement": "${2}:${1}",
+      "input": "alice-7",
+      "expected": "7:alice"
+    },
+    {
+      "name": "unicode-literals",
+      "pattern": "\u00fc+",
+      "replacement": "ue",
+      "canonical_pattern": "\\x{fc}+",
+      "canonical_replacement": "ue",
+      "input": "Gr\u00fc\u00fc\u00dfe",
+      "expected": "Grue\u00dfe"
+    }
+  ]
+}

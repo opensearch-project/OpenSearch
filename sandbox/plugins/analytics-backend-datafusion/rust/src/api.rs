@@ -929,6 +929,7 @@ pub async unsafe fn execute_query(
     context_id: i64,
     query_config: crate::datafusion_query_config::DatafusionQueryConfig,
     internal_search: crate::datafusion_query_config::InternalSearch,
+    field_value_transformations: crate::masking::Transformations,
 ) -> Result<i64, DataFusionError> {
     let shard_view = &*(shard_view_ptr as *const ShardView);
     let runtime = &*(runtime_ptr as *const DataFusionRuntime);
@@ -950,9 +951,19 @@ pub async unsafe fn execute_query(
         &mut query_context,
     );
 
-    // Route to the indexed executor when the plan has an index_filter UDF or
-    // requests __row_id__ (QTF query phase); otherwise the ListingTable path.
-    let use_indexed = use_indexed_path(plan_bytes);
+    // Plans containing an index_filter UDF or requesting __row_id__ normally belong to the
+    // QTF query phase and therefore use the indexed executor. PlannedDocumentLookup instead
+    // comes from the Java GET/MGET path when its PolicyAwareGet carries DLS or field masking. There, the
+    // Lucene secondary resolves _id to a Parquet row id, DocumentLookupPlanBuilder builds a
+    // plan that filters by __row_id__ = <row id> and by the DLS predicate, and GetService
+    // converts it to Substrait and sends it here with the PlannedDocumentLookup mode. Its
+    // __row_id__ reference is therefore a point predicate, not a request for a QTF candidate
+    // stream. Run it through ListingTable so DataFusion evaluates both predicates and returns
+    // a regular RecordBatch stream rather than the indexed executor's QTF stream handle.
+    let use_indexed = !matches!(
+        internal_search,
+        crate::datafusion_query_config::InternalSearch::PlannedDocumentLookup
+    ) && use_indexed_path(plan_bytes);
 
     // Register cancellation token.
     let token = query_tracker::get_cancellation_token(context_id);
@@ -991,6 +1002,7 @@ pub async unsafe fn execute_query(
                 &shard_view.sort_fields,
                 &shard_view.sort_orders,
                 internal_search,
+                field_value_transformations,
             )
             .await
         }
@@ -1028,6 +1040,7 @@ pub async unsafe fn fetch_by_row_ids(
     row_ids: Vec<i64>,
     columns: Vec<String>,
     context_id: i64,
+    field_value_transformations: crate::masking::Transformations,
 ) -> Result<i64, DataFusionError> {
     use crate::indexed_table::row_selection::build_row_selection_with_min_skip_run;
     use crate::indexed_table::segment_info::build_segments;
@@ -1143,6 +1156,8 @@ pub async unsafe fn fetch_by_row_ids(
         files,
         store_url,
     }));
+    let provider =
+        crate::masking::MaskingTableProvider::wrap(provider, field_value_transformations);
     ctx.register_table("t", provider)?;
 
     // ── 4. Execute SQL: compute global __row_id__ = __row_id__ + row_base ──
