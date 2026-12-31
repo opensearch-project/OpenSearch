@@ -184,7 +184,7 @@ public class DocumentLookupServiceTests extends OpenSearchTestCase {
     public void testGetByResolvedMetadata_executesSecuredPlan() throws Exception {
         DocumentMetadataResolver.DocumentMetadata metadata = metadata("doc1", 3L, 7L);
         WriterFileSet fs = fileSet(7L, "0.parquet");
-        RelNode plan = mock(RelNode.class);
+        DocumentLookupPlan plan = new DocumentLookupPlan(mock(RelNode.class), Map.of());
         when(snapshot.findFileSet(FORMAT, 7L)).thenReturn(fs);
         when(executor.executeSingleRowWithPlan(3L, fs, plan)).thenReturn(
             row("_seq_no", 42L, "_primary_term", 2L, "_version", 5L, "name", "alice")
@@ -200,7 +200,7 @@ public class DocumentLookupServiceTests extends OpenSearchTestCase {
     public void testGetByResolvedMetadata_reportsFilteredRowAsNotFound() throws Exception {
         DocumentMetadataResolver.DocumentMetadata metadata = metadata("doc1", 3L, 7L);
         WriterFileSet fs = fileSet(7L, "0.parquet");
-        RelNode plan = mock(RelNode.class);
+        DocumentLookupPlan plan = new DocumentLookupPlan(mock(RelNode.class), Map.of());
         when(snapshot.findFileSet(FORMAT, 7L)).thenReturn(fs);
         when(executor.executeSingleRowWithPlan(3L, fs, plan)).thenReturn(null);
 

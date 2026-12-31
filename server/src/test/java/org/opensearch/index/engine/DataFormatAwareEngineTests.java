@@ -5158,6 +5158,27 @@ public class DataFormatAwareEngineTests extends OpenSearchTestCase {
         }
     }
 
+    public void testFieldValueTransformedGetDoesNotReturnUntransformedTranslogSource() throws IOException {
+        DocumentLookupProvider provider = mockLookupProvider();
+        IndexReadAccessPolicy.FieldValueTransformations transformations = mock(IndexReadAccessPolicy.FieldValueTransformations.class);
+        when(transformations.hasRestrictions()).thenReturn(true);
+        PolicyAwareGet get = PolicyAwareGet.of(
+            realtimeGet("1"),
+            IndexReadAccessPolicy.Combined.of(
+                IndexReadAccessPolicy.DocumentLevel.unrestricted(),
+                IndexReadAccessPolicy.FieldLevel.unrestricted(),
+                transformations
+            )
+        );
+        try (DataFormatAwareEngine engine = createDFAEngineWithLookupProvider(store, createTempDir(), provider)) {
+            engine.index(indexOp(createParsedDocWithInput("1", null)));
+
+            Engine.GetResult result = engine.getById(get, (source, scope) -> null);
+
+            assertFalse("a get with field value transformations must not return the untransformed translog source", result.exists());
+        }
+    }
+
     public void testDocumentLevelRestrictedRealtimeGetDoesNotReturnOlderRow() throws IOException {
         DocumentLookupProvider provider = mockLookupProvider();
         when(provider.getById(any(), any(), any(), any())).thenReturn(

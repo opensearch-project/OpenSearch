@@ -12,11 +12,11 @@ import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
-import org.apache.calcite.rel.RelNode;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.analytics.exec.ArrowValues;
 import org.opensearch.analytics.planner.RelNodeUtils;
+import org.opensearch.analytics.spi.DocumentLookupPlan;
 import org.opensearch.analytics.spi.DocumentLookupService;
 import org.opensearch.analytics.spi.DocumentRowReader;
 import org.opensearch.be.datafusion.nativelib.NativeBridge;
@@ -150,11 +150,12 @@ public class GetService implements Closeable {
         }
 
         @Override
-        public Map<String, Object> executeSingleRowWithPlan(long rowId, WriterFileSet parquetSet, RelNode plan) throws IOException {
+        public Map<String, Object> executeSingleRowWithPlan(long rowId, WriterFileSet parquetSet, DocumentLookupPlan plan)
+            throws IOException {
             if (rowId < 0) {
                 throw new IllegalArgumentException("rowId must be non-negative, got: " + rowId);
             }
-            byte[] substraitPlan = new DataFusionFragmentConvertor(dfPlugin.getSubstraitExtensions()).convertFragment(plan);
+            byte[] substraitPlan = new DataFusionFragmentConvertor(dfPlugin.getSubstraitExtensions()).convertFragment(plan.plan());
             String parquetDir = parquetSet.directory();
             String parquetFile = parquetSet.files().iterator().next();
             long runtimePtr = dfPlugin.getDataFusionService().getNativeRuntime().get();
@@ -163,10 +164,11 @@ public class GetService implements Closeable {
                 long streamPtr = executeQuery(
                     readerHandle.getPointer(),
                     runtimePtr,
-                    RelNodeUtils.findTableName(plan),
+                    RelNodeUtils.findTableName(plan.plan()),
                     substraitPlan,
                     NativeBridge.INTERNAL_SEARCH_PLANNED_DOCUMENT_LOOKUP,
                     0L,
+                    FieldMaskingFfmCodec.encode(plan.fieldValueTransformations()),
                     "DataFusion secured get-by-id query failed"
                 );
                 return readSingleRow(streamPtr);
@@ -253,7 +255,7 @@ public class GetService implements Closeable {
          * but a valid {@link WireConfigSnapshot} is still required.
          */
         private long executeInternalSearch(long readerPtr, long runtimePtr, long mode, long bound, String errorMessage) throws IOException {
-            return executeQuery(readerPtr, runtimePtr, GET_BY_ID_TABLE_ALIAS, EMPTY_PLAN, mode, bound, errorMessage);
+            return executeQuery(readerPtr, runtimePtr, GET_BY_ID_TABLE_ALIAS, EMPTY_PLAN, mode, bound, new byte[0], errorMessage);
         }
 
         private long executeQuery(
@@ -263,6 +265,7 @@ public class GetService implements Closeable {
             byte[] plan,
             long mode,
             long bound,
+            byte[] fieldMasking,
             String errorMessage
         ) throws IOException {
             CompletableFuture<Long> future = new CompletableFuture<>();
@@ -279,6 +282,7 @@ public class GetService implements Closeable {
                     configSegment.address(),
                     mode,
                     bound,
+                    fieldMasking,
                     new ActionListener<>() {
                         @Override
                         public void onResponse(Long v) {

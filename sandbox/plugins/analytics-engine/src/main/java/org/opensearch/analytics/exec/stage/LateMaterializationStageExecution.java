@@ -230,7 +230,9 @@ public final class LateMaterializationStageExecution extends AbstractStageExecut
         this.transport = transport;
         this.shardStageId = shardStageId;
         this.fetchBackendId = fetchBackendId;
-        this.runner = new LocalTaskRunner(config.localTaskExecutor());
+        // The local task executor does not preserve the thread context. The fetch requests of this task need it, because
+        // the shards apply the read-access policy of the user of the request, such as field masking.
+        this.runner = new LocalTaskRunner(command -> config.localTaskExecutor().execute(config.preserveRequestContext(command)));
         this.wrapper = RelNodeUtils.findNode(stage.getFragment(), OpenSearchLateMaterialization.class);
         if (this.wrapper == null) {
             throw new IllegalStateException(

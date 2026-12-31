@@ -192,7 +192,14 @@ public class AnalyticsPlugin extends Plugin implements ExtensiblePlugin, ActionP
         ReadAccessPolicyService readAccessPolicyService = pluginComponentRegistry.getComponent(ReadAccessPolicyService.class)
             .orElseThrow(() -> new IllegalStateException("ReadAccessPolicyService not available; it must be provided by the node"));
 
-        CapabilityRegistry capabilityRegistry = new CapabilityRegistry(backEnds, FieldStorageResolver::new);
+        CapabilityRegistry capabilityRegistry = new CapabilityRegistry(
+            backEnds,
+            indexMetadata -> new FieldStorageResolver(
+                indexMetadata,
+                readAccessPolicyService.getFieldValueTransformationPolicy(indexMetadata.getIndex().getName())
+                    .ruleForIndex(indexMetadata.getIndex().getName())
+            )
+        );
         QueryBuilderTranslationService queryBuilderTranslationService = new QueryBuilderTranslationService(queryBuilderTranslatorProviders);
         LogicalPlanDlsRewriter logicalPlanDlsRewriter = new LogicalPlanDlsRewriter(
             queryBuilderTranslationService,

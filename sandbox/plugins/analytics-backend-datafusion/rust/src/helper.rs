@@ -105,12 +105,17 @@ pub fn build_query_runtime_env_with_store(
 /// — declares the per-file sort order to DataFusion (see
 /// [`build_file_sort_order`] for what that buys and its case/nulls caveats).
 /// Pass empty slices to skip the sort-order declaration.
+///
+/// Non-empty `field_value_transformations` wrap the table in a
+/// [`crate::masking::MaskingTableProvider`], so every plan over the table, including its
+/// filters, sees the transformed values.
 pub async fn register_listing_table(
     ctx: &SessionContext,
     table_name: &str,
     table_path: ListingTableUrl,
     sort_fields: &[String],
     sort_orders: &[String],
+    field_value_transformations: crate::masking::Transformations,
 ) -> Result<(), DataFusionError> {
     let mut listing_options = ListingOptions::new(Arc::new(ParquetFormat::new()))
         .with_file_extension(".parquet")
@@ -135,6 +140,8 @@ pub async fn register_listing_table(
         error!("Failed to create listing table: {}", e);
         e
     })?);
+    let provider =
+        crate::masking::MaskingTableProvider::wrap(provider, field_value_transformations);
     ctx.register_table(table_name, provider).map_err(|e| {
         error!("Failed to register listing table: {}", e);
         e

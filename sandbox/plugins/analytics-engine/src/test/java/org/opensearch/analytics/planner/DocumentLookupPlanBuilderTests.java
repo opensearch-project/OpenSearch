@@ -8,7 +8,7 @@
 
 package org.opensearch.analytics.planner;
 
-import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.core.TableScan;
 import org.apache.calcite.rel.logical.LogicalFilter;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
@@ -20,51 +20,84 @@ import org.opensearch.OpenSearchStatusException;
 import org.opensearch.analytics.EngineContextProvider;
 import org.opensearch.analytics.QueryRequestContext;
 import org.opensearch.analytics.query.QueryBuilderTranslationService;
+import org.opensearch.analytics.spi.DocumentLookupPlan;
+import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.engine.dataformat.DocumentInput;
 import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
+import org.opensearch.index.security.FieldValueTransformation;
 import org.opensearch.index.security.IndexReadAccessPolicy;
 import org.opensearch.index.security.ReadAccessPolicyProvider;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 public class DocumentLookupPlanBuilderTests extends OpenSearchTestCase {
 
     public void testBuildAddsRowIdPredicateAndLookupMetadata() {
-        EngineContextProvider contextProvider = () -> new QueryRequestContext(null, schemaWithIndex());
-        IndexReadAccessPolicy.DocumentLevel policy = restrictedPolicy(QueryBuilders.matchAllQuery());
+        IndexReadAccessPolicy.Combined policy = IndexReadAccessPolicy.Combined.of(
+            restrictedPolicy(QueryBuilders.matchAllQuery()),
+            IndexReadAccessPolicy.FieldLevel.unrestricted(),
+            IndexReadAccessPolicy.FieldValueTransformations.unrestricted()
+        );
 
-        RelNode result = new DocumentLookupPlanBuilder(contextProvider, rewriter()).build(new Index("idx", "uuid"), 17L, policy);
+        DocumentLookupPlan result = new DocumentLookupPlanBuilder(contextProvider(), rewriter()).build(
+            new Index("idx", "uuid"),
+            17L,
+            policy
+        );
 
-        assertTrue(result instanceof LogicalFilter);
-        assertTrue(result.getRowType().getFieldNames().contains(DocumentInput.ROW_ID_FIELD));
-        assertTrue(result.getRowType().getFieldNames().contains("_seq_no"));
-        assertTrue(result.getRowType().getFieldNames().contains("_primary_term"));
-        assertTrue(result.getRowType().getFieldNames().contains("_version"));
-        assertEquals("=($2, 17)", ((LogicalFilter) result).getCondition().toString());
+        assertTrue(result.plan() instanceof LogicalFilter);
+        assertTrue(((LogicalFilter) result.plan()).getInput() instanceof LogicalFilter);
+        assertTrue(result.plan().getRowType().getFieldNames().contains(DocumentInput.ROW_ID_FIELD));
+        assertTrue(result.plan().getRowType().getFieldNames().contains("_seq_no"));
+        assertTrue(result.plan().getRowType().getFieldNames().contains("_primary_term"));
+        assertTrue(result.plan().getRowType().getFieldNames().contains("_version"));
+        assertEquals("=($2, 17)", ((LogicalFilter) result.plan()).getCondition().toString());
+        assertEquals(Map.of(), result.fieldValueTransformations());
     }
 
-    public void testBuildRejectsUnrestrictedPolicy() {
-        DocumentLookupPlanBuilder builder = new DocumentLookupPlanBuilder(mock(EngineContextProvider.class), rewriter());
-        expectThrows(
-            IllegalArgumentException.class,
-            () -> builder.build(new Index("idx", "uuid"), 1L, IndexReadAccessPolicy.DocumentLevel.unrestricted())
+    public void testBuildWithFieldValueTransformationsOnly() {
+        IndexReadAccessPolicy.FieldValueTransformations.Rule rule = mock(IndexReadAccessPolicy.FieldValueTransformations.Rule.class);
+        when(rule.hasRestrictions()).thenReturn(true);
+        when(rule.resolve(anyString())).thenReturn(FieldValueTransformation.none());
+        when(rule.resolve("tenant")).thenReturn(HASH);
+        IndexReadAccessPolicy.FieldValueTransformations transformations = mock(IndexReadAccessPolicy.FieldValueTransformations.class);
+        when(transformations.ruleForIndex("idx")).thenReturn(rule);
+        IndexReadAccessPolicy.Combined policy = IndexReadAccessPolicy.Combined.of(
+            IndexReadAccessPolicy.DocumentLevel.unrestricted(),
+            IndexReadAccessPolicy.FieldLevel.unrestricted(),
+            transformations
         );
+
+        DocumentLookupPlan result = new DocumentLookupPlanBuilder(contextProvider(), rewriter()).build(
+            new Index("idx", "uuid"),
+            17L,
+            policy
+        );
+
+        // Without document-level restrictions, the row id filter is directly above the scan.
+        assertTrue(((LogicalFilter) result.plan()).getInput() instanceof TableScan);
+        assertEquals(Map.of("tenant", HASH), result.fieldValueTransformations());
     }
 
     public void testBuildFailsWithoutCauseIfPolicyCannotBeApplied() {
-        EngineContextProvider contextProvider = () -> new QueryRequestContext(null, schemaWithIndex());
-        IndexReadAccessPolicy.DocumentLevel policy = restrictedPolicy(QueryBuilders.termQuery("tenant", "blue"));
+        IndexReadAccessPolicy.Combined policy = IndexReadAccessPolicy.Combined.of(
+            restrictedPolicy(QueryBuilders.termQuery("tenant", "blue")),
+            IndexReadAccessPolicy.FieldLevel.unrestricted(),
+            IndexReadAccessPolicy.FieldValueTransformations.unrestricted()
+        );
         DocumentLookupPlanBuilder builder = new DocumentLookupPlanBuilder(
-            contextProvider,
+            contextProvider(),
             new LogicalPlanDlsRewriter(
                 new QueryBuilderTranslationService(List.of()),
                 mock(IndexNameExpressionResolver.class),
@@ -79,6 +112,19 @@ public class DocumentLookupPlanBuilderTests extends OpenSearchTestCase {
         assertEquals(RestStatus.FORBIDDEN, exception.status());
         assertEquals("The document-level read access policy cannot be applied by the analytics engine", exception.getMessage());
         assertNull(exception.getCause());
+    }
+
+    private static final FieldValueTransformation HASH = new FieldValueTransformation.Hash(
+        FieldValueTransformation.HashAlgorithm.SHA_256,
+        new byte[0]
+    );
+
+    private static EngineContextProvider contextProvider() {
+        ClusterState clusterState = SqlPlannerTestFixture.clusterStateWith(
+            "idx",
+            Map.of("tenant", Map.of("type", "keyword"), "value", Map.of("type", "integer"))
+        );
+        return () -> new QueryRequestContext(clusterState, schemaWithIndex());
     }
 
     private static SchemaPlus schemaWithIndex() {

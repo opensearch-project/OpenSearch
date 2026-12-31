@@ -9,12 +9,10 @@
 package org.opensearch.index.engine.exec;
 
 import org.apache.lucene.index.Term;
-import org.opensearch.OpenSearchStatusException;
 import org.opensearch.common.document.DocumentField;
 import org.opensearch.core.common.bytes.BytesArray;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
-import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.engine.exec.coord.CatalogSnapshot;
 import org.opensearch.index.get.DocumentLookupResult;
 import org.opensearch.index.mapper.IdFieldMapper;
@@ -106,8 +104,8 @@ public class DocumentLookupSupportTests extends OpenSearchTestCase {
         assertSame(result, support.lookupFromReader(get, reader));
     }
 
-    public void testRejectsFieldValueTransformations() throws Exception {
-        when(provider.getById(any(), any(), any(), any())).thenReturn(found("{\"secret\":\"s\"}", Map.of()));
+    public void testLeavesFieldValueTransformationsToProvider() throws Exception {
+        DocumentLookupResult result = found("{\"secret\":\"masked\"}", Map.of());
         IndexReadAccessPolicy.FieldValueTransformations transformations = mock(IndexReadAccessPolicy.FieldValueTransformations.class);
         when(transformations.hasRestrictions()).thenReturn(true);
         PolicyAwareGet get = get(
@@ -117,11 +115,9 @@ public class DocumentLookupSupportTests extends OpenSearchTestCase {
                 transformations
             )
         );
+        when(provider.getById(get, reader, SHARD_ID.getIndex(), DocumentMetadataResolver.NOOP)).thenReturn(result);
 
-        OpenSearchStatusException exception = expectThrows(OpenSearchStatusException.class, () -> support.lookupFromReader(get, reader));
-
-        assertEquals(RestStatus.FORBIDDEN, exception.status());
-        assertTrue(exception.getMessage(), exception.getMessage().contains("Field value transformations are not supported"));
+        assertSame(result, support.lookupFromReader(get, reader));
     }
 
     private static IndexReadAccessPolicy.Combined documentLevelRestricted() {

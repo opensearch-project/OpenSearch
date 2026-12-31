@@ -35,9 +35,10 @@ public interface DocumentLookupProvider {
      * <ul>
      *   <li>Implementations apply the document-level policy: a document that the rule of its index does not allow is
      *       returned as not found.</li>
-     *   <li>The caller applies the other policies. Gets subject to field value transformations are rejected; they are
-     *       not supported for pluggable lookups yet. The fields hidden by the field-level policy are removed from the
-     *       returned source and document fields.</li>
+     *   <li>Implementations apply the field value transformations, such as field masking, to the returned source and
+     *       document fields.</li>
+     *   <li>The caller applies the field-level policy: the fields hidden by it are removed from the returned source and
+     *       document fields.</li>
      * </ul>
      *
      * @param get the get request including its effective read-access policy

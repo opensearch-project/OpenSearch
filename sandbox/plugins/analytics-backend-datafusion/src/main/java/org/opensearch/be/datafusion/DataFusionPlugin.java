@@ -8,12 +8,12 @@
 
 package org.opensearch.be.datafusion;
 
-import org.apache.calcite.rel.RelNode;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.analytics.planner.DocumentLookupPlanBuilder;
 import org.opensearch.analytics.spi.AnalyticsSearchBackendPlugin;
+import org.opensearch.analytics.spi.DocumentLookupPlan;
 import org.opensearch.analytics.spi.DocumentLookupService;
 import org.opensearch.analytics.spi.QueryExecutionMetrics;
 import org.opensearch.arrow.spi.NativeAllocator;
@@ -1051,9 +1051,10 @@ public class DataFusionPlugin extends Plugin
     /**
      * Get-by-id entry point. Delegates to {@link GetService}, which fetches the row through the native runtime.
      *
-     * <p>Applies the document-level policy of {@code get}: the document ID is resolved to its row through the
-     * {@code resolver}, normally Lucene, and the row is read with a plan that also filters by the rule of the index,
-     * see {@link DocumentLookupPlanBuilder}. A row that the rule does not allow is returned as not found.
+     * <p>Applies the document-level policy and the field value transformations of {@code get}: the document ID is
+     * resolved to its row through the {@code resolver}, normally Lucene, and the row is read with a plan that also
+     * filters by the rule of the index and transforms the values, see {@link DocumentLookupPlanBuilder}. A row that the
+     * rule does not allow is returned as not found.
      */
     @Override
     public DocumentLookupResult getById(
@@ -1063,15 +1064,15 @@ public class DataFusionPlugin extends Plugin
         DocumentMetadataResolver resolver
     ) throws IOException {
         DocumentLookupService lookupService = getServiceOrThrow().documentLookupService(resolver);
-        IndexReadAccessPolicy.DocumentLevel documentLevelPolicy = get.readAccessPolicy().documentLevel();
-        if (documentLevelPolicy.hasRestrictions() == false) {
+        IndexReadAccessPolicy.Combined policy = get.readAccessPolicy();
+        if (policy.documentLevel().hasRestrictions() == false && policy.fieldValueTransformations().hasRestrictions() == false) {
             return lookupService.getById(get.id(), reader, index);
         }
         DocumentMetadata metadata = resolver.resolveMetadata(reader, get.id());
         if (metadata == null) {
             return DocumentLookupResult.notFound(get.id());
         }
-        RelNode plan = documentLookupPlanBuilder.build(index, metadata.rowId(), documentLevelPolicy);
+        DocumentLookupPlan plan = documentLookupPlanBuilder.build(index, metadata.rowId(), policy);
         return lookupService.getByResolvedMetadata(get.id(), metadata, reader, plan);
     }
 

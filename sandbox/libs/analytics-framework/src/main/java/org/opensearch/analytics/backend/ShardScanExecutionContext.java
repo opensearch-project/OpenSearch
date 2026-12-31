@@ -22,6 +22,7 @@ import org.opensearch.index.IndexSettings;
 import org.opensearch.index.engine.exec.IndexReaderProvider.Reader;
 import org.opensearch.index.engine.exec.SearchableDirectoryReaderProvider;
 import org.opensearch.index.mapper.MapperService;
+import org.opensearch.index.security.FieldValueTransformation;
 import org.opensearch.tasks.Task;
 
 import java.io.Closeable;
@@ -59,6 +60,12 @@ public class ShardScanExecutionContext implements CommonExecutionContext, Closea
     private boolean queryCacheAllowed;
     private final Map<SearchableDirectoryReaderProvider, SearchableDirectoryReaderProvider> requestReaders = new IdentityHashMap<>();
     private final List<DirectoryReader> wrappedDirectoryReaders = new ArrayList<>();
+    /**
+     * Field-value transformations for this shard scan, keyed by the mapped field's full name (for example,
+     * {@code details.secret}). Each transformation describes how the backend must mask that field's raw payload values before making
+     * them available to query operators or returning them to the caller.
+     */
+    private Map<String, FieldValueTransformation> fieldValueTransformations = Map.of();
 
     /**
      * Constructs an execution context.
@@ -269,6 +276,15 @@ public class ShardScanExecutionContext implements CommonExecutionContext, Closea
             wrappedDirectoryReaders.clear();
             requestReaders.clear();
         }
+    }
+
+    /** Transformations resolved locally for raw fields on this concrete shard index. */
+    public Map<String, FieldValueTransformation> getFieldValueTransformations() {
+        return fieldValueTransformations;
+    }
+
+    public void setFieldValueTransformations(Map<String, FieldValueTransformation> fieldValueTransformations) {
+        this.fieldValueTransformations = Map.copyOf(fieldValueTransformations);
     }
 
     /** Whether the fragment contains a PARTIAL aggregate instruction. */

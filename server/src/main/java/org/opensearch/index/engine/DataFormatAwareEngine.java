@@ -2351,7 +2351,10 @@ public class DataFormatAwareEngine implements Indexer, SearcherSupplierProvider 
         if (documentLookup.isSupported() == false) {
             throw new UnsupportedOperationException("getById not supported: no DocumentLookupProvider installed");
         }
-        boolean documentLevelRestricted = get.readAccessPolicy().documentLevel().hasRestrictions();
+        // Document-level restrictions and field value transformations are applied by the DocumentLookupProvider, when
+        // it reads from the reader.
+        boolean restrictedByProvider = get.readAccessPolicy().documentLevel().hasRestrictions()
+            || get.readAccessPolicy().fieldValueTransformations().hasRestrictions();
         try (ReleasableLock ignored = readLock.acquire()) {
             ensureOpen();
             VersionValue versionValue = null;
@@ -2381,9 +2384,9 @@ public class DataFormatAwareEngine implements Indexer, SearcherSupplierProvider 
                             versionValue.term
                         );
                     }
-                    // The translog contains the unfiltered source, to which document-level restrictions cannot be
-                    // applied. Restricted gets are read from the reader instead.
-                    if (documentLevelRestricted == false && get.isReadFromTranslog() && versionValue.getLocation() != null) {
+                    // The translog contains the unfiltered and untransformed source, to which document-level restrictions
+                    // and field value transformations cannot be applied. Such gets are read from the reader instead.
+                    if (restrictedByProvider == false && get.isReadFromTranslog() && versionValue.getLocation() != null) {
                         try {
                             Translog.Operation operation = translogManager.readOperation(versionValue.getLocation());
                             if (operation != null) {
@@ -2418,14 +2421,14 @@ public class DataFormatAwareEngine implements Indexer, SearcherSupplierProvider 
             // the check are separate, so that a restricted get can first reject a row older than the version map entry.
             try (GatedCloseable<Reader> readerRef = acquireReader()) {
                 DocumentLookupResult result = documentLookup.lookupFromReader(get, readerRef.get());
-                if (documentLevelRestricted
+                if (restrictedByProvider
                     && versionValue != null
                     && result.exists()
                     && (result.version() != versionValue.version
                         || result.seqNo() != versionValue.seqNo
                         || result.primaryTerm() != versionValue.term)) {
-                    // The current version is not in the reader yet. The document-level restrictions were applied to an
-                    // older version, so the current version is treated as not found until it is in the reader.
+                    // The current version is not in the reader yet. The restrictions were applied to an older version,
+                    // so the current version is treated as not found until it is in the reader.
                     return Engine.GetResult.NOT_EXISTS;
                 }
                 documentLookup.applyReadVersionConflicts(get, result);

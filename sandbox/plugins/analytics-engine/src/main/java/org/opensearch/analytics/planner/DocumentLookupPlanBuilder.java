@@ -29,6 +29,8 @@ import org.apache.logging.log4j.Logger;
 import org.opensearch.OpenSearchException;
 import org.opensearch.OpenSearchStatusException;
 import org.opensearch.analytics.EngineContextProvider;
+import org.opensearch.analytics.QueryRequestContext;
+import org.opensearch.analytics.spi.DocumentLookupPlan;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.index.engine.dataformat.DocumentInput;
@@ -39,7 +41,8 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Builds the logical plan for a GET or MGET of a single document with document-level restrictions.
+ * Builds the {@link DocumentLookupPlan} for a GET or MGET of a single document with document-level restrictions or field
+ * value transformations, such as field masking.
  *
  * <p>The Lucene index has already resolved the document's {@code _id} to its row id. The plan reads this row only if
  * it matches the DLS rule of the index. For example:
@@ -65,6 +68,10 @@ import java.util.Map;
  * </ul>
  *
  * <p>If the row does not match the DLS rule, the plan produces no row and the document is returned as not found.
+ * Without DLS rule, there is no inner filter.
+ *
+ * <p>The field value transformations are not part of the logical plan. The {@link DocumentLookupPlan} carries them
+ * separately, and the backend applies them to the values it reads, as it does for the scans of queries.
  */
 public final class DocumentLookupPlanBuilder {
 
@@ -79,17 +86,17 @@ public final class DocumentLookupPlanBuilder {
     }
 
     /**
-     * Builds the plan described in the class documentation. The caller must only invoke this for a restricted policy;
-     * missing policy coverage fails closed in the DLS rewriter.
+     * Builds the plan described in the class documentation. Missing policy coverage fails closed in the DLS rewriter.
+     *
+     * @param index the index of the document
+     * @param rowId the row id of the document, resolved by the Lucene index
+     * @param policy the read-access policy of the get
      */
-    public RelNode build(Index index, long rowId, IndexReadAccessPolicy.DocumentLevel policy) {
-        if (policy.hasRestrictions() == false) {
-            throw new IllegalArgumentException("A restricted read-access policy is required for secured document lookup");
-        }
-
+    public DocumentLookupPlan build(Index index, long rowId, IndexReadAccessPolicy.Combined policy) {
         RelDataTypeFactory typeFactory = new JavaTypeFactoryImpl();
         RelOptCluster cluster = RelOptCluster.create(new HepPlanner(new HepProgramBuilder().build()), new RexBuilder(typeFactory));
-        SchemaPlus schema = contextProvider.getContext().schema();
+        QueryRequestContext context = contextProvider.getContext();
+        SchemaPlus schema = context.schema();
         Table schemaTable = schema.getTable(index.getName());
         if (schemaTable == null) {
             throw new OpenSearchException("No analytics table exists for index [" + index.getName() + "]");
@@ -99,7 +106,7 @@ public final class DocumentLookupPlanBuilder {
         LogicalTableScan scan = LogicalTableScan.create(cluster, new LookupTable(index.getName(), rowType), List.of());
         RelNode dlsPlan;
         try {
-            dlsPlan = dlsRewriter.rewrite(scan, policy, Map.of(index.getName(), List.of(index.getName())));
+            dlsPlan = dlsRewriter.rewrite(scan, policy.documentLevel(), Map.of(index.getName(), List.of(index.getName())));
         } catch (AccessPolicyApplicationException e) {
             // The exception can contain details of the policy, such as its rules or field names, which the user must
             // not see. Therefore, it is only logged and not passed on as cause.
@@ -120,7 +127,13 @@ public final class DocumentLookupPlanBuilder {
             rexBuilder.makeInputRef(dlsPlan, rowIdField),
             rexBuilder.makeExactLiteral(BigDecimal.valueOf(rowId), typeFactory.createSqlType(SqlTypeName.BIGINT))
         );
-        return LogicalFilter.create(dlsPlan, rowIdPredicate);
+        return new DocumentLookupPlan(
+            LogicalFilter.create(dlsPlan, rowIdPredicate),
+            FieldStorageResolver.fieldValueTransformations(
+                context.clusterState().metadata().index(index.getName()),
+                policy.fieldValueTransformations().ruleForIndex(index.getName())
+            )
+        );
     }
 
     private static RelDataType withLookupMetadata(RelDataType mappedType, RelDataTypeFactory typeFactory) {

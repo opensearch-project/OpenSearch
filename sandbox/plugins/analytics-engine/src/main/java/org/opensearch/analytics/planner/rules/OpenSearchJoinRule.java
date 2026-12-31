@@ -21,6 +21,7 @@ import org.opensearch.analytics.planner.rel.OpenSearchDistributionTraitDef;
 import org.opensearch.analytics.planner.rel.OpenSearchExchangeReducer;
 import org.opensearch.analytics.planner.rel.OpenSearchJoin;
 import org.opensearch.analytics.planner.rel.OpenSearchRelNode;
+import org.opensearch.analytics.spi.FieldStorageInfo;
 import org.opensearch.analytics.spi.JoinCapability;
 
 import java.util.ArrayList;
@@ -67,6 +68,15 @@ public class OpenSearchJoinRule extends RelOptRule {
     @Override
     public void onMatch(RelOptRuleCall call) {
         LogicalJoin join = call.rel(0);
+
+        // Field masking: joins on masked values are not supported. The condition references the fields of both inputs.
+        List<FieldStorageInfo> joinedFields = new ArrayList<>();
+        joinedFields.addAll(((OpenSearchRelNode) RelNodeUtils.unwrapHep(join.getLeft())).getOutputFieldStorage());
+        joinedFields.addAll(((OpenSearchRelNode) RelNodeUtils.unwrapHep(join.getRight())).getOutputFieldStorage());
+        FieldStorageInfo maskedField = FieldStorageInfo.maskedFieldReferencedBy(join.getCondition(), joinedFields);
+        if (maskedField != null) {
+            throw new IllegalArgumentException("Joins are not supported for masked field [" + maskedField.getFieldName() + "]");
+        }
 
         // Viable backends = intersection of inputs' viable backends, narrowed to those whose
         // joinCapabilities declare the join's required JoinKind. Inputs are HepRelVertex-
