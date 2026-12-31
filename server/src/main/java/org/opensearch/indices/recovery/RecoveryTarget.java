@@ -90,6 +90,9 @@ public class RecoveryTarget extends ReplicationTarget implements RecoveryTargetH
 
     private final ThreadPool threadPool;
 
+    // whether this or an earlier attempt of the same recovery has finished syncing segments from the remote store, see retryCopy()
+    private volatile boolean remoteSegmentsSynced;
+
     /**
      * Creates a new recovery target object that represents a recovery to the provided shard.
      *
@@ -99,9 +102,20 @@ public class RecoveryTarget extends ReplicationTarget implements RecoveryTargetH
      * @param threadPool threadpool instance
      */
     public RecoveryTarget(IndexShard indexShard, DiscoveryNode sourceNode, ReplicationListener listener, ThreadPool threadPool) {
+        this(indexShard, sourceNode, listener, threadPool, false);
+    }
+
+    private RecoveryTarget(
+        IndexShard indexShard,
+        DiscoveryNode sourceNode,
+        ReplicationListener listener,
+        ThreadPool threadPool,
+        boolean remoteSegmentsSynced
+    ) {
         super("recovery_status", indexShard, indexShard.recoveryState().getIndex(), listener);
         this.sourceNode = sourceNode;
         this.threadPool = threadPool;
+        this.remoteSegmentsSynced = remoteSegmentsSynced;
         indexShard.recoveryStats().incCurrentAsTarget();
         final String tempFilePrefix = getPrefix() + UUIDs.randomBase64UUID() + ".";
         this.multiFileWriter = new MultiFileWriter(indexShard.store(), stateIndex, tempFilePrefix, logger, this::ensureRefCount);
@@ -113,7 +127,22 @@ public class RecoveryTarget extends ReplicationTarget implements RecoveryTargetH
      * @return a copy of this recovery target
      */
     public RecoveryTarget retryCopy() {
-        return new RecoveryTarget(indexShard, sourceNode, listener, threadPool);
+        return new RecoveryTarget(indexShard, sourceNode, listener, threadPool, remoteSegmentsSynced);
+    }
+
+    /**
+     * Whether this attempt, or an earlier attempt of the same recovery that {@link #retryCopy()} replaced, has finished syncing
+     * segments from the remote store.
+     */
+    public boolean hasSyncedRemoteSegments() {
+        return remoteSegmentsSynced;
+    }
+
+    /**
+     * Records that syncing segments from the remote store has finished, so that later attempts of the same recovery know it.
+     */
+    public void markRemoteSegmentsSynced() {
+        remoteSegmentsSynced = true;
     }
 
     public String source() {

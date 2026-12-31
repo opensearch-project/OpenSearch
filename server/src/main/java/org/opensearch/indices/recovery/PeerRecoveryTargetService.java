@@ -263,7 +263,16 @@ public class PeerRecoveryTargetService implements IndexEventListener {
                         // plan to revamp this flow so that node-node segment copy will not happen.
                         // GitHub Issue to track the revamp: https://github.com/opensearch-project/OpenSearch/issues/11331
                         try {
-                            indexShard.syncSegmentsFromRemoteSegmentStore(false, recoveryTarget::setLastAccessTime);
+                            // Downloading the segments is progress until one sync has finished. After that, a retried attempt only
+                            // downloads the segments the primary uploaded since, which an indexing primary does on every refresh.
+                            // That does not bring the recovery closer to finishing, so it must not count as activity, or a
+                            // recovery retried without progress would never time out. A sync that failed partway does not count
+                            // as finished, so the retry that downloads the rest still counts as activity.
+                            final Runnable onFileSync = recoveryTarget.hasSyncedRemoteSegments()
+                                ? () -> {}
+                                : recoveryTarget::setLastAccessTime;
+                            indexShard.syncSegmentsFromRemoteSegmentStore(false, onFileSync);
+                            recoveryTarget.markRemoteSegmentsSynced();
                         } catch (Exception e) {
                             logger.error(
                                 "Exception while downloading segment files from remote store, will continue with peer to peer segment copy",

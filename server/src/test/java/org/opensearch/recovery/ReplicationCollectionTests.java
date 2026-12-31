@@ -113,6 +113,27 @@ public class ReplicationCollectionTests extends OpenSearchIndexLevelReplicationT
         }
     }
 
+    public void testResetKeepsRemoteSegmentsSynced() throws Exception {
+        try (ReplicationGroup shards = createGroup(0)) {
+            shards.startAll();
+            final ReplicationCollection<RecoveryTarget> collection = new ReplicationCollection<>(logger, threadPool);
+            final long recoveryId = startRecovery(collection, shards.getPrimaryNode(), shards.addReplica());
+            assertFalse("a new recovery has not synced remote segments", collection.getTarget(recoveryId).hasSyncedRemoteSegments());
+
+            // an attempt whose remote sync did not finish, for example because it failed partway
+            final RecoveryTarget unsyncedRetry = collection.reset(recoveryId, TimeValue.timeValueMinutes(60));
+            assertFalse("a sync that did not finish is not carried over", unsyncedRetry.hasSyncedRemoteSegments());
+
+            unsyncedRetry.markRemoteSegmentsSynced();
+            final RecoveryTarget syncedRetry = collection.reset(unsyncedRetry.getId(), TimeValue.timeValueMinutes(60));
+            try {
+                assertTrue("a finished sync is carried over to the retry", syncedRetry.hasSyncedRemoteSegments());
+            } finally {
+                collection.cancel(syncedRetry.getId(), "done");
+            }
+        }
+    }
+
     public void testRecoveryTimeoutAcrossResets() throws Exception {
         try (ReplicationGroup shards = createGroup(0)) {
             shards.startAll();
