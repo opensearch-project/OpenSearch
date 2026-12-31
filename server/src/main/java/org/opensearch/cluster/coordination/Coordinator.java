@@ -1180,16 +1180,25 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
             )
             .map(DiscoveryNode::getId);
 
+        final VotingConfiguration lastAcceptedConfig = clusterState.getLastAcceptedConfiguration();
         final Set<DiscoveryNode> liveNodes = StreamSupport.stream(clusterState.nodes().spliterator(), false)
             .filter(DiscoveryNode::isClusterManagerNode)
             .filter(coordinationState.get()::containsJoinVoteFor)
             .filter(discoveryNode -> isZen1Node(discoveryNode) == false)
+            // Do not add a node to the voting configuration until it has applied at least one cluster state from the
+            // current leader. A node accepted during an election skips the joining-node validate-join check and may be
+            // unable to deserialize or apply the cluster state (for example, missing a plugin for a Metadata.Custom).
+            .filter(
+                discoveryNode -> discoveryNode.equals(getLocalNode())
+                    || lastAcceptedConfig.getNodeIds().contains(discoveryNode.getId())
+                    || lagDetector.hasAppliedState(discoveryNode)
+            )
             .collect(Collectors.toSet());
         final VotingConfiguration newConfig = reconfigurator.reconfigure(
             liveNodes,
             Stream.concat(clusterManagerIneligibleNodeIdsInVotingConfig, excludedNodeIds).collect(Collectors.toSet()),
             getLocalNode(),
-            clusterState.getLastAcceptedConfiguration()
+            lastAcceptedConfig
         );
 
         if (newConfig.equals(clusterState.getLastAcceptedConfiguration()) == false) {
@@ -1689,7 +1698,19 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
                     } else {
                         ackListener.onNodeAck(node, e);
                         if (e == null) {
-                            lagDetector.setAppliedVersion(node, publishRequest.getAcceptedState().version());
+                            final boolean firstAppliedState = lagDetector.setAppliedVersion(
+                                node,
+                                publishRequest.getAcceptedState().version()
+                            );
+                            if (firstAppliedState && node.isClusterManagerNode()) {
+                                synchronized (mutex) {
+                                    if (mode == Mode.LEADER
+                                        && getLastAcceptedState().term() == getCurrentTerm()
+                                        && publicationInProgress() == false) {
+                                        scheduleReconfigurationIfNeeded();
+                                    }
+                                }
+                            }
                         }
                     }
                 }
