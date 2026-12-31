@@ -226,8 +226,11 @@ void addBuildDockerImage(Architecture architecture, DockerBase base) {
         "opensearch:test"
       ]
   }
-  tasks.named("assemble").configure {
-    dependsOn(buildDockerImageTask)
+  // DockerSupportPlugin checks the task graph before Gradle evaluates onlyIf.
+  if (!OperatingSystem.current().isWindows()) {
+    tasks.named("assemble").configure {
+      dependsOn(buildDockerImageTask)
+    }
   }
 }
 
@@ -288,8 +291,10 @@ subprojects { Project subProject ->
       builtBy exportTaskName
     }
 
-    tasks.named("assemble").configure {
-      dependsOn(exportTaskName)
+    if (!OperatingSystem.current().isWindows()) {
+      tasks.named("assemble").configure {
+        dependsOn(exportTaskName)
+      }
     }
   }
 }
