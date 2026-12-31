@@ -45,13 +45,22 @@ import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.transport.TransportResponse;
 import org.opensearch.core.transport.TransportResponse.Empty;
 import org.opensearch.monitor.StatusInfo;
+import org.opensearch.telemetry.Telemetry;
+import org.opensearch.telemetry.TelemetrySettings;
+import org.opensearch.telemetry.metrics.MetricsTelemetry;
+import org.opensearch.telemetry.tracing.Span;
+import org.opensearch.telemetry.tracing.SpanCreationContext;
+import org.opensearch.telemetry.tracing.TracerFactory;
+import org.opensearch.telemetry.tracing.TracingTelemetry;
 import org.opensearch.telemetry.tracing.noop.NoopTracer;
 import org.opensearch.test.EqualsHashCodeTestUtils;
 import org.opensearch.test.EqualsHashCodeTestUtils.CopyFunction;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.telemetry.TestInMemoryMetricsRegistry;
+import org.opensearch.test.telemetry.tracing.MockTracingTelemetry;
 import org.opensearch.test.transport.CapturingTransport;
 import org.opensearch.test.transport.MockTransport;
+import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.threadpool.ThreadPool.Names;
 import org.opensearch.transport.ConnectTransportException;
 import org.opensearch.transport.TransportException;
@@ -59,6 +68,10 @@ import org.opensearch.transport.TransportRequest;
 import org.opensearch.transport.TransportResponseHandler;
 import org.opensearch.transport.TransportService;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -71,11 +84,15 @@ import static org.opensearch.cluster.coordination.LeaderChecker.LEADER_CHECK_TIM
 import static org.opensearch.monitor.StatusInfo.Status.HEALTHY;
 import static org.opensearch.monitor.StatusInfo.Status.UNHEALTHY;
 import static org.opensearch.node.Node.NODE_NAME_SETTING;
+import static org.opensearch.telemetry.TelemetrySettings.TRACER_ENABLED_SETTING;
+import static org.opensearch.telemetry.TelemetrySettings.TRACER_FEATURE_ENABLED_SETTING;
+import static org.opensearch.telemetry.TelemetrySettings.TRACER_SAMPLER_PROBABILITY;
 import static org.opensearch.transport.TransportService.HANDSHAKE_ACTION_NAME;
 import static org.opensearch.transport.TransportService.NOOP_TRANSPORT_INTERCEPTOR;
 import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.matchesRegex;
@@ -578,5 +595,97 @@ public class LeaderCheckerTests extends OpenSearchTestCase {
             (CopyFunction<LeaderCheckRequest>) rq -> copyWriteable(rq, writableRegistry(), LeaderCheckRequest::new),
             rq -> new LeaderCheckRequest(new DiscoveryNode(randomAlphaOfLength(10), buildNewFakeTransportAddress(), Version.CURRENT))
         );
+    }
+
+    public void testLeaderChecksAreNotChainedInTraces() {
+        final DiscoveryNode leader = new DiscoveryNode("leader", buildNewFakeTransportAddress(), Version.CURRENT);
+        final DiscoveryNode localNode = new DiscoveryNode("local-node", buildNewFakeTransportAddress(), Version.CURRENT);
+        final Settings settings = Settings.builder()
+            .put(NODE_NAME_SETTING.getKey(), localNode.getId())
+            .put(LEADER_CHECK_RETRY_COUNT_SETTING.getKey(), 3)
+            .build();
+        final ClusterSettings clusterSettings = new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
+
+        final DeterministicTaskQueue deterministicTaskQueue = new DeterministicTaskQueue(settings, random());
+        final AtomicReference<ThreadPool> threadPoolRef = new AtomicReference<>();
+        final ThreadPool threadPool = deterministicTaskQueue.getThreadPool(r -> threadPoolRef.get().getThreadContext().preserveContext(r));
+        threadPoolRef.set(threadPool);
+
+        final List<Span> leaderCheckSpans = new ArrayList<>();
+        final MockTracingTelemetry tracingTelemetry = new MockTracingTelemetry() {
+            @Override
+            public Span createSpan(SpanCreationContext spanCreationContext, Span parentSpan) {
+                final Span span = super.createSpan(spanCreationContext, parentSpan);
+                if (span.getSpanName().startsWith(LEADER_CHECK_ACTION_NAME)) {
+                    leaderCheckSpans.add(span);
+                }
+                return span;
+            }
+        };
+        final TelemetrySettings telemetrySettings = new TelemetrySettings(
+            Settings.builder().put(TRACER_FEATURE_ENABLED_SETTING.getKey(), true).put(TRACER_ENABLED_SETTING.getKey(), true).build(),
+            new ClusterSettings(Settings.EMPTY, Set.of(TRACER_ENABLED_SETTING, TRACER_SAMPLER_PROBABILITY))
+        );
+        final Telemetry telemetry = new Telemetry() {
+            @Override
+            public MetricsTelemetry getMetricsTelemetry() {
+                return null;
+            }
+
+            @Override
+            public TracingTelemetry getTracingTelemetry() {
+                return tracingTelemetry;
+            }
+        };
+
+        try (TracerFactory tracerFactory = new TracerFactory(telemetrySettings, Optional.of(telemetry), threadPool.getThreadContext())) {
+            final AtomicLong checkCount = new AtomicLong();
+            final MockTransport mockTransport = new MockTransport() {
+                @Override
+                protected void onSendRequest(long requestId, String action, TransportRequest request, DiscoveryNode node) {
+                    assertThat(action, equalTo(LEADER_CHECK_ACTION_NAME));
+                    super.onSendRequest(requestId, action, request, node);
+                    long count = checkCount.incrementAndGet();
+                    if (count % 3 == 0) {
+                        deterministicTaskQueue.scheduleNow(() -> handleError(requestId, new TransportException("transient failure")));
+                    } else {
+                        deterministicTaskQueue.scheduleNow(() -> handleResponse(requestId, Empty.INSTANCE));
+                    }
+                }
+            };
+            final TransportService transportService = mockTransport.createTransportService(
+                settings,
+                threadPool,
+                NOOP_TRANSPORT_INTERCEPTOR,
+                boundTransportAddress -> localNode,
+                null,
+                emptySet(),
+                tracerFactory.getTracer()
+            );
+            transportService.start();
+            transportService.acceptIncomingRequests();
+
+            final LeaderChecker leaderChecker = new LeaderChecker(
+                settings,
+                clusterSettings,
+                transportService,
+                e -> fail("leader should not fail"),
+                () -> new StatusInfo(HEALTHY, "healthy-info"),
+                new ClusterManagerMetrics(new TestInMemoryMetricsRegistry())
+            );
+            leaderChecker.updateLeader(leader);
+            final long checks = randomLongBetween(4, 20);
+            while (checkCount.get() < checks) {
+                deterministicTaskQueue.runAllRunnableTasks();
+                deterministicTaskQueue.advanceTime();
+            }
+            leaderChecker.updateLeader(null);
+            deterministicTaskQueue.runAllTasks();
+
+            assertThat(leaderCheckSpans, hasSize((int) checkCount.get()));
+            for (Span span : leaderCheckSpans) {
+                assertThat(span.getParentSpan(), nullValue());
+            }
+        }
     }
 }
