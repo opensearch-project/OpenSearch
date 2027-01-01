@@ -9,6 +9,7 @@
 package org.opensearch.repositories.blobstore;
 
 import org.opensearch.Version;
+import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.RepositoryMetadata;
 import org.opensearch.cluster.node.DiscoveryNode;
@@ -44,12 +45,14 @@ import org.opensearch.threadpool.ThreadPool;
 import org.junit.After;
 import org.junit.Before;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -389,6 +392,39 @@ public class BlobStoreRepositoryRemoteStoreCleanupTests extends OpenSearchTestCa
         assertTrue(submittedToRemotePurge.stream().noneMatch(r -> r instanceof RemoteStoreShardCleanupTask));
     }
 
+    public void testRetryAfterTranslogDeletionFails() throws Exception {
+        IndexMetadata metadata = remoteIndexMetadata("deleted-idx", UUIDs.randomBase64UUID());
+        ShardId shard = new ShardId(metadata.getIndex(), 0);
+        Path shardRoot = environment.repoFiles()[0].resolve(metadata.getIndexUUID()).resolve("0");
+        Path segment = shardRoot.resolve("segments/data/segment");
+        Path translog = shardRoot.resolve("translog/data/1/translog-1.tlog");
+        Files.createDirectories(segment.getParent());
+        Files.createDirectories(translog.getParent());
+        Files.createFile(segment);
+        Files.createFile(translog);
+        RemoteSegmentStoreDirectoryFactory factory = segmentDirectoryFactory();
+
+        PlainActionFuture<Void> first = PlainActionFuture.newFuture();
+        repository.deleteRemoteShard(factory, metadata, shard, first);
+        assertEquals(2, submittedToRemotePurge.size());
+        submittedToRemotePurge.remove(0).run();
+        assertFalse(Files.exists(segment));
+        assertFalse(first.isDone());
+        recordingExecutor.rejectWith = new OpenSearchRejectedExecutionException("translog deletion rejected", false);
+        drainNonWrappedTasks();
+        assertTrue(first.isDone());
+        assertTrue(expectThrows(ExecutionException.class, first::get).getCause() instanceof OpenSearchRejectedExecutionException);
+        assertTrue(Files.exists(translog));
+
+        recordingExecutor.rejectWith = null;
+        PlainActionFuture<Void> retry = PlainActionFuture.newFuture();
+        repository.deleteRemoteShard(factory, metadata, shard, retry);
+        drainNonWrappedTasks();
+        assertTrue(retry.isDone());
+        retry.get();
+        assertFalse(Files.exists(translog));
+    }
+
     private void setCoalesceEnabled(boolean enabled) {
         clusterService.getClusterSettings()
             .applySettings(
@@ -568,8 +604,8 @@ public class BlobStoreRepositoryRemoteStoreCleanupTests extends OpenSearchTestCa
             .count();
     }
 
-    private RepositoryData repoDataWithRemoteStoreIndex(IndexId indexId, String indexUUID, SnapshotId... snapshots) throws Exception {
-        IndexMetadata indexMetadata = IndexMetadata.builder(indexId.getName())
+    private IndexMetadata remoteIndexMetadata(String name, String indexUUID) {
+        return IndexMetadata.builder(name)
             .settings(
                 Settings.builder()
                     .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
@@ -582,7 +618,10 @@ public class BlobStoreRepositoryRemoteStoreCleanupTests extends OpenSearchTestCa
                     .put(IndexMetadata.SETTING_REMOTE_TRANSLOG_STORE_REPOSITORY, "rs-translog-repo")
             )
             .build();
+    }
 
+    private RepositoryData repoDataWithRemoteStoreIndex(IndexId indexId, String indexUUID, SnapshotId... snapshots) throws Exception {
+        IndexMetadata indexMetadata = remoteIndexMetadata(indexId.getName(), indexUUID);
         RepositoryData repoData = RepositoryData.EMPTY;
         ShardGenerations.Builder gens = ShardGenerations.builder();
         for (int i = 0; i < SHARDS; i++) {

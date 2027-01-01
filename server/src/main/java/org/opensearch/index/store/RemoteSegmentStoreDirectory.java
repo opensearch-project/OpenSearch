@@ -1620,29 +1620,58 @@ public final class RemoteSegmentStoreDirectory extends FilterDirectory implement
         IndexMetadata indexMetadata
     ) {
         try {
-            IndexSettings indexSettings = indexMetadata != null ? new IndexSettings(indexMetadata, Settings.EMPTY) : null;
-            RemoteSegmentStoreDirectory remoteSegmentStoreDirectory = (RemoteSegmentStoreDirectory) remoteDirectoryFactory.newDirectory(
+            RemoteSegmentStoreDirectory directory = openForCleanup(
+                remoteDirectoryFactory,
                 remoteStoreRepoForIndex,
                 indexUUID,
                 shardId,
                 pathStrategy,
-                null,    // indexFixedPrefix
-                false,   // isServerSideEncryptionEnabled
-                false,   // isWarmIndex
-                indexSettings
+                indexMetadata
             );
             if (forceClean) {
-                remoteSegmentStoreDirectory.delete();
+                directory.deleteAll();
             } else {
                 if (RemoteStoreSettings.isSnapshotCleanupPagedListingEnabled() == false
-                    || remoteSegmentStoreDirectory.deleteStaleSegmentsOfDeletedIndex(DELETED_INDEX_CLEANUP_PLAN_BYTES) == false) {
-                    remoteSegmentStoreDirectory.deleteStaleSegments(0);
+                    || directory.deleteStaleSegmentsOfDeletedIndex(DELETED_INDEX_CLEANUP_PLAN_BYTES) == false) {
+                    directory.deleteStaleSegments(0);
                 }
-                remoteSegmentStoreDirectory.deleteIfEmpty();
+                directory.deleteIfEmpty();
             }
         } catch (Exception e) {
             staticLogger.error("Exception occurred while deleting directory", e);
         }
+    }
+
+    /** Deletes all segment files for a shard whose snapshot references have already been checked. */
+    public static void deleteRemoteShard(
+        RemoteSegmentStoreDirectoryFactory factory,
+        String repository,
+        ShardId shard,
+        RemoteStorePathStrategy pathStrategy,
+        IndexMetadata metadata
+    ) throws IOException {
+        openForCleanup(factory, repository, metadata.getIndexUUID(), shard, pathStrategy, metadata).deleteAll();
+    }
+
+    private static RemoteSegmentStoreDirectory openForCleanup(
+        RemoteSegmentStoreDirectoryFactory factory,
+        String repository,
+        String indexUUID,
+        ShardId shard,
+        RemoteStorePathStrategy pathStrategy,
+        IndexMetadata metadata
+    ) throws IOException {
+        IndexSettings indexSettings = metadata != null ? new IndexSettings(metadata, Settings.EMPTY) : null;
+        return (RemoteSegmentStoreDirectory) factory.newDirectory(
+            repository,
+            indexUUID,
+            shard,
+            pathStrategy,
+            null,
+            false,
+            false,
+            indexSettings
+        );
     }
 
     /*
@@ -1663,14 +1692,18 @@ public final class RemoteSegmentStoreDirectory extends FilterDirectory implement
 
     public boolean delete() {
         try {
-            remoteDataDirectory.delete();
-            remoteMetadataDirectory.delete();
-            mdLockManager.delete();
+            deleteAll();
         } catch (Exception e) {
             logger.error("Exception occurred while deleting directory", e);
             return false;
         }
         return true;
+    }
+
+    private void deleteAll() throws IOException {
+        remoteDataDirectory.delete();
+        remoteMetadataDirectory.delete();
+        mdLockManager.delete();
     }
 
     @Override
