@@ -29,6 +29,9 @@ public final class ActionCompletionDispatcher {
         this.taskManager = taskManager;
     }
 
+    /**
+     * Adds a listener for actions started from now on.
+     */
     public synchronized void addListener(ActionCompletionListener<?> listener) {
         final ActionCompletionListener<?>[] current = listeners;
         final ActionCompletionListener<?>[] updated = Arrays.copyOf(current, current.length + 1);

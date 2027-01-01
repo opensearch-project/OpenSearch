@@ -13,10 +13,9 @@ import org.opensearch.common.annotation.ExperimentalApi;
 
 /**
  * Notified when a top-level action, one run through {@code TransportAction#execute(Request, ...)}, starts and completes on this
- * node. Plugins supply these through
- * {@link org.opensearch.plugins.ActionPlugin#getActionCompletionListeners()}. Both methods run on the action's own threads and
- * add to its latency, so they must be cheap and must not block; slow work such as I/O belongs on another thread. An exception
- * they throw is logged and does not affect the action or its caller.
+ * node; plugins supply these through {@link org.opensearch.plugins.ActionPlugin#getActionCompletionListeners()}. Both methods run
+ * on the action's own threads, so slow work such as I/O belongs on another thread, and an exception they throw is logged without
+ * affecting the action or its caller.
  *
  * @param <S> the per-action state this listener keeps between start and completion
  *

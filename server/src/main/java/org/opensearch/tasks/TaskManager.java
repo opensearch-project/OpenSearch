@@ -342,7 +342,7 @@ public class TaskManager implements ClusterStateApplier {
         if (failedListeners.add(listener)) {
             logger.error(
                 () -> new ParameterizedMessage(
-                    "task event listener [{}] failed on {} for task [{}]; its later failures are logged at DEBUG",
+                    "listener [{}] failed on {} for task [{}]; its later failures are logged at DEBUG",
                     listener,
                     event,
                     task.getId()
@@ -350,10 +350,7 @@ public class TaskManager implements ClusterStateApplier {
                 e
             );
         } else {
-            logger.debug(
-                () -> new ParameterizedMessage("task event listener [{}] failed on {} for task [{}]", listener, event, task.getId()),
-                e
-            );
+            logger.debug(() -> new ParameterizedMessage("listener [{}] failed on {} for task [{}]", listener, event, task.getId()), e);
         }
     }
 

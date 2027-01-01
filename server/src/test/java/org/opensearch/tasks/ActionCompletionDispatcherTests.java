@@ -111,6 +111,7 @@ public class ActionCompletionDispatcherTests extends OpenSearchTestCase {
         assertEquals(parent, event.getParentTaskId());
         assertEquals("the description", event.getDescription());
         assertEquals(task.getStartTime(), event.getStartTime());
+        assertEquals(task.getStartTimeNanos(), event.getStartTimeNanos());
         assertTrue(event.getRunningTimeNanos() >= 0);
         assertEquals(Map.of(Task.X_OPAQUE_ID, "opaque"), event.getHeaders());
         expectThrows(UnsupportedOperationException.class, () -> event.getHeaders().put("k", "v"));
