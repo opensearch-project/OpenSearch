@@ -837,7 +837,7 @@ public final class KeywordFieldMapper extends ParametrizedFieldMapper {
                 value = normalizeWildcardPattern(name(), value, getTextSearchInfo().getSearchAnalyzer());
                 term = new Term(name(), (String) rewriteForDocValue(value));
                 if (caseInsensitive) {
-                    return AutomatonQueries.caseInsensitiveWildcardQuery(term, method);
+                    return AutomatonQueries.caseInsensitiveWildcardQuery(term, MultiTermQuery.DOC_VALUES_REWRITE);
                 }
                 return new WildcardQuery(term, Operations.DEFAULT_DETERMINIZE_WORK_LIMIT, MultiTermQuery.DOC_VALUES_REWRITE);
             }

@@ -1721,3 +1721,52 @@
             }
 
   - match: { hits.total: 0 }
+
+---
+"case insensitive wildcard query on keyword field with only doc_values enabled":
+  - skip:
+      version: " - 3.10.99"
+      reason: "fixed in 3.11.0"
+
+  - do:
+      indices.create:
+        index: test-doc-values-wildcard
+        body:
+          mappings:
+            properties:
+              some_keyword:
+                type: keyword
+                index: false
+                doc_values: true
+
+  - do:
+      bulk:
+        index: test-doc-values-wildcard
+        refresh: true
+        body:
+          - '{ "index": { "_id": "1" } }'
+          - '{ "some_keyword": "Apple" }'
+          - '{ "index": { "_id": "2" } }'
+          - '{ "some_keyword": "Banana" }'
+
+  - do:
+      search:
+        rest_total_hits_as_int: true
+        index: test-doc-values-wildcard
+        body:
+          query:
+            wildcard: { some_keyword: { value: "aPP*", case_insensitive: true } }
+  - match: { hits.total: 1 }
+  - match: { hits.hits.0._id: "1" }
+
+  - do:
+      search:
+        rest_total_hits_as_int: true
+        index: test-doc-values-wildcard
+        body:
+          query:
+            bool:
+              must_not:
+                wildcard: { some_keyword: { value: "aPP*", case_insensitive: true } }
+  - match: { hits.total: 1 }
+  - match: { hits.hits.0._id: "2" }
