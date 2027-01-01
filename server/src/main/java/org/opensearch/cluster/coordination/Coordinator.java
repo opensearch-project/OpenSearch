@@ -58,6 +58,7 @@ import org.opensearch.cluster.routing.allocation.AllocationService;
 import org.opensearch.cluster.service.ClusterApplier;
 import org.opensearch.cluster.service.ClusterApplier.ClusterApplyListener;
 import org.opensearch.cluster.service.ClusterManagerService;
+import org.opensearch.cluster.service.ClusterStateSizeCalculator;
 import org.opensearch.cluster.service.ClusterStateStats;
 import org.opensearch.common.Booleans;
 import org.opensearch.common.Nullable;
@@ -166,6 +167,7 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
     final Object mutex = new Object(); // package-private to allow tests to call methods that assert that the mutex is held
     private final SetOnce<CoordinationState> coordinationState = new SetOnce<>(); // initialized on start-up (see doStart)
     private volatile ClusterState applierState; // the state that should be exposed to the cluster state applier
+    private final ClusterStateSizeCalculator clusterStateSizeCalculator = new ClusterStateSizeCalculator();
 
     private final PeerFinder peerFinder;
     private final PreVoteCollector preVoteCollector;
@@ -957,6 +959,7 @@ public class Coordinator extends AbstractLifecycleComponent implements Discovery
             stats.add(remoteClusterStateService.getDiffDownloadStats());
         }
         clusterStateStats.setPersistenceStats(stats);
+        clusterStateStats.setStateSizeInBytes(clusterStateSizeCalculator.sizeInBytes(applierState));
         return new DiscoveryStats(new PendingClusterStateStats(0, 0, 0), publicationHandler.stats(), clusterStateStats);
     }
 

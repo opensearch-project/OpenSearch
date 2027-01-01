@@ -413,6 +413,10 @@ public class NodeStatsTests extends OpenSearchTestCase {
                             stateStats.getUpdateTotalTimeInMillis(),
                             deserializedDiscoveryStats.getClusterStateStats().getUpdateTotalTimeInMillis()
                         );
+                        assertEquals(
+                            stateStats.getStateSizeInBytes(),
+                            deserializedDiscoveryStats.getClusterStateStats().getStateSizeInBytes()
+                        );
                         assertEquals(1, deserializedDiscoveryStats.getClusterStateStats().getPersistenceStats().size());
                         PersistedStateStats deserializedRemoteStateStats = deserializedDiscoveryStats.getClusterStateStats()
                             .getPersistenceStats()
@@ -881,6 +885,7 @@ public class NodeStatsTests extends OpenSearchTestCase {
         ClusterStateStats stateStats = new ClusterStateStats();
         RemotePersistenceStats remoteStateStats = new RemotePersistenceStats();
         stateStats.setPersistenceStats(Arrays.asList(remoteStateStats.getUploadStats()));
+        stateStats.setStateSizeInBytes(randomNonNegativeLong());
         DiscoveryStats discoveryStats = frequently()
             ? new DiscoveryStats(
                 randomBoolean() ? new PendingClusterStateStats(randomInt(), randomInt(), randomInt()) : null,
