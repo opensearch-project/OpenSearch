@@ -33,18 +33,23 @@
 package org.opensearch.action.support;
 
 import org.opensearch.OpenSearchTimeoutException;
+import org.opensearch.action.ActionModule.DynamicActionRegistry;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.ActionRequestValidationException;
+import org.opensearch.action.ActionType;
 import org.opensearch.action.LatchedActionListener;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.action.ActionResponse;
 import org.opensearch.core.common.io.stream.StreamOutput;
 import org.opensearch.node.Node;
+import org.opensearch.ratelimitting.admissioncontrol.enums.AdmissionControlActionType;
 import org.opensearch.tasks.Task;
 import org.opensearch.tasks.TaskManager;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.threadpool.ThreadPool;
+import org.opensearch.transport.TransportService;
+import org.opensearch.transport.client.node.NodeClient;
 import org.junit.After;
 import org.junit.Before;
 
@@ -54,16 +59,25 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.notNullValue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockingDetails;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 public class TransportActionFilterChainTests extends OpenSearchTestCase {
 
@@ -219,6 +233,119 @@ public class TransportActionFilterChainTests extends OpenSearchTestCase {
         for (Throwable failure : failures) {
             assertThat(failure, instanceOf(IllegalStateException.class));
         }
+    }
+
+    public void testLegacyLookupUsesCanonicalNameForTasksAndFilters() throws Exception {
+        String canonicalActionName = "canonical:action";
+        String legacyActionName = "legacy:action";
+        AtomicReference<String> filteredActionName = new AtomicReference<>();
+        AtomicReference<Set<String>> legacyActionNames = new AtomicReference<>();
+        ActionFilter filter = new ActionFilter() {
+            @Override
+            public int order() {
+                return 0;
+            }
+
+            @Override
+            public <Request extends ActionRequest, Response extends ActionResponse> void apply(
+                Task task,
+                String action,
+                Request request,
+                ActionRequestMetadata<Request, Response> actionRequestMetadata,
+                ActionListener<Response> listener,
+                ActionFilterChain<Request, Response> chain
+            ) {
+                filteredActionName.set(action);
+                legacyActionNames.set(actionRequestMetadata.legacyActionNames());
+                chain.proceed(task, action, request, listener);
+            }
+        };
+        ActionType<TestResponse> action = new ActionType<>(canonicalActionName, null, Set.of(legacyActionName));
+        TransportAction<TestRequest, TestResponse> transportAction = new TransportAction<TestRequest, TestResponse>(
+            action,
+            new ActionFilters(Set.of(filter)),
+            new TaskManager(Settings.EMPTY, threadPool, Collections.emptySet())
+        ) {
+            @Override
+            protected void doExecute(Task task, TestRequest request, ActionListener<TestResponse> listener) {
+                listener.onResponse(new TestResponse());
+            }
+        };
+        PlainActionFuture<TestResponse> future = PlainActionFuture.newFuture();
+
+        DynamicActionRegistry registry = new DynamicActionRegistry();
+        ActionType<TestResponse> legacyAction = new ActionType<>(legacyActionName, null);
+        registry.registerUnmodifiableActionMap(Map.of(action, transportAction, legacyAction, transportAction));
+        try (NodeClient client = new NodeClient(Settings.EMPTY, threadPool)) {
+            client.initialize(registry, () -> "local", null, null);
+            Task task = client.executeLocally(legacyAction, new TestRequest(), future);
+            assertEquals(canonicalActionName, task.getAction());
+        }
+
+        assertNotNull(future.get());
+        assertEquals(canonicalActionName, filteredActionName.get());
+        assertEquals(Set.of(legacyActionName), legacyActionNames.get());
+    }
+
+    public void testHandledTransportActionRegistersLegacyActionNames() {
+        String canonicalActionName = "canonical:action";
+        String legacyActionName = "legacy:action";
+        ActionType<TestResponse> action = new ActionType<>(canonicalActionName, null, Set.of(legacyActionName));
+        TransportService transportService = mock(TransportService.class);
+        when(transportService.getTaskManager()).thenReturn(mock(TaskManager.class));
+
+        new HandledTransportAction<TestRequest, TestResponse>(
+            action,
+            transportService,
+            new ActionFilters(Set.of()),
+            input -> new TestRequest()
+        ) {
+            @Override
+            protected void doExecute(Task task, TestRequest request, ActionListener<TestResponse> listener) {
+                listener.onResponse(new TestResponse());
+            }
+        };
+
+        Set<String> registeredActionNames = mockingDetails(transportService).getInvocations()
+            .stream()
+            .filter(invocation -> invocation.getMethod().getName().equals("registerRequestHandler"))
+            .map(invocation -> (String) invocation.getArgument(0))
+            .collect(Collectors.toSet());
+        assertEquals(Set.of(canonicalActionName), registeredActionNames);
+        verify(transportService).registerRequestHandlerAlias(legacyActionName, canonicalActionName);
+    }
+
+    public void testLegacyActionNamesWithCustomHandlerSettings() {
+        String legacyName = "legacy:action";
+        ActionType<TestResponse> action = new ActionType<>("canonical:action", null, Set.of(legacyName));
+        TransportService transportService = mock(TransportService.class);
+        when(transportService.getTaskManager()).thenReturn(mock(TaskManager.class));
+
+        new HandledTransportAction<TestRequest, TestResponse>(
+            action,
+            false,
+            AdmissionControlActionType.SEARCH,
+            transportService,
+            new ActionFilters(Set.of()),
+            input -> new TestRequest(),
+            ThreadPool.Names.SEARCH
+        ) {
+            @Override
+            protected void doExecute(Task task, TestRequest request, ActionListener<TestResponse> listener) {
+                listener.onResponse(new TestResponse());
+            }
+        };
+
+        verify(transportService).registerRequestHandler(
+            eq(action.name()),
+            eq(ThreadPool.Names.SEARCH),
+            eq(false),
+            eq(false),
+            eq(AdmissionControlActionType.SEARCH),
+            any(),
+            any()
+        );
+        verify(transportService).registerRequestHandlerAlias(legacyName, action.name());
     }
 
     private class RequestTestFilter implements ActionFilter {
