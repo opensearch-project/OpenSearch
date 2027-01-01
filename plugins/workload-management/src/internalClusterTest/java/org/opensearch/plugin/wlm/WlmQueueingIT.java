@@ -10,7 +10,6 @@ package org.opensearch.plugin.wlm;
 
 import org.opensearch.ExceptionsHelper;
 import org.opensearch.action.search.SearchResponse;
-import org.opensearch.cluster.metadata.WorkloadGroup;
 import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
@@ -21,16 +20,10 @@ import org.opensearch.plugin.wlm.rule.WorkloadGroupFeatureType;
 import org.opensearch.rule.autotagging.AutoTaggingRegistry;
 import org.opensearch.rule.autotagging.FeatureType;
 import org.opensearch.test.OpenSearchIntegTestCase;
-import org.opensearch.wlm.MutableWorkloadGroupFragment;
-import org.opensearch.wlm.ResourceType;
-import org.opensearch.wlm.WorkloadGroupQueueSettings;
 import org.opensearch.wlm.WorkloadGroupThrottleSettings;
 import org.opensearch.wlm.WorkloadManagementSettings;
-import org.opensearch.wlm.stats.WorkloadGroupStats.WorkloadGroupStatsHolder;
-import org.joda.time.Instant;
 
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import static org.hamcrest.Matchers.greaterThan;
@@ -180,7 +173,7 @@ public class WlmQueueingIT extends WlmThrottlingIntegTestCase {
         assertNotNull(firstBlocked.actionGet(TIMEOUT));
     }
 
-    public void testThrottleTierSwitchReleasesQueuedSearch() throws Exception {
+    public void testRemovingTheThrottleLimitReleasesQueuedSearch() throws Exception {
         String workloadGroupId = "wlm_tier_switch_release_group";
         String indexName = "tier_switch_release_index";
         setUpQueueingGroup("tier_switch_release_group", workloadGroupId, indexName, 5);
@@ -196,14 +189,14 @@ public class WlmQueueingIT extends WlmThrottlingIntegTestCase {
             secondQueued = blockingSearch(indexName).execute();
             assertBusy(() -> assertEquals("second search should be parked", 1, getQueueCurrent(workloadGroupId)), 30, TimeUnit.SECONDS);
 
-            Settings sharedOnlyThrottling = Settings.builder().put(WorkloadGroupThrottleSettings.SHARED_LIMIT.getKey(), 1).build();
-            WorkloadGroup sharedOnly = createQueueingWorkloadGroup("tier_switch_release_group", workloadGroupId, sharedOnlyThrottling, 5);
-            updateWorkloadGroupInClusterState(PUT, sharedOnly);
+            // Without node_limit the group has no throttle tier left that could admit the parked search. A switch to
+            // shared_limit would keep it parked for the shared tier instead (see WlmClusterThrottlingIT).
+            updateWorkloadGroupInClusterState(PUT, createThrottledGroup("tier_switch_release_group", workloadGroupId, Settings.EMPTY, 5));
 
             // The first search still holds the old node permit and the backstop sweep is off (see nodeSettings), so reaching
             // two blocked scripts proves the cluster-change callback released the old backlog.
             awaitBlockedCount(plugins, 2);
-            assertEquals("tier switch must empty the old queue", 0, getQueueCurrent(workloadGroupId));
+            assertEquals("removing the limit must empty the old queue", 0, getQueueCurrent(workloadGroupId));
             assertEquals("the release ends the parked wait once", completedBefore + 1, getQueueCompletions(workloadGroupId));
         } finally {
             disableBlocks(plugins);
@@ -257,29 +250,14 @@ public class WlmQueueingIT extends WlmThrottlingIntegTestCase {
 
     // Helpers
 
-    private long getQueueCompletions(String groupId) throws Exception {
-        return sumGroupStat(groupId, WorkloadGroupStatsHolder::getQueueCompletions);
-    }
-
-    private long getQueueCurrent(String groupId) throws Exception {
-        return sumGroupStat(groupId, WorkloadGroupStatsHolder::getQueueCurrent);
-    }
-
-    private long getQueueRejections(String groupId) throws Exception {
-        return sumGroupStat(groupId, WorkloadGroupStatsHolder::getQueueRejections);
-    }
-
-    private long getQueueWaitTimeMillis(String groupId) throws Exception {
-        return sumGroupStat(groupId, WorkloadGroupStatsHolder::getQueueWaitTimeMillis);
-    }
-
     /**
      * Creates a group with {@code node_limit=1} and the given queue size, tags {@code indexName} into it, indexes one
      * document and waits until a search is tagged to the group.
      */
     private void setUpQueueingGroup(String name, String groupId, String indexName, int queueSizePerBucket) throws Exception {
         setWlmMode("enabled");
-        updateWorkloadGroupInClusterState(PUT, createQueueingWorkloadGroup(name, groupId, 1, queueSizePerBucket));
+        Settings throttling = Settings.builder().put(WorkloadGroupThrottleSettings.NODE_LIMIT.getKey(), 1).build();
+        updateWorkloadGroupInClusterState(PUT, createThrottledGroup(name, groupId, throttling, queueSizePerBucket));
         FeatureType featureType = AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME);
         createRule(groupId + "_rule", name + " rule", indexName, featureType, groupId);
         indexDocument(indexName);
@@ -288,26 +266,5 @@ public class WlmQueueingIT extends WlmThrottlingIntegTestCase {
             client().prepareSearch(indexName).setQuery(QueryBuilders.matchAllQuery()).get();
             assertTrue("Expected search to be tagged to the workload group", getCompletions(groupId) > before);
         }, 30, TimeUnit.SECONDS);
-    }
-
-    private WorkloadGroup createQueueingWorkloadGroup(String name, String id, int nodeLimit, int queueSizePerBucket) {
-        Settings throttling = Settings.builder().put(WorkloadGroupThrottleSettings.NODE_LIMIT.getKey(), nodeLimit).build();
-        return createQueueingWorkloadGroup(name, id, throttling, queueSizePerBucket);
-    }
-
-    private WorkloadGroup createQueueingWorkloadGroup(String name, String id, Settings throttling, int queueSizePerBucket) {
-        Settings queue = Settings.builder().put(WorkloadGroupQueueSettings.SIZE_PER_BUCKET.getKey(), queueSizePerBucket).build();
-        return new WorkloadGroup(
-            name,
-            id,
-            new MutableWorkloadGroupFragment(
-                MutableWorkloadGroupFragment.ResiliencyMode.SOFT,
-                Map.of(ResourceType.CPU, 0.9, ResourceType.MEMORY, 0.9),
-                Settings.EMPTY,
-                throttling,
-                queue
-            ),
-            Instant.now().getMillis()
-        );
     }
 }

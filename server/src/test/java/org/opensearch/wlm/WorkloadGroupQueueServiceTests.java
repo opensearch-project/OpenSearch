@@ -22,6 +22,7 @@ import org.opensearch.wlm.stats.WorkloadGroupState;
 
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -59,6 +60,122 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
 
     private static SearchTask task() {
         return new SearchTask(TASK_IDS.incrementAndGet(), "", "", () -> "", null, null);
+    }
+
+    // Retains task in g1's whole-group bucket as PENDING_ACQUIRE, as the shared tier does before it sends the acquire.
+    private static WorkloadGroupQueue.QueuedRequest registerPending(
+        WorkloadGroupQueueService svc,
+        SearchTask task,
+        ActionListener<Releasable> listener
+    ) {
+        return svc.tryRegisterPendingAcquire("g1", "g1:group", task, listener);
+    }
+
+    public void testTryEnqueueBehindWaitingJoinsOnlyABucketWithWaitingRequests() throws Exception {
+        assertEquals("no queue for the group yet", WorkloadGroupQueue.JoinResult.NO_WAITERS, joinBehind("g1:group", 5));
+        assertNotNull(registerPending(service, task(), ActionListener.wrap(r -> {}, e -> {})));
+        assertEquals(
+            "a bucket with only a pending request has no waiting request to join",
+            WorkloadGroupQueue.JoinResult.NO_WAITERS,
+            joinBehind("g1:group", 5)
+        );
+        assertEquals("nor a bucket the group's queue lacks", WorkloadGroupQueue.JoinResult.NO_WAITERS, joinBehind("g1:username:absent", 5));
+        assertTrue(service.tryEnqueue("g1", "g1:group", task(), 5, ActionListener.wrap(r -> {}, e -> fail(e.toString()))));
+
+        final SearchTask joining = task();
+        final AtomicReference<Exception> failure = new AtomicReference<>();
+        final CountDownLatch failed = new CountDownLatch(1);
+        assertEquals(
+            WorkloadGroupQueue.JoinResult.JOINED,
+            service.tryEnqueueBehindWaiting("g1", "g1:group", joining, 2, ActionListener.wrap(r -> fail("must not be admitted"), e -> {
+                failure.set(e);
+                failed.countDown();
+            }))
+        );
+        assertEquals("the joined request waits at once", 2, service.waitingCount("g1:group"));
+        assertTrue(service.isWaiting("g1", joining.getId()));
+        assertEquals("a full bucket refuses it", WorkloadGroupQueue.JoinResult.BUCKET_FULL, joinBehind("g1:group", 2));
+        assertEquals("the refused request takes no slot", 3, service.retainedDepth("g1"));
+        assertEquals("a size of 0 turns queueing off", WorkloadGroupQueue.JoinResult.NO_WAITERS, joinBehind("g1:group", 0));
+        // Requests of another bucket take the rest of the group's ceiling, so the bucket's room no longer helps.
+        for (int retained = 3; retained < WorkloadGroupQueueSettings.MAX_GROUP_QUEUE_DEPTH; retained++) {
+            assertNotNull(service.tryRegisterPendingAcquire("g1", "g1:other", task(), ActionListener.wrap(r -> {}, e -> {})));
+        }
+        assertEquals("a full group refuses it", WorkloadGroupQueue.JoinResult.GROUP_FULL, joinBehind("g1:group", 5));
+        assertEquals(WorkloadGroupQueueSettings.MAX_GROUP_QUEUE_DEPTH, service.retainedDepth("g1"));
+        assertEquals(
+            "neither refusal counts a rejection, since the caller does",
+            0,
+            stateAccessor.getWorkloadGroupState("g1").getQueueRejections()
+        );
+        assertEquals(2, service.waitingCount("g1:group"));
+
+        // Its cancellation was registered, so cancelling the task evicts and fails it.
+        joining.cancel("client gone");
+        assertTrue(failed.await(10, TimeUnit.SECONDS));
+        assertTrue(failure.get() instanceof TaskCancelledException);
+        assertEquals(1, service.waitingCount("g1:group"));
+        assertFalse(service.isWaiting("g1", joining.getId()));
+    }
+
+    // A request of group g1 that tries to join the waiting requests of bucketKey, whose outcome the test never reads.
+    private WorkloadGroupQueue.JoinResult joinBehind(String bucketKey, int sizePerBucket) {
+        return service.tryEnqueueBehindWaiting("g1", bucketKey, task(), sizePerBucket, ActionListener.wrap(r -> {}, e -> {}));
+    }
+
+    // The waiting count sizes the shared tier's ticket window, so it follows every way a request of the bucket starts and
+    // stops waiting. A pending request counts only once a refusal moves it to waiting, and leaving without waiting changes
+    // nothing.
+    public void testWaitingCountTracksEveryTransitionAndExit() {
+        final String bucket = "g1:group";
+        final ActionListener<Releasable> ignored = ActionListener.wrap(permit -> {}, e -> {});
+        assertEquals(0, service.waitingCount(bucket));
+        assertTrue(service.tryEnqueue("g1", bucket, task(), 10, ignored));
+        assertEquals("enqueued", 1, service.waitingCount(bucket));
+        assertEquals(WorkloadGroupQueue.JoinResult.JOINED, service.tryEnqueueBehindWaiting("g1", bucket, task(), 10, ignored));
+        assertEquals("joined behind", 2, service.waitingCount(bucket));
+        final WorkloadGroupQueue.QueuedRequest refused = registerPending(service, task(), ignored);
+        assertEquals("a pending request is not waiting", 2, service.waitingCount(bucket));
+        assertEquals(WorkloadGroupQueue.WaitingTransition.WAITING, service.transitionPendingAcquireToWaiting(refused, 10));
+        assertEquals("until a refusal moves it to waiting", 3, service.waitingCount(bucket));
+        final SearchTask cancelled = task();
+        assertTrue(service.tryEnqueue("g1", bucket, cancelled, 10, ignored));
+        final WorkloadGroupQueue.QueuedRequest granted = registerPending(service, task(), ignored);
+        final WorkloadGroupQueue.QueuedRequest claimed = registerPending(service, task(), ignored);
+        assertEquals(4, service.waitingCount(bucket));
+        assertEquals("another bucket's count is its own", 0, service.waitingCount("g1:username:alice"));
+        // Only buckets with a waiting request are listed, so one with only a pending request is left to that request's acquire.
+        final WorkloadGroupQueue.QueuedRequest pendingElsewhere = service.tryRegisterPendingAcquire(
+            "g1",
+            "g1:username:bob",
+            task(),
+            ignored
+        );
+        assertEquals(Set.of(bucket), service.bucketKeysWithWaiting());
+        assertTrue(service.admitPendingAcquire(pendingElsewhere, () -> {}));
+
+        // Each exit of a waiting request stops one wait, oldest first.
+        assertTrue("a ticket's grant", service.admitWithPermit(bucket, () -> {}).isPresent());
+        assertEquals(3, service.waitingCount(bucket));
+        assertTrue("a node hand-off", service.handoffNodePermit("g1", bucket, () -> {}));
+        assertEquals(2, service.waitingCount(bucket));
+        assertTrue("a node drain", service.drainNode("g1", bucket, () -> () -> {}));
+        assertEquals(1, service.waitingCount(bucket));
+        cancelled.cancel("client gone");
+        assertEquals("a cancellation", 0, service.waitingCount(bucket));
+
+        // Requests that leave while pending never waited.
+        assertTrue(service.admitPendingAcquire(granted, () -> {}));
+        assertTrue(service.claimPendingAcquire(claimed));
+        assertEquals(0, service.waitingCount(bucket));
+
+        // A release of the group's queue stops every wait.
+        assertTrue(service.tryEnqueue("g1", bucket, task(), 10, ignored));
+        assertEquals(WorkloadGroupQueue.JoinResult.JOINED, service.tryEnqueueBehindWaiting("g1", bucket, task(), 10, ignored));
+        assertEquals(2, service.waitingCount(bucket));
+        assertEquals(2, service.releaseAllUntracked("g1"));
+        assertEquals("a release", 0, service.waitingCount(bucket));
+        assertEquals("and an emptied bucket is no longer listed", Set.of(), service.bucketKeysWithWaiting());
     }
 
     public void testTryEnqueueRejectsWhenDisabled() {
@@ -119,16 +236,90 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
         assertEquals(2, service.waitingDepth("g1")); // two still parked
     }
 
-    public void testHasWaitingIsPerBucket() {
-        assertFalse(service.hasWaiting("g1", "g1:username:alice"));
+    public void testHasRetainedIsPerBucket() {
+        assertFalse(service.hasRetained("g1", "g1:username:alice"));
         assertTrue(service.tryEnqueue("g1", "g1:username:alice", task(), 1, ActionListener.wrap(p -> {}, e -> {})));
+        assertNotNull(service.tryRegisterPendingAcquire("g1", "g1:username:carol", task(), ActionListener.wrap(p -> {}, e -> {})));
 
-        assertTrue(service.hasWaiting("g1", "g1:username:alice"));
-        assertFalse("another bucket of the same group", service.hasWaiting("g1", "g1:username:bob"));
-        assertFalse("another group", service.hasWaiting("g2", "g2:group:group"));
+        assertTrue(service.hasRetained("g1", "g1:username:alice"));
+        assertTrue("a PENDING_ACQUIRE request counts, since a node permit can admit it", service.hasRetained("g1", "g1:username:carol"));
+        assertFalse("another bucket of the same group", service.hasRetained("g1", "g1:username:bob"));
+        assertFalse("another group", service.hasRetained("g2", "g2:group:group"));
 
         assertTrue(service.drainNode("g1", "g1:username:alice", () -> () -> {}));
-        assertFalse("an emptied bucket is pruned at once", service.hasWaiting("g1", "g1:username:alice"));
+        assertFalse("an emptied bucket is pruned at once", service.hasRetained("g1", "g1:username:alice"));
+    }
+
+    // A direct grant admits its exact entry, which is still pending, inline as the shared path without a queue does, while
+    // the older waiting request at the bucket's head stays queued. A ticket's grant admits the bucket's oldest request and
+    // names its task, which answers the owner's check of that permit while the search runs. With nothing to admit there is
+    // no task to name.
+    public void testGrantsAdmitTheirEntryAndATicketsGrantNamesItsTask() throws Exception {
+        assertEquals("no queue for the group yet", OptionalLong.empty(), service.admitWithPermit("g1:group", () -> {}));
+        SearchTask older = task();
+        AtomicReference<Releasable> olderPermit = new AtomicReference<>();
+        assertTrue(service.tryEnqueue("g1", "g1:group", older, 5, ActionListener.wrap(olderPermit::set, e -> fail(e.getMessage()))));
+        AtomicReference<Thread> pendingCompletedOn = new AtomicReference<>();
+        WorkloadGroupQueue.QueuedRequest pending = registerPending(
+            service,
+            task(),
+            ActionListener.wrap(p -> pendingCompletedOn.set(Thread.currentThread()), e -> fail(e.getMessage()))
+        );
+
+        assertTrue(service.admitPendingAcquire(pending, () -> {}));
+        assertSame("completed inline", Thread.currentThread(), pendingCompletedOn.get());
+        assertEquals("the older waiting request stays queued", 1, service.waitingDepth("g1"));
+        assertNull(olderPermit.get());
+
+        SearchTask newer = task();
+        AtomicInteger newerAdmitted = new AtomicInteger();
+        assertNotNull(
+            registerPending(service, newer, ActionListener.wrap(p -> newerAdmitted.incrementAndGet(), e -> fail(e.getMessage())))
+        );
+        Releasable ticketPermit = () -> {};
+        assertEquals("the oldest request is admitted", OptionalLong.of(older.getId()), service.admitWithPermit("g1:group", ticketPermit));
+        assertEquals("a PENDING_ACQUIRE request too", OptionalLong.of(newer.getId()), service.admitWithPermit("g1:group", () -> {}));
+        assertEquals("an emptied bucket admits nothing", OptionalLong.empty(), service.admitWithPermit("g1:group", () -> {}));
+        assertBusy(() -> {
+            assertSame("the admitted request holds the ticket's permit", ticketPermit, olderPermit.get());
+            assertEquals(1, newerAdmitted.get());
+        });
+        assertEquals(0, service.retainedDepth("g1"));
+    }
+
+    public void testStaleAcquireOutcomeCannotClaimALaterRequest() throws Exception {
+        // GENERIC runs inline, so a completion the claimed entry must not get would show at once.
+        WorkloadGroupQueueService svc = serviceOnMockedPool(Mockito.mock(ThreadPool.class));
+        WorkloadGroupState state = stateAccessor.getWorkloadGroupState("g1");
+        AtomicInteger firstFailed = new AtomicInteger();
+        AtomicInteger secondAdmitted = new AtomicInteger();
+        AtomicInteger secondFailed = new AtomicInteger();
+        SearchTask firstTask = task();
+        WorkloadGroupQueue.QueuedRequest first = registerPending(
+            svc,
+            firstTask,
+            ActionListener.wrap(p -> {}, e -> firstFailed.incrementAndGet())
+        );
+        assertNotNull(first);
+        assertTrue("the first outcome claims its exact entry", svc.claimPendingAcquire(first));
+        assertEquals("a claim hands the listener back without completing it", 0, firstFailed.get());
+        assertEquals(0, svc.retainedDepth("g1"));
+        assertEquals("a request refused outright never waited, so it ends no wait", 0, state.getQueueCompletions());
+        assertEquals(0, state.getQueueWaitTimeMillis());
+        firstTask.cancel("client gone after the claim");
+        assertEquals("a claimed entry is not failed by a later cancellation", 0, firstFailed.get());
+
+        WorkloadGroupQueue.QueuedRequest replacement = registerPending(
+            svc,
+            task(),
+            ActionListener.wrap(p -> secondAdmitted.incrementAndGet(), e -> secondFailed.incrementAndGet())
+        );
+        assertNotNull(replacement);
+        assertFalse("a stale outcome for the old entry must not touch the later one", svc.claimPendingAcquire(first));
+        assertEquals(1, svc.retainedDepth("g1"));
+        assertTrue(svc.admitPendingAcquire(replacement, () -> {}));
+        assertEquals(1, secondAdmitted.get());
+        assertEquals(0, secondFailed.get());
     }
 
     // A queue service on a mocked pool whose clock the test stubs. Listener completion runs inline on the direct GENERIC
@@ -161,26 +352,40 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
         WorkloadGroupState state = stateAccessor.getWorkloadGroupState("g1");
         AtomicInteger admitted = new AtomicInteger();
         // One waiting request per bucket, all parked at t=0, each admitted by a different path.
-        for (String bucketKey : new String[] { "g1:handoff", "g1:drain", "g1:policy" }) {
+        for (String bucketKey : new String[] { "g1:ticket", "g1:handoff", "g1:drain", "g1:policy" }) {
             assertTrue(
                 svc.tryEnqueue("g1", bucketKey, task(), 1, ActionListener.wrap(p -> admitted.incrementAndGet(), e -> fail(e.toString())))
             );
         }
-        assertEquals(3, svc.waitingDepth("g1"));
+        assertEquals(4, svc.waitingDepth("g1"));
         assertEquals("no wait has ended yet", 0, state.getQueueCompletions());
 
-        // Waits of 2, 4 and 8 ms. The sum shows which waits were recorded, and that none was recorded twice.
+        // Waits of 1, 2, 4 and 8 ms, and of 5 ms for a request that joins the last bucket at 3 ms, since a joiner waits from
+        // when it joins. The sum shows which waits were recorded, and that none was recorded twice.
+        nowNanos.set(millisToNanos(1));
+        assertTrue(svc.admitWithPermit("g1:ticket", () -> {}).isPresent());
         nowNanos.set(millisToNanos(2));
         assertTrue(svc.handoffNodePermit("g1", "g1:handoff", () -> {}));
+        nowNanos.set(millisToNanos(3));
+        assertEquals(
+            WorkloadGroupQueue.JoinResult.JOINED,
+            svc.tryEnqueueBehindWaiting(
+                "g1",
+                "g1:policy",
+                task(),
+                5,
+                ActionListener.wrap(p -> admitted.incrementAndGet(), e -> fail(e.toString()))
+            )
+        );
         nowNanos.set(millisToNanos(4));
         assertTrue(svc.drainNode("g1", "g1:drain", () -> () -> {}));
         nowNanos.set(millisToNanos(8));
-        assertEquals("the policy-change release admits the last waiter", 1, svc.releaseAllUntracked("g1"));
+        assertEquals("the policy-change release admits the last waiters", 2, svc.releaseAllUntracked("g1"));
 
-        assertEquals(3, admitted.get());
+        assertEquals(5, admitted.get());
         assertEquals(0, svc.waitingDepth("g1"));
-        assertEquals("every admission ends one wait", 3, state.getQueueCompletions());
-        assertEquals("every admission records its wait exactly once", 2 + 4 + 8, state.getQueueWaitTimeMillis());
+        assertEquals("every admission ends one wait", 5, state.getQueueCompletions());
+        assertEquals("every admission records its wait exactly once", 1 + 2 + 4 + 8 + 5, state.getQueueWaitTimeMillis());
     }
 
     // Sub-millisecond waits, the common case for a freed node permit handed straight to a parked request, add up instead of
@@ -218,6 +423,47 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
         assertEquals("the cancellation callback removes it at once", 0, svc.waitingDepth("g1"));
         assertEquals("the cancellation ends the wait once", 1, state.getQueueCompletions());
         assertEquals("the evicted wait is added to the sum", 7, state.getQueueWaitTimeMillis());
+    }
+
+    public void testCancellationRecordsAWaitForAWaitingRequestButNothingForAPendingAcquire() {
+        AtomicLong nowNanos = new AtomicLong();
+        WorkloadGroupQueueService svc = serviceWithControlledClock(nowNanos);
+        WorkloadGroupState state = stateAccessor.getWorkloadGroupState("g1");
+        SearchTask pendingTask = task();
+        SearchTask waitingTask = task();
+        AtomicInteger pendingFailures = new AtomicInteger();
+        AtomicInteger waitingFailures = new AtomicInteger();
+        WorkloadGroupQueue.QueuedRequest pending = registerPending(
+            svc,
+            pendingTask,
+            ActionListener.wrap(p -> fail("a cancelled request must not be admitted"), e -> pendingFailures.incrementAndGet())
+        );
+        assertNotNull(pending);
+        WorkloadGroupQueue.QueuedRequest waiting = registerPending(
+            svc,
+            waitingTask,
+            ActionListener.wrap(p -> fail("a cancelled request must not be admitted"), e -> waitingFailures.incrementAndGet())
+        );
+        nowNanos.set(millisToNanos(2));
+        assertEquals(WorkloadGroupQueue.WaitingTransition.WAITING, svc.transitionPendingAcquireToWaiting(waiting, 1));
+
+        // Both were registered at t=0. The owner never answered the first, so it is still PENDING_ACQUIRE.
+        nowNanos.set(millisToNanos(9));
+        pendingTask.cancel("client disconnected");
+        assertEquals(1, pendingFailures.get());
+        assertEquals("a cancelled PENDING_ACQUIRE request never waited, so it ends no wait", 0, state.getQueueCompletions());
+        assertEquals(0, state.getQueueWaitTimeMillis());
+        // Its acquire's outcome arrives after the cancellation and finds the entry gone.
+        assertFalse(svc.admitPendingAcquire(pending, () -> {}));
+        assertFalse(svc.claimPendingAcquire(pending));
+        assertEquals(WorkloadGroupQueue.WaitingTransition.REQUEST_GONE, svc.transitionPendingAcquireToWaiting(pending, 1));
+        assertEquals("the late outcome completes nothing again", 1, pendingFailures.get());
+
+        waitingTask.cancel("client disconnected");
+        assertEquals(1, waitingFailures.get());
+        assertEquals(0, svc.retainedDepth("g1"));
+        assertEquals("the WAITING request's cancellation ends its wait", 1, state.getQueueCompletions());
+        assertEquals("its wait is measured from the WAITING transition", 7, state.getQueueWaitTimeMillis());
     }
 
     public void testCancellationThatWinsThePostDequeueCheckRecordsItsWaitOnce() {
@@ -376,22 +622,41 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
         assertFalse("a released request no longer waits", service.isWaiting("g1", releasedTask.getId()));
     }
 
-    public void testHasWaitingRequestsCoversEveryGroupAndEveryExit() {
-        assertFalse("nothing waiting yet", service.hasWaitingRequests());
+    public void testIsWaitingInAnyGroupCountsOnlyWaitingRequests() {
+        // The shared tier asks about a task without naming its group. A pending request does not count, since the owner
+        // may already have granted its acquire.
+        SearchTask sharedTierTask = task();
+        SearchTask otherGroupTask = task();
+        WorkloadGroupQueue.QueuedRequest pending = registerPending(service, sharedTierTask, ActionListener.wrap(p -> {}, e -> {}));
+        assertFalse("a PENDING_ACQUIRE request is not waiting", service.isWaiting(sharedTierTask.getId()));
+        assertEquals(WorkloadGroupQueue.WaitingTransition.WAITING, service.transitionPendingAcquireToWaiting(pending, 5));
+        assertTrue(service.isWaiting(sharedTierTask.getId()));
+        assertTrue(service.tryEnqueue("g2", "g2:group", otherGroupTask, 5, ActionListener.wrap(p -> {}, e -> {})));
+        assertTrue("every group is asked", service.isWaiting(otherGroupTask.getId()));
+        assertFalse("a task that never queued is not waiting", service.isWaiting(task().getId()));
+
+        assertEquals(OptionalLong.of(sharedTierTask.getId()), service.admitWithPermit("g1:group", () -> {}));
+        assertFalse("an admitted request no longer waits", service.isWaiting(sharedTierTask.getId()));
+    }
+
+    public void testHasRetainedRequestsCoversEveryGroupAndEveryExit() {
+        assertFalse("nothing queued yet", service.hasRetainedRequests());
         SearchTask cancelled = task();
-        assertTrue(service.tryEnqueue("g1", "g1:group", task(), 5, ActionListener.wrap(p -> {}, e -> {})));
+        WorkloadGroupQueue.QueuedRequest claimed = registerPending(service, task(), ActionListener.wrap(p -> {}, e -> {}));
+        WorkloadGroupQueue.QueuedRequest refused = registerPending(service, task(), ActionListener.wrap(p -> {}, e -> {}));
+        assertTrue("a PENDING_ACQUIRE request counts", service.hasRetainedRequests());
         assertTrue(service.tryEnqueue("g2", "g2:username:alice", cancelled, 5, ActionListener.wrap(p -> {}, e -> {})));
         assertTrue(service.tryEnqueue("g2", "g2:username:bob", task(), 5, ActionListener.wrap(p -> {}, e -> {})));
-        assertTrue(service.hasWaitingRequests());
 
-        assertEquals(1, service.releaseAllUntracked("g1"));
-        assertTrue("the other group still has waiting requests", service.hasWaitingRequests());
+        assertTrue(service.claimPendingAcquire(claimed));
+        assertEquals(WorkloadGroupQueue.WaitingTransition.BUCKET_FULL, service.transitionPendingAcquireToWaiting(refused, 0));
+        assertTrue("the other group still has queued requests", service.hasRetainedRequests());
         cancelled.cancel("client disconnected");
-        assertTrue(service.hasWaitingRequests());
+        assertTrue(service.hasRetainedRequests());
         assertTrue(service.handoffNodePermit("g2", "g2:username:bob", () -> {}));
 
         assertEquals("both groups keep their queue objects", Set.of("g1", "g2"), service.queuedGroupIds());
-        assertFalse("but no waiting request", service.hasWaitingRequests());
+        assertFalse("but no queued request", service.hasRetainedRequests());
     }
 
     // Runs a and b on two threads released together. The thread that reaches the barrier last usually runs first, so the
@@ -449,6 +714,39 @@ public class WorkloadGroupQueueServiceTests extends OpenSearchTestCase {
             assertEquals("iter " + iter + ": the queue is empty", 0, svc.waitingDepth("g1"));
             assertEquals("iter " + iter + ": one wait ended", 1, state.getQueueCompletions());
             assertEquals("iter " + iter + ": its wait is recorded exactly once", 1, state.getQueueWaitTimeMillis());
+        }
+    }
+
+    // A ticket's grant and the denial of the request's own probe can reach its PENDING_ACQUIRE entry in either order, and
+    // each order admits the request exactly once. A grant first admits the pending entry, and the later denial finds it
+    // gone. A denial first moves it to WAITING, and the grant then admits it.
+    public void testTicketGrantAndProbeDenialAdmitTheRequestOnceInEitherOrder() throws Exception {
+        for (boolean grantFirst : new boolean[] { true, false }) {
+            WorkloadGroupQueueService svc = new WorkloadGroupQueueService(threadPool, stateAccessor);
+            AtomicInteger admits = new AtomicInteger();
+            AtomicInteger failures = new AtomicInteger();
+            CountDownLatch completed = new CountDownLatch(1);
+            WorkloadGroupQueue.QueuedRequest pending = svc.tryRegisterPendingAcquire("g1", "g1:group", task(), ActionListener.wrap(p -> {
+                admits.incrementAndGet();
+                completed.countDown();
+            }, e -> {
+                failures.incrementAndGet();
+                completed.countDown();
+            }));
+            assertNotNull(pending);
+
+            if (grantFirst) {
+                assertTrue(svc.admitWithPermit("g1:group", () -> {}).isPresent());
+                assertEquals(WorkloadGroupQueue.WaitingTransition.REQUEST_GONE, svc.transitionPendingAcquireToWaiting(pending, 1));
+            } else {
+                assertEquals(WorkloadGroupQueue.WaitingTransition.WAITING, svc.transitionPendingAcquireToWaiting(pending, 1));
+                assertTrue(svc.admitWithPermit("g1:group", () -> {}).isPresent());
+            }
+
+            assertTrue(completed.await(10, TimeUnit.SECONDS));
+            assertEquals("grant first: " + grantFirst, 1, admits.get());
+            assertEquals("grant first: " + grantFirst, 0, failures.get());
+            assertEquals("grant first: " + grantFirst, 0, svc.retainedDepth("g1"));
         }
     }
 }
