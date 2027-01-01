@@ -2441,6 +2441,228 @@ public class RemoteFsTranslogTests extends OpenSearchTestCase {
     }
 
     /**
+     * A clean close is not a fencing: closing uploads what is pending, and that upload passes the fence. A write whose
+     * sync runs after the close is covered by it, so the sync returns normally rather than failing the write.
+     */
+    public void testSyncAfterACleanCloseOfAFencedTranslogSucceeds() throws Exception {
+        RemoteFsTranslog fenced = createFencedTranslog("node-old", createIsolatedRepository());
+        final Translog.Location location = fenced.add(new Translog.Index("1", 0, primaryTerm.get(), new byte[] { 1 }));
+        fenced.close();
+        assertNull(fenced.getTragicException());
+        assertFalse(fenced.ensureSynced(location));
+    }
+
+    /**
+     * A copy that does not upload - not a started primary, or drained for a relocation handoff - keeps returning
+     * without uploading, as it does without fencing. It must not wait for an upload that will never happen.
+     */
+    public void testFencedSyncOnACopyThatDoesNotUploadReturnsWithoutUploading() throws Exception {
+        RemoteFsTranslog fenced = createFencedTranslog("node-old", createIsolatedRepository());
+        try {
+            fenced.add(new Translog.Index("1", 0, primaryTerm.get(), new byte[] { 1 }));
+            fenced.sync();
+            final int uploaded = fenced.allUploaded().size();
+            final Translog.Location location = fenced.add(new Translog.Index("2", 1, primaryTerm.get(), new byte[] { 1 }));
+
+            primaryMode.set(false);
+            try {
+                assertFalse(fenced.ensureSynced(location));
+            } finally {
+                primaryMode.set(true);
+            }
+            try (Releasable ignored = fenced.drainSync()) {
+                assertFalse(fenced.ensureSynced(location));
+            }
+            assertEquals(uploaded, fenced.allUploaded().size());
+
+            // Once it uploads again, the same sync does the upload and confirms it.
+            assertTrue(fenced.ensureSynced(location));
+            assertTrue(fenced.allUploaded().size() > uploaded);
+        } finally {
+            fenced.close();
+        }
+    }
+
+    /**
+     * Two operations are added before the upload that loses the fence CAS. The first one's sync fails with TranslogFencedException and closes
+     * the translog. The second one sits in the same refused generation, so the store never accepted it: its sync must
+     * fail too. If it returns normally, the write path acknowledges an operation that is not in the remote store.
+     */
+    public void testSyncOfAnOperationInAFencedGenerationMustFail() throws Exception {
+        BlobStoreRepository fencedRepository = createIsolatedRepository();
+        RemoteFsTranslog fenced = createFencedTranslog("node-old", fencedRepository);
+        try {
+            fenced.add(new Translog.Index("1", 0, primaryTerm.get(), new byte[] { 1 }));
+            fenced.sync();
+
+            // A new primary at a higher term seals the fence out of band
+            BlobContainer fenceContainer = fencedRepository.blobStore().blobContainer(fenceDirectory(fencedRepository));
+            new RemoteStoreFence(fenceContainer, allocationIdOf("node-new"), "node-new", shardId).validateAndAdvance(primaryTerm.get() + 1);
+
+            final Translog.Location first = fenced.add(new Translog.Index("2", 1, primaryTerm.get(), new byte[] { 1 }));
+            final Translog.Location second = fenced.add(new Translog.Index("3", 2, primaryTerm.get(), new byte[] { 1 }));
+
+            expectThrows(TranslogFencedException.class, () -> fenced.ensureSynced(first));
+            assertTrue(fenced.getTragicException() instanceof TranslogFencedException);
+
+            String outcome;
+            Exception thrown = null;
+            try {
+                outcome = "returned " + fenced.ensureSynced(second) + " without an exception";
+            } catch (Exception e) {
+                thrown = e;
+                outcome = "threw " + e.getClass().getName() + ": " + e.getMessage();
+            }
+            assertTrue(
+                "the sync of an operation in a generation the store refused must fail as fenced, but ensureSynced " + outcome,
+                thrown instanceof TranslogFencedException
+            );
+        } finally {
+            try {
+                fenced.close();
+            } catch (Exception e) {
+                // closing a tragically-failed translog is expected to rethrow
+            }
+        }
+    }
+
+    /**
+     * An operation added while the refused upload is in flight lands in the generation that is current when the translog closes on the fencing failure. Its sync
+     * used to throw AlreadyClosedException, which IndexShard's translog sync processor swallows ("already synced
+     * everything on engine close"), so the write was acknowledged. The sync must fail as fenced instead.
+     */
+    public void testSyncOfAnOperationAddedDuringAFencedUploadMustFailAsFenced() throws Exception {
+        for (int attempt = 0; attempt < 200; attempt++) {
+            BlobStoreRepository fencedRepository = createIsolatedRepository();
+            RemoteFsTranslog fenced = createFencedTranslog("node-old", fencedRepository);
+            try {
+                fenced.add(new Translog.Index("1", 0, primaryTerm.get(), new byte[] { 1 }));
+                fenced.sync();
+
+                // A new primary at a higher term seals the fence out of band
+                BlobContainer fenceContainer = fencedRepository.blobStore().blobContainer(fenceDirectory(fencedRepository));
+                new RemoteStoreFence(fenceContainer, allocationIdOf("node-new"), "node-new", shardId).validateAndAdvance(
+                    primaryTerm.get() + 1
+                );
+
+                final Translog.Location first = fenced.add(new Translog.Index("2", 1, primaryTerm.get(), new byte[] { 1 }));
+                final long generationBefore = fenced.currentFileGeneration();
+                final AtomicReference<Exception> firstOutcome = new AtomicReference<>();
+                Thread syncer = new Thread(() -> {
+                    try {
+                        fenced.ensureSynced(first);
+                    } catch (Exception e) {
+                        firstOutcome.set(e);
+                    }
+                });
+                syncer.start();
+                // The generation rolls just before the upload starts: once it has moved, the refused upload is in flight.
+                while (syncer.isAlive() && fenced.currentFileGeneration() == generationBefore) {
+                    Thread.onSpinWait();
+                }
+                Translog.Location during = null;
+                try {
+                    during = fenced.add(new Translog.Index("3", 2, primaryTerm.get(), new byte[] { 1 }));
+                } catch (Exception lostTheRace) {
+                    // the translog had already closed; try again with a fresh one
+                }
+                syncer.join();
+                assertTrue("first sync: " + firstOutcome.get(), firstOutcome.get() instanceof TranslogFencedException);
+                if (during == null || during.generation == generationBefore) {
+                    continue;
+                }
+                final Translog.Location inFlight = during;
+                String outcome;
+                Exception thrown = null;
+                try {
+                    outcome = "returned " + fenced.ensureSynced(inFlight) + " without an exception";
+                } catch (Exception e) {
+                    thrown = e;
+                    outcome = "threw " + e.getClass().getName() + ": " + e.getMessage();
+                }
+                assertTrue(
+                    "attempt "
+                        + attempt
+                        + ": the sync of an operation added during the refused upload (generation "
+                        + inFlight.generation
+                        + ") must fail as fenced, but ensureSynced "
+                        + outcome,
+                    thrown instanceof TranslogFencedException
+                );
+                return;
+            } finally {
+                try {
+                    fenced.close();
+                } catch (Exception e) {
+                    // closing a tragically-failed translog is expected to rethrow
+                }
+            }
+        }
+        fail("could not place an operation in the in-flight window in 200 attempts");
+    }
+
+    /**
+     * The refused upload does not have to run on the thread that acknowledges writes: a flush, a generation roll and
+     * the global checkpoint sync all upload too. While such an upload is in flight the generation it carries is already
+     * older than the current one, so a write's sync for an operation in it used to return false - "already synced" -
+     * before the store had answered. The sync must take its own verdict from the fence instead.
+     */
+    public void testSyncOfAGenerationBeingUploadedOnAnotherThreadTakesItsOwnVerdict() throws Exception {
+        for (int attempt = 0; attempt < 100; attempt++) {
+            BlobStoreRepository fencedRepository = createIsolatedRepository();
+            RemoteFsTranslog fenced = createFencedTranslog("node-old", fencedRepository);
+            try {
+                fenced.add(new Translog.Index("1", 0, primaryTerm.get(), new byte[] { 1 }));
+                fenced.sync();
+
+                // A new primary at a higher term seals the fence out of band
+                BlobContainer fenceContainer = fencedRepository.blobStore().blobContainer(fenceDirectory(fencedRepository));
+                new RemoteStoreFence(fenceContainer, allocationIdOf("node-new"), "node-new", shardId).validateAndAdvance(
+                    primaryTerm.get() + 1
+                );
+
+                final Translog.Location first = fenced.add(new Translog.Index("2", 1, primaryTerm.get(), new byte[] { 1 }));
+                final long generationBefore = fenced.currentFileGeneration();
+                Thread other = new Thread(() -> {
+                    try {
+                        fenced.sync();
+                    } catch (Exception e) {
+                        // refused; asserted through the translog's tragic exception below
+                    }
+                });
+                other.start();
+                // Once the generation has moved, the other thread's upload of first's generation is in flight or done.
+                while (other.isAlive() && fenced.currentFileGeneration() == generationBefore) {
+                    Thread.onSpinWait();
+                }
+                String outcome;
+                Exception thrown = null;
+                try {
+                    outcome = "returned " + fenced.ensureSynced(first) + " without an exception";
+                } catch (Exception e) {
+                    thrown = e;
+                    outcome = "threw " + e.getClass().getName() + ": " + e.getMessage();
+                }
+                other.join();
+                assertTrue(
+                    "attempt "
+                        + attempt
+                        + ": the sync of an operation whose generation was refused must fail as fenced, but ensureSynced "
+                        + outcome,
+                    thrown instanceof TranslogFencedException
+                );
+                assertTrue(fenced.getTragicException() instanceof TranslogFencedException);
+            } finally {
+                try {
+                    fenced.close();
+                } catch (Exception e) {
+                    // closing a tragically-failed translog is expected to rethrow
+                }
+            }
+        }
+    }
+
+    /**
      * A superseded copy must not delete remote generations: the trim's remote phase is gated fail-closed on fence
      * ownership (see FenceSegmentFlow.tla). The call itself stays safe - it skips, it does not throw.
      */

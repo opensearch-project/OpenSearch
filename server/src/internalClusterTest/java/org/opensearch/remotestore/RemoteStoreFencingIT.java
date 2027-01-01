@@ -11,12 +11,15 @@ package org.opensearch.remotestore;
 import org.opensearch.ExceptionsHelper;
 import org.opensearch.action.admin.indices.shrink.ResizeType;
 import org.opensearch.action.admin.indices.stats.ShardStats;
+import org.opensearch.action.index.IndexResponse;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.routing.UnassignedInfo;
 import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.SuppressForbidden;
 import org.opensearch.common.blobstore.BlobContainer;
 import org.opensearch.common.blobstore.BlobPath;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.index.IndexSettings;
 import org.opensearch.index.shard.IndexShard;
@@ -32,11 +35,15 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -639,6 +646,96 @@ public class RemoteStoreFencingIT extends RemoteStoreBaseIntegTestCase {
             assertThat(reclaimed.term, greaterThanOrEqualTo(competing.term));
         });
         assertAcked(client().admin().indices().prepareDelete(INDEX_NAME));
+    }
+
+    /**
+     * Once another writer owns the chain, the incumbent must not acknowledge ANY write at its old term: not the one
+     * whose upload loses the CAS, and not the ones indexed while that upload is in flight and synced after the
+     * translog has closed on the fencing failure. Writes are sent without waiting for each other, a millisecond apart,
+     * so that some are being indexed during the refused upload. A response is attributed to the fenced incumbent by
+     * its primary term; a later, legitimate incarnation of the shard has a higher term and may acknowledge freely.
+     */
+    public void testNoWriteIsAcknowledgedByAFencedIncumbent() throws Exception {
+        internalCluster().startClusterManagerOnlyNode();
+        String dataNode = internalCluster().startDataOnlyNode();
+        createIndex(INDEX_NAME, fencedIndexSettings(0, Translog.Durability.REQUEST));
+        ensureGreen(INDEX_NAME);
+
+        BlobPath metadataBlobPath = translogMetadataBlobPath(INDEX_NAME);
+        Path fenceDir = translogMetadataDirectory(INDEX_NAME);
+        IndexShard primary = getIndexShard(dataNode, INDEX_NAME);
+
+        indexSingleDoc(INDEX_NAME);
+        Fence incumbent = awaitFence(fenceDir);
+        assertEquals(nodeId(dataNode), incumbent.nodeId);
+        final long fencedTerm = primary.getOperationPrimaryTerm();
+        assertEquals(incumbent.term, fencedTerm);
+
+        // Stand in for a copy hydrated on another node: take ownership of the chain at a higher term, out of band.
+        BlobStoreRepository translogRepository = (BlobStoreRepository) internalCluster().getInstance(RepositoriesService.class, dataNode)
+            .repository(REPOSITORY_2_NAME);
+        BlobContainer fenceContainer = translogRepository.blobStore().blobContainer(metadataBlobPath);
+        new RemoteStoreFence(fenceContainer, "competing-allocation", "competing-node", primary.shardId()).validateAndAdvance(
+            incumbent.term + 1
+        );
+        assertEquals("competing-node", readFence(fenceDir).nodeId);
+
+        final int requests = 3000;
+        final CountDownLatch done = new CountDownLatch(requests);
+        final List<String> ackedByFencedIncumbent = Collections.synchronizedList(new ArrayList<>());
+        final AtomicInteger failed = new AtomicInteger();
+        final AtomicInteger ackedAtHigherTerm = new AtomicInteger();
+        for (int i = 0; i < requests; i++) {
+            final String id = "race-" + i;
+            client().prepareIndex(INDEX_NAME).setId(id).setSource("f", "v").execute(new ActionListener<IndexResponse>() {
+                @Override
+                public void onResponse(IndexResponse response) {
+                    if (response.getPrimaryTerm() == fencedTerm) {
+                        ackedByFencedIncumbent.add(id + "(seq " + response.getSeqNo() + ")");
+                    } else {
+                        ackedAtHigherTerm.incrementAndGet();
+                    }
+                    done.countDown();
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    failed.incrementAndGet();
+                    done.countDown();
+                }
+            });
+            spaceOutRequests();
+        }
+        assertTrue("requests did not complete", done.await(180, TimeUnit.SECONDS));
+        logger.info(
+            "--> fenced term [{}]: acked by fenced incumbent [{}], failed [{}], acked at a higher term [{}]",
+            fencedTerm,
+            ackedByFencedIncumbent.size(),
+            failed.get(),
+            ackedAtHigherTerm.get()
+        );
+        assertTrue(
+            "the fenced incumbent at term ["
+                + fencedTerm
+                + "] acknowledged "
+                + ackedByFencedIncumbent.size()
+                + " of "
+                + requests
+                + " writes sent after the takeover ("
+                + failed.get()
+                + " failed, "
+                + ackedAtHigherTerm.get()
+                + " acknowledged by a later incarnation). First few: "
+                + ackedByFencedIncumbent.stream().limit(8).collect(Collectors.toList()),
+            ackedByFencedIncumbent.isEmpty()
+        );
+        ensureGreen(INDEX_NAME);
+        assertAcked(client().admin().indices().prepareDelete(INDEX_NAME));
+    }
+
+    @SuppressForbidden(reason = "Spreads the writes over the window in which the fenced shard fails; nothing to poll for")
+    private static void spaceOutRequests() throws InterruptedException {
+        Thread.sleep(1);
     }
 
     /**

@@ -9,9 +9,11 @@
 package org.opensearch.index.translog;
 
 import org.apache.logging.log4j.Logger;
+import org.apache.lucene.store.AlreadyClosedException;
 import org.opensearch.cluster.metadata.CryptoMetadata;
 import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.Nullable;
 import org.opensearch.common.SetOnce;
 import org.opensearch.common.blobstore.BlobContainer;
 import org.opensearch.common.blobstore.BlobPath;
@@ -102,6 +104,7 @@ public class RemoteFsTranslog extends Translog implements RemoteStoreFenceOwners
     protected final AtomicBoolean pauseSync = new AtomicBoolean(false);
     private final boolean isTranslogMetadataEnabled;
     private final boolean isServerSideEncryptionEnabled;
+    private final RemoteStoreSettings remoteStoreSettings;
 
     public RemoteFsTranslog(
         TranslogConfig config,
@@ -135,6 +138,7 @@ public class RemoteFsTranslog extends Translog implements RemoteStoreFenceOwners
         fileTransferTracker = new FileTransferTracker(shardId, remoteTranslogTransferTracker);
         isTranslogMetadataEnabled = indexSettings().isTranslogMetadataEnabled();
         this.isServerSideEncryptionEnabled = isServerSideEncryptionEnabled;
+        this.remoteStoreSettings = remoteStoreSettings;
         this.translogTransferManager = buildTranslogTransferManager(
             blobStoreRepository,
             threadPool,
@@ -575,11 +579,97 @@ public class RemoteFsTranslog extends Translog implements RemoteStoreFenceOwners
     @Override
     public boolean ensureSynced(Location location) throws IOException {
         assert location.generation <= current.getGeneration();
+        if (translogTransferManager.hasFence()) {
+            return ensureSyncedThroughTheFence(location);
+        }
         if (location.generation == current.getGeneration()) {
             ensureOpen();
             return prepareAndUpload(primaryTermSupplier.getAsLong(), location.generation);
         }
         return false;
+    }
+
+    /**
+     * The write path acknowledges on this method, and under remote store fencing an acknowledgement means one thing: an
+     * upload covering the operation's generation has passed the fence. The unfenced implementation above reports
+     * "nothing to do" in three situations where that has not happened, and each lets a superseded primary acknowledge a
+     * write the new primary will never see:
+     * <ul>
+     * <li>the generation is older than the current one - true once it is uploaded, but equally true while its upload
+     * is still in flight on another thread, or after that upload was refused;</li>
+     * <li>another upload holds the sync permit, so {@link #prepareAndUpload} skips and returns false;</li>
+     * <li>the translog is already closed, which the caller reads as "synced on close" - a translog closed by a
+     * refused upload synced nothing.</li>
+     * </ul>
+     * So this variant returns only once {@link #maxRemoteTranslogGenerationUploaded}, which is advanced after the fence
+     * CAS, covers the location, and otherwise fails. It still returns false without uploading on a copy that does not
+     * upload at all (not a started primary, or drained for a relocation handoff), as before.
+     */
+    private boolean ensureSyncedThroughTheFence(Location location) throws IOException {
+        // A write waits for an upload covering its generation for as long as one translog transfer may take; an upload
+        // that has not confirmed it by then has itself timed out.
+        final long deadlineNanos = System.nanoTime() + remoteStoreSettings.getClusterRemoteTranslogTransferTimeout().nanos();
+        boolean uploadedHere = false;
+        try {
+            while (true) {
+                failIfFenced(null);
+                if (location.generation <= maxRemoteTranslogGenerationUploaded) {
+                    return uploadedHere;
+                }
+                if (startedPrimarySupplier.getAsBoolean() == false || pauseSync.get()) {
+                    return false;
+                }
+                ensureOpen();
+                if (System.nanoTime() - deadlineNanos > 0) {
+                    throw new TranslogUploadFailedException(
+                        "timed out waiting for an upload covering translog generation ["
+                            + location.generation
+                            + "] to pass the remote store fence"
+                    );
+                }
+                // The location's own generation while it is still current; everything pending once it has rolled.
+                final Long generation = location.generation == current.getGeneration() ? Long.valueOf(location.generation) : null;
+                if (prepareAndUpload(primaryTermSupplier.getAsLong(), generation)) {
+                    uploadedHere = true;
+                } else {
+                    // Skipped: another upload holds the permit, or the generation rolled underneath us. Wait for that
+                    // upload to finish and look again - it may have covered this location, or been refused.
+                    try {
+                        if (syncPermit.tryAcquire(SYNC_PERMIT, 50, TimeUnit.MILLISECONDS)) {
+                            syncPermit.release(SYNC_PERMIT);
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new TranslogUploadFailedException(
+                            "interrupted waiting for a translog upload to pass the remote store fence",
+                            e
+                        );
+                    }
+                }
+            }
+        } catch (TranslogFencedException e) {
+            throw e;
+        } catch (AlreadyClosedException | IOException e) {
+            // A refused upload on another thread closes the translog underneath this call. Report the fencing rather
+            // than its side effect, which the caller could mistake for a clean close.
+            failIfFenced(e);
+            throw e;
+        }
+    }
+
+    /** Throws if this translog was closed because an upload lost the remote store fence. */
+    private void failIfFenced(@Nullable Exception sideEffect) throws TranslogFencedException {
+        final Exception tragic = tragedy.get();
+        if (tragic instanceof TranslogFencedException) {
+            final TranslogFencedException fenced = new TranslogFencedException(
+                "primary fenced by remote store: the translog was closed by a refused upload, so this operation was never accepted by the store",
+                tragic
+            );
+            if (sideEffect != null) {
+                fenced.addSuppressed(sideEffect);
+            }
+            throw fenced;
+        }
     }
 
     @Override
