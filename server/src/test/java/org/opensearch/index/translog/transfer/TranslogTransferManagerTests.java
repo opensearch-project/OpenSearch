@@ -1524,6 +1524,28 @@ public class TranslogTransferManagerTests extends OpenSearchTestCase {
         assertEquals(1, completions.get());
     }
 
+    public void testDeleteAllReportsFailureAfterBothPathsFinish() {
+        List<ActionListener<Void>> deletes = new ArrayList<>();
+        doAnswer(invocation -> {
+            deletes.add(invocation.getArgument(2));
+            return null;
+        }).when(transferService).deleteAsync(eq(ThreadPool.Names.REMOTE_PURGE), any(), any());
+
+        AtomicInteger completions = new AtomicInteger();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        translogTransferManager.deleteAll(ActionListener.wrap(ignored -> fail("expected deletion failure"), exception -> {
+            failure.set(exception);
+            completions.incrementAndGet();
+        }));
+        assertEquals(2, deletes.size());
+        IOException error = new IOException("metadata deletion failed");
+        deletes.get(1).onFailure(error);
+        assertEquals(0, completions.get());
+        deletes.get(0).onResponse(null);
+        assertEquals(1, completions.get());
+        assertSame(error, failure.get());
+    }
+
     /** Same for {@link TranslogTransferManager#delete(Runnable)}: the second path's submission is rejected. */
     public void testDeleteCompletesOnceWhenASubmissionIsRejected() {
         List<ActionListener<Void>> accepted = new ArrayList<>();

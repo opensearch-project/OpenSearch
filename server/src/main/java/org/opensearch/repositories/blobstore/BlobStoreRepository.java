@@ -2388,6 +2388,22 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                             );
                             continue;
                         }
+                        final String indexUUID = prevIndexMetadata.getIndexUUID();
+                        if (forceClean) {
+                            for (int shardId = 0; shardId < prevIndexMetadata.getNumberOfShards(); shardId++) {
+                                ShardId shard = new ShardId(Index.UNKNOWN_INDEX_NAME, indexUUID, shardId);
+                                deleteRemoteShard(
+                                    remoteSegmentStoreDirectoryFactory,
+                                    prevIndexMetadata,
+                                    shard,
+                                    ActionListener.wrap(
+                                        ignored -> {},
+                                        e -> logger.warn(new ParameterizedMessage("Failed to delete remote shard [{}]", shard), e)
+                                    )
+                                );
+                            }
+                            continue;
+                        }
                         String remoteStoreRepository = IndexMetadata.INDEX_REMOTE_SEGMENT_STORE_REPOSITORY_SETTING.get(
                             prevIndexMetadata.getSettings()
                         );
@@ -2404,14 +2420,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                         RemoteStorePathStrategy remoteStorePathStrategy = RemoteStoreUtils.determineRemoteStorePathStrategy(
                             prevIndexMetadata
                         );
-
-                        // A non-force cleanup recomputes the unreferenced blobs when it runs, so a second copy
-                        // queued behind the first does no extra work. Every snapshot deletion re-submits this for
-                        // each deleted index the snapshot still references; without coalescing the remote_purge
-                        // queue (and the heap it holds) grows without bound on high-churn clusters. A deletion that
-                        // arrives while the task is already running gets a single follow-up pass instead.
-                        final boolean coalesce = forceClean == false && remoteStoreSettings.isSnapshotCleanupCoalesceEnabled();
-                        final String indexUUID = prevIndexMetadata.getIndexUUID();
+                        final boolean coalesce = remoteStoreSettings.isSnapshotCleanupCoalesceEnabled();
                         for (int shardId = 0; shardId < prevIndexMetadata.getNumberOfShards(); shardId++) {
                             ShardId shard = new ShardId(Index.UNKNOWN_INDEX_NAME, indexUUID, shardId);
                             submitRemoteSegmentCleanup(
@@ -2419,7 +2428,6 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                                 remoteStoreRepository,
                                 shard,
                                 remoteStorePathStrategy,
-                                forceClean,
                                 prevIndexMetadata,
                                 coalesce
                             );
@@ -2428,7 +2436,6 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                                 shard,
                                 remoteStorePathStrategy,
                                 prevIndexMetadata,
-                                forceClean,
                                 coalesce
                             );
                         }
@@ -2451,19 +2458,55 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
     }
 
     /**
+     * Deletes a shard after the caller has established that no snapshot or live index needs its files.
+     * Full deletes bypass coalescing and report one result after both the segments and translog finish.
+     */
+    void deleteRemoteShard(
+        RemoteSegmentStoreDirectoryFactory factory,
+        IndexMetadata metadata,
+        ShardId shard,
+        ActionListener<Void> listener
+    ) {
+        if (metadata.getIndexUUID().equals(shard.getIndex().getUUID()) == false) {
+            listener.onFailure(new IllegalArgumentException("Shard UUID does not match index metadata: " + shard));
+            return;
+        }
+        RemoteStorePathStrategy strategy = RemoteStoreUtils.determineRemoteStorePathStrategy(metadata);
+        String segmentRepo = IndexMetadata.INDEX_REMOTE_SEGMENT_STORE_REPOSITORY_SETTING.get(metadata.getSettings());
+        String translogRepo = IndexMetadata.INDEX_REMOTE_TRANSLOG_REPOSITORY_SETTING.get(metadata.getSettings());
+        Executor executor = threadPool.executor(ThreadPool.Names.REMOTE_PURGE);
+        GroupedActionListener<Void> deletes = new GroupedActionListener<>(ActionListener.map(listener, ignored -> null), 2);
+        submitDelete(
+            executor,
+            ActionRunnable.run(
+                deletes,
+                () -> RemoteSegmentStoreDirectory.deleteRemoteShard(factory, segmentRepo, shard, strategy, metadata)
+            )
+        );
+        submitDelete(executor, ActionRunnable.wrap(deletes, completion -> {
+            BlobStoreRepository repository = (BlobStoreRepository) factory.getRepositoriesService().get().repository(translogRepo);
+            buildCleanupTranslogTransferManager(repository, shard, strategy, RemoteStoreUtils.determineTranslogMetadataEnabled(metadata))
+                .deleteAll(completion);
+        }));
+    }
+
+    private static void submitDelete(Executor executor, ActionRunnable<Void> task) {
+        try {
+            executor.execute(task);
+        } catch (RuntimeException e) {
+            task.onFailure(e);
+        }
+    }
+
+    /**
      * Submits remote segment cleanup for one shard of a deleted index to the {@code remote_purge} pool. When
      * {@code coalesce} is set, the submission is skipped if an identical task is already queued.
-     * <p>
-     * Force clean (the index is referenced by no snapshot) runs exactly once and is submitted as a plain task so
-     * that it can neither be coalesced nor skipped by {@link RemoteStoreShardCleanupTask}'s ongoing check. Only the
-     * repeatable non-force cleanup goes through the wrapper.
      */
     private void submitRemoteSegmentCleanup(
         RemoteSegmentStoreDirectoryFactory remoteSegmentStoreDirectoryFactory,
         String remoteStoreRepository,
         ShardId shard,
         RemoteStorePathStrategy remoteStorePathStrategy,
-        boolean forceClean,
         IndexMetadata prevIndexMetadata,
         boolean coalesce
     ) {
@@ -2485,13 +2528,11 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                 indexUUID,
                 shard,
                 remoteStorePathStrategy,
-                forceClean,
+                false,
                 prevIndexMetadata    // carries DFA flag through factory -> DataFormatAwareRemoteDirectory
             );
             final ExecutorService executor = threadPool.executor(ThreadPool.Names.REMOTE_PURGE);
-            executor.execute(
-                forceClean ? cleanup : new RemoteStoreShardCleanupTask(cleanup, indexUUID, shard, kind, coalesce ? executor : null)
-            );
+            executor.execute(new RemoteStoreShardCleanupTask(cleanup, indexUUID, shard, kind, coalesce ? executor : null));
             submitted = true;
         } finally {
             // Invariant: a reserved slot is released by exactly one party. If execute() accepted the task, the task
@@ -2538,10 +2579,6 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
      * queue; with a deep queue that memory is what exhausts the cluster-manager heap. Cleanup records no transfer
      * statistics, so the smallest window is used.
      * <p>
-     * Force clean (the index is referenced by no snapshot) runs exactly once and is submitted as a plain task so
-     * that it can neither be coalesced nor skipped by {@link RemoteStoreShardCleanupTask}'s ongoing check. Only the
-     * repeatable non-force cleanup goes through the wrapper.
-     * <p>
      * {@link RemoteFsTimestampAwareTranslog#cleanupOfDeletedIndex} only schedules its listing and deletes on the
      * {@code remote_purge} pool and returns at once, so the task is handed a completion callback and the wrapper
      * keeps the shard marked as pending and ongoing until that callback fires. Releasing on return instead would let
@@ -2552,7 +2589,6 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
         ShardId shardId,
         RemoteStorePathStrategy remoteStorePathStrategy,
         IndexMetadata prevIndexMetadata,
-        boolean forceClean,
         boolean coalesce
     ) {
         assert remoteTranslogRepository instanceof BlobStoreRepository;
@@ -2577,14 +2613,13 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                         remoteStorePathStrategy,
                         indexMetadataEnabled
                     );
-                    RemoteFsTimestampAwareTranslog.cleanupOfDeletedIndex(translogTransferManager, forceClean, onCompletion);
+                    RemoteFsTimestampAwareTranslog.cleanupOfDeletedIndex(translogTransferManager, false, onCompletion);
                 } catch (Exception e) {
                     logger.error(
                         new ParameterizedMessage(
-                            "Exception while cleaning up remote translog for shard [{}] of deleted index [{}] (forceClean={})",
+                            "Exception while cleaning up remote translog for shard [{}] of deleted index [{}]",
                             shardId,
-                            indexUUID,
-                            forceClean
+                            indexUUID
                         ),
                         e
                     );
@@ -2593,11 +2628,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                 }
             };
             final ExecutorService executor = threadPool.executor(ThreadPool.Names.REMOTE_PURGE);
-            executor.execute(
-                forceClean
-                    ? () -> cleanup.accept(() -> {})
-                    : new RemoteStoreShardCleanupTask(cleanup, indexUUID, shardId, kind, coalesce ? executor : null)
-            );
+            executor.execute(new RemoteStoreShardCleanupTask(cleanup, indexUUID, shardId, kind, coalesce ? executor : null));
             submitted = true;
         } finally {
             // Invariant: a reserved slot is released by exactly one party. If execute() accepted the task, the task

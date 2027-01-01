@@ -13,6 +13,7 @@ import org.apache.logging.log4j.message.ParameterizedMessage;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.OutputStreamIndexOutput;
 import org.opensearch.action.LatchedActionListener;
+import org.opensearch.action.support.GroupedActionListener;
 import org.opensearch.cluster.metadata.CryptoMetadata;
 import org.opensearch.common.Nullable;
 import org.opensearch.common.SetOnce;
@@ -848,43 +849,29 @@ public class TranslogTransferManager {
      * @param onCompletion runnable to run once both deletions have completed.
      */
     public void delete(Runnable onCompletion) {
-        CountDown remaining = new CountDown(2);
-        Runnable onPathDeleted = () -> {
-            if (remaining.countDown()) {
-                onCompletion.run();
-            }
-        };
-        // Delete the translog data content from the remote store.
-        delete(remoteDataTransferPath, onPathDeleted);
-        // Delete the translog metadata content from the remote store.
-        delete(remoteMetadataTransferPath, onPathDeleted);
+        deleteAll(ActionListener.wrap(ignored -> onCompletion.run(), e -> onCompletion.run()));
     }
 
-    private void delete(BlobPath path, Runnable onCompletion) {
+    /** Reports the outcome once both paths have finished, including any rejected submissions. */
+    public void deleteAll(ActionListener<Void> listener) {
+        GroupedActionListener<Void> deletes = new GroupedActionListener<>(ActionListener.map(listener, ignored -> null), 2);
+        delete(remoteDataTransferPath, deletes);
+        delete(remoteMetadataTransferPath, deletes);
+    }
+
+    private void delete(BlobPath path, ActionListener<Void> listener) {
         try {
-            deleteAsync(path, onCompletion);
-        } catch (Exception e) {
-            // Rejected before it could be scheduled, so the listener will never fire; count it as finished.
-            logger.error(new ParameterizedMessage("Failed to schedule cleanup of translog at path={}", path), e);
-            onCompletion.run();
-        }
-    }
-
-    private void deleteAsync(BlobPath path, Runnable onCompletion) {
-        // cleans up all the translog contents in async fashion for the given path
-        transferService.deleteAsync(ThreadPool.Names.REMOTE_PURGE, path, new ActionListener<>() {
-            @Override
-            public void onResponse(Void unused) {
+            transferService.deleteAsync(ThreadPool.Names.REMOTE_PURGE, path, ActionListener.wrap(ignored -> {
                 logger.info("Deleted all remote translog data at path={}", path);
-                onCompletion.run();
-            }
-
-            @Override
-            public void onFailure(Exception e) {
+                listener.onResponse(null);
+            }, e -> {
                 logger.error(new ParameterizedMessage("Exception occurred while cleaning translog at path={}", path), e);
-                onCompletion.run();
-            }
-        });
+                listener.onFailure(e);
+            }));
+        } catch (Exception e) {
+            logger.error(new ParameterizedMessage("Failed to schedule cleanup of translog at path={}", path), e);
+            listener.onFailure(e);
+        }
     }
 
     public void listTranslogMetadataFilesAsync(ActionListener<List<BlobMetadata>> listener) {
