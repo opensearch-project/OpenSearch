@@ -620,8 +620,11 @@ public class CancellableTasksTests extends TaskManagerTestCase {
         });
         CancellableTask cancellableTask = (CancellableTask) taskManager.register("type-0", "action-0", new CancellableNodeRequest());
         AtomicBoolean taskCompleted = new AtomicBoolean();
-        assertThrows(OpenSearchException.class, () -> taskManager.cancel(cancellableTask, "test", () -> taskCompleted.set(true)));
+        taskManager.cancel(cancellableTask, "test", () -> taskCompleted.set(true));
+        assertTrue(cancellableTask.isCancelled());
         assertFalse(taskCompleted.get());
+        taskManager.unregister(cancellableTask);
+        assertTrue(taskCompleted.get());
     }
 
     private static void debugDelay(String name) {

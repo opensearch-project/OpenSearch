@@ -53,6 +53,7 @@ import org.opensearch.core.common.Strings;
 import org.opensearch.rest.RestController;
 import org.opensearch.rest.RestHandler;
 import org.opensearch.rest.RestHeaderDefinition;
+import org.opensearch.tasks.ActionCompletionListener;
 
 import java.util.Collection;
 import java.util.Collections;
@@ -110,6 +111,15 @@ public interface ActionPlugin {
      * ActionType filters added by this plugin.
      */
     default List<ActionFilter> getActionFilters() {
+        return Collections.emptyList();
+    }
+
+    /**
+     * Action completion listeners added by this plugin, notified when an action run on this node through
+     * {@code TransportAction#execute} starts and completes.
+     */
+    @ExperimentalApi
+    default List<ActionCompletionListener<?>> getActionCompletionListeners() {
         return Collections.emptyList();
     }
 

@@ -537,6 +537,10 @@ public class Task {
         return headers.get(header);
     }
 
+    Map<String, String> headers() {
+        return headers;
+    }
+
     public TaskResult result(final String nodeId, Exception error) throws IOException {
         return new TaskResult(taskInfo(nodeId, true, true), error);
     }

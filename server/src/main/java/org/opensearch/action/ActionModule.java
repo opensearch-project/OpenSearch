@@ -536,6 +536,7 @@ import org.opensearch.storage.action.tiering.status.rest.RestGetTieringStatusAct
 import org.opensearch.storage.action.tiering.status.rest.RestListTieringStatusAction;
 import org.opensearch.storage.action.tiering.status.transport.TransportGetTieringStatusAction;
 import org.opensearch.storage.action.tiering.status.transport.TransportListTieringStatusAction;
+import org.opensearch.tasks.ActionCompletionListener;
 import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.TransportService;
@@ -1222,6 +1223,13 @@ public class ActionModule extends AbstractModule {
 
     public ActionFilters getActionFilters() {
         return actionFilters;
+    }
+
+    /**
+     * Action completion listeners contributed by the action plugins, to be added to the node's task manager.
+     */
+    public List<ActionCompletionListener<?>> getActionCompletionListeners() {
+        return actionPlugins.stream().flatMap(p -> p.getActionCompletionListeners().stream()).collect(Collectors.toList());
     }
 
     public DynamicActionRegistry getDynamicActionRegistry() {
