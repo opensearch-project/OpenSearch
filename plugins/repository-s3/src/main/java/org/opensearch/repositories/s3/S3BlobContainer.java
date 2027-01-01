@@ -686,6 +686,8 @@ class S3BlobContainer extends AbstractBlobContainer implements AsyncMultiStreamB
                 .filter(name -> name.isEmpty() == false)
                 // Stripping the trailing slash off of the common prefix
                 .map(name -> name.substring(0, name.length() - 1))
+                // An S3-compatible store may repeat a common prefix in a listing, which toMap would reject as a duplicate key
+                .distinct()
                 .collect(Collectors.toMap(Function.identity(), name -> blobStore.blobContainer(path().add(name))));
         } catch (final SdkException e) {
             throw new IOException("Exception when listing children of [" + path().buildAsString() + ']', e);
