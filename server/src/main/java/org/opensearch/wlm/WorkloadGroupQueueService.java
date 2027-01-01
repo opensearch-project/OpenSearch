@@ -19,6 +19,7 @@ import org.opensearch.wlm.stats.WorkloadGroupState;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
@@ -37,6 +38,9 @@ import static org.opensearch.action.search.SearchAdmission.NOOP_PERMIT;
  *   <li><b>recovery drain</b>: {@link #drainNode} acquires a free node permit for the oldest waiting request, after a slot
  *       is released, right after a request starts waiting, or before a new request in the same bucket tries for a
  *       permit.</li>
+ *   <li><b>ticket grant</b>: the shared permit of a ticket that the bucket's owner granted this coordinator admits the
+ *       oldest waiting request of the bucket ({@link #admitWithPermit}). No production path sends a ticket in this
+ *       version, so only tests take this path.</li>
  *   <li><b>backstop sweep</b>: {@link #sweep} periodically re-attempts admission for every bucket with waiting requests,
  *       oldest first while node permits are free, in case a race interrupted the hand-off or a live {@code node_limit}
  *       increase added slots no completion will hand over (see {@link WorkloadGroupNodeThrottleService#sweepDrainNode}).</li>
@@ -110,10 +114,10 @@ class WorkloadGroupQueueService {
         return false;
     }
 
-    // A waiting listener is completed later on whichever thread frees its slot, another request's completion (node hand-off)
-    // or a sweep or release worker. Capture the submitting request's thread context now so the search resumes as its own
-    // caller (security transients, headers, task tracking), never as the thread that happened to admit it. The admitting
-    // thread's response headers are not merged in, so one request's warnings never reach another request's response.
+    // A waiting request is admitted later on another thread, such as another request's completion, the thread that
+    // applies a ticket's grant, or a sweep or release worker. Capture the submitting request's thread context now so the
+    // search resumes as its own caller (security transients, headers, task tracking), never as the thread that happened to
+    // admit it. The admitting thread's response headers are not merged in, so one request's warnings never reach another's.
     private ActionListener<Releasable> preserveContext(ActionListener<Releasable> listener) {
         return new ContextPreservingActionListener<>(threadPool.getThreadContext().newRestorableContext(false), listener);
     }
@@ -171,6 +175,28 @@ class WorkloadGroupQueueService {
         // Never null, since the bucket key was present under its lock.
         admit(groupId, req, permit, true);
         return true;
+    }
+
+    /**
+     * Admits the oldest waiting request of {@code bucketKey} with the shared permit of a ticket the bucket's owner granted
+     * this coordinator. Returns the admitted request's task id, which answers the owner's check of that permit, or empty if
+     * the bucket had no waiting request and the permit is unused.
+     */
+    OptionalLong admitWithPermit(String bucketKey, Releasable permit) {
+        final String groupId = WorkloadGroupService.groupIdOf(bucketKey);
+        WorkloadGroupQueue queue = queuesByGroup.get(groupId);
+        if (queue == null) {
+            return OptionalLong.empty();
+        }
+        final WorkloadGroupQueue.QueuedRequest req;
+        try (Releasable ignored = bucketLocks.acquire(bucketKey)) {
+            req = queue.pollOldest(bucketKey);
+        }
+        if (req == null) {
+            return OptionalLong.empty();
+        }
+        admit(groupId, req, permit, true);
+        return OptionalLong.of(req.task.getId());
     }
 
     /** Group ids that currently hold a queue object. Small (groups are few), and used to find backlogs needing a release. */
@@ -289,12 +315,23 @@ class WorkloadGroupQueueService {
         return queue != null && queue.bucketKeys().contains(bucketKey);
     }
 
+    /**
+     * The number of waiting requests of {@code bucketKey} on this coordinator, which sizes the shared tier's ticket window
+     * (see {@link WorkloadGroupSharedThrottleService#ensureTickets}). Lock-free, so a racing enqueue or admission can change
+     * it at once.
+     */
+    int waitingCount(String bucketKey) {
+        final WorkloadGroupQueue queue = queuesByGroup.get(WorkloadGroupService.groupIdOf(bucketKey));
+        return queue == null ? 0 : queue.waitingCount(bucketKey);
+    }
+
     // Completes a waiting listener with a permit, off the caller's thread. Deregisters the cancellation callback first,
     // since the request is leaving the queue. Only a tracked admission marks the task as throttle-counted.
     //
     // Runs on GENERIC, never inline. Closing a node permit can hand its slot to the next waiter, so inline completion would
-    // recurse close, hand-off, admit, close once per entry under a cancellation storm. GENERIC rejects only at shutdown, so a
-    // request that already waited is never turned into a late 429.
+    // recurse close, hand-off, admit, close once per entry under a cancellation storm. GENERIC queues even at shutdown, so a
+    // request that already waited is never turned into a late 429. It also keeps a ticket-admitted search off the transport
+    // thread.
     private void admit(String groupId, WorkloadGroupQueue.QueuedRequest req, Releasable permit, boolean tracked) {
         req.releaseCancellationHandle();
         // Record the wait when it ends, before the executor hop, so dispatch latency is not included. A cancellation that
