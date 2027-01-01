@@ -111,9 +111,7 @@ public abstract class TransportAction<Request extends ActionRequest, Response ex
         ThreadContext.StoredContext storedContext = taskManager.taskExecutionStarted(task);
         try {
             execute(task, request, new ActionListener<Response>() {
-                // Guards the task-manager side effects so they run at most once per wrapper: if the
-                // delegate throws synchronously, RequestFilterChain.proceed re-invokes this wrapper's
-                // onFailure, which must still forward to the delegate but not unregister again.
+                // RequestFilterChain.proceed re-invokes onFailure when the delegate throws, so unregister only once.
                 private final AtomicBoolean taskEventsFired = new AtomicBoolean();
 
                 @Override
