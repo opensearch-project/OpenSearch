@@ -118,8 +118,18 @@ public class SearchRequestSlowLogTests extends OpenSearchTestCase {
         assertSame(logger1, logger2);
     }
 
-    public void testOnRequestEnd() {
+    /**
+     * The slow log sets its logger to TRACE. A plain mock has a null name, which log4j reads as the root logger, so every later
+     * suite in the same test JVM would log at TRACE. Naming the mock after the slow log keeps the change on the slow log's logger.
+     */
+    private static Logger mockSlowLogLogger() {
         final Logger logger = mock(Logger.class);
+        when(logger.getName()).thenReturn(SearchRequestSlowLog.CLUSTER_SEARCH_REQUEST_SLOWLOG_PREFIX);
+        return logger;
+    }
+
+    public void testOnRequestEnd() {
+        final Logger logger = mockSlowLogLogger();
         final SearchRequestContext searchRequestContext = mock(SearchRequestContext.class);
         final SearchPhaseContext searchPhaseContext = mock(SearchPhaseContext.class);
         final SearchRequest searchRequest = mock(SearchRequest.class);
@@ -157,7 +167,7 @@ public class SearchRequestSlowLogTests extends OpenSearchTestCase {
     }
 
     public void testConcurrentOnRequestEnd() throws InterruptedException {
-        final Logger logger = mock(Logger.class);
+        final Logger logger = mockSlowLogLogger();
         final SearchPhaseContext searchPhaseContext = mock(SearchPhaseContext.class);
         final SearchRequest searchRequest = mock(SearchRequest.class);
         final SearchTask searchTask = mock(SearchTask.class);
