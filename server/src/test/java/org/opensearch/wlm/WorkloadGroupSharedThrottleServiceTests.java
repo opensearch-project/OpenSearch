@@ -277,6 +277,7 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
 
     private static void waitingIn(WorkloadGroupQueueService queue, String bucket, AtomicInteger waiting) {
         when(queue.waitingCount(bucket)).thenAnswer(invocation -> Math.max(0, waiting.get()));
+        when(queue.bucketKeysWithWaiting()).thenAnswer(invocation -> waiting.get() > 0 ? Set.of(bucket) : Set.of());
     }
 
     // Closes every admitted permit, including those that the closes themselves admit.
@@ -288,7 +289,7 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
 
     public void testLocalTicketJoinsTheFifoAndItsGrantAdmitsTheOldestRequest() {
         // This node's own ticket waits in the bucket's FIFO, and the holder's release pops it. Its grant is applied on
-        // GENERIC, never inline, and admits the oldest waiting request, whose task then answers the permit's check by
+        // GENERIC, never inline, and admits the oldest retained request, whose task then answers the permit's check by
         // permit id. So the check renews a search that runs past its first check, and frees the slot once the task is gone.
         final String bucket = groupBucketKey("local-ticket");
         final long firstTask = 42;
@@ -558,7 +559,7 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
         assertEquals(List.of(true), ticket.queued);
     }
 
-    public void testTicketGrantWithNothingWaitingIsReleased() {
+    public void testTicketGrantWithNothingRetainedIsReleased() {
         // A node permit or a cancellation took the waiting request without telling the owner, so the ticket's grant finds
         // nothing to admit. It is released at once, and with nothing waiting no new ticket follows.
         final String bucket = groupBucketKey("empty-grant");
@@ -1180,6 +1181,12 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
         Mockito.verify(taskManager).getTask(42);
         Mockito.verify(taskManager).getTask(43);
         Mockito.verifyNoMoreInteractions(taskManager);
+
+        // A WAITING request holds no shared permit, so a permit recorded for its task is a grant whose reply was lost.
+        // Reported active, it would be renewed for as long as the request waits.
+        WorkloadGroupQueueService queue = wireQueue(service, (bucketKey, permit) -> NOT_ADMITTED);
+        when(queue.isWaiting(41L)).thenReturn(true);
+        assertArrayEquals(new boolean[] { false, true, false }, service.checkTasks(request).active);
     }
 
     // A RELEASE that overtook its own held acquire tombstoned the id, so the acquire is refused cancelled, though the bucket
@@ -1789,7 +1796,7 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
         assertEquals(1, service.heldTickets(bucket));
 
         deliverNodesChanged(service, single, withOlder);
-        assertFalse(service.ring().ownersSupportQueueing());
+        assertFalse(service.ownersSupportQueueing());
         assertEquals("the settle answers the held ticket", List.of(TicketOutcome.DENIED), heldBefore.outcomes);
         final TestHolder after = TestHolder.remote("after");
         service.handleHold(holdRequest(bucket, 1, "after", localNode), after);
@@ -1826,6 +1833,26 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
             appender.assertAllExpectationsMatched();
         }
         assertEquals("the failed settle leaves the ticket held", 1, service.heldTickets(bucket));
+    }
+
+    public void testMaintenanceStepThatThrowsIsLoggedAsAWarning() throws Exception {
+        // A maintenance step throws only on a bug, here a queue whose waiting buckets cannot be listed, and it would repeat
+        // every pass, so it is logged as a warning.
+        final WorkloadGroupSharedThrottleService service = newService();
+        final WorkloadGroupQueueService queue = wireQueue(service, (bucketKey, permit) -> NOT_ADMITTED);
+        when(queue.bucketKeysWithWaiting()).thenThrow(new IllegalStateException("simulated queue bug"));
+        try (MockLogAppender appender = MockLogAppender.createForLoggers(LogManager.getLogger(WorkloadGroupSharedThrottleService.class))) {
+            appender.addExpectation(
+                new MockLogAppender.SeenEventExpectation(
+                    "listing failure",
+                    WorkloadGroupSharedThrottleService.class.getCanonicalName(),
+                    Level.WARN,
+                    "Failed to list the buckets with waiting shared-throttle requests"
+                )
+            );
+            service.maintain();
+            appender.assertAllExpectationsMatched();
+        }
     }
 
     public void testHoldDeadlineAndRingChangeResendAreJittered() {
@@ -1886,6 +1913,28 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
         assertEquals("only the ticket's permit holds the slot", 1, service.tracker().inFlight(bucket));
     }
 
+    public void testTopUpTicketsWaitingRequestsWithTheLocalOwner() {
+        final String bucket = groupBucketKey("g1");
+        WorkloadGroupSharedThrottleService service = newService();
+        final List<Releasable> admitted = parkRequests(service, bucket, 1);
+
+        // No shared tier in this node's view, so nothing is ticketed.
+        service.maintain();
+        assertEquals(0, service.outstandingTickets(bucket));
+
+        stubGroupFor(bucket, 1);
+        Releasable holder = awaitGrant(service, bucket, 1);
+        service.maintain();
+        assertEquals("the top-up tickets the waiting request", 1, service.heldTickets(bucket));
+        service.maintain();
+        assertEquals("and never duplicates an outstanding ticket", 1, service.outstandingTickets(bucket));
+        assertEquals(1, service.heldTickets(bucket));
+        holder.close();
+        assertEquals(1, admitted.size());
+        completeAll(admitted);
+        assertEquals(0, service.tracker().inFlight(bucket));
+    }
+
     public void testTopUpNeverTicketsWhileAnOwnerPredatesQueueing() {
         // An owner before WorkloadGroupQueueSettings.MIN_SUPPORTED_VERSION ignores hold, so no ticket is sent while one is in
         // the ring.
@@ -1908,12 +1957,41 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
         assertEquals(0, service.outstandingTickets(bucket));
     }
 
+    public void testOwnerReturningGetsTicketsForWaitingRequests() {
+        // While no node can own the bucket nothing is ticketed. When an owner returns, the ring change tickets every waiting
+        // bucket whose owner changed, here to this node, whose free slot then admits the request.
+        final String bucket = groupBucketKey("g1");
+        stubGroupFor(bucket, 1);
+        WorkloadGroupSharedThrottleService service = newServiceWithoutResendJitter(System::nanoTime);
+        final List<Releasable> admitted = parkRequests(service, bucket, 1);
+        final DiscoveryNodes withOwner = clusterService.state().nodes();
+        deliverNodesChanged(service, withOwner, DiscoveryNodes.EMPTY_NODES);
+        assertFalse("every owner left", service.hasEligibleOwner());
+        service.maintain();
+        assertTrue("so nothing was admitted", admitted.isEmpty());
+        assertEquals("or ticketed", 0, service.outstandingTickets(bucket));
+
+        deliverNodesChanged(service, DiscoveryNodes.EMPTY_NODES, withOwner);
+
+        assertEquals("the new owner's grant admits the waiting request", 1, admitted.size());
+        assertEquals(1, service.tracker().inFlight(bucket));
+        admitted.get(0).close();
+        assertEquals(0, service.tracker().inFlight(bucket));
+        assertEquals("nothing waits, so no ticket is left", 0, service.outstandingTickets(bucket));
+    }
+
     public void testStartSchedulesTheMaintenancePassAndStopAnswersHeldTickets() {
-        // The maintenance pass is its own task, so it runs on its own interval, whatever the WLM service loop does.
+        // The maintenance pass is its own task, so it runs on its own interval, whatever the WLM service loop does. Integration
+        // tests set the interval through this unregistered key and a test plugin, since a node rejects the key otherwise.
         // Stopping cancels the pass and the sweep, answers every held ticket not_owner, and later holds are answered at once.
         final String bucket = groupBucketKey("stopping");
-        final TimeValue interval = MAINTENANCE_INTERVAL;
+        final TimeValue interval = TimeValue.timeValueSeconds(2);
+        when(clusterService.getSettings()).thenReturn(
+            Settings.builder().put(WorkloadGroupSharedThrottleService.MAINTENANCE_INTERVAL_SETTING.getKey(), interval).build()
+        );
         WorkloadGroupSharedThrottleService service = newService();
+        // The pass's top-up reads the queue.
+        wireQueue(service, (bucketKey, permit) -> NOT_ADMITTED);
         Scheduler.Cancellable sweep = Mockito.mock(Scheduler.Cancellable.class);
         Scheduler.Cancellable maintenance = Mockito.mock(Scheduler.Cancellable.class);
         when(threadPool.scheduleWithFixedDelay(Mockito.any(), Mockito.eq(SWEEP_INTERVAL), Mockito.eq(ThreadPool.Names.GENERIC))).thenReturn(
@@ -1973,6 +2051,26 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
                 assertEquals(expected, service.heldTickets(bucket));
             }
         }
+
+        // A request whose own probe is still in flight is pending, not waiting, so it gets no ticket.
+        final String pendingBucket = groupBucketKey("pending");
+        final WorkloadGroupSharedThrottleService pendingService = newService();
+        stubGroupFor(pendingBucket, 16);
+        for (int i = 0; i < 16; i++) {
+            assertNotNull(awaitGrant(pendingService, pendingBucket, 16));
+        }
+        final WorkloadGroupsStateAccessor stateAccessor = new WorkloadGroupsStateAccessor();
+        stateAccessor.addNewWorkloadGroup("pending");
+        final WorkloadGroupQueueService queue = new WorkloadGroupQueueService(threadPool, stateAccessor);
+        pendingService.setQueueService(queue, (groupId, bucketKey) -> {});
+        for (int i = 0; i < 3; i++) {
+            assertNotNull(
+                queue.tryRegisterPendingAcquire("pending", pendingBucket, searchTask(i + 1), ActionListener.wrap(p -> {}, e -> {}))
+            );
+        }
+        assertTrue(queue.tryEnqueue("pending", pendingBucket, searchTask(4), 5, ActionListener.wrap(p -> {}, e -> {})));
+        pendingService.ensureTickets(pendingBucket);
+        assertEquals("one ticket for the one waiting request", 1, pendingService.outstandingTickets(pendingBucket));
 
         // Two threads refill one window at once. Its monitor serializes them, so together they send what the window lacks.
         final String raced = groupBucketKey("raced");
@@ -2117,8 +2215,8 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
 
     public void testRefillThatReadTheRingBeforeASwapTicketsTheNewOwner() {
         // A refill reads the ring, and before it takes the window's monitor this coordinator applies a join that moves the
-        // bucket. The refill reads the ring again under the monitor, so its ticket goes to the new owner rather than to the
-        // former one.
+        // bucket, whose ring-change pass runs first. The refill reads the ring again under the monitor, so its ticket goes to
+        // the new owner rather than to the former one, which that pass already moved the window away from.
         final DiscoveryNode coordinator = coordinatingOnlyNode("coordinator");
         final DiscoveryNode formerOwner = dataNode("former-owner");
         final DiscoveryNode newOwner = dataNode("new-owner");
@@ -2141,6 +2239,7 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
         final WorkloadGroupQueueService queue = wireQueue(service, (bucketKey, permit) -> NOT_ADMITTED);
         deliverNodesChanged(service, before);
         assertEquals(formerOwner, service.ring().ownerFor(bucket).orElseThrow());
+        when(queue.bucketKeysWithWaiting()).thenReturn(Set.of(bucket));
         final AtomicBoolean joined = new AtomicBoolean();
         // The refill reads the waiting count after it read the ring and before it takes the monitor.
         when(queue.waitingCount(bucket)).thenAnswer(invocation -> {
@@ -2153,6 +2252,8 @@ public class WorkloadGroupSharedThrottleServiceTests extends OpenSearchTestCase 
         service.ensureTickets(bucket);
         assertTrue(joined.get());
         assertEquals(newOwner, service.ring().ownerFor(bucket).orElseThrow());
+        // The pass's own tickets wait out the resend jitter, so only the refill sent one.
+        Mockito.verify(threadPool).schedule(Mockito.any(), Mockito.any(), Mockito.eq(ThreadPool.Names.GENERIC));
         Mockito.verify(transportService, Mockito.never()).getConnection(formerOwner);
         Mockito.verify(transportService).getConnection(newOwner);
     }

@@ -8,6 +8,8 @@
 
 package org.opensearch.wlm;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
 import org.opensearch.Version;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.search.SearchAction;
@@ -40,7 +42,9 @@ import org.opensearch.search.builder.PointInTimeBuilder;
 import org.opensearch.search.builder.SearchSourceBuilder;
 import org.opensearch.tasks.Task;
 import org.opensearch.tasks.TaskManager;
+import org.opensearch.test.MockLogAppender;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.test.VersionUtils;
 import org.opensearch.threadpool.Scheduler;
 import org.opensearch.threadpool.TestThreadPool;
 import org.opensearch.threadpool.ThreadPool;
@@ -64,15 +68,25 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.IntPredicate;
 import java.util.function.Supplier;
 
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 import static org.opensearch.wlm.SharedThrottleTestPermits.clusterState;
+import static org.opensearch.wlm.WorkloadGroupSharedThrottleService.deniedMarker;
+import static org.opensearch.wlm.WorkloadGroupSharedThrottleService.unavailableMarker;
 import static org.opensearch.wlm.tracker.ResourceUsageCalculatorTests.createMockTaskWithResourceStats;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
@@ -704,13 +718,26 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         applyWorkloadGroups(Map.of(wg.get_id(), wg), Map.of(wg.get_id(), wg));
     }
 
-    private void stubLocalSharedService(WorkloadGroup workloadGroup) {
-        stubLocalSharedService(workloadGroup, Set.of(DiscoveryNodeRole.DATA_ROLE));
+    private WorkloadGroupSharedThrottleService stubLocalSharedService(WorkloadGroup workloadGroup) {
+        return stubLocalSharedService(workloadGroup, Set.of(DiscoveryNodeRole.DATA_ROLE));
     }
 
     // A real shared service on this node, the owner of every bucket unless localRoles leaves out the data role. It is wired
     // into the service under test as Node wires it, so a test that rebuilds that service (newDirectQueueService) does so first.
-    private void stubLocalSharedService(WorkloadGroup workloadGroup, Set<DiscoveryNodeRole> localRoles) {
+    private WorkloadGroupSharedThrottleService stubLocalSharedService(WorkloadGroup workloadGroup, Set<DiscoveryNodeRole> localRoles) {
+        return stubLocalSharedService(workloadGroup, localRoles, new AtomicInteger());
+    }
+
+    // As above, counting in probes every acquire a request sends the owner itself.
+    private WorkloadGroupSharedThrottleService stubLocalSharedService(WorkloadGroup workloadGroup, AtomicInteger probes) {
+        return stubLocalSharedService(workloadGroup, Set.of(DiscoveryNodeRole.DATA_ROLE), probes);
+    }
+
+    private WorkloadGroupSharedThrottleService stubLocalSharedService(
+        WorkloadGroup workloadGroup,
+        Set<DiscoveryNodeRole> localRoles,
+        AtomicInteger probes
+    ) {
         stubAndApplyGroup(workloadGroup);
         DiscoveryNode localNode = node("local", localRoles, Version.CURRENT);
         when(mockClusterService.localNode()).thenReturn(localNode);
@@ -719,13 +746,26 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
             mockClusterService,
             mockThreadPool,
             Mockito.mock(TransportService.class)
-        );
+        ) {
+            @Override
+            void acquireAsync(
+                String bucketKey,
+                int sharedLimit,
+                long coordinatorTaskId,
+                boolean proceedsOnDenial,
+                ActionListener<Releasable> listener
+            ) {
+                probes.incrementAndGet();
+                super.acquireAsync(bucketKey, sharedLimit, coordinatorTaskId, proceedsOnDenial, listener);
+            }
+        };
         workloadGroupService.setSharedThrottleService(sharedService);
         deliverNodes(
             sharedService,
             DiscoveryNodes.EMPTY_NODES,
             DiscoveryNodes.builder().add(localNode).localNodeId(localNode.getId()).build()
         );
+        return sharedService;
     }
 
     // Applies a membership change that leaves the workload group metadata alone. As the cluster applier does, the new nodes
@@ -971,12 +1011,27 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         }, e -> { throw new AssertionError("queue-release request failed instead of being admitted", e); })));
     }
 
+    // Registers a request whose shared acquire is still in flight, as the shared tier does before it asks the owner.
+    private void registerPendingRequest(
+        WorkloadGroupQueueService queueService,
+        String groupId,
+        String bucketKey,
+        AtomicInteger admissions
+    ) {
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup(groupId);
+        assertNotNull(queueService.tryRegisterPendingAcquire(groupId, bucketKey, throttleTask(groupId), ActionListener.wrap(permit -> {
+            admissions.incrementAndGet();
+            permit.close();
+        }, e -> { throw new AssertionError("pending queue-release request failed instead of being admitted", e); })));
+    }
+
     /** What one admission attempt produced. A parked request is neither admitted nor failed (yet). */
     private static final class Admission {
         final WorkloadGroupTask task;
         final AtomicReference<Releasable> permit = new AtomicReference<>();
         final AtomicReference<Exception> failure = new AtomicReference<>();
         final AtomicBoolean completed = new AtomicBoolean();
+        final AtomicInteger completions = new AtomicInteger();
 
         Admission(WorkloadGroupTask task) {
             this.task = task;
@@ -998,9 +1053,11 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         workloadGroupService.acquireThrottlePermit(admission.task, () -> false, ActionListener.wrap(p -> {
             admission.permit.set(p);
             admission.completed.set(true);
+            admission.completions.incrementAndGet();
         }, e -> {
             admission.failure.set(e);
             admission.completed.set(true);
+            admission.completions.incrementAndGet();
         }));
         return admission;
     }
@@ -1241,17 +1298,18 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         }
     }
 
-    public void testDeletingGroupReleasesQueuedRequests() {
+    public void testDeletingGroupReleasesWaitingAndPendingRequests() {
         WorkloadGroupQueueService queueService = newDirectQueueService();
         AtomicInteger admissions = new AtomicInteger();
         enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), admissions);
-        enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), admissions);
-        assertEquals(2, queueService.waitingDepth("wg-1"));
+        registerPendingRequest(queueService, "wg-1", groupBucket("wg-1"), admissions);
+        assertEquals(1, queueService.waitingDepth("wg-1"));
+        assertEquals(2, queueService.retainedDepth("wg-1"));
 
         WorkloadGroup group = queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(10));
         applyWorkloadGroups(Map.of("wg-1", group), Map.of());
 
-        assertEquals(0, queueService.waitingDepth("wg-1"));
+        assertEquals(0, queueService.retainedDepth("wg-1"));
         assertEquals(2, admissions.get());
     }
 
@@ -1277,63 +1335,61 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
     public void testCanWaitIn() {
         Settings nodeLimit = Settings.builder().put("node_limit", 1).build();
         String bucket = groupBucket("wg-1");
-        assertTrue("same config", WorkloadGroupNodeThrottleService.canWaitIn(queueingGroup("wg-1", nodeLimit, queueOf(10)), bucket));
-        assertFalse("group deleted", WorkloadGroupNodeThrottleService.canWaitIn(null, bucket));
+        // The shared-tier rule the node tier applies while the shared tier can admit, and while it refuses, here because no
+        // node can own the shared bucket.
+        IntPredicate ownerEligible = sharedLimit -> sharedLimit >= 1;
+        IntPredicate noEligibleOwner = sharedLimit -> false;
+        assertTrue("same config", canWaitIn(queueingGroup("wg-1", nodeLimit, queueOf(10)), bucket, noEligibleOwner));
+        assertFalse("group deleted", canWaitIn(null, bucket, ownerEligible));
         WorkloadGroup byUser = queueingGroup("wg-1", Settings.builder().put("by", "username").put("node_limit", 1).build(), queueOf(10));
-        assertFalse("by change", WorkloadGroupNodeThrottleService.canWaitIn(byUser, bucket));
-        assertTrue("a bucket of the new dimension", WorkloadGroupNodeThrottleService.canWaitIn(byUser, "wg-1:username:alice"));
-        assertFalse(
-            "node tier removed",
-            WorkloadGroupNodeThrottleService.canWaitIn(
-                queueingGroup("wg-1", Settings.builder().put("shared_limit", 1).build(), queueOf(10)),
-                bucket
-            )
-        );
-        assertTrue(
-            "node tier removed while the shared tier can admit",
-            WorkloadGroupNodeThrottleService.canWaitIn(
-                queueingGroup("wg-1", Settings.builder().put("shared_limit", 1).build(), queueOf(10)),
-                bucket,
-                WorkloadGroupThrottleSettings::isSharedTierActive
-            )
-        );
-        assertFalse(
-            "a node_limit below 1 turns the tier off",
-            WorkloadGroupNodeThrottleService.canWaitIn(
-                queueingGroup("wg-1", Settings.builder().put("node_limit", 0).put("shared_limit", 2).build(), queueOf(10)),
-                bucket
-            )
-        );
+        assertFalse("by change", canWaitIn(byUser, bucket, ownerEligible));
+        assertTrue("a bucket of the new dimension", canWaitIn(byUser, "wg-1:username:alice", ownerEligible));
         assertFalse(
             "entering MONITOR",
-            WorkloadGroupNodeThrottleService.canWaitIn(
+            canWaitIn(
                 queueingGroup("wg-1", nodeLimit, queueOf(10), MutableWorkloadGroupFragment.ResiliencyMode.MONITOR),
-                bucket
+                bucket,
+                ownerEligible
             )
         );
-        // Waiters only wait on node permits of their own bucket, so these changes keep it.
+        assertFalse("every tier removed", canWaitIn(queueingGroup("wg-1", Settings.EMPTY, queueOf(10)), bucket, ownerEligible));
+        // A request waits for a node permit or a shared grant of its own bucket, so these changes keep it.
         assertTrue(
             "shared tier added",
-            WorkloadGroupNodeThrottleService.canWaitIn(
+            canWaitIn(
                 queueingGroup("wg-1", Settings.builder().put("node_limit", 1).put("shared_limit", 1).build(), queueOf(10)),
-                bucket
+                bucket,
+                noEligibleOwner
             )
         );
         assertTrue(
             "numeric change",
-            WorkloadGroupNodeThrottleService.canWaitIn(
-                queueingGroup("wg-1", Settings.builder().put("node_limit", 3).build(), queueOf(10)),
-                bucket
-            )
+            canWaitIn(queueingGroup("wg-1", Settings.builder().put("node_limit", 3).build(), queueOf(10)), bucket, noEligibleOwner)
         );
-        assertTrue("queue resize", WorkloadGroupNodeThrottleService.canWaitIn(queueingGroup("wg-1", nodeLimit, queueOf(20)), bucket));
+        assertTrue("queue resize", canWaitIn(queueingGroup("wg-1", nodeLimit, queueOf(20)), bucket, noEligibleOwner));
         assertTrue(
             "SOFT",
-            WorkloadGroupNodeThrottleService.canWaitIn(
+            canWaitIn(
                 queueingGroup("wg-1", nodeLimit, queueOf(20), MutableWorkloadGroupFragment.ResiliencyMode.SOFT),
-                bucket
+                bucket,
+                noEligibleOwner
             )
         );
+
+        // Without an active node tier, only a shared tier that can admit keeps the bucket.
+        WorkloadGroup sharedOnly = queueingGroup("wg-1", Settings.builder().put("shared_limit", 1).build(), queueOf(10));
+        assertTrue("node tier removed while the shared tier can admit", canWaitIn(sharedOnly, bucket, ownerEligible));
+        assertFalse("no node can own the shared bucket", canWaitIn(sharedOnly, bucket, noEligibleOwner));
+        WorkloadGroup zeroNodeLimit = queueingGroup(
+            "wg-1",
+            Settings.builder().put("node_limit", 0).put("shared_limit", 2).build(),
+            queueOf(10)
+        );
+        assertFalse("a node_limit below 1 turns the node tier off", canWaitIn(zeroNodeLimit, bucket, noEligibleOwner));
+    }
+
+    private static boolean canWaitIn(WorkloadGroup liveGroup, String bucketKey, IntPredicate sharedTierAdmits) {
+        return WorkloadGroupNodeThrottleService.canWaitIn(liveGroup, bucketKey, sharedTierAdmits);
     }
 
     public void testConfigChangeReleasesOnlyBucketsTheNewConfigNoLongerQueuesIn() {
@@ -1358,7 +1414,7 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         assertEquals(1, queueService.waitingDepth("wg-1"));
     }
 
-    public void testSearchQueuedUnderAnOldConfigIsReleasedByTheSweep() {
+    public void testSearchQueuedUnderAnOldConfigIsReleasedByTheSweep() throws Exception {
         when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
         mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
         WorkloadGroupQueueService queueService = newDirectQueueService();
@@ -1372,7 +1428,18 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         // It read the ENFORCED config just before the change and parks just after the listener settled the queue.
         AtomicInteger admissions = new AtomicInteger();
         enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), admissions);
-        workloadGroupService.doRun();
+        try (MockLogAppender appender = MockLogAppender.createForLoggers(LogManager.getLogger(WorkloadGroupNodeThrottleService.class))) {
+            appender.addExpectation(
+                new MockLogAppender.SeenEventExpectation(
+                    "a config-change release is logged at INFO",
+                    WorkloadGroupNodeThrottleService.class.getName(),
+                    Level.INFO,
+                    "Released 1 queued request(s) for workload group [wg-1]: its config no longer queues them."
+                )
+            );
+            workloadGroupService.doRun();
+            appender.assertAllExpectationsMatched();
+        }
 
         assertEquals("MONITOR never queues, so the sweep releases it", 1, admissions.get());
     }
@@ -1409,6 +1476,115 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         assertNotNull("its own post-park drain releases it at once", stale.permit.get());
         assertFalse("released untracked", stale.task.isThrottleCounted());
         assertEquals(0, queueService.waitingDepth("wg-1"));
+    }
+
+    // A queue service that runs beforeRegistering's action once, just before it retains the next shared-tier request, after
+    // that request read its plan. The service under test is rebuilt around it, so call this before any other setup of it.
+    private WorkloadGroupQueueService queueServiceRunningBeforeTheNextPendingAcquire(AtomicReference<Runnable> beforeRegistering) {
+        WorkloadGroupQueueService queueService = new WorkloadGroupQueueService(mockThreadPool, mockWorkloadGroupsStateAccessor) {
+            @Override
+            WorkloadGroupQueue.QueuedRequest tryRegisterPendingAcquire(
+                String groupId,
+                String bucketKey,
+                WorkloadGroupTask task,
+                ActionListener<Releasable> listener
+            ) {
+                Runnable action = beforeRegistering.getAndSet(null);
+                if (action != null) {
+                    action.run();
+                }
+                return super.tryRegisterPendingAcquire(groupId, bucketKey, task, listener);
+            }
+        };
+        useQueueService(queueService);
+        return queueService;
+    }
+
+    public void testSharedTierDenialOfAGroupThatStoppedQueueingIsReleasedNotRejected() {
+        // The group moves to MONITOR without a queue while the shared acquire is in flight. Its live queue size is 0, but the
+        // live config no longer queues in the bucket, so the plan's size applies and the settle after the denial releases it.
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings sharedLimit = Settings.builder().put("shared_limit", 1).build();
+        AtomicReference<Runnable> beforeRegistering = new AtomicReference<>();
+        WorkloadGroupQueueService queueService = queueServiceRunningBeforeTheNextPendingAcquire(beforeRegistering);
+        stubLocalSharedService(queueingGroup("wg-1", sharedLimit, queueOf(10)));
+        Admission holder = admitOrPark("wg-1");
+        assertNotNull(holder.permit.get());
+
+        WorkloadGroup monitorWithoutQueue = queueingGroup(
+            "wg-1",
+            sharedLimit,
+            Settings.EMPTY,
+            MutableWorkloadGroupFragment.ResiliencyMode.MONITOR
+        );
+        beforeRegistering.set(() -> stubClusterStateWithGroup(monitorWithoutQueue));
+        Admission stale = admitOrPark("wg-1");
+
+        assertNull("not rejected", stale.failure.get());
+        assertNotNull("released at once by the settle", stale.permit.get());
+        assertFalse("released untracked", stale.task.isThrottleCounted());
+        assertEquals(0, queueService.retainedDepth("wg-1"));
+        holder.permit.get().close();
+    }
+
+    public void testSharedTierDenialIsQueuedUnderTheQueueSizeLiveWhenItStartsWaiting() {
+        // The group's queue size drops while the shared acquire is in flight. The one request already waiting fills the new
+        // size, so the denial gets the queue-full 429 rather than a second waiting slot. That request waits without a ticket
+        // yet, as after a refused one, so the arrival asks the owner instead of joining behind it.
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings sharedLimit = Settings.builder().put("shared_limit", 1).build();
+        AtomicReference<Runnable> beforeRegistering = new AtomicReference<>();
+        WorkloadGroupQueueService queueService = queueServiceRunningBeforeTheNextPendingAcquire(beforeRegistering);
+        WorkloadGroupSharedThrottleService sharedService = stubLocalSharedService(queueingGroup("wg-1", sharedLimit, queueOf(2)));
+        Admission holder = admitOrPark("wg-1");
+        AtomicInteger waitingAdmissions = new AtomicInteger();
+        enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), waitingAdmissions);
+        assertEquals(1, queueService.waitingDepth("wg-1"));
+        assertEquals("no ticket serves it yet", 0, sharedService.outstandingTickets(groupBucket("wg-1")));
+
+        beforeRegistering.set(() -> stubClusterStateWithGroup(queueingGroup("wg-1", sharedLimit, queueOf(1))));
+        Admission rejected = admitOrPark("wg-1");
+
+        assertTrue(rejected.failure.get() instanceof OpenSearchRejectedExecutionException);
+        assertEquals(
+            "Request throttled: workload group [wg-1-name] reached its shared limit of 1 concurrent requests, "
+                + "and its request queue is full.",
+            rejected.failure.get().getMessage()
+        );
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getQueueRejections());
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+        assertEquals("the request already waiting stays", 0, waitingAdmissions.get());
+        assertEquals(1, queueService.waitingDepth("wg-1"));
+        holder.permit.get().close();
+        sharedService.maintain();
+        assertEquals("the top-up's ticket admits it", 1, waitingAdmissions.get());
+    }
+
+    public void testSharedTierDenialGetsTheThrottle429OnceItsGroupStopsQueueingWhileTheAcquireIsInFlight() {
+        // The group's queue settings are removed while the shared acquire is in flight. The denial then gets the 429 a
+        // request that read the new config gets, which is no queue rejection.
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        Settings sharedLimit = Settings.builder().put("shared_limit", 1).build();
+        AtomicReference<Runnable> beforeRegistering = new AtomicReference<>();
+        WorkloadGroupQueueService queueService = queueServiceRunningBeforeTheNextPendingAcquire(beforeRegistering);
+        stubLocalSharedService(queueingGroup("wg-1", sharedLimit, queueOf(5)));
+        Admission holder = admitOrPark("wg-1");
+
+        beforeRegistering.set(() -> stubClusterStateWithGroup(queueingGroup("wg-1", sharedLimit, Settings.EMPTY)));
+        Admission rejected = admitOrPark("wg-1");
+
+        assertTrue(rejected.failure.get() instanceof OpenSearchRejectedExecutionException);
+        assertEquals(
+            "Request throttled: workload group [wg-1-name] reached its shared limit of 1 concurrent requests.",
+            rejected.failure.get().getMessage()
+        );
+        assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getQueueRejections());
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+        assertEquals(0, queueService.retainedDepth("wg-1"));
+        holder.permit.get().close();
     }
 
     public void testReleaseRechecksTheLiveConfigUnderTheBucketLock() {
@@ -1514,16 +1690,17 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.DISABLED);
         WorkloadGroupQueueService queueService = spy(new WorkloadGroupQueueService(mockThreadPool, mockWorkloadGroupsStateAccessor));
         useQueueService(queueService);
-        // A group that held a request keeps its emptied queue object, and that must not cost the loop anything either.
+        // A group that held a request keeps its emptied queue object, and that must not cost the loop anything either. The
+        // loop releases a pending request too.
         AtomicInteger admissions = new AtomicInteger();
-        enqueueWaitingRequest(queueService, "wg-1", groupBucket("wg-1"), admissions);
-        assertEquals(1, queueService.releaseAllUntracked("wg-1"));
+        registerPendingRequest(queueService, "wg-1", groupBucket("wg-1"), admissions);
+        workloadGroupService.doRun();
         assertEquals(1, admissions.get());
         Mockito.clearInvocations(queueService, mockThreadPool);
 
         workloadGroupService.doRun();
 
-        verify(queueService).hasWaitingRequests();
+        verify(queueService).hasRetainedRequests();
         Mockito.verifyNoMoreInteractions(queueService);
         Mockito.verifyNoInteractions(mockCancellationService, mockThreadPool);
     }
@@ -1805,24 +1982,526 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getQueueRejections());
     }
 
-    public void testSharedTierDenialIsNotQueued() {
-        // Only a node_limit denial queues for now. A shared_limit denial gets the 429 it gets without a queue.
+    public void testArrivalBehindTicketedWaitersWaitsWithoutAskingTheOwner() {
+        // A shared denial with queue room parks the request and holds this node's ticket for it in the owner's FIFO. A request
+        // whose bucket already has that waiting request, with its ticket outstanding, waits behind it at once and asks the
+        // owner nothing, since the owner grants no probe while a ticket waits there. The ticket's grants then admit both,
+        // oldest first.
+        startLocalOwner(sharedGroup(1, 5));
+        Admission holder = admitOrPark(throttleTask("wg-1", 1));
+        assertNotNull(holder.permit.get());
+        Admission waiting = admitOrPark(throttleTask("wg-1", 2));
+        assertEquals(2, probes.get());
+        assertEquals(1, localOwner.heldTickets(BUCKET));
+
+        Admission arrival = admitOrPark(throttleTask("wg-1", 3));
+        assertEquals("the arrival sends no acquire of its own", 2, probes.get());
+        assertFalse(arrival.completed.get());
+        assertTrue("its wait starts at once", workloadGroupService.isQueued("wg-1", 3));
+        assertEquals(2, waitQueue.waitingDepth("wg-1"));
+        assertEquals("the one ticket serves both", 1, localOwner.outstandingTickets(BUCKET));
+        assertCounts(0, 0, 0);
+
+        holder.permit.get().close();
+        assertNotNull("the ticket's grant admits the older request first", waiting.permit.get());
+        assertTrue(waiting.task.isThrottleCounted());
+        assertEquals(1, localOwner.heldTickets(BUCKET));
+        assertFalse(arrival.completed.get());
+        waiting.permit.get().close();
+        assertNotNull("and the refilled window's grant admits the arrival", arrival.permit.get());
+        assertTrue(arrival.task.isThrottleCounted());
+        arrival.permit.get().close();
+        assertEquals(0, localOwner.tracker().inFlight(BUCKET));
+        assertEquals(0, localOwner.heldTickets(BUCKET));
+        assertCounts(0, 0, 2);
+        assertEquals(2, probes.get());
+    }
+
+    public void testArrivalBehindTicketedWaitersWithAFullBucketGetsTheQueueFull429() {
+        // The bucket's room is full of requests that a ticket already serves, so an arrival gets the queue-full 429 without
+        // asking the owner, counted as a queue rejection and as throttled.
+        startLocalOwner(sharedGroup(1, 1));
+        Admission holder = admitOrPark(throttleTask("wg-1", 1));
+        Admission waiting = admitOrPark(throttleTask("wg-1", 2));
+        assertEquals(1, waitQueue.waitingDepth("wg-1"));
+        assertEquals(1, localOwner.outstandingTickets(BUCKET));
+
+        assertRejected(admitOrPark(throttleTask("wg-1", 3)), SHARED_QUEUE_FULL);
+        assertEquals("it asked the owner nothing", 2, probes.get());
+        assertCounts(1, 1, 0);
+        assertFalse("the waiting request stays", waiting.completed.get());
+        assertEquals(1, waitQueue.waitingDepth("wg-1"));
+        holder.permit.get().close();
+        assertNotNull(waiting.permit.get());
+    }
+
+    public void testArrivalBehindTicketedWaitersWithAFullGroupAsksTheOwner() {
+        // The bucket has a ticketed waiting request and room, but the group already retains its ceiling of requests. The
+        // arrival cannot join, so it asks the owner without being retained, and the denial gets the queue-full 429.
+        startLocalOwner(sharedGroup(1, 5));
+        Admission holder = admitOrPark(throttleTask("wg-1", 1));
+        assertNotNull(holder.permit.get());
+        Admission waiting = admitOrPark(throttleTask("wg-1", 2));
+        assertEquals(1, localOwner.heldTickets(BUCKET));
+        // The waiting request holds one of the group's slots, and requests of other buckets take the rest.
+        AtomicInteger otherAdmissions = new AtomicInteger();
+        for (int i = 0; i < WorkloadGroupQueueSettings.MAX_GROUP_QUEUE_DEPTH - 1; i++) {
+            registerPendingRequest(waitQueue, "wg-1", "wg-1:username:other-" + (i % 10), otherAdmissions);
+        }
+        assertEquals(2, probes.get());
+
+        assertRejected(admitOrPark(throttleTask("wg-1", 3)), SHARED_QUEUE_FULL);
+        assertEquals("it asked the owner", 3, probes.get());
+        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getQueueRejections());
+        assertEquals(1, waitQueue.waitingDepth("wg-1"));
+        holder.permit.get().close();
+        assertNotNull(waiting.permit.get());
+    }
+
+    public void testArrivalBehindWaitersWithoutATicketAsksTheOwner() {
+        // A waiting request that no ticket serves does not hold an arrival back, which asks the owner itself as without
+        // queueing. That holds before the bucket has a ticket window, and once its window has no ticket outstanding. The
+        // arrival's denial then parks it and tickets the bucket.
+        startLocalOwner(sharedGroup(1, 5));
+        Admission holder = admitOrPark(throttleTask("wg-1", 1));
+        assertNotNull(holder.permit.get());
+        AtomicReference<Releasable> untracked = enqueueWithoutATicket(10);
+        assertEquals(0, localOwner.outstandingTickets(BUCKET));
+
+        Admission first = admitOrPark(throttleTask("wg-1", 2));
+        assertEquals("with no ticket for the bucket, the arrival asks the owner", 2, probes.get());
+        assertEquals(2, waitQueue.waitingDepth("wg-1"));
+        assertEquals("its denial tickets the bucket", 1, localOwner.outstandingTickets(BUCKET));
+
+        // Grants from the owner's FIFO admit both, oldest first, and leave the window with no ticket outstanding.
+        holder.permit.get().close();
+        assertNotNull(untracked.get());
+        untracked.get().close();
+        assertNotNull(first.permit.get());
+        assertEquals(0, localOwner.outstandingTickets(BUCKET));
+
+        // Again a request waits without a ticket, and an arrival asks the owner rather than joining it.
+        AtomicReference<Releasable> again = enqueueWithoutATicket(11);
+        Admission second = admitOrPark(throttleTask("wg-1", 3));
+        assertEquals(3, probes.get());
+        assertEquals(1, localOwner.outstandingTickets(BUCKET));
+        first.permit.get().close();
+        assertNotNull(again.get());
+        again.get().close();
+        assertNotNull(second.permit.get());
+        assertCounts(0, 0, 4);
+    }
+
+    public void testDeniedLocalProbeMakesArrivalsWaitBehindTheBacklogAgain() {
+        // A ticket granted at once shows this node, the owner, has room, so the next arrival asks it. That probe is denied,
+        // since a ticket waits, which shows the owner is full again, so the arrival after it joins behind without asking.
+        startLocalOwner(sharedGroup(8, 5));
+        List<Admission> holders = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            holders.add(admitOrPark(throttleTask("wg-1", i + 1)));
+            assertNotNull(holders.get(i).permit.get());
+        }
+        AtomicReference<Releasable> oldest = enqueueWithoutATicket(20);
+        enqueueWithoutATicket(21);
+        // With one slot free, the first of the two tickets is granted at once and admits the oldest request.
+        holders.get(0).permit.get().close();
+        localOwner.ensureTickets(BUCKET);
+        assertNotNull(oldest.get());
+        assertEquals("the second ticket waits", 1, localOwner.heldTickets(BUCKET));
+
+        Admission denied = admitOrPark(throttleTask("wg-1", 30));
+        assertEquals("the at-once grant made the arrival ask the owner", 9, probes.get());
+        assertFalse(denied.completed.get());
+        Admission behind = admitOrPark(throttleTask("wg-1", 31));
+        assertEquals("the denial made the next arrival join behind", 9, probes.get());
+        assertFalse(behind.completed.get());
+        assertEquals(3, waitQueue.waitingDepth("wg-1"));
+    }
+
+    public void testNodePermitAdmitsATicketedWaiterAndTheTicketAdmitsTheNext() {
+        // A freed node permit admits the oldest waiting request, which a ticket also serves, with no message to the owner.
+        // The ticket stays at the owner, and its grant admits the next waiting request.
+        startLocalOwner(nodeAndSharedGroup(1));
+        Admission nodeHolder = admitOrPark(throttleTask("wg-1", 1));
+        Admission sharedHolder = admitOrPark(throttleTask("wg-1", 2));
+        assertNotNull("the second request takes the shared slot", sharedHolder.permit.get());
+        assertEquals(1, localOwner.tracker().inFlight(BUCKET));
+        Admission oldest = admitOrPark(throttleTask("wg-1", 3));
+        Admission next = admitOrPark(throttleTask("wg-1", 4));
+        assertEquals("the second waiting request joined behind the first", 2, probes.get());
+        assertEquals(2, waitQueue.waitingDepth("wg-1"));
+        assertEquals(1, localOwner.heldTickets(BUCKET));
+
+        nodeHolder.permit.get().close();
+        assertNotNull("the freed node permit admits the oldest waiting request", oldest.permit.get());
+        assertFalse(next.completed.get());
+        assertEquals("the ticket still waits at the owner", 1, localOwner.heldTickets(BUCKET));
+        assertEquals("which counts only the shared slot's holder", 1, localOwner.tracker().inFlight(BUCKET));
+        assertEquals(2, probes.get());
+
+        sharedHolder.permit.get().close();
+        assertNotNull("the ticket's grant admits the next request", next.permit.get());
+        assertEquals(1, localOwner.tracker().inFlight(BUCKET));
+        assertEquals(0, localOwner.heldTickets(BUCKET));
+        assertEquals("nothing waits, so no ticket follows", 0, localOwner.outstandingTickets(BUCKET));
+        assertCounts(0, 0, 2);
+    }
+
+    public void testOlderDataNodeTurnsSharedTierQueueingOffAndReleasesSharedOnlyWaiters() throws Exception {
+        // A data node before shared-tier queueing can own a bucket but ignores hold, so it would never hold a ticket until a slot
+        // frees. While it is in the cluster a shared-tier denial gets the 429, and the sweep releases the waiters only the
+        // shared tier could admit, with a log.
         when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
         mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
         WorkloadGroupQueueService queueService = newDirectQueueService();
-        stubLocalSharedService(queueingGroup("wg-1", Settings.builder().put("node_limit", 1).put("shared_limit", 1).build(), queueOf(5)));
-
-        assertNotNull(admitOrPark("wg-1").permit.get()); // the local slot
-        assertNotNull(admitOrPark("wg-1").permit.get()); // the shared slot
-        Admission rejected = admitOrPark("wg-1");
-        assertTrue(rejected.failure.get() instanceof OpenSearchRejectedExecutionException);
-        assertEquals(
-            "Request throttled: workload group [wg-1-name] reached its per-node limit of 1 and shared limit of 1 concurrent requests.",
-            rejected.failure.get().getMessage()
+        WorkloadGroupSharedThrottleService sharedService = stubLocalSharedService(
+            queueingGroup("wg-1", Settings.builder().put("shared_limit", 1).build(), queueOf(5))
         );
+        Admission holder = admitOrPark("wg-1");
+        assertNotNull(holder.permit.get());
+        Admission parked = admitOrPark("wg-1");
+        workloadGroupService.doRun();
+        assertFalse("waits while every node that can own a bucket supports shared-tier queueing", parked.completed.get());
+
+        DiscoveryNode localNode = mockClusterService.localNode();
+        DiscoveryNode olderDataNode = node(
+            "older",
+            Set.of(DiscoveryNodeRole.DATA_ROLE),
+            VersionUtils.getPreviousVersion(WorkloadGroupQueueSettings.MIN_SUPPORTED_VERSION)
+        );
+        deliverNodes(
+            sharedService,
+            DiscoveryNodes.builder().add(localNode).localNodeId("local").build(),
+            DiscoveryNodes.builder().add(localNode).add(olderDataNode).localNodeId("local").build()
+        );
+        try (MockLogAppender appender = MockLogAppender.createForLoggers(LogManager.getLogger(WorkloadGroupNodeThrottleService.class))) {
+            appender.addExpectation(
+                new MockLogAppender.SeenEventExpectation(
+                    "the release names the older data node",
+                    WorkloadGroupNodeThrottleService.class.getName(),
+                    Level.WARN,
+                    "Released 1 queued request(s) for workload group [wg-1]: "
+                        + "a node that can own shared_limit buckets is on a version before "
+                        + WorkloadGroupQueueSettings.MIN_SUPPORTED_VERSION
+                        + "."
+                )
+            );
+            workloadGroupService.doRun();
+            appender.assertAllExpectationsMatched();
+        }
+
+        assertNotNull("released once the older data node joined", parked.permit.get());
+        assertFalse("released untracked", parked.task.isThrottleCounted());
+        assertEquals(0, queueService.retainedDepth("wg-1"));
+        assertEquals("the owner answered its held ticket", 0, sharedService.heldTickets(groupBucket("wg-1")));
+        assertEquals("and no ticket is sent while the older node is in the ring", 0, sharedService.outstandingTickets(groupBucket("wg-1")));
+        Admission arrival = admitOrPark("wg-1");
+        assertTrue("a new request is rejected", arrival.failure.get() instanceof OpenSearchRejectedExecutionException);
+        assertEquals(
+            "with the 429 it gets without a queue",
+            "Request throttled: workload group [wg-1-name] reached its shared limit of 1 concurrent requests.",
+            arrival.failure.get().getMessage()
+        );
+        assertEquals("and parks nothing", 0, queueService.retainedDepth("wg-1"));
+        assertEquals("so it is no queue rejection", 0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getQueueRejections());
+        holder.permit.get().close();
+    }
+
+    private static final String BUCKET = groupBucket("wg-1");
+    private static final String SHARED_QUEUE_FULL =
+        "Request throttled: workload group [wg-1-name] reached its shared limit of 1 concurrent requests, and its request queue is full.";
+
+    // What startLocalOwner wires, and the acquires requests sent that owner.
+    private WorkloadGroupQueueService waitQueue;
+    private WorkloadGroupSharedThrottleService localOwner;
+    private final AtomicInteger probes = new AtomicInteger();
+
+    // Enables WLM, rebuilds the service under test around a real queue service, and makes this node the owner of group.
+    private void startLocalOwner(WorkloadGroup group) {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup(group.get_id());
+        waitQueue = newDirectQueueService();
+        localOwner = stubLocalSharedService(group, probes);
+    }
+
+    // Group wg-1 with only shared_limit, and room for queueSize waiting requests per bucket.
+    private WorkloadGroup sharedGroup(int sharedLimit, int queueSize) {
+        return queueingGroup("wg-1", Settings.builder().put("shared_limit", sharedLimit).build(), queueOf(queueSize));
+    }
+
+    // Enqueues a waiting request of wg-1's group bucket that no ticket serves, as one the node tier parked before the group
+    // gained its shared tier. The returned reference receives its permit.
+    private AtomicReference<Releasable> enqueueWithoutATicket(long taskId) {
+        final AtomicReference<Releasable> admitted = new AtomicReference<>();
+        assertTrue(waitQueue.tryEnqueue("wg-1", BUCKET, throttleTask("wg-1", taskId), 5, ActionListener.wrap(admitted::set, e -> {})));
+        return admitted;
+    }
+
+    private static void assertRejected(Admission admission, String message) {
+        assertEquals(1, admission.completions.get());
+        assertTrue(admission.failure.get() instanceof OpenSearchRejectedExecutionException);
+        assertEquals(message, admission.failure.get().getMessage());
+    }
+
+    private void assertCounts(long queueRejections, long totalThrottled, long queueCompletions) {
+        final WorkloadGroupState state = mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1");
+        assertEquals("queue rejections", queueRejections, state.getQueueRejections());
+        assertEquals("throttled", totalThrottled, state.getTotalThrottled());
+        assertEquals("queue completions", queueCompletions, state.getQueueCompletions());
+    }
+
+    // Wires a spy of a shared service into the service under test, for group wg-1 configured as workloadGroup. It reports an
+    // eligible owner that supports queueing, and stubAcquire sets its acquire's verdict. Call it after newDirectQueueService.
+    private WorkloadGroupSharedThrottleService stubbedSharedService(WorkloadGroup workloadGroup) {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        stubClusterStateWithGroup(workloadGroup);
+        when(mockClusterService.getSettings()).thenReturn(Settings.EMPTY);
+        WorkloadGroupSharedThrottleService shared = spy(
+            new WorkloadGroupSharedThrottleService(mockClusterService, mockThreadPool, Mockito.mock(TransportService.class))
+        );
+        doReturn(true).when(shared).hasEligibleOwner();
+        doReturn(true).when(shared).ownersSupportQueueing();
+        workloadGroupService.setSharedThrottleService(shared);
+        return shared;
+    }
+
+    // Completes every probe of shared, queueing or not, with verdict.
+    private static void stubAcquire(WorkloadGroupSharedThrottleService shared, Consumer<ActionListener<Releasable>> verdict) {
+        doAnswer(invocation -> {
+            verdict.accept(invocation.getArgument(4));
+            return null;
+        }).when(shared).acquireAsync(anyString(), anyInt(), anyLong(), anyBoolean(), any());
+    }
+
+    // Only shared_limit=1, with room for one waiting request per bucket.
+    private WorkloadGroup sharedOnlyGroup() {
+        return queueingGroup("wg-1", Settings.builder().put("shared_limit", 1).build(), queueOf(1));
+    }
+
+    // node_limit=nodeLimit and shared_limit=1, so a request the node tier denies goes on to the shared tier.
+    private WorkloadGroup nodeAndSharedGroup(int nodeLimit) {
+        return queueingGroup("wg-1", Settings.builder().put("node_limit", nodeLimit).put("shared_limit", 1).build(), queueOf(5));
+    }
+
+    public void testPendingSharedAcquireWaitsOnlyOnceADenialMovesItToWaiting() {
+        // A pending request is retained beyond queue.size_per_bucket, but it is not queued and counts nowhere in queue.current.
+        // A denial moves it to WAITING, which takes the bucket's one waiting slot, so a second denial gets the queue-full 429,
+        // and an unavailable owner the unavailable one. A grant admits its request without counting it queued or throttled.
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        WorkloadGroupSharedThrottleService shared = stubbedSharedService(sharedOnlyGroup());
+        List<ActionListener<Releasable>> ownerReplies = new ArrayList<>();
+        stubAcquire(shared, ownerReplies::add);
+        WorkloadGroupState state = mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1");
+
+        List<Admission> pending = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            pending.add(admitOrPark(throttleTask("wg-1", i + 1)));
+        }
+        Admission first = pending.get(0);
+        assertEquals(4, ownerReplies.size());
+        assertEquals("all are retained as PENDING_ACQUIRE", 4, queueService.retainedDepth("wg-1"));
         assertEquals(0, queueService.waitingDepth("wg-1"));
-        assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
-        assertEquals("not a queue rejection", 0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getQueueRejections());
+        assertEquals(
+            "the stats report WAITING depth only",
+            0L,
+            workloadGroupService.nodeStats(Set.of("wg-1"), null).getStats().get("wg-1").getQueueCurrent()
+        );
+        assertFalse("a PENDING_ACQUIRE request is not queued", workloadGroupService.isQueued("wg-1", first.task.getId()));
+
+        Releasable sharedPermit = () -> {};
+        ownerReplies.get(0).onFailure(deniedMarker());
+        ownerReplies.get(1).onFailure(deniedMarker());
+        ownerReplies.get(2).onFailure(unavailableMarker());
+        ownerReplies.get(3).onResponse(sharedPermit);
+        assertFalse("the first denial parks its request", first.completed.get());
+        assertTrue("a denial moves it to WAITING, so it is queued", workloadGroupService.isQueued("wg-1", first.task.getId()));
+        assertRejected(pending.get(1), SHARED_QUEUE_FULL);
+        assertRejected(
+            pending.get(2),
+            "Request throttled: workload group [wg-1-name] could not check its shared limit of 1 concurrent requests "
+                + "(cluster-wide throttle unavailable), and its request queue is full."
+        );
+        assertSame("a grant admits its request", sharedPermit, pending.get(3).permit.get());
+        assertTrue("with the throttle charge", pending.get(3).task.isThrottleCounted());
+        assertEquals("only the denial that moved to WAITING is waiting", 1, queueService.waitingDepth("wg-1"));
+        assertEquals(1, queueService.retainedDepth("wg-1"));
+        assertCounts(2, 2, 0);
+        assertEquals("so no wait is recorded yet", 0, state.getQueueWaitTimeMillis());
+
+        // A ticket's grant admits the waiting request, and only that admission ends its wait.
+        assertTrue(queueService.admitWithPermit(groupBucket("wg-1"), () -> {}).isPresent());
+        assertEquals(1, first.completions.get());
+        assertNotNull(first.permit.get());
+        assertTrue(first.task.isThrottleCounted());
+        assertFalse("an admitted request is no longer queued", workloadGroupService.isQueued("wg-1", first.task.getId()));
+        assertEquals("the wait ends exactly once", 1, state.getQueueCompletions());
+        assertEquals(0, queueService.waitingDepth("wg-1"));
+    }
+
+    public void testUnavailableSharedTierParksUntilTheTopUpTicketsIt() {
+        // An unanswered or failed probe parks the request as WAITING instead of rejecting it, and it never runs untracked.
+        // No ticket serves it yet, so the maintenance pass tickets its bucket, and the ticket's grant admits it.
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        WorkloadGroupSharedThrottleService shared = stubbedSharedService(sharedOnlyGroup());
+        WorkloadGroupState state = mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1");
+        for (Exception refusal : List.of(unavailableMarker(), new IllegalStateException("boom"))) {
+            stubAcquire(shared, listener -> listener.onFailure(refusal));
+
+            Admission parked = admitOrPark("wg-1");
+            assertFalse("neither admitted nor rejected after " + refusal, parked.completed.get());
+            assertEquals("it parks as WAITING", 1, queueService.waitingDepth("wg-1"));
+            assertFalse("not admitted, so not counted against a throttle", parked.task.isThrottleCounted());
+            assertEquals(0, state.getTotalThrottled());
+            assertEquals(0, state.getQueueRejections());
+
+            Mockito.clearInvocations(shared);
+            shared.maintain();
+            verify(shared).ensureTickets(groupBucket("wg-1"));
+
+            assertTrue(queueService.admitWithPermit(groupBucket("wg-1"), () -> {}).isPresent());
+            assertEquals(1, parked.completions.get());
+            assertNotNull(parked.permit.get());
+            assertTrue(parked.task.isThrottleCounted());
+            assertEquals(0, queueService.waitingDepth("wg-1"));
+        }
+        assertEquals("each admission ends its wait once", 2, state.getQueueCompletions());
+    }
+
+    public void testNodePermitsAdmitARequestStillWaitingForItsSharedAcquire() {
+        // A new arrival gives a free node permit to a pending request of its bucket, and a completing request hands it its
+        // node permit. The acquire's late outcome then finds the request gone, and a late grant's shared permit is returned.
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        WorkloadGroupSharedThrottleService shared = stubbedSharedService(nodeAndSharedGroup(1));
+        Admission running = admitOrPark("wg-1");
+        assertNotNull("the first request takes the only node permit", running.permit.get());
+        List<ActionListener<Releasable>> ownerReplies = new ArrayList<>();
+        stubAcquire(shared, ownerReplies::add);
+        Admission first = admitOrPark("wg-1");
+        assertEquals("it waits for its shared acquire's outcome", 1, queueService.retainedDepth("wg-1"));
+        assertEquals(0, queueService.waitingDepth("wg-1"));
+
+        // A node_limit increase adds a node permit, which the next arrival gives to the request retained before it.
+        stubClusterStateWithGroup(nodeAndSharedGroup(2));
+        Admission arrival = admitOrPark("wg-1");
+        assertNotNull("the free node permit admits the queued request", first.permit.get());
+        assertTrue(first.task.isThrottleCounted());
+        assertFalse("the arrival waits for its own shared acquire's outcome", arrival.completed.get());
+
+        running.permit.get().close();
+        assertNotNull("the completing request hands its node permit to the arrival", arrival.permit.get());
+        assertTrue(arrival.task.isThrottleCounted());
+        assertEquals(0, queueService.retainedDepth("wg-1"));
+
+        AtomicInteger sharedPermitCloses = new AtomicInteger();
+        ownerReplies.get(0).onResponse(sharedPermitCloses::incrementAndGet);
+        assertEquals("the late grant's unused shared permit is returned", 1, sharedPermitCloses.get());
+        ownerReplies.get(1).onFailure(deniedMarker());
+        assertEquals("a late outcome completes neither request again", 1, first.completions.get());
+        assertEquals(1, arrival.completions.get());
+        assertEquals(0, queueService.retainedDepth("wg-1"));
+        WorkloadGroupState state = mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1");
+        assertEquals(0, state.getTotalThrottled());
+        assertEquals("neither request waited", 0, state.getQueueCompletions());
+
+        // A request the shared tier could not answer parks, and the node permit a completing request hands its bucket admits it.
+        stubAcquire(shared, listener -> listener.onFailure(unavailableMarker()));
+        Admission parked = admitOrPark("wg-1");
+        assertFalse(parked.completed.get());
+        assertEquals(1, queueService.waitingDepth("wg-1"));
+        first.permit.get().close();
+        assertEquals("the freed node permit admits the parked request", 1, parked.completions.get());
+        assertTrue(parked.task.isThrottleCounted());
+        assertCounts(0, 0, 1);
+    }
+
+    public void testSearchPoolRejectionIsPassedThroughAndNeverParks() {
+        // A search-pool rejection of a parkable request's acquire hand-off is the pool's own 429. It is not a shared-limit
+        // denial, so it must not park the request or count a throttle.
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        WorkloadGroupSharedThrottleService shared = stubbedSharedService(sharedOnlyGroup());
+        OpenSearchRejectedExecutionException poolRejection = new OpenSearchRejectedExecutionException("search pool full");
+        stubAcquire(shared, listener -> listener.onFailure(poolRejection));
+
+        Admission rejected = admitOrPark("wg-1");
+        assertSame("the pool's rejection reaches the client unchanged", poolRejection, rejected.failure.get());
+        assertEquals(0, queueService.retainedDepth("wg-1"));
+        WorkloadGroupState state = mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1");
+        assertEquals(0, state.getQueueRejections());
+        assertEquals("not a throttle breach", 0, state.getTotalThrottled());
+    }
+
+    public void testFullRetainedCeilingStillAsksTheOwnerWithoutQueueing() {
+        // A request the full group ceiling cannot retain still asks the owner, so a grant admits it. A denial or an
+        // unavailable shared tier gets the queue-full 429 and counts a queue rejection, since the request would have waited.
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        WorkloadGroupSharedThrottleService shared = stubbedSharedService(sharedOnlyGroup());
+        AtomicInteger noisyAdmissions = new AtomicInteger();
+        for (int i = 0; i < WorkloadGroupQueueSettings.MAX_GROUP_QUEUE_DEPTH; i++) {
+            registerPendingRequest(queueService, "wg-1", "wg-1:username:noisy-" + (i % 10), noisyAdmissions);
+        }
+        Releasable permit = () -> {};
+        stubAcquire(shared, listener -> listener.onResponse(permit));
+        Admission granted = admitOrPark("wg-1");
+        assertSame("a full queue must not reject a request the owner admits", permit, granted.permit.get());
+        assertTrue(granted.task.isThrottleCounted());
+        WorkloadGroupState state = mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1");
+        assertEquals(0, state.getQueueRejections());
+
+        stubAcquire(shared, listener -> listener.onFailure(deniedMarker()));
+        Admission denied = admitOrPark("wg-1");
+        assertEquals(1, denied.completions.get());
+        assertEquals(
+            "Request throttled: workload group [wg-1-name] reached its shared limit of 1 concurrent requests, "
+                + "and its request queue is full.",
+            denied.failure.get().getMessage()
+        );
+        assertEquals(1, state.getQueueRejections());
+
+        stubAcquire(shared, listener -> listener.onFailure(unavailableMarker()));
+        Admission unavailable = admitOrPark("wg-1");
+        assertEquals(1, unavailable.completions.get());
+        assertEquals(
+            "Request throttled: workload group [wg-1-name] could not check its shared limit of 1 concurrent requests "
+                + "(cluster-wide throttle unavailable), and its request queue is full.",
+            unavailable.failure.get().getMessage()
+        );
+        assertEquals(2, state.getQueueRejections());
+        assertEquals(2, state.getTotalThrottled());
+        verify(shared, never()).ensureTickets(anyString());
+    }
+
+    public void testNoEligibleOwnerAdmitsASharedOnlyGroupsWaitingRequestsUntracked() throws Exception {
+        // With no eligible owner, shared_limit counts as unset, so a shared-only group has no tier that applies. The service
+        // loop's sweep runs its WAITING requests untracked, as a new arrival would run, and the release log says why.
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        WorkloadGroupSharedThrottleService shared = stubbedSharedService(sharedOnlyGroup());
+        stubAcquire(shared, listener -> listener.onFailure(deniedMarker()));
+        Admission waiting = admitOrPark("wg-1");
+        assertEquals(1, queueService.waitingDepth("wg-1"));
+        WorkloadGroupState state = mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1");
+        assertEquals(0, state.getQueueCompletions());
+
+        doReturn(false).when(shared).hasEligibleOwner();
+        try (MockLogAppender appender = MockLogAppender.createForLoggers(LogManager.getLogger(WorkloadGroupNodeThrottleService.class))) {
+            appender.addExpectation(
+                new MockLogAppender.SeenEventExpectation(
+                    "the release names the missing owner",
+                    WorkloadGroupNodeThrottleService.class.getName(),
+                    Level.WARN,
+                    "Released 1 queued request(s) for workload group [wg-1]: no node can own its shared_limit bucket."
+                )
+            );
+            workloadGroupService.doRun();
+            appender.assertAllExpectationsMatched();
+        }
+
+        assertEquals(1, waiting.completions.get());
+        assertNotNull(waiting.permit.get());
+        assertFalse("an untracked admission carries no throttle charge", waiting.task.isThrottleCounted());
+        assertEquals(0, queueService.retainedDepth("wg-1"));
+        assertEquals(0, state.getTotalThrottled());
+        assertEquals("the untracked release ends its wait once", 1, state.getQueueCompletions());
     }
 
     public void testInvalidQueueConfigDisablesQueueingButKeepsThrottling() throws IOException {
@@ -2640,14 +3319,21 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
             OpenSearchRejectedExecutionException.class,
             () -> acquireThrottlePermitSync(throttleTask("wg-1"), () -> false)
         );
-        assertTrue(rejection.getMessage(), rejection.getMessage().contains("cluster-wide throttle unavailable"));
+        assertEquals(
+            "Request throttled: workload group [wg-1-name] could not check its shared limit of 1 concurrent requests "
+                + "(cluster-wide throttle unavailable).",
+            rejection.getMessage()
+        );
     }
 
     public void testSharedMonitorDenialAdmitsAndCountsWouldThrottle() {
+        // The shared tier retains a request before it asks the owner, so MONITOR takes the path without a queue, even with
+        // queueing enabled.
         when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
         mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
         Settings throttling = Settings.builder().put("shared_limit", 1).build();
-        stubLocalSharedService(throttledGroup("wg-1", throttling, MutableWorkloadGroupFragment.ResiliencyMode.MONITOR));
+        WorkloadGroupQueueService queueService = newDirectQueueService();
+        stubLocalSharedService(queueingGroup("wg-1", throttling, queueOf(5), MutableWorkloadGroupFragment.ResiliencyMode.MONITOR));
 
         Releasable permit = acquireThrottlePermitSync(throttleTask("wg-1"), () -> false);
         assertNotNull(permit);
@@ -2656,6 +3342,8 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
         assertTrue(second.isThrottleCounted());
         assertEquals(1, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalWouldThrottle());
         assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getTotalThrottled());
+        assertEquals("never parked", 0, queueService.retainedDepth("wg-1"));
+        assertEquals(0, mockWorkloadGroupsStateAccessor.getWorkloadGroupState("wg-1").getQueueRejections());
         permit.close();
     }
 
