@@ -32,7 +32,24 @@
 
 package org.opensearch.repositories.gcs;
 
+import com.google.api.client.googleapis.media.MediaHttpUploader;
+import com.google.api.client.http.AbstractInputStreamContent;
+import com.google.api.client.http.EmptyContent;
+import com.google.api.client.http.HttpBackOffIOExceptionHandler;
+import com.google.api.client.http.HttpBackOffUnsuccessfulResponseHandler;
+import com.google.api.client.http.HttpContent;
+import com.google.api.client.http.HttpExecuteInterceptor;
+import com.google.api.client.http.HttpRequest;
+import com.google.api.client.http.HttpRequestFactory;
+import com.google.api.client.http.HttpRequestInitializer;
+import com.google.api.client.http.HttpResponse;
+import com.google.api.client.http.HttpUnsuccessfulResponseHandler;
+import com.google.api.client.http.InputStreamContent;
+import com.google.api.client.util.BackOff;
+import com.google.api.client.util.ExponentialBackOff;
 import com.google.api.gax.paging.Page;
+import com.google.api.gax.retrying.RetrySettings;
+import com.google.api.services.storage.model.StorageObject;
 import com.google.cloud.BatchResult;
 import com.google.cloud.WriteChannel;
 import com.google.cloud.storage.Blob;
@@ -46,6 +63,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.message.ParameterizedMessage;
 import org.opensearch.ExceptionsHelper;
+import org.opensearch.common.Booleans;
 import org.opensearch.common.SuppressForbidden;
 import org.opensearch.common.blobstore.BlobContainer;
 import org.opensearch.common.blobstore.BlobMetadata;
@@ -55,17 +73,21 @@ import org.opensearch.common.blobstore.DeleteResult;
 import org.opensearch.common.blobstore.support.PlainBlobMetadata;
 import org.opensearch.common.collect.MapBuilder;
 import org.opensearch.common.io.Streams;
+import org.opensearch.common.settings.Setting;
 import org.opensearch.core.common.unit.ByteSizeUnit;
 import org.opensearch.core.common.unit.ByteSizeValue;
 import org.opensearch.secure_sm.AccessController;
 
 import java.io.ByteArrayInputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.WritableByteChannel;
 import java.nio.file.FileAlreadyExistsException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -75,7 +97,9 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
+import static java.net.HttpURLConnection.HTTP_CLIENT_TIMEOUT;
 import static java.net.HttpURLConnection.HTTP_GONE;
+import static java.net.HttpURLConnection.HTTP_INTERNAL_ERROR;
 import static java.net.HttpURLConnection.HTTP_NOT_FOUND;
 import static java.net.HttpURLConnection.HTTP_PRECON_FAILED;
 
@@ -83,11 +107,27 @@ class GoogleCloudStorageBlobStore implements BlobStore {
 
     private static final Logger logger = LogManager.getLogger(GoogleCloudStorageBlobStore.class);
 
+    private static final int HTTP_TOO_MANY_REQUESTS = 429;
+
     // The recommended maximum size of a blob that should be uploaded in a single
     // request. Larger files should be uploaded over multiple requests (this is
     // called "resumable upload")
     // https://cloud.google.com/storage/docs/json_api/v1/how-tos/resumable-upload
     public static final int LARGE_BLOB_THRESHOLD_BYTE_SIZE;
+
+    private static final String RESUMABLE_UPLOAD_CHUNK_SIZE_KEY = "opensearch.repository_gcs.resumable_upload_chunk_size";
+
+    /**
+     * Use resumable uploads stream each chunk from the input stream through MediaHttpUploader
+     * instead of copying it into the SDK's write channel buffer.
+     */
+    static final boolean STREAMING_RESUMABLE_UPLOAD = Booleans.parseBooleanStrict(
+        System.getProperty("opensearch.repository_gcs.streaming_resumable_upload"),
+        false
+    );
+
+    /** Bytes sent per request by streaming resumable uploads. GCS requires a multiple of 256 KiB. */
+    static final int RESUMABLE_UPLOAD_CHUNK_SIZE;
 
     static {
         final String key = "opensearch.repository_gcs.large_blob_threshold_byte_size";
@@ -106,6 +146,18 @@ class GoogleCloudStorageBlobStore implements BlobStore {
             }
             LARGE_BLOB_THRESHOLD_BYTE_SIZE = largeBlobThresholdByteSize;
         }
+
+        final int chunkSize = Setting.parseInt(
+            System.getProperty(RESUMABLE_UPLOAD_CHUNK_SIZE_KEY, String.valueOf(ByteSizeUnit.MB.toBytes(16))),
+            MediaHttpUploader.MINIMUM_CHUNK_SIZE,
+            RESUMABLE_UPLOAD_CHUNK_SIZE_KEY
+        );
+        if (chunkSize % MediaHttpUploader.MINIMUM_CHUNK_SIZE != 0) {
+            throw new IllegalArgumentException(
+                RESUMABLE_UPLOAD_CHUNK_SIZE_KEY + " must be a multiple of 256kb but was [" + chunkSize + "]"
+            );
+        }
+        RESUMABLE_UPLOAD_CHUNK_SIZE = chunkSize;
     }
 
     private final String bucketName;
@@ -270,6 +322,14 @@ class GoogleCloudStorageBlobStore implements BlobStore {
         return LARGE_BLOB_THRESHOLD_BYTE_SIZE;
     }
 
+    boolean isStreamingResumableUploadEnabled() {
+        return STREAMING_RESUMABLE_UPLOAD;
+    }
+
+    int getResumableUploadChunkSize() {
+        return RESUMABLE_UPLOAD_CHUNK_SIZE;
+    }
+
     /**
      * Uploads a blob using the "resumable upload" method (multiple requests, which
      * can be independently retried in case of failure, see
@@ -291,6 +351,13 @@ class GoogleCloudStorageBlobStore implements BlobStore {
             : new Storage.BlobWriteOption[0];
         for (int retry = 0; retry < 3; ++retry) {
             try {
+                if (isStreamingResumableUploadEnabled()) {
+                    // Retrying one chunk within a session happens inside stream client,
+                    // but if the session itself is broken we retry in this loop.
+                    writeBlobResumableStream(blobInfo, inputStream, size, failIfAlreadyExists, buffer);
+                    stats.trackPutOperation();
+                    return;
+                }
                 final WriteChannel writeChannel = AccessController.doPrivilegedChecked(() -> client().writer(blobInfo, writeOptions));
                 /*
                  * It is not enough to wrap the call to Streams#copy, we have to wrap the privileged calls too; this is because Streams#copy
@@ -349,6 +416,236 @@ class GoogleCloudStorageBlobStore implements BlobStore {
         }
         assert storageException != null;
         throw storageException;
+    }
+
+    /**
+     * Upload chunks through {@link MediaHttpUploader}, so no chunk is buffered on the heap.
+     * @param blobInfo the info for the blob to be uploaded
+     * @param inputStream the stream containing the blob data, marked at the start of the blob
+     * @param size expected size of the blob to be written
+     * @param failIfAlreadyExists whether to fail with a 412 if the given blob already exists
+     * @param buffer the common upload buffer to copy chunks to the connection through
+     */
+    private void writeBlobResumableStream(BlobInfo blobInfo, InputStream inputStream, long size, boolean failIfAlreadyExists, byte[] buffer)
+        throws IOException {
+        final com.google.api.services.storage.Storage storage = getResumableUploadStorage(client(), buffer);
+        final InputStreamContent content = new InputStreamContent("application/octet-stream", new RewindToMarkInputStream(inputStream))
+            .setLength(size)
+            .setCloseInputStream(false);
+        try {
+            AccessController.doPrivilegedChecked(() -> {
+                final com.google.api.services.storage.Storage.Objects.Insert insert = storage.objects()
+                    .insert(blobInfo.getBucket(), new StorageObject().setName(blobInfo.getName()), content);
+                insert.setName(blobInfo.getName());
+                insert.setDisableGZipContent(true);
+                if (failIfAlreadyExists) {
+                    insert.setIfGenerationMatch(0L);
+                }
+                insert.getMediaHttpUploader().setDirectUploadEnabled(false).setChunkSize(getResumableUploadChunkSize());
+                insert.executeUnparsed().disconnect();
+            });
+        } catch (final IOException e) {
+            throw StorageException.translate(e);
+        }
+    }
+
+    /**
+     * Returns a JSON API client for one {@link MediaHttpUploader} upload.
+     * It shares the transport, endpoint and request initializer of the SDK client and adds retry handlers.
+     * @param client the SDK client to share transport
+     * @param copyBuffer the buffer to copy chunks to the connection through
+     * @return a JSON API client for one {@link MediaHttpUploader} upload
+     */
+    private static com.google.api.services.storage.Storage getResumableUploadStorage(Storage client, byte[] copyBuffer) {
+        final com.google.api.services.storage.Storage storage = GoogleCloudStorageRetryingInputStream.getStorage(client);
+        final HttpRequestFactory requestFactory = storage.getRequestFactory();
+        final HttpRequestInitializer initializer = requestFactory.getInitializer();
+        final HttpRequestInitializer uploadInitializer = getUploadInitializer(client, copyBuffer, initializer);
+        return new com.google.api.services.storage.Storage.Builder(
+            requestFactory.getTransport(),
+            storage.getJsonFactory(),
+            uploadInitializer
+        ).setRootUrl(storage.getRootUrl())
+            .setServicePath(storage.getServicePath())
+            .setApplicationName(storage.getApplicationName())
+            .build();
+    }
+
+    private static HttpRequestInitializer getUploadInitializer(Storage client, byte[] copyBuffer, HttpRequestInitializer initializer) {
+        final RetrySettings retrySettings = client.getOptions().getRetrySettings();
+        final int numberOfRetries = retrySettings.getMaxAttempts() > 0 ? retrySettings.getMaxAttempts() - 1 : Integer.MAX_VALUE;
+
+        return request -> {
+            if (initializer != null) {
+                initializer.initialize(request);
+            }
+            request.setUnsuccessfulResponseHandler(retryingResponseHandler(request.getUnsuccessfulResponseHandler(), retrySettings));
+            request.setIOExceptionHandler(new HttpBackOffIOExceptionHandler(newBackOff(retrySettings)));
+            request.setInterceptor(copyingContentThroughBuffer(request.getInterceptor(), copyBuffer));
+            request.setNumberOfRetries(numberOfRetries);
+            request.setFollowRedirects(false);
+        };
+    }
+
+    private static HttpUnsuccessfulResponseHandler retryingResponseHandler(
+        HttpUnsuccessfulResponseHandler credentialsHandler,
+        RetrySettings retrySettings
+    ) {
+        final HttpBackOffUnsuccessfulResponseHandler backOffHandler = new HttpBackOffUnsuccessfulResponseHandler(newBackOff(retrySettings))
+            .setBackOffRequired(response -> isRetryable(response.getStatusCode()));
+        return (request, response, supportsRetry) -> {
+            final boolean handled = refreshCredentials(credentialsHandler, request, response, supportsRetry)
+                || backOffHandler.handleResponse(request, response, supportsRetry);
+            if (handled) {
+                queryUploadStatusInsteadOfChunk(request);
+            }
+            return handled;
+        };
+    }
+
+    private static boolean refreshCredentials(
+        HttpUnsuccessfulResponseHandler credentialsHandler,
+        HttpRequest request,
+        HttpResponse response,
+        boolean supportsRetry
+    ) throws IOException {
+        if (credentialsHandler == null) {
+            return false;
+        }
+        final HttpUnsuccessfulResponseHandler handler = request.getUnsuccessfulResponseHandler();
+        final boolean refreshed = credentialsHandler.handleResponse(request, response, supportsRetry);
+        request.setUnsuccessfulResponseHandler(handler);
+        return refreshed;
+    }
+
+    private static HttpExecuteInterceptor copyingContentThroughBuffer(HttpExecuteInterceptor interceptor, byte[] copyBuffer) {
+        return request -> {
+            if (interceptor != null) {
+                interceptor.intercept(request);
+            }
+            if (request.getContent() instanceof AbstractInputStreamContent content) {
+                request.setContent(new BufferedHttpContent(content, copyBuffer));
+            }
+        };
+    }
+
+    private static boolean isRetryable(int statusCode) {
+        return statusCode == HTTP_CLIENT_TIMEOUT || statusCode == HTTP_TOO_MANY_REQUESTS || statusCode >= HTTP_INTERNAL_ERROR;
+    }
+
+    private static void queryUploadStatusInsteadOfChunk(HttpRequest request) {
+        final String contentRange = request.getHeaders().getContentRange();
+        if (contentRange != null && contentRange.startsWith("bytes */") == false) {
+            request.setContent(new EmptyContent());
+            request.getHeaders().setContentRange("bytes */" + contentRange.substring(contentRange.lastIndexOf('/') + 1));
+        }
+    }
+
+    private static BackOff newBackOff(RetrySettings retrySettings) {
+        final int initialIntervalMillis = toMillis(retrySettings.getInitialRetryDelayDuration());
+        final Duration totalTimeout = retrySettings.getTotalTimeoutDuration();
+        return new ExponentialBackOff.Builder().setInitialIntervalMillis(initialIntervalMillis)
+            .setMultiplier(Math.max(1.0d, retrySettings.getRetryDelayMultiplier()))
+            .setMaxIntervalMillis(Math.max(initialIntervalMillis, toMillis(retrySettings.getMaxRetryDelayDuration())))
+            .setMaxElapsedTimeMillis(totalTimeout.isZero() || totalTimeout.isNegative() ? Integer.MAX_VALUE : toMillis(totalTimeout))
+            .build();
+    }
+
+    private static int toMillis(Duration duration) {
+        return (int) Math.clamp(duration.toMillis(), 1L, Integer.MAX_VALUE);
+    }
+
+    /** Writes input stream content through the given buffer. */
+    private record BufferedHttpContent(AbstractInputStreamContent content, byte[] buffer) implements HttpContent {
+
+        @Override
+        public long getLength() throws IOException {
+            return content.getLength();
+        }
+
+        @Override
+        public String getType() {
+            return content.getType();
+        }
+
+        @Override
+        public boolean retrySupported() {
+            return content.retrySupported();
+        }
+
+        @Override
+        public void writeTo(OutputStream out) throws IOException {
+            final InputStream in = content.getInputStream();
+            try {
+                org.opensearch.common.util.io.Streams.copy(in, out, buffer, false);
+            } finally {
+                if (content.getCloseInputStream()) {
+                    in.close();
+                }
+            }
+        }
+    }
+
+    /** Gives a caller its own mark on a stream. */
+    static final class RewindToMarkInputStream extends FilterInputStream {
+
+        private long position;
+        private long markedPosition;
+
+        RewindToMarkInputStream(InputStream in) {
+            super(in);
+        }
+
+        @Override
+        public int read() throws IOException {
+            final int b = in.read();
+            if (b != -1) {
+                position++;
+            }
+            return b;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            if (len == 0) {
+                return 0;
+            }
+            final int n = in.read(b, off, len);
+            if (n > 0) {
+                position += n;
+            }
+            return n;
+        }
+
+        @Override
+        public long skip(long n) throws IOException {
+            final long skipped = in.skip(n);
+            if (skipped > 0) {
+                position += skipped;
+            }
+            return skipped;
+        }
+
+        @Override
+        public boolean markSupported() {
+            return true;
+        }
+
+        @Override
+        public void mark(int ignore) {
+            markedPosition = position;
+        }
+
+        @Override
+        public void reset() throws IOException {
+            in.reset();
+            position = 0;
+            in.skipNBytes(markedPosition);
+            position = markedPosition;
+        }
+
+        @Override
+        public void close() {}
     }
 
     /**

@@ -60,6 +60,7 @@ import org.opensearch.repositories.blobstore.AbstractBlobContainerRetriesTestCas
 import org.opensearch.repositories.blobstore.OpenSearchMockAPIBasedRepositoryIntegTestCase;
 import org.opensearch.rest.RestUtils;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetSocketAddress;
@@ -125,6 +126,14 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
         final @Nullable Boolean disableChunkedEncoding,
         final @Nullable ByteSizeValue bufferSize
     ) {
+        return createBlobContainer(maxRetries, readTimeout, false);
+    }
+
+    private BlobContainer createBlobContainer(
+        final @Nullable Integer maxRetries,
+        final @Nullable TimeValue readTimeout,
+        final boolean streamingResumableUpload
+    ) {
         final Settings.Builder clientSettings = Settings.builder();
         final String client = randomAlphaOfLength(5).toLowerCase(Locale.ROOT);
         clientSettings.put(ENDPOINT_SETTING.getConcreteSettingForNamespace(client).getKey(), httpServerUrl());
@@ -175,7 +184,12 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
             "repo",
             service,
             randomIntBetween(1, 8) * 1024
-        );
+        ) {
+            @Override
+            boolean isStreamingResumableUploadEnabled() {
+                return streamingResumableUpload;
+            }
+        };
 
         return new GoogleCloudStorageBlobContainer(BlobPath.cleanPath(), blobStore);
     }
@@ -295,6 +309,14 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
     }
 
     public void testWriteLargeBlob() throws IOException {
+        writeLargeBlob(false);
+    }
+
+    public void testWriteLargeBlobStreaming() throws IOException {
+        writeLargeBlob(true);
+    }
+
+    private void writeLargeBlob(boolean streamingResumableUpload) throws IOException {
         final int defaultChunkSize = Math.toIntExact(ByteSizeValue.parseBytesSizeValue("16mb", "aaa").getBytes());
         final int nbChunks = randomIntBetween(3, 5);
         final int lastChunkSize = randomIntBetween(1, defaultChunkSize - 1);
@@ -399,7 +421,7 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
                     assertThat(new BytesArray(data, rangeStart, rangeEnd - rangeStart + 1), is(requestBody));
                     bytesReceived.updateAndGet(existing -> Math.max(existing, rangeEnd));
 
-                    if (contentRange.size() != null) {
+                    if (contentRange.size() != null && rangeEnd + 1 == contentRange.size()) {
                         exchange.getResponseHeaders().add("x-goog-stored-content-length", String.valueOf(bytesReceived.get() + 1));
                         exchange.sendResponseHeaders(RestStatus.OK.getStatus(), -1);
                         return;
@@ -419,7 +441,7 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
 
         final TimeValue readTimeout = allowReadTimeout.get() ? TimeValue.timeValueSeconds(3) : null;
 
-        final BlobContainer blobContainer = createBlobContainer(nbErrors + 1, readTimeout, null, null);
+        final BlobContainer blobContainer = createBlobContainer(nbErrors + 1, readTimeout, streamingResumableUpload);
         try (InputStream stream = new InputStreamIndexInput(new ByteArrayIndexInput("desc", data), data.length)) {
             blobContainer.writeBlob("write_large_blob", stream, data.length, false);
         }
@@ -427,6 +449,67 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
         assertThat(countInits.get(), equalTo(0));
         assertThat(countUploads.get(), equalTo(0));
         assertThat(allow410Gone.get(), is(false));
+    }
+
+    /**
+     * The streaming upload has to resend from the byte the server reports, so the stored blob still matches the data.
+     */
+    public void testWriteLargeBlobStreamingResumesPartialChunks() throws IOException {
+        final int chunkSize = GoogleCloudStorageBlobStore.RESUMABLE_UPLOAD_CHUNK_SIZE;
+        final byte[] data = randomBytes(chunkSize * randomIntBetween(1, 2) + randomIntBetween(1, chunkSize - 1));
+        final ByteArrayOutputStream stored = new ByteArrayOutputStream(data.length);
+        final AtomicInteger rejectedChunks = new AtomicInteger();
+        final AtomicInteger truncatedChunks = new AtomicInteger();
+
+        httpServer.createContext("/upload/storage/v1/b/bucket/o", safeHandler(exchange -> {
+            final byte[] body = BytesReference.toBytes(Streams.readFully(exchange.getRequestBody()));
+            final Map<String, String> params = new HashMap<>();
+            RestUtils.decodeQueryString(exchange.getRequestURI().getQuery(), 0, params);
+            assertThat(params.get("uploadType"), equalTo("resumable"));
+
+            if ("POST".equals(exchange.getRequestMethod())) {
+                assertThat(params.get("name"), equalTo("write_large_blob_partial"));
+                exchange.getResponseHeaders()
+                    .add("Location", httpServerUrl() + "/upload/storage/v1/b/bucket/o?uploadType=resumable&upload_id=partial");
+                exchange.sendResponseHeaders(RestStatus.OK.getStatus(), -1);
+                return;
+            }
+
+            final var contentRange = ContentHttpHeadersParser.parseContentRangeHeader(
+                exchange.getRequestHeaders().getFirst("Content-Range")
+            );
+            assertNotNull(contentRange);
+
+            if (contentRange.hasRange()) {
+                assertThat(contentRange.start(), equalTo(stored.size()));
+                assertThat(contentRange.end() + 1 - contentRange.start(), equalTo(body.length));
+                if (rejectedChunks.get() < 3 && randomBoolean()) {
+                    rejectedChunks.incrementAndGet();
+                    exchange.sendResponseHeaders(randomFrom(HttpStatus.SC_TOO_MANY_REQUESTS, HttpStatus.SC_SERVICE_UNAVAILABLE), -1);
+                    return;
+                }
+                final boolean truncate = truncatedChunks.get() < 3 && body.length > 1 && randomBoolean();
+                if (truncate) {
+                    truncatedChunks.incrementAndGet();
+                }
+                stored.write(body, 0, truncate ? randomIntBetween(0, body.length - 1) : body.length);
+            }
+
+            if (stored.size() == data.length) {
+                exchange.sendResponseHeaders(RestStatus.OK.getStatus(), -1);
+                return;
+            }
+            if (stored.size() > 0) {
+                exchange.getResponseHeaders().add("Range", "bytes=0-" + (stored.size() - 1));
+            }
+            exchange.sendResponseHeaders(308, -1);
+        }));
+
+        final BlobContainer blobContainer = createBlobContainer(3, null, true);
+        try (InputStream stream = new InputStreamIndexInput(new ByteArrayIndexInput("desc", data), data.length)) {
+            blobContainer.writeBlob("write_large_blob_partial", stream, data.length, false);
+        }
+        assertArrayEquals(data, stored.toByteArray());
     }
 
     private HttpHandler safeHandler(HttpHandler handler) {

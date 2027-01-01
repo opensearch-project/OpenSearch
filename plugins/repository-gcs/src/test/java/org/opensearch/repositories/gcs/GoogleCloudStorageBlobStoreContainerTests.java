@@ -42,9 +42,12 @@ import com.google.cloud.storage.StorageException;
 import org.opensearch.common.blobstore.BlobContainer;
 import org.opensearch.common.blobstore.BlobPath;
 import org.opensearch.common.blobstore.BlobStore;
+import org.opensearch.common.lucene.store.ByteArrayIndexInput;
+import org.opensearch.common.lucene.store.InputStreamIndexInput;
 import org.opensearch.test.OpenSearchTestCase;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.Arrays;
 import java.util.List;
 
@@ -106,5 +109,47 @@ public class GoogleCloudStorageBlobStoreContainerTests extends OpenSearchTestCas
             IOException e = expectThrows(IOException.class, () -> container.deleteBlobsIgnoringIfNotExists(blobs));
             assertThat(e.getCause(), instanceOf(StorageException.class));
         }
+    }
+
+    public void testRewindToMarkInputStreamResetsToOwnMark() throws IOException {
+        final byte[] data = randomByteArrayOfLength(randomIntBetween(10, 1 << 16));
+        final InputStream stream = new GoogleCloudStorageBlobStore.RewindToMarkInputStream(markedStream(data));
+
+        int chunkStart = 0;
+        while (chunkStart < data.length) {
+            final int chunkEnd = randomIntBetween(chunkStart + 1, data.length);
+            stream.mark(1);
+            assertArrayEquals(Arrays.copyOfRange(data, chunkStart, chunkEnd), stream.readNBytes(chunkEnd - chunkStart));
+
+            final int resumeAt = randomIntBetween(chunkStart, chunkEnd);
+            stream.reset();
+            assertEquals(resumeAt - chunkStart, stream.skip(resumeAt - chunkStart));
+            assertArrayEquals(Arrays.copyOfRange(data, resumeAt, chunkEnd), stream.readNBytes(chunkEnd - resumeAt));
+            chunkStart = chunkEnd;
+        }
+        assertEquals(-1, stream.read());
+    }
+
+    /**
+     * The blobs own mark still points at its start after the uploader moved its mark.
+     */
+    public void testRewindToMarkInputStreamRestartsFromWrappedMark() throws IOException {
+        final byte[] data = randomByteArrayOfLength(randomIntBetween(10, 1000));
+        final InputStream blob = markedStream(data);
+
+        final InputStream firstAttempt = new GoogleCloudStorageBlobStore.RewindToMarkInputStream(blob);
+        firstAttempt.readNBytes(randomIntBetween(1, data.length / 2));
+        firstAttempt.mark(1);
+        firstAttempt.readNBytes(randomIntBetween(1, data.length / 2));
+        firstAttempt.close();
+
+        blob.reset();
+        assertArrayEquals(data, new GoogleCloudStorageBlobStore.RewindToMarkInputStream(blob).readAllBytes());
+    }
+
+    private static InputStream markedStream(byte[] data) {
+        final InputStream stream = new InputStreamIndexInput(new ByteArrayIndexInput("test", data), data.length);
+        stream.mark(Integer.MAX_VALUE);
+        return stream;
     }
 }
