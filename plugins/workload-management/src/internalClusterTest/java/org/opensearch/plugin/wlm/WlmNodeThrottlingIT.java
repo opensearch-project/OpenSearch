@@ -9,6 +9,8 @@
 package org.opensearch.plugin.wlm;
 
 import org.opensearch.action.ActionRequest;
+import org.opensearch.action.ActionRunnable;
+import org.opensearch.action.main.MainRequest;
 import org.opensearch.action.search.CreatePitAction;
 import org.opensearch.action.search.CreatePitRequest;
 import org.opensearch.action.search.DeletePitAction;
@@ -23,12 +25,18 @@ import org.opensearch.action.support.WriteRequest;
 import org.opensearch.cluster.metadata.WorkloadGroup;
 import org.opensearch.common.action.ActionFuture;
 import org.opensearch.common.settings.Settings;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.action.ActionResponse;
 import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.core.rest.RestStatus;
+import org.opensearch.core.tasks.TaskId;
 import org.opensearch.index.query.InnerHitBuilder;
+import org.opensearch.index.query.MatchAllQueryBuilder;
+import org.opensearch.index.query.ParentTaskQueryRewriteContext;
+import org.opensearch.index.query.QueryBuilder;
 import org.opensearch.index.query.QueryBuilders;
+import org.opensearch.index.query.QueryRewriteContext;
 import org.opensearch.indices.TermsLookup;
 import org.opensearch.plugin.wlm.rule.WorkloadGroupFeatureType;
 import org.opensearch.plugins.ActionPlugin;
@@ -40,9 +48,13 @@ import org.opensearch.script.Script;
 import org.opensearch.script.ScriptType;
 import org.opensearch.search.builder.PointInTimeBuilder;
 import org.opensearch.search.collapse.CollapseBuilder;
+import org.opensearch.tasks.CancellableTask;
 import org.opensearch.tasks.Task;
+import org.opensearch.tasks.TaskManager;
 import org.opensearch.test.OpenSearchIntegTestCase;
+import org.opensearch.transport.TransportService;
 import org.opensearch.transport.client.Client;
+import org.opensearch.transport.client.ParentTaskAssigningClient;
 import org.opensearch.wlm.MutableWorkloadGroupFragment;
 import org.opensearch.wlm.ResourceType;
 import org.opensearch.wlm.WorkloadGroupTask;
@@ -54,7 +66,11 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 
 import static org.opensearch.index.query.QueryBuilders.scriptQuery;
 import static org.opensearch.test.hamcrest.OpenSearchAssertions.assertAcked;
@@ -506,6 +522,29 @@ public class WlmNodeThrottlingIT extends WlmThrottlingIntegTestCase {
             getThrottled(workloadGroupId)
         );
 
+        // A plugin can use the callback client to inherit the same permit as the built-in terms lookup.
+        final SearchResponse pluginRewrite = client().prepareSearch(indexName)
+            .setQuery(rewriteWithNestedSearch(indexName, UnaryOperator.identity()))
+            .execute()
+            .actionGet(TIMEOUT);
+        assertEquals(RestStatus.OK, pluginRewrite.status());
+        assertEquals(throttledBefore, getThrottled(workloadGroupId));
+
+        final Client pluginClient = client();
+        final SearchResponse pluginClientRewrite = client().prepareSearch(indexName)
+            .setQuery(rewriteWithNestedSearch(indexName, ignored -> pluginClient))
+            .execute()
+            .actionGet(TIMEOUT);
+        assertEquals(RestStatus.OK, pluginClientRewrite.status());
+        assertEquals("a plugin's own rewrite client must share the outer permit", throttledBefore, getThrottled(workloadGroupId));
+
+        final SearchResponse delayed = pluginClient.prepareSearch(indexName)
+            .setQuery(rewriteWithDeferredSearch(pluginClient, indexName))
+            .execute()
+            .actionGet(TIMEOUT);
+        assertEquals(RestStatus.OK, delayed.status());
+        assertEquals("a deferred plugin search must share the outer permit", throttledBefore, getThrottled(workloadGroupId));
+
         // A genuinely concurrent request is still rejected, so the exemption didn't disable throttling.
         List<ScriptedBlockPlugin> plugins = initBlockFactory();
         ActionFuture<SearchResponse> blocked;
@@ -523,6 +562,184 @@ public class WlmNodeThrottlingIT extends WlmThrottlingIntegTestCase {
             disableBlocks(plugins);
         }
         assertNotNull(blocked.actionGet(TIMEOUT));
+    }
+
+    private static final String REWRITE_INDEX = "rewrite-orders";
+    private static final String REWRITE_GROUP = "rewrite-group";
+
+    private void setUpRewriteBucket() throws Exception {
+        setWlmMode("enabled");
+        updateWorkloadGroupInClusterState(PUT, createThrottledWorkloadGroup("review_group", REWRITE_GROUP, 1));
+        createRule(
+            "rewrite-rule",
+            "rewrite index",
+            REWRITE_INDEX,
+            AutoTaggingRegistry.getFeatureType(WorkloadGroupFeatureType.NAME),
+            REWRITE_GROUP
+        );
+        indexDocument(REWRITE_INDEX);
+        assertBusy(() -> {
+            final long before = getCompletions(REWRITE_GROUP);
+            client().prepareSearch(REWRITE_INDEX).get();
+            assertTrue(getCompletions(REWRITE_GROUP) > before);
+        }, 30, TimeUnit.SECONDS);
+    }
+
+    private void assertRewriteAdmitted(QueryBuilder query) throws Exception {
+        setUpRewriteBucket();
+        final long before = getThrottled(REWRITE_GROUP);
+        assertEquals(RestStatus.OK, client().prepareSearch(REWRITE_INDEX).setQuery(query).execute().actionGet(TIMEOUT).status());
+        assertEquals(before, getThrottled(REWRITE_GROUP));
+    }
+
+    public void testRewritePermitFilteredClient() throws Exception {
+        final Client filtered = client().filterWithHeader(Map.of("X-Opaque-Id", "rewrite"));
+        assertRewriteAdmitted(rewriteWithNestedSearch(REWRITE_INDEX, ignored -> filtered));
+    }
+
+    public void testRewritePermitStashedContext() throws Exception {
+        final Client plugin = client();
+        assertRewriteAdmitted(onRewrite(context -> context.registerAsyncAction((ignored, listener) -> {
+            try (final ThreadContext.StoredContext stash = plugin.threadPool().getThreadContext().stashContext()) {
+                search(plugin, REWRITE_INDEX, listener);
+            }
+        })));
+    }
+
+    public void testRewritePermitStashedOrigin() throws Exception {
+        final Client plugin = client();
+        assertRewriteAdmitted(onRewrite(context -> context.registerAsyncAction((ignored, listener) -> {
+            try (final ThreadContext.StoredContext stash = plugin.threadPool().getThreadContext().stashWithOrigin("test-plugin")) {
+                search(plugin, REWRITE_INDEX, listener);
+            }
+        })));
+    }
+
+    public void testRewritePermitDifferentPrincipalSameGroupBucket() throws Exception {
+        final Client plugin = client();
+        assertRewriteAdmitted(onRewrite(context -> context.registerAsyncAction((ignored, listener) -> {
+            final ThreadContext headers = plugin.threadPool().getThreadContext();
+            try (final ThreadContext.StoredContext saved = headers.newStoredContext(false)) {
+                headers.putHeader(TestPrincipalPlugin.TEST_PRINCIPAL_HEADER, principal("plugin"));
+                assertNotNull(ParentTaskQueryRewriteContext.getRewriteParentTaskId(headers));
+                search(plugin, REWRITE_INDEX, listener);
+            }
+        })));
+    }
+
+    public void testRewritePermitPluginMultiSearch() throws Exception {
+        final Client plugin = client();
+        assertRewriteAdmitted(onRewrite(context -> context.registerAsyncAction((ignored, listener) -> {
+            plugin.prepareMultiSearch().add(plugin.prepareSearch(REWRITE_INDEX)).execute(ActionListener.wrap(response -> {
+                final var item = response.getResponses()[0];
+                if (item.isFailure()) {
+                    listener.onFailure(item.getFailure());
+                } else {
+                    listener.onResponse(null);
+                }
+            }, listener::onFailure));
+        })));
+    }
+
+    public void testRewritePermitPluginTransportParent() throws Exception {
+        final Client plugin = client();
+        final TransportService transport = internalCluster().getInstance(TransportService.class);
+        final TaskManager tasks = transport.getTaskManager();
+        assertRewriteAdmitted(onRewrite(context -> context.registerAsyncAction((ignored, listener) -> {
+            final MainRequest request = new MainRequest();
+            request.setParentTask(ParentTaskQueryRewriteContext.getRewriteParentTaskId(plugin.threadPool().getThreadContext()));
+            final Task intermediate = tasks.register("transport", "test:plugin", request);
+            final TaskId id = new TaskId(transport.getLocalNode().getId(), intermediate.getId());
+            search(
+                new ParentTaskAssigningClient(plugin, id),
+                REWRITE_INDEX,
+                ActionListener.runBefore(listener, () -> tasks.unregister(intermediate))
+            );
+        })));
+    }
+
+    public void testRewritePermitCancellationReachesPluginSearch() throws Exception {
+        final Client plugin = client();
+        assertNestedSearchCancelled(ignored -> plugin);
+    }
+
+    public void testRewritePermitCancellationReachesCallbackClientSearch() throws Exception {
+        assertNestedSearchCancelled(UnaryOperator.identity());
+    }
+
+    private void assertNestedSearchCancelled(UnaryOperator<Client> selectClient) throws Exception {
+        setUpRewriteBucket();
+        final Client plugin = client();
+        final ThreadContext headers = plugin.threadPool().getThreadContext();
+        final TaskManager tasks = internalCluster().getInstance(TransportService.class).getTaskManager();
+        final AtomicReference<TaskId> outerId = new AtomicReference<>();
+        final AtomicReference<CancellableTask> inner = new AtomicReference<>();
+        final AtomicReference<ActionListener<?>> pending = new AtomicReference<>();
+        final CountDownLatch started = new CountDownLatch(1);
+        final QueryBuilder innerQuery = onRewrite(context -> context.registerAsyncAction((ignored, listener) -> {
+            inner.set((CancellableTask) tasks.getLocalTask(ParentTaskQueryRewriteContext.getRewriteParentTaskId(headers)));
+            pending.set(listener);
+            started.countDown();
+        }));
+        final QueryBuilder outerQuery = onRewrite(context -> context.registerAsyncAction((rewriteClient, listener) -> {
+            outerId.set(ParentTaskQueryRewriteContext.getRewriteParentTaskId(headers));
+            selectClient.apply(rewriteClient)
+                .prepareSearch(REWRITE_INDEX)
+                .setQuery(innerQuery)
+                .execute(ActionListener.map(listener, response -> null));
+        }));
+        final ActionFuture<SearchResponse> outer = plugin.prepareSearch(REWRITE_INDEX).setQuery(outerQuery).execute();
+        try {
+            assertTrue(started.await(30, TimeUnit.SECONDS));
+            assertNotNull(inner.get());
+            final var cancellation = plugin.admin().cluster().prepareCancelTasks().setTaskId(outerId.get()).waitForCompletion(false).get();
+            cancellation.rethrowFailures("cancel outer rewrite");
+            assertTrue(((CancellableTask) tasks.getLocalTask(outerId.get())).isCancelled());
+            assertBusy(() -> assertTrue("cancelling the outer search should cancel its pending nested search", inner.get().isCancelled()));
+        } finally {
+            if (pending.get() != null) {
+                pending.get().onResponse(null);
+            }
+        }
+        expectThrows(Exception.class, () -> outer.actionGet(TIMEOUT));
+    }
+
+    private static QueryBuilder rewriteWithNestedSearch(String index, UnaryOperator<Client> selectClient) {
+        return onRewrite(context -> context.registerAsyncAction((client, listener) -> search(selectClient.apply(client), index, listener)));
+    }
+
+    private static QueryBuilder rewriteWithDeferredSearch(Client pluginClient, String index) {
+        return onRewrite(context -> {
+            final CountDownLatch callbackReturned = new CountDownLatch(1);
+            context.registerAsyncAction((ignored, listener) -> {
+                final Runnable worker = ActionRunnable.wrap(listener, completion -> {
+                    if (callbackReturned.await(30, TimeUnit.SECONDS) == false) {
+                        throw new IllegalStateException("rewrite callback did not return");
+                    }
+                    search(pluginClient, index, completion);
+                });
+                pluginClient.threadPool().generic().execute(worker);
+            });
+            // Rewrite invokes callbacks in order. Release the worker once the first callback's context scope has closed.
+            context.registerAsyncAction((ignored, listener) -> {
+                callbackReturned.countDown();
+                listener.onResponse(null);
+            });
+        });
+    }
+
+    private static void search(Client client, String index, ActionListener<?> completion) {
+        client.prepareSearch(index).execute(ActionListener.map(completion, response -> null));
+    }
+
+    private static QueryBuilder onRewrite(Consumer<QueryRewriteContext> registerActions) {
+        return new MatchAllQueryBuilder() {
+            @Override
+            protected QueryBuilder doRewrite(QueryRewriteContext context) {
+                registerActions.accept(context);
+                return new MatchAllQueryBuilder();
+            }
+        };
     }
 
     public void testCollapseExpansionSearchIsNotChargedASecondPermit() throws Exception {

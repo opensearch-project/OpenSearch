@@ -46,9 +46,14 @@ import org.opensearch.action.admin.indices.alias.IndicesAliasesRequest.AliasActi
 import org.opensearch.action.admin.indices.stats.CommonStatsFlags;
 import org.opensearch.action.admin.indices.stats.CommonStatsFlags.Flag;
 import org.opensearch.action.admin.indices.stats.IndexShardStats;
+import org.opensearch.action.search.MultiSearchAction;
+import org.opensearch.action.search.MultiSearchRequest;
+import org.opensearch.action.search.MultiSearchResponse;
 import org.opensearch.action.search.SearchRequest;
+import org.opensearch.action.search.SearchTask;
 import org.opensearch.action.search.SearchType;
 import org.opensearch.action.support.IndicesOptions;
+import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.cluster.ClusterName;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.IndexGraveyard;
@@ -60,11 +65,13 @@ import org.opensearch.common.lucene.index.OpenSearchDirectoryReader.DelegatingCa
 import org.opensearch.common.settings.Setting;
 import org.opensearch.common.settings.Settings;
 import org.opensearch.common.unit.TimeValue;
+import org.opensearch.common.util.concurrent.ThreadContext;
 import org.opensearch.common.util.io.IOUtils;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.Strings;
 import org.opensearch.core.index.Index;
 import org.opensearch.core.index.shard.ShardId;
+import org.opensearch.core.tasks.TaskId;
 import org.opensearch.core.util.FileSystemUtils;
 import org.opensearch.env.NodeEnvironment;
 import org.opensearch.env.ShardLock;
@@ -84,7 +91,9 @@ import org.opensearch.index.engine.exec.EngineBackedIndexerFactory;
 import org.opensearch.index.mapper.KeywordFieldMapper;
 import org.opensearch.index.mapper.Mapper;
 import org.opensearch.index.mapper.MapperService;
+import org.opensearch.index.query.ParentTaskQueryRewriteContext;
 import org.opensearch.index.query.QueryBuilders;
+import org.opensearch.index.query.QueryRewriteContext;
 import org.opensearch.index.search.stats.SearchStats;
 import org.opensearch.index.shard.IllegalIndexShardStateException;
 import org.opensearch.index.shard.IndexShard;
@@ -106,10 +115,15 @@ import org.opensearch.search.internal.SearchContext;
 import org.opensearch.search.internal.ShardSearchRequest;
 import org.opensearch.search.query.QueryPhase;
 import org.opensearch.search.query.QueryPhaseExecutionException;
+import org.opensearch.tasks.Task;
+import org.opensearch.tasks.TaskManager;
 import org.opensearch.test.IndexSettingsModule;
 import org.opensearch.test.OpenSearchSingleNodeTestCase;
 import org.opensearch.test.TestSearchContext;
 import org.opensearch.test.hamcrest.RegexMatcher;
+import org.opensearch.transport.TransportService;
+import org.opensearch.transport.client.Client;
+import org.opensearch.transport.client.node.NodeClient;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -124,7 +138,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -143,6 +159,145 @@ public class IndicesServiceTests extends OpenSearchSingleNodeTestCase {
 
     public IndicesService getIndicesService() {
         return getInstanceFromNode(IndicesService.class);
+    }
+
+    public void testRewriteContextWithoutParentDoesNotInstallOne() {
+        final ThreadContext context = client().threadPool().getThreadContext();
+        for (final TaskId parentId : new TaskId[] { null, TaskId.EMPTY_TASK_ID }) {
+            final QueryRewriteContext rewrite = getIndicesService().getRewriteContext(System::currentTimeMillis, parentId);
+            final AtomicBoolean completed = new AtomicBoolean();
+            rewrite.registerAsyncAction((client, listener) -> {
+                assertNull(ParentTaskQueryRewriteContext.getRewriteParentTaskId(context));
+                listener.onResponse(null);
+            });
+            rewrite.executeAsyncActions(ActionListener.wrap(result -> completed.set(true), exception -> fail(exception.toString())));
+            assertTrue(completed.get());
+        }
+    }
+
+    public void testRewriteParentContextIsRestoredOnAsyncActionCompletion() {
+        final ThreadContext context = client().threadPool().getThreadContext();
+        final TaskId parentId = new TaskId("local", 1);
+        for (final boolean fail : new boolean[] { false, true }) {
+            final QueryRewriteContext rewrite = getIndicesService().getRewriteContext(System::currentTimeMillis, parentId);
+            final RuntimeException failure = new RuntimeException("rewrite failed");
+            final AtomicBoolean completed = new AtomicBoolean();
+            rewrite.registerAsyncAction((client, listener) -> {
+                assertEquals(parentId, ParentTaskQueryRewriteContext.getRewriteParentTaskId(context));
+                if (fail) {
+                    listener.onFailure(failure);
+                } else {
+                    listener.onResponse(null);
+                }
+                assertEquals(parentId, ParentTaskQueryRewriteContext.getRewriteParentTaskId(context));
+            });
+
+            assertNull(ParentTaskQueryRewriteContext.getRewriteParentTaskId(context));
+            rewrite.executeAsyncActions(ActionListener.wrap(result -> {
+                assertFalse(fail);
+                assertNull(ParentTaskQueryRewriteContext.getRewriteParentTaskId(context));
+                completed.set(true);
+            }, exception -> {
+                assertTrue(fail);
+                assertSame(failure, exception);
+                assertNull(ParentTaskQueryRewriteContext.getRewriteParentTaskId(context));
+                completed.set(true);
+            }));
+            assertTrue(completed.get());
+            assertNull(ParentTaskQueryRewriteContext.getRewriteParentTaskId(context));
+        }
+    }
+
+    public void testReusingSearchRequestDoesNotRetainRewriteParent() {
+        final TransportService transport = getInstanceFromNode(TransportService.class);
+        final TaskManager tasks = transport.getTaskManager();
+        final Task parent = tasks.register("transport", "test:rewrite", new SearchRequest());
+        final TaskId parentId = new TaskId(transport.getLocalNode().getId(), parent.getId());
+        final Client plugin = client().filterWithHeader(Map.of("X-Opaque-Id", "plugin-search"));
+        try {
+            for (final boolean useSuppliedClient : List.of(false, true)) {
+                for (final TaskId explicit : List.of(TaskId.EMPTY_TASK_ID, new TaskId("other-node", 99))) {
+                    assertSearchParentOnReuse(plugin, parentId, explicit, useSuppliedClient);
+                }
+            }
+            assertMultiSearchParentOnReuse(parentId);
+        } finally {
+            tasks.unregister(parent);
+        }
+    }
+
+    private void assertMultiSearchParentOnReuse(TaskId parentId) {
+        final NodeClient node = getInstanceFromNode(NodeClient.class);
+        final MultiSearchRequest request = new MultiSearchRequest().add(new SearchRequest());
+        final QueryRewriteContext rewrite = getIndicesService().getRewriteContext(System::currentTimeMillis, parentId);
+        final AtomicReference<Task> firstTask = new AtomicReference<>();
+        rewrite.registerAsyncAction(
+            (ignored, listener) -> firstTask.set(
+                node.executeLocally(MultiSearchAction.INSTANCE, request, ActionListener.map(listener, response -> null))
+            )
+        );
+        final PlainActionFuture<Void> completed = PlainActionFuture.newFuture();
+        rewrite.executeAsyncActions(completed);
+        completed.actionGet();
+        final PlainActionFuture<MultiSearchResponse> second = PlainActionFuture.newFuture();
+        final Task secondTask = node.executeLocally(MultiSearchAction.INSTANCE, request, second);
+        second.actionGet();
+        assertEquals(parentId, firstTask.get().getParentTaskId());
+        assertFalse(secondTask.getParentTaskId().isSet());
+        assertFalse(request.getParentTask().isSet());
+    }
+
+    private void assertSearchParentOnReuse(Client plugin, TaskId parentId, TaskId explicit, boolean useSuppliedClient) {
+        final List<TaskId> observed = new ArrayList<>();
+        final SearchRequest nested = new SearchRequest() {
+            @Override
+            public SearchTask createTask(long id, String type, String action, TaskId parent, Map<String, String> headers) {
+                observed.add(parent);
+                return super.createTask(id, type, action, parent, headers);
+            }
+        };
+        nested.setParentTask(explicit);
+        final QueryRewriteContext rewrite = getIndicesService().getRewriteContext(System::currentTimeMillis, parentId);
+        final AtomicReference<Runnable> deferred = new AtomicReference<>();
+        rewrite.registerAsyncAction((supplied, listener) -> {
+            if (useSuppliedClient) {
+                deferred.set(() -> supplied.search(nested, ActionListener.map(listener, response -> null)));
+            } else {
+                plugin.search(nested, ActionListener.map(listener, response -> null));
+            }
+        });
+        final PlainActionFuture<Void> completed = PlainActionFuture.newFuture();
+        rewrite.executeAsyncActions(completed);
+        if (useSuppliedClient) {
+            deferred.get().run();
+        }
+        completed.actionGet();
+        plugin.search(nested).actionGet();
+        assertEquals(List.of(explicit.isSet() ? explicit : parentId, explicit), observed);
+        assertEquals(explicit, nested.getParentTask());
+    }
+
+    public void testRewriteScopeRestoresOuterParentAfterInnerCallbackThrows() {
+        final ThreadContext context = client().threadPool().getThreadContext();
+        final TaskId outerId = new TaskId("local", 1);
+        final TaskId innerId = new TaskId("local", 2);
+        final QueryRewriteContext outer = getIndicesService().getRewriteContext(System::currentTimeMillis, outerId);
+        final QueryRewriteContext inner = getIndicesService().getRewriteContext(System::currentTimeMillis, innerId);
+        final IllegalStateException failure = new IllegalStateException("inner callback failed before notifying its listener");
+        inner.registerAsyncAction((client, listener) -> {
+            assertEquals(innerId, ParentTaskQueryRewriteContext.getRewriteParentTaskId(context));
+            throw failure;
+        });
+        outer.registerAsyncAction((client, listener) -> {
+            assertEquals(outerId, ParentTaskQueryRewriteContext.getRewriteParentTaskId(context));
+            assertSame(failure, expectThrows(IllegalStateException.class, () -> inner.executeAsyncActions(listener)));
+            assertEquals(outerId, ParentTaskQueryRewriteContext.getRewriteParentTaskId(context));
+            listener.onResponse(null);
+        });
+        final AtomicBoolean completed = new AtomicBoolean();
+        outer.executeAsyncActions(ActionListener.wrap(result -> completed.set(true), e -> { throw new AssertionError(e); }));
+        assertTrue(completed.get());
+        assertNull(ParentTaskQueryRewriteContext.getRewriteParentTaskId(context));
     }
 
     public NodeEnvironment getNodeEnvironment() {

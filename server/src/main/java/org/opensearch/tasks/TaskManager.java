@@ -38,6 +38,8 @@ import org.apache.logging.log4j.message.ParameterizedMessage;
 import org.opensearch.ExceptionsHelper;
 import org.opensearch.OpenSearchException;
 import org.opensearch.OpenSearchTimeoutException;
+import org.opensearch.action.search.MultiSearchRequest;
+import org.opensearch.action.search.SearchRequest;
 import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterStateApplier;
 import org.opensearch.cluster.node.DiscoveryNode;
@@ -186,6 +188,18 @@ public class TaskManager implements ClusterStateApplier {
         this.taskResourceConsumersEnabled = taskResourceConsumersEnabled;
     }
 
+    /** Resolves the parent for this execution without changing the caller's request. */
+    public TaskId resolveParentTaskId(TaskAwareRequest request) {
+        final TaskId parent = request.getParentTask();
+        if (parent.isSet() == false && (request instanceof SearchRequest || request instanceof MultiSearchRequest)) {
+            final TaskId rewriteParent = threadPool.getThreadContext().getTransient(TaskThreadContextStatePropagator.REWRITE_PARENT_TASK);
+            if (rewriteParent != null) {
+                return rewriteParent;
+            }
+        }
+        return parent;
+    }
+
     /**
      * Registers a task without parent task
      */
@@ -204,9 +218,10 @@ public class TaskManager implements ClusterStateApplier {
                 headers.put(key, httpHeader);
             }
         }
-        Task task = request.createTask(taskIdGenerator.incrementAndGet(), type, action, request.getParentTask(), headers);
+        final TaskId parent = resolveParentTaskId(request);
+        final Task task = request.createTask(taskIdGenerator.incrementAndGet(), type, action, parent, headers);
         Objects.requireNonNull(task);
-        assert task.getParentTaskId().equals(request.getParentTask()) : "Request [ " + request + "] didn't preserve it parentTaskId";
+        assert task.getParentTaskId().equals(parent) : "Request [ " + request + "] didn't preserve it parentTaskId";
         if (logger.isTraceEnabled()) {
             logger.trace("register {} [{}] [{}] [{}]", task.getId(), type, action, task.getDescription());
         }

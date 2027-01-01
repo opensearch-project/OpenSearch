@@ -17,9 +17,11 @@ import java.util.Map;
 import static org.opensearch.tasks.TaskResourceTrackingService.TASK_ID;
 
 /**
- * Propagates TASK_ID across thread contexts
+ * Propagates local task tracking and rewrite parent IDs across thread contexts
  */
 public class TaskThreadContextStatePropagator implements ThreadContextStatePropagator {
+
+    public static final String REWRITE_PARENT_TASK = "search_rewrite_parent_task";
 
     @Override
     @SuppressWarnings("removal")
@@ -30,6 +32,9 @@ public class TaskThreadContextStatePropagator implements ThreadContextStatePropa
             transients.put(TASK_ID, source.get(TASK_ID));
         }
 
+        if (source.containsKey(REWRITE_PARENT_TASK)) {
+            transients.put(REWRITE_PARENT_TASK, source.get(REWRITE_PARENT_TASK));
+        }
         return transients;
     }
 

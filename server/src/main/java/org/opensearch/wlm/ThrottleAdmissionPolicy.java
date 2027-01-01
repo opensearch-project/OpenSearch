@@ -116,15 +116,47 @@ final class ThrottleAdmissionPolicy implements WorkloadGroupAdmissionPolicy {
      * Whether this request's parent task is already counted against a throttle bucket, so admission charges it
      * nothing (see {@link WorkloadGroupService#acquireThrottlePermit}). A nested coordinator search issued during rewrite
      * or collapse expansion would otherwise make the request compete with itself. A rewrite search is parented directly
-     * on the counted search. A collapse expansion runs through an internal {@code _msearch}, so an {@code _msearch} parent
+     * on the counted search, or inherits the local rewrite callback's parent when it uses a separate client in the same
+     * throttle bucket. A collapse expansion runs through an internal {@code _msearch}, so an {@code _msearch} parent
      * is skipped and its own parent checked. A user's {@code _msearch} has no counted parent, so each of its sub-searches
      * is still charged, as intended. Remote parents are skipped (see {@link TaskManager#getLocalTask(TaskId)}).
      */
-    private boolean parentAlreadyCounted(final Task task) {
-        Task parent = taskManager.getLocalTask(task.getParentTaskId());
-        if (parent != null && MultiSearchAction.NAME.equals(parent.getAction())) {
-            parent = taskManager.getLocalTask(parent.getParentTaskId());
+    private boolean parentAlreadyCounted(final WorkloadGroupTask task) {
+        final TaskId parentTaskId = task.getParentTaskId();
+        final TaskId rewriteId = workloadGroupService.getRewriteParentTaskId();
+        final boolean parentCounted;
+        if (rewriteId != null && (parentTaskId == null || parentTaskId.isSet() == false || descendsFrom(parentTaskId, rewriteId))) {
+            parentCounted = taskManager.getLocalTask(rewriteId) instanceof final WorkloadGroupTask parent
+                && parent.isThrottleCounted()
+                && parent.isCancelled() == false
+                && task.getThrottleBucket() != null
+                && task.getThrottleBucket().equals(parent.getThrottleBucket());
+        } else {
+            final Task parent = taskManager.getLocalTask(parentTaskId);
+            final Task searchParent = parent != null && MultiSearchAction.NAME.equals(parent.getAction())
+                ? taskManager.getLocalTask(parent.getParentTaskId())
+                : parent;
+            parentCounted = searchParent instanceof final WorkloadGroupTask counted
+                && counted.isThrottleCounted()
+                && counted.isCancelled() == false;
         }
-        return parent instanceof WorkloadGroupTask counted && counted.isThrottleCounted();
+        return parentCounted;
+    }
+
+    private boolean descendsFrom(TaskId taskId, TaskId ancestor) {
+        // Local task IDs increase at registration, so only older IDs can be ancestors.
+        TaskId current = taskId;
+        while (current != null && current.isSet() && current.getNodeId().equals(ancestor.getNodeId())) {
+            if (current.equals(ancestor)) {
+                return true;
+            }
+            final Task task = taskManager.getLocalTask(current);
+            final TaskId parent = task == null ? null : task.getParentTaskId();
+            if (parent == null || parent.getId() >= current.getId()) {
+                break;
+            }
+            current = parent;
+        }
+        return false;
     }
 }

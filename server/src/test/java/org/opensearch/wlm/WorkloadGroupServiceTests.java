@@ -11,11 +11,13 @@ package org.opensearch.wlm;
 import org.opensearch.Version;
 import org.opensearch.action.ActionRequest;
 import org.opensearch.action.search.SearchAction;
+import org.opensearch.action.search.SearchAdmission;
 import org.opensearch.action.search.SearchExecutionGate;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.action.search.SearchScrollAction;
 import org.opensearch.action.search.SearchScrollRequest;
 import org.opensearch.action.search.SearchTask;
+import org.opensearch.action.support.PlainActionFuture;
 import org.opensearch.cluster.ClusterChangedEvent;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.metadata.Metadata;
@@ -808,6 +810,144 @@ public class WorkloadGroupServiceTests extends OpenSearchTestCase {
 
         StreamInput in = out.bytes().streamInput();
         return new WorkloadGroup(in);
+    }
+
+    public void testRewriteBucketSameUsernameWithDifferentRoles() {
+        assertRewriteBucket("username", List.of("username|alice", "role|reader"), List.of("username|alice", "role|writer"), true);
+    }
+
+    public void testRewriteBucketDifferentUsersWithSameSelectedRole() {
+        assertRewriteBucket(
+            "role",
+            List.of("username|alice", "role|reader", "role|analyst"),
+            List.of("username|bob", "role|analyst"),
+            true
+        );
+    }
+
+    public void testRewriteBucketOverlappingRolesWithDifferentSelectedRole() {
+        assertRewriteBucket(
+            "role",
+            List.of("username|alice", "role|reader", "role|analyst"),
+            List.of("username|bob", "role|reader"),
+            false
+        );
+    }
+
+    private void assertRewriteBucket(String by, List<String> outerTokens, List<String> nestedTokens, boolean sharesPermit) {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        stubClusterStateWithGroup(throttledGroup("wg-1", Settings.builder().put("by", by).put("node_limit", 1).build()));
+
+        final WorkloadGroupTask outer = throttleTask("wg-1", 1);
+        final WorkloadGroupTask nested = throttleTask("wg-1", 2);
+        outer.setThrottlePrincipal(String.join(WorkloadGroupTask.WORKLOAD_GROUP_PRINCIPAL_VALUE_DELIMITER, outerTokens));
+        nested.setThrottlePrincipal(String.join(WorkloadGroupTask.WORKLOAD_GROUP_PRINCIPAL_VALUE_DELIMITER, nestedTokens));
+        final ThrottleAdmissionPolicy policy = rewritePolicyFor(outer);
+
+        try (final Releasable outerPermit = acquireThrottlePermitSync(outer, () -> false)) {
+            assertNotNull(outerPermit);
+            final PlainActionFuture<Releasable> result = PlainActionFuture.newFuture();
+            policy.admit(nested, new SearchRequest(), result);
+            assertTrue("local throttle admission must complete inline", result.isDone());
+            try (final Releasable nestedPermit = result.actionGet()) {
+                assertEquals(
+                    "only a search in the same bucket should share the outer permit",
+                    sharesPermit,
+                    nestedPermit == SearchAdmission.NOOP_PERMIT
+                );
+            }
+        }
+    }
+
+    private ThrottleAdmissionPolicy rewritePolicyFor(WorkloadGroupTask outer) {
+        final TaskId parentId = new TaskId("local", outer.getId());
+        final WorkloadGroupService service = spy(workloadGroupService);
+        Mockito.doReturn(parentId).when(service).getRewriteParentTaskId();
+        final TaskManager tasks = Mockito.mock(TaskManager.class);
+        when(tasks.getLocalTask(parentId)).thenReturn(outer);
+        return new ThrottleAdmissionPolicy(service, tasks, new ResourceLimitAdmissionPolicy(service));
+    }
+
+    public void testRewriteBucketNestedSearchDoesNotQueueBehindItsParent() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        final WorkloadGroup group = queueingGroup("wg-1", Settings.builder().put("node_limit", 1).build(), queueOf(1));
+        stubAndApplyGroup(group);
+        final WorkloadGroupTask outer = throttleTask("wg-1", 1);
+        final WorkloadGroupTask nested = throttleTask("wg-1", 2);
+        outer.setThrottlePrincipal("username|alice");
+        nested.setThrottlePrincipal("username|plugin");
+        final ThrottleAdmissionPolicy policy = rewritePolicyFor(outer);
+        final AtomicBoolean completed = new AtomicBoolean();
+        final AtomicBoolean inherited = new AtomicBoolean();
+        final boolean queuedWhileParentRunning;
+        final boolean completedWhileParentRunning;
+        try (final Releasable outerPermit = acquireThrottlePermitSync(outer, () -> false)) {
+            assertNotNull(outerPermit);
+            policy.admit(nested, new SearchRequest(), ActionListener.wrap(permit -> {
+                try (permit) {
+                    inherited.set(permit == SearchAdmission.NOOP_PERMIT);
+                    completed.set(true);
+                }
+            }, e -> { throw new AssertionError(e); }));
+            queuedWhileParentRunning = workloadGroupService.isQueued("wg-1", nested.getId());
+            completedWhileParentRunning = completed.get();
+        }
+        assertFalse("a rewrite search cannot wait in the queue for its own parent to finish", queuedWhileParentRunning);
+        assertTrue("the nested search must be admitted before the outer permit closes", completedWhileParentRunning);
+        assertTrue("the nested search must inherit the group permit", inherited.get());
+    }
+
+    public void testRewriteBucketUsesPermitAcquiredBeforeScopeChange() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        final WorkloadGroup byGroup = throttledGroup("wg-1", Settings.builder().put("node_limit", 1).build());
+        final WorkloadGroup byUser = throttledGroup("wg-1", Settings.builder().put("by", "username").put("node_limit", 1).build());
+        stubAndApplyGroup(byGroup);
+        final WorkloadGroupTask outer = throttleTask("wg-1", 1);
+        final WorkloadGroupTask nested = throttleTask("wg-1", 2);
+        outer.setThrottlePrincipal("username|alice");
+        nested.setThrottlePrincipal("username|alice");
+
+        try (final Releasable outerPermit = acquireThrottlePermitSync(outer, () -> false)) {
+            assertNotNull(outerPermit);
+            stubClusterStateWithGroup(byUser);
+            applyWorkloadGroups(Map.of("wg-1", byGroup), Map.of("wg-1", byUser));
+            final PlainActionFuture<Releasable> result = PlainActionFuture.newFuture();
+            rewritePolicyFor(outer).admit(nested, new SearchRequest(), result);
+            assertTrue("the new username bucket has a free permit", result.isDone());
+            try (final Releasable nestedPermit = result.actionGet()) {
+                assertNotSame(
+                    "the outer search holds a group permit; the nested search must acquire a username permit",
+                    SearchAdmission.NOOP_PERMIT,
+                    nestedPermit
+                );
+            }
+        }
+    }
+
+    public void testRewritePermitReleasedPermitStopsCounting() {
+        when(mockWorkloadManagementSettings.getWlmMode()).thenReturn(WlmMode.ENABLED);
+        mockWorkloadGroupsStateAccessor.addNewWorkloadGroup("wg-1");
+        final WorkloadGroup group = throttledGroup("wg-1", Settings.builder().put("node_limit", 1).build());
+        stubClusterStateWithGroup(group);
+        applyWorkloadGroups(Map.of(), Map.of("wg-1", group));
+
+        final WorkloadGroupTask outer = throttleTask("wg-1");
+        final AtomicReference<ActionListener<Void>> running = new AtomicReference<>();
+        final AtomicReference<Boolean> countedOnCompletion = new AtomicReference<>();
+        activeSearchGate().execute(
+            outer,
+            new SearchRequest(),
+            ActionListener.<Void>wrap(ignored -> countedOnCompletion.set(outer.isThrottleCounted()), e -> {
+                throw new AssertionError(e);
+            }),
+            running::set
+        );
+        assertTrue("the admitted task holds the only permit", outer.isThrottleCounted());
+        running.get().onResponse(null);
+        assertEquals("the completed task must stop advertising its released permit", Boolean.FALSE, countedOnCompletion.get());
     }
 
     public void testAcquireThrottleAdmitsNestedRequestWithoutASecondPermit() {

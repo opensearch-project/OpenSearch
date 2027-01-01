@@ -43,6 +43,8 @@ public class WorkloadGroupTask extends CancellableTask {
     private volatile String workloadGroupId;
     private volatile String throttlePrincipal;
     private volatile boolean throttleCounted;
+    private volatile String throttleBucket;
+
     private volatile boolean admissionRejected;
     private volatile boolean waitedInQueue;
 
@@ -118,11 +120,19 @@ public class WorkloadGroupTask extends CancellableTask {
         return throttlePrincipal;
     }
 
+    void setThrottleBucket(String bucket) {
+        throttleBucket = bucket;
+    }
+
+    String getThrottleBucket() {
+        return throttleBucket;
+    }
+
     /**
      * Marks this task's work as accounted for against a throttle bucket, so a nested coordinator search on the
      * same node inherits the charge rather than taking a second permit (which would make the request compete with itself).
      * Set when this task took a permit, inherited its parent's charge, or was admitted over the limit in monitor mode;
-     * never set when no throttle applies. Not cleared on release (the task is short-lived), and release is driven by the returned
+     * never set when no throttle applies. Cleared on search completion. Release is driven by the returned
      * {@link Releasable}, not this flag, so marking cannot double-release.
      *
      * @param throttleCounted whether this task's work is accounted for against a throttle bucket

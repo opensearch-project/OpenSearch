@@ -13,8 +13,11 @@ import org.opensearch.common.lease.Releasable;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.concurrency.OpenSearchRejectedExecutionException;
 import org.opensearch.core.tasks.TaskId;
+import org.opensearch.index.query.BaseQueryRewriteContext;
+import org.opensearch.index.query.ParentTaskQueryRewriteContext;
 import org.opensearch.tasks.Task;
 import org.opensearch.test.OpenSearchTestCase;
+import org.opensearch.test.client.NoOpClient;
 
 import java.util.Collections;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -65,6 +68,63 @@ public class SearchExecutionGateTests extends OpenSearchTestCase {
 
     public void testRequiresAnAdmission() {
         expectThrows(NullPointerException.class, () -> new SearchExecutionGate(null));
+    }
+
+    public void testOrdinaryRewriteReportsFailureWhileSiblingIsPending() {
+        final BaseQueryRewriteContext rewrite = new BaseQueryRewriteContext(null, null, null, null);
+        final AtomicReference<ActionListener<?>> sibling = new AtomicReference<>();
+        final IllegalStateException failure = new IllegalStateException("rewrite failed");
+        rewrite.registerAsyncAction((client, listener) -> sibling.set(listener));
+        rewrite.registerAsyncAction((client, listener) -> listener.onFailure(failure));
+        final AtomicReference<Exception> reported = new AtomicReference<>();
+        rewrite.executeAsyncActions(ActionListener.wrap(ignored -> fail("expected failure"), reported::set));
+        assertSame(failure, reported.get());
+        sibling.get().onResponse(null);
+    }
+
+    public void testRewritePermitSiblingStillOwnsPermitAfterFailure() {
+        assertPermitHeldUntilSiblingFinishes(false);
+    }
+
+    public void testRewritePermitSiblingStillOwnsPermitAfterSynchronousThrow() {
+        assertPermitHeldUntilSiblingFinishes(true);
+    }
+
+    private void assertPermitHeldUntilSiblingFinishes(boolean throwFromCallback) {
+        try (final NoOpClient client = new NoOpClient(getTestName())) {
+            final ParentTaskQueryRewriteContext rewrite = new ParentTaskQueryRewriteContext(
+                null,
+                null,
+                client,
+                null,
+                new TaskId("local", 1)
+            );
+            final AtomicReference<ActionListener<?>> sibling = new AtomicReference<>();
+            final IllegalStateException failure = new IllegalStateException("second rewrite failed");
+            rewrite.registerAsyncAction((ignored, listener) -> sibling.set(listener));
+            rewrite.registerAsyncAction((ignored, listener) -> {
+                if (throwFromCallback) {
+                    throw failure;
+                }
+                listener.onFailure(failure);
+            });
+
+            final AtomicInteger releases = new AtomicInteger();
+            final AtomicReference<Exception> reported = new AtomicReference<>();
+            execute(
+                grantingCountedPermit(releases),
+                task,
+                request,
+                ActionListener.wrap(r -> fail("expected failure"), reported::set),
+                rewrite::executeAsyncActions
+            );
+            assertNotNull(sibling.get());
+            final int releasesWhileSiblingPending = releases.get();
+            sibling.get().onResponse(null);
+            assertEquals("the outer permit must cover the outstanding rewrite action", 0, releasesWhileSiblingPending);
+            assertSame(failure, reported.get());
+            assertEquals(1, releases.get());
+        }
     }
 
     public void testReleasesPermitBeforeNotifyingSuccess() {

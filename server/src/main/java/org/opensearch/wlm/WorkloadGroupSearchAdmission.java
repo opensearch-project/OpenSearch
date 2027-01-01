@@ -133,7 +133,8 @@ public final class WorkloadGroupSearchAdmission implements SearchAdmission {
             return;
         }
         if (permits.isEmpty()) {
-            listener.onResponse(NOOP_PERMIT);
+            // An inherited or monitor-only charge has no underlying permit to close.
+            listener.onResponse(task.isThrottleCounted() ? () -> task.setThrottleCounted(false) : NOOP_PERMIT);
         } else if (permits.size() == 1) {
             listener.onResponse(permits.get(0));
         } else {
