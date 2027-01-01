@@ -19,6 +19,7 @@ import org.opensearch.threadpool.ThreadPool;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
+import java.util.function.IntPredicate;
 
 import static org.opensearch.wlm.WorkloadGroupService.BUCKET_KEY_DELIMITER;
 
@@ -85,6 +86,11 @@ final class WorkloadGroupNodeThrottleService {
     /** Backstop sweep over every waiting bucket, run by {@link WorkloadGroupService#doRun}. */
     void sweep() {
         queueService.sweep(this::sweepDrainNode);
+    }
+
+    /** This coordinator's request queues, for wiring the shared tier (see {@link WorkloadGroupService#setSharedThrottleService}). */
+    WorkloadGroupQueueService queueService() {
+        return queueService;
     }
 
     /** Whether the task {@code taskId} is waiting in group {@code groupId}'s queue. */
@@ -162,11 +168,21 @@ final class WorkloadGroupNodeThrottleService {
      * Package-private for tests.
      */
     static boolean canWaitIn(WorkloadGroup liveGroup, String bucketKey) {
+        return canWaitIn(liveGroup, bucketKey, sharedLimit -> false);
+    }
+
+    /**
+     * As {@link #canWaitIn(WorkloadGroup, String)}, except that a group without a node tier also passes while
+     * {@code sharedTierAdmits} accepts its {@code shared_limit}. Only the owner's check of whether a ticket may wait in the
+     * bucket passes a shared rule here.
+     */
+    static boolean canWaitIn(WorkloadGroup liveGroup, String bucketKey, IntPredicate sharedTierAdmits) {
         if (liveGroup == null || liveGroup.getResiliencyMode() == MutableWorkloadGroupFragment.ResiliencyMode.MONITOR) {
             return false;
         }
         final Settings throttling = liveGroup.getMutableWorkloadGroupFragment().getThrottling();
-        if (isNodeTierActive(throttling) == false) {
+        if (isNodeTierActive(throttling) == false
+            && sharedTierAdmits.test(WorkloadGroupThrottleSettings.sharedLimitOrUnset(throttling)) == false) {
             return false;
         }
         final String by = effectiveBy(throttling);

@@ -77,7 +77,13 @@ final class WorkloadGroupQueue {
 
     // A LinkedHashSet gives the hand-off a FIFO head and O(1) removal on cancellation. An ArrayDeque would make a
     // mass-cancellation storm on one bucket O(n^2). QueuedRequest keeps identity equals/hashCode.
-    private final Map<String, LinkedHashSet<QueuedRequest>> byBucket = new ConcurrentHashMap<>();
+    private static final class BucketQueue {
+        final LinkedHashSet<QueuedRequest> requests = new LinkedHashSet<>();
+        // The bucket's waiting requests. Written under the bucket lock, and volatile for the lock-free waitingCount.
+        volatile int waitingDepth;
+    }
+
+    private final Map<String, BucketQueue> byBucket = new ConcurrentHashMap<>();
     // The group's waiting requests by task id, so whether a task is waiting is one lookup, not a scan of every bucket (see
     // WorkloadGroupQueueService#isWaiting). Concurrent, since the group's buckets are guarded by separate locks.
     private final Map<Long, QueuedRequest> waitingByTaskId = new ConcurrentHashMap<>();
@@ -108,15 +114,17 @@ final class WorkloadGroupQueue {
         if (sizePerBucket <= 0) {
             return false;
         }
-        LinkedHashSet<QueuedRequest> existing = byBucket.get(req.bucketKey);
-        if (existing != null && existing.size() >= sizePerBucket) {
+        BucketQueue existing = byBucket.get(req.bucketKey);
+        if (existing != null && existing.waitingDepth >= sizePerBucket) {
             return false;
         }
         if (depth.incrementAndGet() > WorkloadGroupQueueSettings.MAX_GROUP_QUEUE_DEPTH) {
             depth.decrementAndGet();
             return false;
         }
-        byBucket.computeIfAbsent(req.bucketKey, k -> new LinkedHashSet<>()).add(req);
+        BucketQueue bucket = byBucket.computeIfAbsent(req.bucketKey, k -> new BucketQueue());
+        bucket.requests.add(req);
+        bucket.waitingDepth++;
         waitingByTaskId.put(req.task.getId(), req);
         return true;
     }
@@ -126,16 +134,16 @@ final class WorkloadGroupQueue {
      * holding the per-bucket lock. Prunes an emptied bucket.
      */
     QueuedRequest pollOldest(String bucketKey) {
-        LinkedHashSet<QueuedRequest> bucket = byBucket.get(bucketKey);
+        BucketQueue bucket = byBucket.get(bucketKey);
         if (bucket == null) {
             return null;
         }
-        Iterator<QueuedRequest> it = bucket.iterator();
+        Iterator<QueuedRequest> it = bucket.requests.iterator();
         QueuedRequest req = null;
         if (it.hasNext()) {
             req = it.next(); // head = oldest (insertion order)
             it.remove();
-            recordRemoved(req);
+            recordRemoved(bucket, req);
         }
         pruneIfEmpty(bucketKey, bucket);
         return req;
@@ -146,13 +154,13 @@ final class WorkloadGroupQueue {
      * lock. Returns {@code true} if it was present and removed.
      */
     boolean remove(QueuedRequest req) {
-        LinkedHashSet<QueuedRequest> bucket = byBucket.get(req.bucketKey);
+        BucketQueue bucket = byBucket.get(req.bucketKey);
         if (bucket == null) {
             return false;
         }
-        boolean removed = bucket.remove(req);
+        boolean removed = bucket.requests.remove(req);
         if (removed) {
-            recordRemoved(req);
+            recordRemoved(bucket, req);
         }
         pruneIfEmpty(req.bucketKey, bucket);
         return removed;
@@ -161,6 +169,12 @@ final class WorkloadGroupQueue {
     /** Live concurrent-map view of bucket keys that currently have at least one waiting request. */
     Set<String> bucketKeys() {
         return byBucket.keySet();
+    }
+
+    /** The number of waiting requests of {@code bucketKey}. Lock-free, so a racing enqueue or admission can change it at once. */
+    int waitingCount(String bucketKey) {
+        BucketQueue bucket = byBucket.get(bucketKey);
+        return bucket == null ? 0 : bucket.waitingDepth;
     }
 
     /** Whether the task {@code taskId} has a waiting request in this group. Lock-free, so it can change at once. */
@@ -172,13 +186,14 @@ final class WorkloadGroupQueue {
         return depth.get();
     }
 
-    private void recordRemoved(QueuedRequest req) {
+    private void recordRemoved(BucketQueue bucket, QueuedRequest req) {
+        bucket.waitingDepth--;
         depth.decrementAndGet();
         waitingByTaskId.remove(req.task.getId(), req);
     }
 
-    private void pruneIfEmpty(String bucketKey, LinkedHashSet<QueuedRequest> bucket) {
-        if (bucket.isEmpty()) {
+    private void pruneIfEmpty(String bucketKey, BucketQueue bucket) {
+        if (bucket.requests.isEmpty()) {
             byBucket.remove(bucketKey, bucket);
         }
     }
