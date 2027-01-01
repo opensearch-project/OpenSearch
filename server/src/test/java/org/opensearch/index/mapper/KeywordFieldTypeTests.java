@@ -451,6 +451,15 @@ public class KeywordFieldTypeTests extends FieldTypeTestCase {
         assertEquals("[wildcard] queries cannot be executed when 'search.allow_expensive_queries' is set to false.", ee.getMessage());
     }
 
+    public void testWildcardQueryCaseInsensitiveWithOnlyDocValues() {
+        KeywordFieldType onlyDocValues = new KeywordFieldType("field", false, true, Collections.emptyMap());
+        Term term = new Term("field", "foo*");
+        Query expected = AutomatonQueries.caseInsensitiveWildcardQuery(term, MultiTermQuery.DOC_VALUES_REWRITE);
+        // The field has no indexed terms, so the requested rewrite method must not be used
+        assertEquals(expected, onlyDocValues.wildcardQuery("foo*", null, true, MOCK_QSC));
+        assertEquals(expected, onlyDocValues.wildcardQuery("foo*", MultiTermQuery.CONSTANT_SCORE_BLENDED_REWRITE, true, MOCK_QSC));
+    }
+
     public void testNormalizeQueries() {
         MappedFieldType ft = new KeywordFieldType("field");
         assertEquals(new ConstantScoreQuery(new TermQuery(new Term("field", new BytesRef("FOO")))), ft.termQuery("FOO", null));
