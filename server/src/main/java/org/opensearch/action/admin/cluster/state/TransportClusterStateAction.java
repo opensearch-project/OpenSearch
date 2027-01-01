@@ -107,7 +107,14 @@ public class TransportClusterStateAction extends TransportClusterManagerNodeRead
 
     @Override
     protected ClusterStateResponse read(StreamInput in) throws IOException {
-        return new ClusterStateResponse(in);
+        ClusterStateResponse response = new ClusterStateResponse(in);
+        ClusterState state = response.getState();
+        if (state == null) {
+            return response;
+        }
+        // A forwarded response may come from a cluster manager that does not yet filter private index metadata.
+        ClusterState filtered = state.filterIndexCustomDataForContext(Metadata.XContentContext.API);
+        return filtered == state ? response : new ClusterStateResponse(response.getClusterName(), filtered, response.isWaitForTimedOut());
     }
 
     @Override
@@ -236,6 +243,10 @@ public class TransportClusterStateAction extends TransportClusterManagerNodeRead
             }
         }
 
-        return new ClusterStateResponse(currentState.getClusterName(), builder.build(), false);
+        return new ClusterStateResponse(
+            currentState.getClusterName(),
+            builder.build().filterIndexCustomDataForContext(Metadata.XContentContext.API),
+            false
+        );
     }
 }

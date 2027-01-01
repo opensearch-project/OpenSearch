@@ -49,6 +49,7 @@ import org.opensearch.cluster.routing.RoutingTable;
 import org.opensearch.cluster.routing.ShardRouting;
 import org.opensearch.cluster.service.ClusterService;
 import org.opensearch.common.UUIDs;
+import org.opensearch.common.annotation.ExperimentalApi;
 import org.opensearch.common.annotation.PublicApi;
 import org.opensearch.common.io.stream.BytesStreamOutput;
 import org.opensearch.common.settings.Settings;
@@ -265,6 +266,29 @@ public class ClusterState implements ToXContentFragment, Diffable<ClusterState> 
 
     public Metadata getMetadata() {
         return metadata();
+    }
+
+    /**
+     * Returns a response view with index custom metadata filtered for the given context, or this instance if no
+     * filtering is needed. Cluster-level custom metadata is unchanged. Versions and UUIDs are preserved, and the
+     * original state must be retained for internal use and publication.
+     *
+     * @opensearch.experimental
+     */
+    @ExperimentalApi
+    public ClusterState filterIndexCustomDataForContext(Metadata.XContentContext context) {
+        Objects.requireNonNull(context, "context must not be null");
+        Metadata.Builder filteredMetadata = null;
+        for (IndexMetadata index : metadata) {
+            IndexMetadata filtered = index.filterCustomDataForContext(context);
+            if (filtered != index) {
+                if (filteredMetadata == null) {
+                    filteredMetadata = Metadata.builder(metadata);
+                }
+                filteredMetadata.put(filtered, false);
+            }
+        }
+        return filteredMetadata == null ? this : builder(this).metadata(filteredMetadata).build();
     }
 
     public CoordinationMetadata coordinationMetadata() {

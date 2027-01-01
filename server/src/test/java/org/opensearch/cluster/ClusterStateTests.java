@@ -57,6 +57,7 @@ import org.opensearch.core.index.shard.ShardId;
 import org.opensearch.core.rest.RestStatus;
 import org.opensearch.core.xcontent.ToXContent;
 import org.opensearch.core.xcontent.XContentBuilder;
+import org.opensearch.index.fielddomain.IndexFieldDomainMetadata;
 import org.opensearch.test.OpenSearchTestCase;
 import org.opensearch.test.TestCustomMetadata;
 
@@ -79,6 +80,101 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 public class ClusterStateTests extends OpenSearchTestCase {
+
+    public void testFilterIndexCustomDataPreservesOriginalState() throws IOException {
+        ClusterState base = buildClusterState();
+        Map<String, String> privateData = Map.of("field", "private-value");
+        Map<String, String> publicData = Map.of("key", "public-value");
+        IndexMetadata privateIndex = IndexMetadata.builder(base.metadata().index("index"))
+            .settings(
+                Settings.builder().put(base.metadata().index("index").getSettings()).put(IndexMetadata.SETTING_INDEX_UUID, "indexUUID")
+            )
+            .version(17L)
+            .putCustom(IndexFieldDomainMetadata.CUSTOM_KEY, privateData)
+            .putCustom("plugin_metadata", publicData)
+            .build();
+        IndexMetadata secondPrivateIndex = IndexMetadata.builder("other-private")
+            .settings(settings(Version.CURRENT))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .putCustom(IndexFieldDomainMetadata.CUSTOM_KEY, privateData)
+            .build();
+        IndexMetadata publicIndex = IndexMetadata.builder("public")
+            .settings(settings(Version.CURRENT))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .putCustom("plugin_metadata", publicData)
+            .build();
+        ClusterState original = ClusterState.builder(base)
+            .version(23L)
+            .metadata(
+                Metadata.builder(base.metadata())
+                    .version(29L)
+                    .put(privateIndex, false)
+                    .put(secondPrivateIndex, false)
+                    .put(publicIndex, false)
+                    .putCustom(CustomMetadata.TYPE, new CustomMetadata("cluster-private"))
+            )
+            .build();
+
+        ClusterState filtered = original.filterIndexCustomDataForContext(Metadata.XContentContext.API);
+
+        assertNotSame(original, filtered);
+        assertEquals(original.getClusterName(), filtered.getClusterName());
+        assertEquals(original.version(), filtered.version());
+        assertEquals(original.stateUUID(), filtered.stateUUID());
+        assertSame(original.nodes(), filtered.nodes());
+        assertSame(original.routingTable(), filtered.routingTable());
+        assertSame(original.blocks(), filtered.blocks());
+        assertEquals(original.customs(), filtered.customs());
+        assertEquals(original.metadata().version(), filtered.metadata().version());
+        assertEquals(original.metadata().clusterUUID(), filtered.metadata().clusterUUID());
+        assertEquals(original.coordinationMetadata(), filtered.coordinationMetadata());
+        assertEquals(original.metadata().persistentSettings(), filtered.metadata().persistentSettings());
+        assertEquals(original.metadata().transientSettings(), filtered.metadata().transientSettings());
+        assertEquals(original.metadata().templates(), filtered.metadata().templates());
+        assertEquals(original.metadata().customs(), filtered.metadata().customs());
+        assertEquals(3, filtered.metadata().indices().size());
+        for (IndexMetadata index : new IndexMetadata[] { privateIndex, secondPrivateIndex }) {
+            IndexMetadata.Builder expected = IndexMetadata.builder(index);
+            expected.removeCustom(IndexFieldDomainMetadata.CUSTOM_KEY);
+            assertEquals(expected.build(), filtered.metadata().index(index.getIndex()));
+            assertEquals(privateData, original.metadata().index(index.getIndex()).getCustomData(IndexFieldDomainMetadata.CUSTOM_KEY));
+        }
+        assertEquals(publicData, filtered.metadata().index("index").getCustomData("plugin_metadata"));
+        assertSame(publicIndex, filtered.metadata().index("public"));
+        assertSame(filtered, filtered.filterIndexCustomDataForContext(Metadata.XContentContext.API));
+    }
+
+    public void testFilterIndexCustomDataReusesUnchangedState() throws IOException {
+        ClusterState original = buildClusterState();
+        for (Metadata.XContentContext context : Metadata.XContentContext.values()) {
+            assertSame(original, original.filterIndexCustomDataForContext(context));
+            assertSame(ClusterState.EMPTY_STATE, ClusterState.EMPTY_STATE.filterIndexCustomDataForContext(context));
+        }
+    }
+
+    public void testFilterIndexCustomDataPreservesPersistenceContexts() throws IOException {
+        ClusterState base = buildClusterState();
+        ClusterState original = ClusterState.builder(base)
+            .metadata(
+                Metadata.builder(base.metadata())
+                    .put(
+                        IndexMetadata.builder(base.metadata().index("index"))
+                            .putCustom(IndexFieldDomainMetadata.CUSTOM_KEY, Map.of("field", "private-value"))
+                            .build(),
+                        false
+                    )
+            )
+            .build();
+
+        assertSame(original, original.filterIndexCustomDataForContext(Metadata.XContentContext.GATEWAY));
+        assertSame(original, original.filterIndexCustomDataForContext(Metadata.XContentContext.SNAPSHOT));
+    }
+
+    public void testFilterIndexCustomDataRejectsNullContext() {
+        expectThrows(NullPointerException.class, () -> ClusterState.EMPTY_STATE.filterIndexCustomDataForContext(null));
+    }
 
     public void testSupersedes() {
         final Version version = Version.CURRENT;
