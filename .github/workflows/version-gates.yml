@@ -1,0 +1,23 @@
+name: Version gates
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  version-gates:
+    runs-on: ubuntu-latest
+    steps:
+      # actions/checkout v6.0.2 (https://github.com/actions/checkout#checkout-v6)
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Test the version gate checker
+        run: ruby .ci/test_version_gates.rb
+      - name: Check gates changed by this pull request
+        # The first parent of the synthetic merge commit is the target branch.
+        run: ruby .ci/check_version_gates.rb HEAD^1 HEAD
