@@ -371,4 +371,46 @@ public class DiscountedCumulativeGainTests extends OpenSearchTestCase {
                 throw new IllegalArgumentException("mutation variant not allowed");
         }
     }
+
+    /**
+     * The ideal ranking used for normalization must cover the top k rated documents,
+     * not only as many positions as the search returned. Otherwise a request that
+     * returns fewer hits is compared with a shorter ideal ranking and scores higher.
+     * Five documents are rated 3 and k is 10.
+     */
+    public void testNormalizationUsesKNotNumberOfHits() {
+        List<RatedDocument> rated = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            rated.add(new RatedDocument("index", "relevant" + i, 3));
+        }
+        DiscountedCumulativeGain dcg = new DiscountedCumulativeGain(true, null, 10);
+
+        // ideal DCG over five documents rated 3: 7 * (1 + 1/log2(3) + 1/log2(4) + 1/log2(5) + 1/log2(6))
+        double idealDcg = 0;
+        for (int rank = 1; rank <= 5; rank++) {
+            idealDcg += 7.0 / (Math.log(rank + 1) / Math.log(2));
+        }
+
+        // one relevant hit at rank 1 finds only one of the five rated documents
+        SearchHit[] oneHit = createHits("relevant0");
+        assertEquals(7.0 / idealDcg, dcg.evaluate("id", oneHit, rated).metricScore(), DELTA);
+
+        // three relevant hits at ranks 1-3
+        SearchHit[] threeHits = createHits("relevant0", "relevant1", "relevant2");
+        double threeDcg = 7.0 + 7.0 / (Math.log(3) / Math.log(2)) + 7.0 / 2.0;
+        assertEquals(threeDcg / idealDcg, dcg.evaluate("id", threeHits, rated).metricScore(), DELTA);
+
+        // with k = 3 only the top three ideal positions count
+        DiscountedCumulativeGain dcgAtThree = new DiscountedCumulativeGain(true, null, 3);
+        assertEquals(1.0, dcgAtThree.evaluate("id", threeHits, rated).metricScore(), DELTA);
+    }
+
+    private static SearchHit[] createHits(String... ids) {
+        SearchHit[] hits = new SearchHit[ids.length];
+        for (int i = 0; i < ids.length; i++) {
+            hits[i] = new SearchHit(i, ids[i], Collections.emptyMap(), Collections.emptyMap());
+            hits[i].shard(new SearchShardTarget("testnode", new ShardId("index", "uuid", 0), null, OriginalIndices.NONE));
+        }
+        return hits;
+    }
 }
