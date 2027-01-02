@@ -39,6 +39,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.mockito.Mockito;
@@ -237,7 +238,22 @@ public class IngestionEngineTests extends EngineTestCase {
         IndexSettings settings,
         ClusterApplierService clusterApplierService
     ) throws IOException {
-        FakeIngestionSource.FakeIngestionConsumerFactory consumerFactory = new FakeIngestionSource.FakeIngestionConsumerFactory(messages);
+        return buildIngestionEngine(
+            globalCheckpoint,
+            store,
+            settings,
+            clusterApplierService,
+            new FakeIngestionSource.FakeIngestionConsumerFactory(messages)
+        );
+    }
+
+    private IngestionEngine buildIngestionEngine(
+        AtomicLong globalCheckpoint,
+        Store store,
+        IndexSettings settings,
+        ClusterApplierService clusterApplierService,
+        FakeIngestionSource.FakeIngestionConsumerFactory consumerFactory
+    ) throws IOException {
         if (engineConfig == null) {
             engineConfig = config(settings, store, createTempDir(), NoMergePolicy.INSTANCE, null, null, globalCheckpoint::get);
         }
@@ -274,6 +290,45 @@ public class IngestionEngineTests extends EngineTestCase {
         try (Engine.Searcher searcher = engine.acquireSearcher("index")) {
             return searcher.getIndexReader().numDocs() == numDocs;
         }
+    }
+
+    public void testIngestionSourceParamsUpdateReachesPollerWhenConsumerWasNeverCreated() throws Exception {
+        // the engine from setUp uses a working factory; replace it with one that fails until the source is fixed
+        ingestionEngine.close();
+
+        AtomicInteger failedCreations = new AtomicInteger();
+        FakeIngestionSource.FakeIngestionConsumerFactory factory = new FakeIngestionSource.FakeIngestionConsumerFactory(messages) {
+            @Override
+            public FakeIngestionSource.FakeIngestionConsumer createShardConsumer(
+                String clientId,
+                int shardId,
+                IndexMetadata indexMetadata
+            ) {
+                if ("fixed".equals(indexMetadata.getIngestionSource().params().get("source")) == false) {
+                    failedCreations.incrementAndGet();
+                    throw new IllegalArgumentException("misconfigured source");
+                }
+                return super.createShardConsumer(clientId, shardId, indexMetadata);
+            }
+        };
+        ingestionEngine = buildIngestionEngine(new AtomicLong(0), ingestionEngineStore, indexSettings, clusterApplierService, factory);
+
+        // consumer creation fails, so the poller has no consumer
+        await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> assertTrue(failedCreations.get() >= 1));
+        assertFalse(resultsFound(ingestionEngine, 2));
+
+        // fix the source through a dynamic settings update, the same path a user's update-settings call takes
+        // (the engine listens on the IndexSettings of its EngineConfig, which the test framework copies from indexSettings)
+        IndexSettings engineIndexSettings = engineConfig.getIndexSettings();
+        IndexMetadata current = engineIndexSettings.getIndexMetadata();
+        IndexMetadata fixed = IndexMetadata.builder(current)
+            .settings(Settings.builder().put(current.getSettings()).put("index.ingestion_source.param.source", "fixed"))
+            .build();
+        engineIndexSettings.updateIndexMetadata(fixed);
+
+        // the update must reach the poller even though it never had a consumer; if the update were skipped, this would time out
+        // (the poller would retry with the stale metadata forever). 30s allows for the 10s consumer-init retry interval.
+        await().atMost(30, TimeUnit.SECONDS).untilAsserted(() -> assertTrue(resultsFound(ingestionEngine, 2)));
     }
 
     public void testEngineOpensOnACommitNamingAnotherCopysTranslog() throws IOException {
