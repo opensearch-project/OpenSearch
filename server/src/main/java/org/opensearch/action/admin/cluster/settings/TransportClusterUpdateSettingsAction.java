@@ -42,6 +42,7 @@ import org.opensearch.cluster.AckedClusterStateUpdateTask;
 import org.opensearch.cluster.ClusterState;
 import org.opensearch.cluster.block.ClusterBlockException;
 import org.opensearch.cluster.block.ClusterBlockLevel;
+import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.node.DiscoveryNode;
@@ -295,10 +296,12 @@ public class TransportClusterUpdateSettingsAction extends TransportClusterManage
         Settings settings = Settings.builder().put(request.persistentSettings()).put(request.transientSettings()).build();
         if (RemoteStoreNodeService.REMOTE_STORE_COMPATIBILITY_MODE_SETTING.exists(settings)) {
             validateAllNodesOfSameVersion(clusterState.nodes());
-            if (RemoteStoreNodeService.REMOTE_STORE_COMPATIBILITY_MODE_SETTING.get(
-                settings
-            ) == RemoteStoreNodeService.CompatibilityMode.STRICT) {
+            final RemoteStoreNodeService.CompatibilityMode requestedMode = RemoteStoreNodeService.REMOTE_STORE_COMPATIBILITY_MODE_SETTING
+                .get(settings);
+            if (requestedMode == RemoteStoreNodeService.CompatibilityMode.STRICT) {
                 validateAllNodesOfSameType(clusterState.nodes());
+            } else if (requestedMode == RemoteStoreNodeService.CompatibilityMode.MIXED) {
+                validateNoIndexIsFenced(clusterState.metadata());
             }
             return true;
         }
@@ -313,6 +316,27 @@ public class TransportClusterUpdateSettingsAction extends TransportClusterManage
     private void validateAllNodesOfSameVersion(DiscoveryNodes discoveryNodes) {
         if (discoveryNodes.getMaxNodeVersion().equals(discoveryNodes.getMinNodeVersion()) == false) {
             throw new SettingsException("can not change the compatibility mode when all the nodes in cluster are not of the same version");
+        }
+    }
+
+    /**
+     * Verifies that while trying to switch to MIXED compatibility mode, no index has remote store fencing enabled.
+     * In mixed mode the shards of a remote store backed index can be allocated to document replication nodes, and a
+     * copy there never touches the fence, so a fenced index would get a writer its fence cannot stop. The index
+     * setting is final, so it cannot be turned off first. If such an index exists, it throws SettingsException error
+     * @param metadata current cluster metadata
+     */
+    private void validateNoIndexIsFenced(Metadata metadata) {
+        for (IndexMetadata indexMetadata : metadata) {
+            if (IndexMetadata.INDEX_REMOTE_STORE_FENCING_ENABLED_SETTING.get(indexMetadata.getSettings())) {
+                throw new SettingsException(
+                    "can not switch to MIXED compatibility mode while index ["
+                        + indexMetadata.getIndex().getName()
+                        + "] has ["
+                        + IndexMetadata.SETTING_REMOTE_STORE_FENCING_ENABLED
+                        + "] enabled"
+                );
+            }
         }
     }
 

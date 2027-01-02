@@ -1405,7 +1405,7 @@ public class MetadataCreateIndexService {
                 }
             }
         }
-        updateRemoteStoreFencingSetting(settingsBuilder, clusterSettings, indexName);
+        updateRemoteStoreFencingSetting(settingsBuilder, clusterState, clusterSettings, indexName);
     }
 
     /**
@@ -1417,6 +1417,7 @@ public class MetadataCreateIndexService {
      */
     private static void updateRemoteStoreFencingSetting(
         Settings.Builder settingsBuilder,
+        ClusterState clusterState,
         ClusterSettings clusterSettings,
         String indexName
     ) {
@@ -1427,20 +1428,87 @@ public class MetadataCreateIndexService {
         final String translogRepository = current.get(SETTING_REMOTE_TRANSLOG_STORE_REPOSITORY);
         final boolean hasRemoteTranslogRepository = translogRepository != null && translogRepository.isEmpty() == false;
 
-        if (remoteStoreEnabled
-            && hasRemoteTranslogRepository == false
-            && current.getAsBoolean(IndexMetadata.SETTING_REMOTE_STORE_FENCING_ENABLED, false)) {
-            throw fencingRequiresRemoteTranslog(indexName);
-        }
-
+        final boolean requested = current.getAsBoolean(IndexMetadata.SETTING_REMOTE_STORE_FENCING_ENABLED, false);
         // Stamping an explicit false would add metadata without changing semantics, since the index setting is final
         // and an absent key already resolves to false forever.
-        if (remoteStoreEnabled
+        final boolean byClusterDefault = remoteStoreEnabled
             && hasRemoteTranslogRepository
             && IndexMetadata.INDEX_REMOTE_STORE_FENCING_ENABLED_SETTING.exists(current) == false
-            && clusterSettings.get(RemoteStoreSettings.CLUSTER_REMOTE_STORE_FENCING_ENABLED)) {
+            && clusterSettings.get(RemoteStoreSettings.CLUSTER_REMOTE_STORE_FENCING_ENABLED);
+        if (requested == false && byClusterDefault == false) {
+            return;
+        }
+
+        // From here on the index would be fenced. The fence only excludes a writer that acknowledges through the remote
+        // translog upload, so refuse it wherever some writer of this index would not: an index that is not remote store
+        // backed, one that keeps its translog locally, and any index while the cluster can hold document replication
+        // copies. Refused rather than ignored - the flag is final, and a fenced index that is not actually protected is
+        // worse than an unfenced one, because it reports itself protected.
+        if (remoteStoreEnabled == false) {
+            throw fencingRefused(
+                indexName,
+                IndexMetadata.SETTING_REMOTE_STORE_FENCING_ENABLED
+                    + " requires a remote store backed index: a document replication primary never touches the fence,"
+                    + " so the fence could not stop it"
+            );
+        }
+        if (hasRemoteTranslogRepository == false) {
+            throw fencingRequiresRemoteTranslog(indexName);
+        }
+        if (clusterSettings.get(REMOTE_STORE_COMPATIBILITY_MODE_SETTING).equals(RemoteStoreNodeService.CompatibilityMode.MIXED)) {
+            if (requested) {
+                throw fencingRefused(
+                    indexName,
+                    IndexMetadata.SETTING_REMOTE_STORE_FENCING_ENABLED
+                        + " cannot be enabled while ["
+                        + REMOTE_STORE_COMPATIBILITY_MODE_SETTING.getKey()
+                        + "] is [mixed]: during a migration a copy of the index can be on a document replication node,"
+                        + " which never touches the fence"
+                );
+            }
+            // The cluster default is not applied during a migration, and index creation keeps working. An index created
+            // now stays unfenced - the setting is final.
+            return;
+        }
+        if (isClientSideEncrypted(clusterState, translogRepository)) {
+            throw fencingRefused(
+                indexName,
+                IndexMetadata.SETTING_REMOTE_STORE_FENCING_ENABLED
+                    + " cannot be enabled because the translog repository ["
+                    + translogRepository
+                    + "] is client-side encrypted, and an encrypted repository does not offer the conditional writes the"
+                    + " fence is made of"
+                    + (requested
+                        ? ""
+                        : ". Turn ["
+                            + RemoteStoreSettings.CLUSTER_REMOTE_STORE_FENCING_ENABLED.getKey()
+                            + "] off to create unfenced indices")
+            );
+        }
+
+        if (byClusterDefault) {
             settingsBuilder.put(IndexMetadata.SETTING_REMOTE_STORE_FENCING_ENABLED, true);
         }
+    }
+
+    /**
+     * Whether the repository wraps its blob store for client-side encryption. Such a store does not pass conditional
+     * writes through, so every fenced primary on it would fail when it builds its translog. Checked here so that the
+     * index creation is refused with the reason, instead of the shards failing to start.
+     */
+    private static boolean isClientSideEncrypted(ClusterState clusterState, String repositoryName) {
+        final RepositoriesMetadata repositories = clusterState.metadata().custom(RepositoriesMetadata.TYPE);
+        if (repositories == null) {
+            return false;
+        }
+        final RepositoryMetadata repository = repositories.repository(repositoryName);
+        return repository != null && repository.cryptoMetadata() != null;
+    }
+
+    private static IndexCreationException fencingRefused(String indexName, String reason) {
+        ValidationException validationException = new ValidationException();
+        validationException.addValidationErrors(Collections.singletonList(reason));
+        return new IndexCreationException(indexName, validationException);
     }
 
     /**

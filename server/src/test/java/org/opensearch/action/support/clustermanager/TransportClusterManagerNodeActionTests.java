@@ -34,6 +34,7 @@ import org.opensearch.cluster.block.ClusterBlocks;
 import org.opensearch.cluster.coordination.ClusterStateTermVersion;
 import org.opensearch.cluster.coordination.CoordinationMetadata;
 import org.opensearch.cluster.coordination.FailedToCommitClusterStateException;
+import org.opensearch.cluster.metadata.IndexMetadata;
 import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.metadata.Metadata;
 import org.opensearch.cluster.node.DiscoveryNode;
@@ -1053,6 +1054,78 @@ public class TransportClusterManagerNodeActionTests extends OpenSearchTestCase {
             .build();
         sameTypeClusterState = ClusterState.builder(sameTypeClusterState).nodes(discoveryNodes).metadata(metadata).build();
         transportClusterUpdateSettingsAction.validateCompatibilityModeSettingRequest(request, sameTypeClusterState);
+    }
+
+    public void testDontAllowSwitchingToMixedCompatibilityModeWhileAnIndexIsFenced() {
+        ClusterUpdateSettingsRequest toMixed = new ClusterUpdateSettingsRequest();
+        toMixed.persistentSettings(
+            Settings.builder().put(REMOTE_STORE_COMPATIBILITY_MODE_SETTING.getKey(), RemoteStoreNodeService.CompatibilityMode.MIXED).build()
+        );
+        ClusterUpdateSettingsRequest toStrict = new ClusterUpdateSettingsRequest();
+        toStrict.persistentSettings(
+            Settings.builder()
+                .put(REMOTE_STORE_COMPATIBILITY_MODE_SETTING.getKey(), RemoteStoreNodeService.CompatibilityMode.STRICT)
+                .build()
+        );
+
+        DiscoveryNode remoteNode = new DiscoveryNode(
+            UUIDs.base64UUID(),
+            buildNewFakeTransportAddress(),
+            getRemoteStoreNodeAttributes(),
+            DiscoveryNodeRole.BUILT_IN_ROLES,
+            Version.CURRENT
+        );
+        DiscoveryNodes discoveryNodes = DiscoveryNodes.builder().add(remoteNode).localNodeId(remoteNode.getId()).build();
+
+        Settings.Builder indexSettings = Settings.builder()
+            .put(IndexMetadata.SETTING_VERSION_CREATED, Version.CURRENT)
+            .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
+            .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0);
+        IndexMetadata unfencedIndex = IndexMetadata.builder("unfenced-index").settings(indexSettings).build();
+        IndexMetadata fencedIndex = IndexMetadata.builder("fenced-index")
+            .settings(Settings.builder().put(indexSettings.build()).put(IndexMetadata.SETTING_REMOTE_STORE_FENCING_ENABLED, true))
+            .build();
+
+        ClusterState withAFencedIndex = ClusterState.builder(ClusterName.DEFAULT)
+            .metadata(Metadata.builder().put(unfencedIndex, false).put(fencedIndex, false))
+            .nodes(discoveryNodes)
+            .build();
+        ClusterState withoutAFencedIndex = ClusterState.builder(ClusterName.DEFAULT)
+            .metadata(Metadata.builder().put(unfencedIndex, false))
+            .nodes(discoveryNodes)
+            .build();
+
+        AllocationService allocationService = new AllocationService(
+            new AllocationDeciders(Collections.singleton(new MaxRetryAllocationDecider())),
+            new TestGatewayAllocator(),
+            new BalancedShardsAllocator(Settings.EMPTY),
+            EmptyClusterInfoService.INSTANCE,
+            EmptySnapshotsInfoService.INSTANCE
+        );
+        TransportClusterUpdateSettingsAction transportClusterUpdateSettingsAction = new TransportClusterUpdateSettingsAction(
+            transportService,
+            clusterService,
+            threadPool,
+            allocationService,
+            new ActionFilters(Collections.emptySet()),
+            new IndexNameExpressionResolver(new ThreadContext(Settings.EMPTY)),
+            clusterService.getClusterSettings(),
+            Settings.EMPTY
+        );
+
+        // In mixed mode a copy of the fenced index could be allocated to a document replication node.
+        final SettingsException exception = expectThrows(
+            SettingsException.class,
+            () -> transportClusterUpdateSettingsAction.validateCompatibilityModeSettingRequest(toMixed, withAFencedIndex)
+        );
+        assertEquals(
+            "can not switch to MIXED compatibility mode while index [fenced-index] has [index.remote_store.fencing.enabled] enabled",
+            exception.getMessage()
+        );
+
+        // Without a fenced index the switch is allowed, and a fenced index does not stop a switch to STRICT.
+        assertTrue(transportClusterUpdateSettingsAction.validateCompatibilityModeSettingRequest(toMixed, withoutAFencedIndex));
+        assertTrue(transportClusterUpdateSettingsAction.validateCompatibilityModeSettingRequest(toStrict, withAFencedIndex));
     }
 
     public void testDontAllowSwitchingCompatibilityModeForClusterWithMultipleVersions() {
