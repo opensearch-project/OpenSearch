@@ -559,6 +559,14 @@ public abstract class InternalAggregationTestCase<T extends InternalAggregation>
     }
 
     /**
+     * Renders the aggregation to JSON and returns the object stored under its name, parsed into a map.
+     */
+    @SuppressWarnings("unchecked")
+    protected static Map<String, Object> renderToMap(InternalAggregation aggregation) throws IOException {
+        return (Map<String, Object>) XContentTestUtils.convertToMap(aggregation).get(aggregation.getName());
+    }
+
+    /**
      * @return a random {@link DocValueFormat} that can be used in aggregations which
      * compute numbers.
      */

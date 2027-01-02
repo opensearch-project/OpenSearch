@@ -35,14 +35,19 @@ package org.opensearch.search.aggregations.bucket.terms;
 import org.opensearch.search.DocValueFormat;
 import org.opensearch.search.aggregations.InternalAggregations;
 import org.opensearch.search.aggregations.ParsedMultiBucketAggregation;
+import org.opensearch.search.aggregations.bucket.terms.heuristic.JLHScore;
 import org.opensearch.search.aggregations.bucket.terms.heuristic.SignificanceHeuristic;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.equalTo;
 
 public class SignificantLongTermsTests extends InternalSignificantTermsTestCase {
 
@@ -196,5 +201,64 @@ public class SignificantLongTermsTests extends InternalSignificantTermsTestCase 
             }
             return new UnmappedSignificantTerms(name, new TermsAggregator.BucketCountThresholds(minDocCount, 0, requiredSize, 0), metadata);
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testUnsignedLongKeyRendering() throws IOException {
+        // bit patterns of 2^63 and 2^64-1 as signed longs, and their shifted equivalents
+        Map<DocValueFormat, long[]> terms = Map.of(
+            DocValueFormat.UNSIGNED_LONG,
+            new long[] { Long.MIN_VALUE, -1L },
+            DocValueFormat.UNSIGNED_LONG_SHIFTED,
+            new long[] { 0L, Long.MAX_VALUE }
+        );
+        for (Map.Entry<DocValueFormat, long[]> entry : terms.entrySet()) {
+            List<SignificantLongTerms.Bucket> buckets = new ArrayList<>();
+            for (long term : entry.getValue()) {
+                buckets.add(new SignificantLongTerms.Bucket(1, 2, 1, 4, term, InternalAggregations.EMPTY, entry.getKey(), 1.0));
+            }
+            SignificantLongTerms agg = new SignificantLongTerms(
+                "sig",
+                null,
+                entry.getKey(),
+                2,
+                4,
+                new JLHScore(),
+                buckets,
+                new TermsAggregator.BucketCountThresholds(1L, 0, 10, 0)
+            );
+            List<Map<String, Object>> rendered = (List<Map<String, Object>>) renderToMap(agg).get("buckets");
+            assertThat(entry.getKey().toString(), rendered.get(0).get("key").toString(), equalTo("9223372036854775808"));
+            assertThat(entry.getKey().toString(), rendered.get(1).get("key").toString(), equalTo("18446744073709551615"));
+            for (Map<String, Object> bucket : rendered) {
+                assertFalse(entry.getKey().toString(), bucket.containsKey("key_as_string"));
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testKeyAsStringIsString() throws IOException {
+        SignificantLongTerms.Bucket bucket = new SignificantLongTerms.Bucket(
+            1,
+            2,
+            1,
+            4,
+            1,
+            InternalAggregations.EMPTY,
+            DocValueFormat.BOOLEAN,
+            1.0
+        );
+        SignificantLongTerms agg = new SignificantLongTerms(
+            "sig",
+            null,
+            DocValueFormat.BOOLEAN,
+            2,
+            4,
+            new JLHScore(),
+            List.of(bucket),
+            new TermsAggregator.BucketCountThresholds(1L, 0, 10, 0)
+        );
+        List<Map<String, Object>> rendered = (List<Map<String, Object>>) renderToMap(agg).get("buckets");
+        assertThat(rendered.get(0).get("key_as_string"), equalTo("true"));
     }
 }
