@@ -659,6 +659,16 @@ The data level consists of index and application data file formats. OpenSearch g
 the previous major version. If on disk formats or encodings need to be changed (including index data, cluster state, or any other persisted data) developers must
 use Version checks accordingly (e.g., `Version.onOrAfter`, `Version.before`) to guarantee backwards compatibility.
 
+#### Version gates in pull requests
+
+A feature introduced on `main` should use the first version that will ship it. When the target branch advances to a new minor
+release, check the Java version comparisons, version constants, and YAML REST test skip ranges in your change. The **Version gates**
+CI check lists newly added or edited gates that refer to a released version and suggests a replacement. After rebasing on the
+current `upstream/main`, you can run the same check locally with `ruby .ci/check_version_gates.rb upstream/main HEAD`.
+
+If a gate deliberately refers to an older release, add a trailing comment to that gate explaining why. For example, use
+`// version-gate: allow - preserve the legacy wire format` in Java or `# version-gate: allow - regression specific to 3.9` in YAML.
+
 #### Developer API
 
 The Developer API consists of interfaces and foundation software implementations that enable external users to develop new OpenSearch features. This includes obvious
