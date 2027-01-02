@@ -383,6 +383,9 @@ public class DefaultStreamPoller implements StreamPoller {
     @Override
     public void close() {
         closed = true;
+        synchronized (this) {
+            notifyAll(); // wake the poller if it is waiting to retry consumer creation, so it can reach CLOSED promptly
+        }
         if (!started) {
             logger.info("consumer thread not started");
             closePayloadDecoder();
@@ -667,6 +670,7 @@ public class DefaultStreamPoller implements StreamPoller {
         this.currentIndexMetadata = updatedIndexMetadata;
         logger.info("Configuration parameters updated for index {} shard {}, requesting consumer reinitialization", indexName, shardId);
         reinitializeConsumer = true;
+        notifyAll(); // wake the poller if it is waiting to retry consumer creation
     }
 
     @Override
@@ -766,10 +770,25 @@ public class DefaultStreamPoller implements StreamPoller {
         } catch (Exception e) {
             logger.warn("Failed to create consumer for shard {}: {}", shardId, e.getMessage());
             totalConsumerErrorCount.inc();
+            awaitConsumerInitRetry();
+        }
+    }
+
+    /**
+     * Waits up to {@link #CONSUMER_INIT_RETRY_INTERVAL_MS} before the next consumer creation attempt. Returns early if
+     * a reinitialization is requested (e.g. a corrected ingestion source config) or the poller is closed. Uses a timed
+     * wait on this monitor, which releases the lock, so requestConsumerReinitialization is never blocked.
+     */
+    private synchronized void awaitConsumerInitRetry() {
+        final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CONSUMER_INIT_RETRY_INTERVAL_MS);
+        long remaining;
+        // loop guards against spurious wakeups
+        while (reinitializeConsumer == false && closed == false && (remaining = deadline - System.nanoTime()) > 0) {
             try {
-                Thread.sleep(CONSUMER_INIT_RETRY_INTERVAL_MS);
+                TimeUnit.NANOSECONDS.timedWait(this, remaining);
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
+                return;
             }
         }
     }
