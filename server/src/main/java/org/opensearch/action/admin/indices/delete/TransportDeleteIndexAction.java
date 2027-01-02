@@ -47,10 +47,12 @@ import org.opensearch.cluster.metadata.IndexNameExpressionResolver;
 import org.opensearch.cluster.metadata.MetadataDeleteIndexService;
 import org.opensearch.cluster.metadata.ResolvedIndices;
 import org.opensearch.cluster.service.ClusterService;
+import org.opensearch.common.Nullable;
 import org.opensearch.common.inject.Inject;
 import org.opensearch.core.action.ActionListener;
 import org.opensearch.core.common.io.stream.StreamInput;
 import org.opensearch.core.index.Index;
+import org.opensearch.repositories.blobstore.DeletedIndexRemoteCleanupService;
 import org.opensearch.tasks.Task;
 import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.TransportService;
@@ -71,6 +73,32 @@ public class TransportDeleteIndexAction extends TransportClusterManagerNodeActio
 
     private final MetadataDeleteIndexService deleteIndexService;
     private final DestructiveOperations destructiveOperations;
+    @Nullable
+    private final DeletedIndexRemoteCleanupService deletedIndexRemoteCleanupService;
+
+    /**
+     * Creates the action without deleted-index remote cleanup; used by tests that build the action by hand.
+     */
+    public TransportDeleteIndexAction(
+        TransportService transportService,
+        ClusterService clusterService,
+        ThreadPool threadPool,
+        MetadataDeleteIndexService deleteIndexService,
+        ActionFilters actionFilters,
+        IndexNameExpressionResolver indexNameExpressionResolver,
+        DestructiveOperations destructiveOperations
+    ) {
+        this(
+            transportService,
+            clusterService,
+            threadPool,
+            deleteIndexService,
+            actionFilters,
+            indexNameExpressionResolver,
+            destructiveOperations,
+            null
+        );
+    }
 
     @Inject
     public TransportDeleteIndexAction(
@@ -80,7 +108,8 @@ public class TransportDeleteIndexAction extends TransportClusterManagerNodeActio
         MetadataDeleteIndexService deleteIndexService,
         ActionFilters actionFilters,
         IndexNameExpressionResolver indexNameExpressionResolver,
-        DestructiveOperations destructiveOperations
+        DestructiveOperations destructiveOperations,
+        @Nullable DeletedIndexRemoteCleanupService deletedIndexRemoteCleanupService
     ) {
         super(
             DeleteIndexAction.NAME,
@@ -93,6 +122,7 @@ public class TransportDeleteIndexAction extends TransportClusterManagerNodeActio
         );
         this.deleteIndexService = deleteIndexService;
         this.destructiveOperations = destructiveOperations;
+        this.deletedIndexRemoteCleanupService = deletedIndexRemoteCleanupService;
     }
 
     @Override
@@ -132,6 +162,35 @@ public class TransportDeleteIndexAction extends TransportClusterManagerNodeActio
             .clusterManagerNodeTimeout(request.clusterManagerNodeTimeout())
             .indices(concreteIndices);
 
+        if (deletedIndexRemoteCleanupService == null) {
+            submitDelete(deleteRequest, concreteIndices, listener);
+            return;
+        }
+        // Record each deleted remote-store index before it leaves the cluster state, so its remote data can be reclaimed later. The
+        // delete is not applied if a marker cannot be written. The cluster-manager timeout bounds how long after the marker the delete
+        // can still be applied, so it is stored in the marker as the delete timeout.
+        deletedIndexRemoteCleanupService.writeMarkersBeforeDelete(
+            state,
+            Arrays.asList(concreteIndices),
+            request.clusterManagerNodeTimeout(),
+            ActionListener.wrap(ignored -> submitDelete(deleteRequest, concreteIndices, listener), e -> {
+                logger.warn(
+                    () -> new ParameterizedMessage(
+                        "[deleted-index-cleanup] rejecting delete of indices [{}]: failed to write remote cleanup markers",
+                        Arrays.asList(concreteIndices)
+                    ),
+                    e
+                );
+                listener.onFailure(e);
+            })
+        );
+    }
+
+    private void submitDelete(
+        DeleteIndexClusterStateUpdateRequest deleteRequest,
+        Index[] concreteIndices,
+        ActionListener<AcknowledgedResponse> listener
+    ) {
         deleteIndexService.deleteIndices(deleteRequest, new ActionListener<ClusterStateUpdateResponse>() {
 
             @Override
