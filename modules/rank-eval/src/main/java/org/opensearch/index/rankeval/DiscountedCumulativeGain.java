@@ -159,7 +159,7 @@ public class DiscountedCumulativeGain implements EvaluationMetric {
         if (normalize) {
             List<Integer> allRatings = ratedDocs.stream().mapToInt(RatedDocument::getRating).boxed().collect(Collectors.toList());
             Collections.sort(allRatings, Comparator.nullsLast(Collections.reverseOrder()));
-            idcg = computeDCG(allRatings.subList(0, Math.min(ratingsInSearchHits.size(), allRatings.size())));
+            idcg = computeDCG(allRatings.subList(0, Math.min(k, allRatings.size())));
             if (idcg != 0) {
                 result = dcg / idcg;
             } else {
